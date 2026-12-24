@@ -2872,6 +2872,7 @@ pub struct SetupAssistant {
     save_try_as_meeting: bool,
     try_job: Option<VoiceJob>,
     try_recording: Option<Arc<OnceLock<RecordingFingerprint>>>,
+    try_started_on: Option<chrono::NaiveDate>,
     pending_cancel: Option<futures::future::Shared<Task<()>>>,
 
     busy: bool,
@@ -3185,6 +3186,7 @@ impl SetupAssistant {
             save_try_as_meeting: false,
             try_job: None,
             try_recording: None,
+            try_started_on: None,
             pending_cancel: None,
             busy: false,
             _subscriptions: subscriptions,
@@ -5782,6 +5784,7 @@ impl SetupAssistant {
         self.try_state = TryState::Idle;
         let cleanup = self.spawn_cancel_job(job, cx);
         let recording = self.try_recording.take();
+        let started_on = self.try_started_on.take();
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
             cleanup.await?;
@@ -5790,14 +5793,34 @@ impl SetupAssistant {
             let Some(fingerprint) = recording.as_ref().and_then(|recording| recording.get()) else {
                 return Ok(None);
             };
-            for directory in library.list_meeting_dirs()? {
-                let meeting = library.load_meeting_at(&directory)?;
-                if meeting
-                    .recording
-                    .is_some_and(|r| r.sha256 == fingerprint.sha256 && r.bytes == fingerprint.bytes)
-                {
-                    return Ok(Some(meeting.id));
+            let today = broscribe_core::schema::now().date_naive();
+            let cutoff = started_on.map_or(today, |start| start.min(today));
+            let mut load_error = None;
+            for directory in library.list_meeting_dirs()?.into_iter().rev() {
+                if meeting_folder_older_than(&directory, cutoff) {
+                    break;
                 }
+                match library.load_meeting_without_segments_at(&directory) {
+                    Ok(meeting) => {
+                        if meeting.recording.is_some_and(|r| {
+                            r.sha256 == fingerprint.sha256 && r.bytes == fingerprint.bytes
+                        }) {
+                            return Ok(Some(meeting.id));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            code = error.code(),
+                            "skipping unreadable meeting while verifying cancelled Try it"
+                        );
+                        if load_error.is_none() {
+                            load_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = load_error {
+                return Err(error);
             }
             Ok(None)
         });
@@ -5887,6 +5910,7 @@ impl SetupAssistant {
         let save = self.save_try_as_meeting;
         let recording = save.then(|| Arc::new(OnceLock::new()));
         self.try_recording = recording.clone();
+        self.try_started_on = save.then(|| broscribe_core::schema::now().date_naive());
         let previous = self.pending_cancel.clone();
         let (cache_dir, data_dir, library, cli, lang) = {
             let s = self.state.read(cx);
@@ -5959,6 +5983,7 @@ impl SetupAssistant {
                     return;
                 }
                 this.try_recording = None;
+                this.try_started_on = None;
                 this.try_state = TryState::Done(result.and_then(TryResult::from_reply));
                 if let TryState::Done(Ok(result)) = &this.try_state {
                     if !result.text.trim().is_empty() {
@@ -6273,6 +6298,14 @@ fn permission_words_in(locale: Locale, state: Option<&str>) -> &'static str {
         _ => Key::SettingsRecordingPermUnknown,
     };
     i18n::t_in(locale, key)
+}
+
+fn meeting_folder_older_than(dir: &Path, cutoff: chrono::NaiveDate) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.get(..10))
+        .and_then(|prefix| chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok())
+        .is_some_and(|date| date < cutoff)
 }
 
 fn audio_permission_answered(state: Option<&str>) -> bool {
@@ -14437,5 +14470,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn cancel_try_survives_unrelated_corrupt_meeting_and_finds_saved_try(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        // Seed an unrelated corrupt meeting in an older year.
+        let old_corrupt = lib.root().join("2025/01/2025-01-10_09-00_m-old001");
+        std::fs::create_dir_all(&old_corrupt).unwrap();
+        std::fs::write(old_corrupt.join("meeting.json"), b"{corrupt").unwrap();
+
+        cx.update(gpui::init);
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::TryIt;
+            view
+        });
+        let make_pending_job = |view: &mut SetupAssistant, fp: RecordingFingerprint| {
+            let lock = Arc::new(OnceLock::new());
+            let _ = lock.set(fp);
+            view.try_recording = Some(lock);
+            let (over, ended) = run_end();
+            drop(over);
+            view.try_job = Some(VoiceJob {
+                generation: view.capture_generation,
+                session: unique_name("try", view.capture_generation),
+                dir: PathBuf::new(),
+                before: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+                ended: Some(ended),
+                reading: None,
+            });
+            view.try_state = TryState::Running;
+        };
+
+        // 1. No Try-it meeting saved; old unrelated corrupt meeting must not yield Unverified.
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "a".repeat(64),
+                    bytes: 4096,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| {
+            assert_eq!(this.try_state, TryState::Cancelled);
+        });
+
+        // 2. Today's folder has both a corrupt meeting and the published Try-it meeting.
+        let now = broscribe_core::schema::now();
+        let today_corrupt = lib.root().join(format!(
+            "{}/{}/{}_00-00_m-bad002",
+            now.format("%Y"),
+            now.format("%m"),
+            now.format("%Y-%m-%d"),
+        ));
+        std::fs::create_dir_all(&today_corrupt).unwrap();
+        std::fs::write(today_corrupt.join("meeting.json"), b"{corrupt").unwrap();
+        let id = lib.new_meeting_id().unwrap();
+        let saved_id = lib
+            .write(|tx| {
+                let mut m = broscribe_core::schema::Meeting::new(
+                    id.clone(),
+                    broscribe_core::schema::Source::Import,
+                    now,
+                );
+                m.recording = Some(broscribe_core::schema::Recording {
+                    path: "audio.wav".into(),
+                    sha256: "b".repeat(64),
+                    bytes: 8192,
+                    handling: broscribe_core::schema::Handling::Copy,
+                    state: broscribe_core::schema::RecordingState::Available,
+                    original_path: None,
+                    source_sha256: None,
+                    sources: Vec::new(),
+                    retention_override: None,
+                    delete_after: None,
+                });
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(id)
+            })
+            .unwrap();
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "b".repeat(64),
+                    bytes: 8192,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| match &this.try_state {
+            TryState::Done(Ok(result)) => {
+                assert_eq!(result.meeting.as_ref(), Some(&saved_id));
+                assert!(result.saved_before_cancel);
+            }
+            other => panic!("expected saved Try-it meeting, got {other:?}"),
+        });
+
+        // 3. Today's folder still has a corrupt meeting and NO matching Try-it -> Unverified.
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "c".repeat(64),
+                    bytes: 1024,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| {
+            assert_eq!(this.try_state, TryState::Unverified);
+        });
     }
 }
