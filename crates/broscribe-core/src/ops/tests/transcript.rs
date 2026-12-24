@@ -420,3 +420,206 @@ fn equal_start_segments_and_tied_markers_keep_one_order_across_outputs() {
         ]
     );
 }
+
+#[test]
+fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turns() {
+    use crate::SpeakerId;
+    use crate::ops::{
+        SegmentTextEdit, SplitSpeakerTarget, edit_transcript_text, line_restore_fingerprints,
+        line_word_slots, line_word_slots_at, plan_line_split, plan_line_text_edits,
+        record_review_edit, restore_transcript_text, segment_fingerprint, split_transcript_line,
+        with_index,
+    };
+    use crate::schema::{Meeting, ProcessingStatus, Segment, Source, Speaker, now};
+
+    // 1) Duplicate segment IDs keep first-match semantics across both small (<=2)
+    // and indexed (>2) batches; missing IDs return None for line_fingerprints
+    // and are skipped by line_word_slots; reordered IDs preserve requested order.
+    let dir = tempfile::tempdir().unwrap();
+    let lib = crate::Library::open(dir.path()).unwrap();
+    let mut dup = Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, now());
+    dup.processing.status = ProcessingStatus::Done;
+    dup.speakers
+        .push(Speaker::new(SpeakerId::new(1).unwrap(), "system"));
+    let mk = |id, start, end, text: &str| Segment {
+        id,
+        track: "system".into(),
+        start,
+        end,
+        text: text.into(),
+        original_text: None,
+        speaker: Some(SpeakerId::new(1).unwrap()),
+        words: Vec::new(),
+        speech_overlap: Vec::new(),
+    };
+    dup.segments = vec![
+        mk(1, 0.0, 1.0, "first-one"),
+        mk(1, 1.0, 2.0, "shadow-one"),
+        mk(2, 2.0, 3.0, "two"),
+        mk(3, 3.0, 4.0, "three"),
+    ];
+    let first_fp = segment_fingerprint(&dup.segments[0]);
+    let two_fp = segment_fingerprint(&dup.segments[2]);
+    let three_fp = segment_fingerprint(&dup.segments[3]);
+    assert_eq!(line_fingerprints(&dup, &[1]), Some(vec![first_fp.clone()]));
+    assert_eq!(
+        line_fingerprints(&dup, &[3, 1, 2]),
+        Some(vec![three_fp.clone(), first_fp.clone(), two_fp.clone()])
+    );
+    assert_eq!(line_fingerprints(&dup, &[1, 2, 99]), None);
+    let slot_words: Vec<String> = line_word_slots(&dup, &[3, 99, 1, 2])
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    assert_eq!(slot_words, vec!["three", "first-one", "two"]);
+    let indexed_words: Vec<String> = line_word_slots_at(&dup, &[3, 0, 2])
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    assert_eq!(indexed_words, vec!["three", "first-one", "two"]);
+
+    // 2) Equal spans with different text across >2 edits resolve each distinct
+    // segment via span-bucketed hashing and still reject duplicate targets.
+    let mut equal_span = Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, now());
+    equal_span.processing.status = ProcessingStatus::Done;
+    equal_span
+        .speakers
+        .push(Speaker::new(SpeakerId::new(1).unwrap(), "system"));
+    equal_span.segments = vec![
+        mk(1, 5.0, 7.0, "Alpha text"),
+        mk(2, 5.0, 7.0, "Bravo text"),
+        mk(3, 5.0, 7.0, "Charlie text"),
+    ];
+    let eq_id = equal_span.id.clone();
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&equal_span)?;
+        tx.save_meeting(&equal_span)?;
+        index.upsert_meeting(tx, &equal_span)
+    })
+    .unwrap();
+    let eq_edits: Vec<SegmentTextEdit> = equal_span
+        .segments
+        .iter()
+        .map(|seg| SegmentTextEdit {
+            fingerprint: segment_fingerprint(seg),
+            text: format!("{} edited", seg.text),
+        })
+        .collect();
+    // Duplicate target must be rejected.
+    let dup_err = with_index(&lib, |tx, index| {
+        edit_transcript_text(
+            tx,
+            index,
+            &eq_id,
+            &[
+                eq_edits[0].clone(),
+                eq_edits[1].clone(),
+                eq_edits[0].clone(),
+            ],
+            None,
+            None,
+        )
+    })
+    .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("duplicate segment"),
+        "{dup_err}"
+    );
+    with_index(&lib, |tx, index| {
+        edit_transcript_text(tx, index, &eq_id, &eq_edits, None, None)
+    })
+    .unwrap();
+    let after_eq = lib.load_meeting(&eq_id).unwrap();
+    let texts: Vec<&str> = after_eq.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Alpha text edited",
+            "Bravo text edited",
+            "Charlie text edited"
+        ]
+    );
+
+    // 3) Long merged turn (120 segments): fingerprint, edit, restore, split, and Undo/Redo.
+    let mut long = Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, now());
+    long.processing.status = ProcessingStatus::Done;
+    long.speakers
+        .push(Speaker::new(SpeakerId::new(1).unwrap(), "system"));
+    long.segments = (1..=120u32)
+        .map(|i| {
+            mk(
+                i,
+                f64::from(i) * 2.0,
+                f64::from(i) * 2.0 + 1.5,
+                &format!("word{i}"),
+            )
+        })
+        .collect();
+    let long_id = long.id.clone();
+    let all_ids: Vec<u32> = (1..=120u32).collect();
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&long)?;
+        tx.save_meeting(&long)?;
+        index.upsert_meeting(tx, &long)
+    })
+    .unwrap();
+
+    let fps = line_fingerprints(&long, &all_ids).unwrap();
+    assert_eq!(fps.len(), 120);
+    // Missing final ID must fail cleanly.
+    let mut with_missing = all_ids.clone();
+    with_missing.push(999);
+    assert!(line_fingerprints(&long, &with_missing).is_none());
+
+    // Edit every segment of the 120-segment merged line.
+    let edited_text: String = (1..=120u32)
+        .map(|i| format!("updated{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let planned = plan_line_text_edits(&long, &all_ids, &edited_text).unwrap();
+    assert_eq!(planned.len(), 120);
+    with_index(&lib, |tx, index| {
+        edit_transcript_text(tx, index, &long_id, &planned, None, None)
+    })
+    .unwrap();
+    let after_edit = lib.load_meeting(&long_id).unwrap();
+    assert_eq!(after_edit.segments[0].text, "updated1");
+    assert_eq!(after_edit.segments[119].text, "updated120");
+
+    // Restore all 120 segments via indexed span lookup.
+    let restore_fps = line_restore_fingerprints(&after_edit, &all_ids);
+    assert_eq!(restore_fps.len(), 120);
+    with_index(&lib, |tx, index| {
+        restore_transcript_text(tx, index, &long_id, &restore_fps, None, None)
+    })
+    .unwrap();
+    let after_restore = lib.load_meeting(&long_id).unwrap();
+    assert_eq!(after_restore.segments[0].text, "word1");
+    assert_eq!(after_restore.segments[119].text, "word120");
+
+    // Split in the middle of the 120-segment line (60 trailing fingerprints) and Undo.
+    let spec =
+        plan_line_split(&after_restore, &all_ids, 60, SplitSpeakerTarget::NewSpeaker).unwrap();
+    assert_eq!(spec.trailing_fingerprints.len(), 60);
+    let (split_out, receipt) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, "test-model", |tx, index| {
+            split_transcript_line(tx, index, &long_id, &spec, "test-model")
+        })
+    })
+    .unwrap();
+    assert_eq!(split_out.right_segment_ids.len(), 60);
+    let after_split = lib.load_meeting(&long_id).unwrap();
+    assert_eq!(after_split.speakers.len(), 2);
+    assert_eq!(
+        after_split.segments[60].speaker,
+        Some(split_out.new_speaker)
+    );
+    let mut receipt = receipt.expect("split records an undoable review edit");
+    receipt.replay(&lib, false).unwrap();
+    let after_undo = lib.load_meeting(&long_id).unwrap();
+    assert_eq!(after_undo.speakers.len(), 1);
+    assert_eq!(
+        after_undo.segments[60].speaker,
+        Some(SpeakerId::new(1).unwrap())
+    );
+}

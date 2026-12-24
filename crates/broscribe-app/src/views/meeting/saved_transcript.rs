@@ -200,13 +200,7 @@ pub(super) fn line_fingerprints_match(
     fingerprints: &[ops::SegmentFingerprint],
 ) -> bool {
     segment_ids.len() == fingerprints.len()
-        && segment_ids.iter().zip(fingerprints).all(|(seg_id, fp)| {
-            meeting
-                .segments
-                .iter()
-                .find(|s| s.id == *seg_id)
-                .is_some_and(|s| ops::segment_fingerprint(s) == *fp)
-        })
+        && line_fingerprints(meeting, segment_ids).is_some_and(|actual| actual == fingerprints)
 }
 
 /// The shown line made of exactly these segments, with the same words.
@@ -218,7 +212,7 @@ pub(super) fn unchanged_line(
     data.lines
         .iter()
         .position(|line| line.segment_ids == segment_ids)
-        .filter(|_| line_fingerprints_match(&data.meeting, segment_ids, fingerprints))
+        .filter(|_| data.line_fingerprints_match(segment_ids, fingerprints))
 }
 
 const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
@@ -778,7 +772,12 @@ impl MeetingView {
         &self,
         ix: usize,
         require_meeting: bool,
-    ) -> Option<(TranscriptLine, Vec<ops::SegmentFingerprint>, SpeakerFence)> {
+    ) -> Option<(
+        TranscriptLine,
+        Vec<usize>,
+        Vec<ops::SegmentFingerprint>,
+        SpeakerFence,
+    )> {
         let data = self.data.as_ref()?;
         if data.meeting.processing.status != ProcessingStatus::Done
             || (require_meeting && !data.meeting.import_kind.is_meeting())
@@ -786,20 +785,12 @@ impl MeetingView {
             return None;
         }
         let line = data.lines.get(ix)?.clone();
-        let fingerprints: Vec<_> = line
-            .segment_ids
+        let indices = data.line_segment_indices(&line.segment_ids)?;
+        let fingerprints = indices
             .iter()
-            .filter_map(|id| {
-                data.segment_indices
-                    .get(id)
-                    .and_then(|&idx| data.meeting.segments.get(idx))
-                    .map(ops::segment_fingerprint)
-            })
+            .map(|&idx| ops::segment_fingerprint(&data.meeting.segments[idx]))
             .collect();
-        if fingerprints.len() != line.segment_ids.len() {
-            return None;
-        }
-        Some((line, fingerprints, SpeakerFence::of(&data.meeting)))
+        Some((line, indices, fingerprints, SpeakerFence::of(&data.meeting)))
     }
 
     fn open_line_edit(
@@ -860,7 +851,7 @@ impl MeetingView {
             return;
         }
         self.close_merge(cx);
-        let Some((line, fingerprints, fence)) = self.editable_line(ix, false) else {
+        let Some((line, _, fingerprints, fence)) = self.editable_line(ix, false) else {
             return;
         };
         let segs = line.segment_ids.clone();
@@ -1249,7 +1240,7 @@ impl MeetingView {
         if self.translation.active() {
             return;
         }
-        let Some((line, fingerprints, fence)) = self.editable_line(ix, false) else {
+        let Some((line, _, fingerprints, fence)) = self.editable_line(ix, false) else {
             return;
         };
         if !line.edited {
@@ -1390,12 +1381,8 @@ impl MeetingView {
         // Never merge across a hidden line or a display boundary that disagrees
         // with the chronological runs used by the durable edit.
         let Some(spec) = spec.ok().filter(|spec| {
-            line_fingerprints_match(&data.meeting, &ids, &spec.first)
-                && line_fingerprints_match(
-                    &data.meeting,
-                    &data.lines[ix + 1].segment_ids,
-                    &spec.second,
-                )
+            data.line_fingerprints_match(&ids, &spec.first)
+                && data.line_fingerprints_match(&data.lines[ix + 1].segment_ids, &spec.second)
         }) else {
             self.edit_status
                 .insert(EditTarget::Merge, Notice::Failure(Key::MeetingMergeFailed));
@@ -1476,14 +1463,14 @@ impl MeetingView {
             return;
         }
         self.close_merge(cx);
-        let Some((line, fingerprints, fence)) = self.editable_line(ix, true) else {
+        let Some((line, indices, fingerprints, fence)) = self.editable_line(ix, true) else {
             return;
         };
         if line.overlapping_speech {
             return;
         }
         let Some(data) = &self.data else { return };
-        let slots = ops::line_word_slots(&data.meeting, &line.segment_ids);
+        let slots = ops::line_word_slots_at(&data.meeting, &indices);
         if slots.len() < 2 {
             return;
         }
@@ -2386,14 +2373,14 @@ impl MeetingView {
                         if row.is_none() {
                             return None;
                         }
-                        let text_hit = if translated {
-                            fold_search_text(self.translation.text(ix, &line.text))
-                                .contains(&self.find_query)
-                        } else {
-                            data.folded_line_texts
-                                .get(ix)
-                                .is_some_and(|folded| folded.contains(&self.find_query))
-                        };
+                        let text_hit = data.folded_line_texts.get(ix).is_some_and(|original| {
+                            let haystack = if translated {
+                                self.translation.folded_text(ix, original)
+                            } else {
+                                original.as_str()
+                            };
+                            haystack.contains(&self.find_query)
+                        });
                         if text_hit {
                             return Some(ix);
                         }
@@ -3135,7 +3122,9 @@ impl MeetingView {
         let can_split = has_speakers
             && can_edit_meeting
             && !line.overlapping_speech
-            && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
+            && data
+                .line_segment_indices(&line.segment_ids)
+                .is_some_and(|indices| ops::line_word_slots_at(&data.meeting, &indices).len() >= 2);
         let can_merge = self.can_merge_lines(data, ix);
         let line_edited = line.edited;
         let can_add_action =

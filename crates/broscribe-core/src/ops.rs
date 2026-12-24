@@ -155,11 +155,12 @@ pub use transcript_edits::{
     EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, MergeKeep, MergeLinesOutcome,
     MergeLinesSpec, SegmentSplitPoint, SegmentTextEdit, SpeakerCentroidsInput, SplitOutcome,
     SplitSegmentSpec, SplitSpeakerTarget, TextReplacement, apply_transcript_text_edits,
-    edit_transcript_text, line_restore_fingerprints, line_word_slots, merge_transcript_lines,
-    plan_line_merge, plan_line_split, plan_line_text_edits, plan_meeting_replacement,
-    plan_text_replacement, realign_words, reconfirm_job_key, replace_transcript_text,
-    replacement_matches, restore_transcript_text, speaker_voice_is_forgotten,
-    split_transcript_line, validate_replacement, validate_transcript_text,
+    edit_transcript_text, line_restore_fingerprints, line_word_slots, line_word_slots_at,
+    merge_transcript_lines, plan_line_merge, plan_line_split, plan_line_text_edits,
+    plan_meeting_replacement, plan_text_replacement, realign_words, reconfirm_job_key,
+    replace_transcript_text, replacement_matches, restore_transcript_text,
+    speaker_voice_is_forgotten, split_transcript_line, validate_replacement,
+    validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.

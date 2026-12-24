@@ -618,21 +618,34 @@ pub fn format_line(start: f64, label: &str, text: &str, style: NameStyle) -> Str
     }
 }
 
+/// Resolves `segment_ids` to first-match positions in `meeting.segments`,
+/// indexing by ID when resolving more than two IDs to avoid O(K * U) scans.
+pub(crate) fn segment_positions(meeting: &Meeting, segment_ids: &[u32]) -> Vec<Option<usize>> {
+    if segment_ids.len() <= 2 {
+        return segment_ids
+            .iter()
+            .map(|id| meeting.segments.iter().position(|s| s.id == *id))
+            .collect();
+    }
+    let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
+    for (idx, seg) in meeting.segments.iter().enumerate() {
+        index_by_id.entry(seg.id).or_insert(idx);
+    }
+    segment_ids
+        .iter()
+        .map(|id| index_by_id.get(id).copied())
+        .collect()
+}
+
 /// Fingerprints of `segment_ids` in `meeting` (all of them, or `None` when
 /// one is gone): what a line correction is written against.
 pub fn line_fingerprints(
     meeting: &Meeting,
     segment_ids: &[u32],
 ) -> Option<Vec<SegmentFingerprint>> {
-    segment_ids
-        .iter()
-        .map(|id| {
-            meeting
-                .segments
-                .iter()
-                .find(|s| s.id == *id)
-                .map(ops::segment_fingerprint)
-        })
+    segment_positions(meeting, segment_ids)
+        .into_iter()
+        .map(|idx| Some(ops::segment_fingerprint(&meeting.segments[idx?])))
         .collect()
 }
 

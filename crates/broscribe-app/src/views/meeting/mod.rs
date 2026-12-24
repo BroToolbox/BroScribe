@@ -1247,6 +1247,51 @@ pub struct MeetingData {
     pub reference_voices: BTreeMap<PersonId, ops::Clip>,
 }
 
+impl MeetingData {
+    /// First-match segment positions for `segment_ids` (all of them, or `None`
+    /// when any ID is missing).
+    pub(super) fn line_segment_indices(&self, segment_ids: &[u32]) -> Option<Vec<usize>> {
+        segment_ids
+            .iter()
+            .map(|id| {
+                self.segment_indices
+                    .get(id)
+                    .copied()
+                    .filter(|&idx| idx < self.meeting.segments.len())
+            })
+            .collect()
+    }
+
+    /// Fingerprints for `segment_ids` resolved through `segment_indices`.
+    pub(super) fn line_fingerprints(
+        &self,
+        segment_ids: &[u32],
+    ) -> Option<Vec<ops::SegmentFingerprint>> {
+        self.line_segment_indices(segment_ids).map(|indices| {
+            indices
+                .into_iter()
+                .map(|idx| ops::segment_fingerprint(&self.meeting.segments[idx]))
+                .collect()
+        })
+    }
+
+    /// Whether every ID in `segment_ids` matches the corresponding fingerprint
+    /// in this loaded meeting snapshot.
+    pub(super) fn line_fingerprints_match(
+        &self,
+        segment_ids: &[u32],
+        fingerprints: &[ops::SegmentFingerprint],
+    ) -> bool {
+        segment_ids.len() == fingerprints.len()
+            && segment_ids.iter().zip(fingerprints).all(|(id, fp)| {
+                self.segment_indices
+                    .get(id)
+                    .and_then(|&idx| self.meeting.segments.get(idx))
+                    .is_some_and(|seg| ops::segment_fingerprint(seg) == *fp)
+            })
+    }
+}
+
 fn index_live_review_segments(
     meeting: &Meeting,
     live_review: &[LiveReviewItem],
@@ -1521,12 +1566,10 @@ fn load_meeting_data_inner(
     }
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
-    let segment_indices = meeting
-        .segments
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id, i))
-        .collect();
+    let mut segment_indices = HashMap::with_capacity(meeting.segments.len());
+    for (i, s) in meeting.segments.iter().enumerate() {
+        segment_indices.entry(s.id).or_insert(i);
+    }
     let participants = participant_chips(&meeting, &people);
     let enrichment_stale = ops::enrichment_is_stale(&meeting);
     let app_name = meeting.app.clone();
@@ -7148,7 +7191,7 @@ impl MeetingView {
         let Some(line) = data.lines.get(ix) else {
             return;
         };
-        let Some(fingerprints) = line_fingerprints(&data.meeting, &line.segment_ids) else {
+        let Some(fingerprints) = data.line_fingerprints(&line.segment_ids) else {
             return;
         };
         let target = NamingTarget::Line {
@@ -7532,7 +7575,7 @@ impl MeetingView {
         let segment_ids = line.segment_ids.clone();
         let Some((fingerprints, fence)) = self.data.as_ref().and_then(|d| {
             Some((
-                line_fingerprints(&d.meeting, &segment_ids)?,
+                d.line_fingerprints(&segment_ids)?,
                 SpeakerFence::of(&d.meeting),
             ))
         }) else {
@@ -8889,6 +8932,45 @@ mod tests {
             ]
         );
         assert_eq!(line_fingerprints(&m, &[0, 99]), None);
+
+        // MeetingData::segment_indices and Scope::Line preserve first-match
+        // semantics on duplicate IDs and handle >2-segment lines via indexed paths.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let mut dup = m.clone();
+        dup.id = lib.new_meeting_id().unwrap();
+        let mut shadow = dup.segments[0].clone();
+        shadow.text = "shadow duplicate".into();
+        shadow.start = 20.0;
+        shadow.end = 21.0;
+        dup.segments.push(shadow);
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&dup)?;
+            tx.save_meeting(&dup)?;
+            index.upsert_meeting(tx, &dup)
+        })
+        .unwrap();
+        let data = load_meeting_data(&lib, &dup.id, dir.path()).unwrap();
+        assert_eq!(data.line_segment_indices(&[0]), Some(vec![0]));
+        let expected_first = ops::segment_fingerprint(&dup.segments[0]);
+        assert_eq!(
+            data.line_fingerprints(&[0]),
+            Some(vec![expected_first.clone()])
+        );
+        assert!(data.line_fingerprints_match(&[0], std::slice::from_ref(&expected_first)));
+        assert!(!data.line_fingerprints_match(
+            &[0],
+            &[ops::segment_fingerprint(dup.segments.last().unwrap())]
+        ));
+        let three_fps = data.line_fingerprints(&[0, 1, 2]).unwrap();
+        let scope = history::Scope::Line {
+            fingerprints: three_fps.clone(),
+            fence: SpeakerFence::of(&dup),
+        };
+        assert!(scope.read(&dup).is_ok());
+        let mut mutated = dup.clone();
+        mutated.segments[2].text = "altered".into();
+        assert!(scope.read(&mutated).is_err());
     }
 
     /// An in-process fake `broscribe`: argv to `args.log`, stdin to `stdin.log`

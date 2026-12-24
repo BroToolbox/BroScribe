@@ -15,7 +15,7 @@
 //!   one by reassigning the moved line's segments to the kept line's speaker and
 //!   line correction; segments themselves are never concatenated or deleted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -214,28 +214,12 @@ pub fn realign_words(
 }
 
 /// Resolves `segment_ids` to segment indices preserving first-match semantics,
-/// indexing by ID when resolving more than two IDs to avoid O(K * U) scans.
+/// rejecting missing IDs.
 fn resolve_segment_indices(meeting: &Meeting, segment_ids: &[u32]) -> Result<Vec<usize>> {
     let stale = || Error::InvalidInput("the transcript changed; reload".into());
-    if segment_ids.len() <= 2 {
-        return segment_ids
-            .iter()
-            .map(|id| {
-                meeting
-                    .segments
-                    .iter()
-                    .position(|s| s.id == *id)
-                    .ok_or_else(stale)
-            })
-            .collect();
-    }
-    let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
-    for (idx, seg) in meeting.segments.iter().enumerate() {
-        index_by_id.entry(seg.id).or_insert(idx);
-    }
-    segment_ids
-        .iter()
-        .map(|id| index_by_id.get(id).copied().ok_or_else(stale))
+    crate::transcript::segment_positions(meeting, segment_ids)
+        .into_iter()
+        .map(|idx| idx.ok_or_else(stale))
         .collect()
 }
 
@@ -741,12 +725,13 @@ fn apply_transcript_text_edits_inner(
 
     // Resolve and validate every restore and edit fingerprint against this single
     // snapshot before mutating or saving anything.
+    let lookup = SegmentLookup::for_count(&meeting, restore.len() + edits.len());
     let mut all_segment_ids = Vec::with_capacity(restore.len() + edits.len());
     let mut seen_indices = BTreeSet::new();
     let mut resolved_plan: Vec<(usize, String)> = Vec::with_capacity(restore.len() + edits.len());
 
     for fp in restore {
-        let Some(idx) = find_segment_by_fingerprint(&meeting, fp) else {
+        let Some(idx) = lookup.find(fp) else {
             return Err(Error::InvalidInput("the transcript changed; reload".into()));
         };
         if !seen_indices.insert(idx) {
@@ -762,7 +747,7 @@ fn apply_transcript_text_edits_inner(
     }
 
     for (edit, text) in edits.iter().zip(normalized) {
-        let Some(idx) = find_segment_by_fingerprint(&meeting, &edit.fingerprint) else {
+        let Some(idx) = lookup.find(&edit.fingerprint) else {
             return Err(Error::InvalidInput("the transcript changed; reload".into()));
         };
         if !seen_indices.insert(idx) {
@@ -1181,30 +1166,22 @@ pub struct LineWordSlot {
 }
 
 /// Expands a `TranscriptLine`'s segments into its ordered word slots with
-/// exact or interpolated timestamps.
+/// exact or interpolated timestamps, skipping any missing segment IDs.
 pub fn line_word_slots(meeting: &Meeting, segment_ids: &[u32]) -> Vec<LineWordSlot> {
-    let indices: Vec<usize> = if segment_ids.len() <= 2 {
-        segment_ids
-            .iter()
-            .filter_map(|id| meeting.segments.iter().position(|s| s.id == *id))
-            .collect()
-    } else {
-        let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
-        for (idx, seg) in meeting.segments.iter().enumerate() {
-            index_by_id.entry(seg.id).or_insert(idx);
-        }
-        segment_ids
-            .iter()
-            .filter_map(|id| index_by_id.get(id).copied())
-            .collect()
-    };
+    let indices: Vec<usize> = crate::transcript::segment_positions(meeting, segment_ids)
+        .into_iter()
+        .flatten()
+        .collect();
     line_word_slots_at(meeting, &indices)
 }
 
-fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineWordSlot> {
+/// Expands already-resolved segment positions into ordered word slots.
+pub fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineWordSlot> {
     let mut slots = Vec::new();
-    for &idx in seg_indices {
-        let seg = &meeting.segments[idx];
+    for seg in seg_indices
+        .iter()
+        .filter_map(|&idx| meeting.segments.get(idx))
+    {
         let tokens: Vec<&str> = seg.text.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
@@ -1367,9 +1344,14 @@ pub fn split_transcript_line(
     let mut meeting = before_meeting.clone();
 
     // Resolve all referenced segments and validate consistency.
+    let lookup = SegmentLookup::for_count(
+        &meeting,
+        usize::from(spec.split_segment.is_some()) + spec.trailing_fingerprints.len(),
+    );
     let split_idx = match &spec.split_segment {
         Some(point) => Some(
-            find_segment_by_fingerprint(&meeting, &point.fingerprint)
+            lookup
+                .find(&point.fingerprint)
                 .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?,
         ),
         None => None,
@@ -1380,7 +1362,8 @@ pub fn split_transcript_line(
         seen_indices.insert(idx);
     }
     for fp in &spec.trailing_fingerprints {
-        let idx = find_segment_by_fingerprint(&meeting, fp)
+        let idx = lookup
+            .find(fp)
             .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
         if !seen_indices.insert(idx) {
             return Err(Error::InvalidInput(
@@ -1922,10 +1905,12 @@ impl MergeLinesSpec {
         into: &[SegmentFingerprint],
         from: &[SegmentFingerprint],
     ) -> Option<bool> {
-        let indices = MergeSegmentIndices::of(meeting);
+        let indices = SegmentLookup::for_count(meeting, into.len() + from.len());
         let runs = chronological_line_runs(meeting, false);
         let resolve = |fps: &[SegmentFingerprint]| -> Option<usize> {
-            let indices = indices.resolve(fps).ok()?;
+            let indices = indices
+                .resolve_unique(fps, "duplicate segment in transcript merge")
+                .ok()?;
             runs.iter().position(|run| *run == indices)
         };
         Some(resolve(into)? <= resolve(from)?)
@@ -2588,9 +2573,9 @@ fn merge_lines_locked(
     let mut meeting = before_meeting.clone();
 
     // Revalidate both complete displayed runs against the whole transcript.
-    let indices = MergeSegmentIndices::of(&meeting);
-    let first = indices.resolve(&spec.first)?;
-    let second = indices.resolve(&spec.second)?;
+    let indices = SegmentLookup::for_count(&meeting, spec.first.len() + spec.second.len());
+    let first = indices.resolve_unique(&spec.first, "duplicate segment in transcript merge")?;
+    let second = indices.resolve_unique(&spec.second, "duplicate segment in transcript merge")?;
     let runs = chronological_line_runs(&meeting, false);
     let first_at = runs.iter().position(|r| *r == first).ok_or_else(stale)?;
     let second_at = runs.iter().position(|r| *r == second).ok_or_else(stale)?;
@@ -3149,43 +3134,59 @@ fn word_byte_spans(text: &str) -> Vec<(usize, usize, &str)> {
     spans
 }
 
-struct MergeSegmentIndices<'a>(BTreeMap<(&'a str, u64, u64, String), usize>);
+/// Resolves segment fingerprints against one meeting snapshot, using a direct
+/// scan for tiny batches and a span-bucketed index (hashing only candidates in
+/// matching `(track, start, end)` spans) for larger batches.
+pub(super) enum SegmentLookup<'a> {
+    Direct(&'a Meeting),
+    Indexed(&'a Meeting, HashMap<(&'a str, u64, u64), Vec<usize>>),
+}
 
-impl<'a> MergeSegmentIndices<'a> {
-    fn of(meeting: &'a Meeting) -> Self {
-        let mut indices = BTreeMap::new();
+impl<'a> SegmentLookup<'a> {
+    pub(super) fn for_count(meeting: &'a Meeting, queries: usize) -> Self {
+        if queries <= 2 {
+            return Self::Direct(meeting);
+        }
+        let mut by_span: HashMap<(&'a str, u64, u64), Vec<usize>> =
+            HashMap::with_capacity(meeting.segments.len());
         for (index, segment) in meeting.segments.iter().enumerate() {
-            indices
+            by_span
                 .entry((
                     segment.track.as_str(),
                     segment.start.to_bits(),
                     segment.end.to_bits(),
-                    sha256_hex(segment.text.as_bytes()),
                 ))
-                .or_insert(index);
+                .or_default()
+                .push(index);
         }
-        Self(indices)
+        Self::Indexed(meeting, by_span)
     }
 
-    fn resolve(&self, fingerprints: &[SegmentFingerprint]) -> Result<Vec<usize>> {
+    pub(super) fn find(&self, fp: &SegmentFingerprint) -> Option<usize> {
+        match self {
+            Self::Direct(meeting) => find_segment_by_fingerprint(meeting, fp),
+            Self::Indexed(meeting, by_span) => by_span
+                .get(&(fp.track.as_str(), fp.start.to_bits(), fp.end.to_bits()))?
+                .iter()
+                .copied()
+                .find(|&idx| sha256_hex(meeting.segments[idx].text.as_bytes()) == fp.text_sha256),
+        }
+    }
+
+    fn resolve_unique(
+        &self,
+        fingerprints: &[SegmentFingerprint],
+        duplicate_msg: &str,
+    ) -> Result<Vec<usize>> {
         let mut seen = BTreeSet::new();
         fingerprints
             .iter()
             .map(|fp| {
-                let key = (
-                    fp.track.as_str(),
-                    fp.start.to_bits(),
-                    fp.end.to_bits(),
-                    fp.text_sha256.clone(),
-                );
-                let &index = self
-                    .0
-                    .get(&key)
+                let index = self
+                    .find(fp)
                     .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
                 if !seen.insert(index) {
-                    return Err(Error::InvalidInput(
-                        "duplicate segment in transcript merge".into(),
-                    ));
+                    return Err(Error::InvalidInput(duplicate_msg.into()));
                 }
                 Ok(index)
             })
