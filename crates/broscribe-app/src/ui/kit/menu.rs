@@ -439,18 +439,19 @@ impl Menu {
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let commands: Vec<usize> = self.commands().collect();
-        let at = self
-            .highlighted
-            .and_then(|ix| commands.iter().position(|&command| command == ix));
         // The design's menus stop at their ends.
-        let next = match (at, forward) {
-            (None, true) => commands.first(),
-            (None, false) => commands.last(),
-            (Some(at), true) => commands.get((at + 1).min(commands.len() - 1)),
-            (Some(at), false) => commands.get(at.saturating_sub(1)),
+        let highlighted = self.highlighted.filter(|&ix| self.item(ix).is_some());
+        let next = match (highlighted, forward) {
+            (None, true) => self.commands().next(),
+            (None, false) => self.commands().next_back(),
+            (Some(ix), true) => self.commands().find(|&command| command > ix).or(Some(ix)),
+            (Some(ix), false) => self
+                .commands()
+                .rev()
+                .find(|&command| command < ix)
+                .or(Some(ix)),
         };
-        if let Some(&ix) = next {
+        if let Some(ix) = next {
             self.highlight(ix, true, cx);
         }
     }
@@ -973,7 +974,6 @@ impl Render for Menu {
         let mut place = 0;
         let entries: Vec<AnyElement> = self
             .entries
-            .clone()
             .iter()
             .enumerate()
             .map(|(ix, entry)| match entry {

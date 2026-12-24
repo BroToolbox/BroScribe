@@ -704,6 +704,8 @@ struct InstalledStatus {
     wanted: bool,
     shown: Option<StatusPresentation>,
     taskbars: HashMap<gpui::WindowId, (TaskbarState, &'static str)>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 struct TaskbarStatus(Rc<RefCell<InstalledStatus>>);
@@ -807,8 +809,18 @@ impl StatusSources {
                 status.shown = None;
             }
         }
-        let InstalledStatus { item, shown, .. } = &mut *status;
+        let InstalledStatus {
+            item,
+            shown,
+            #[cfg(test)]
+            builds,
+            ..
+        } = &mut *status;
         let Some(item) = item.as_mut() else { return };
+        #[cfg(test)]
+        {
+            *builds += 1;
+        }
         let next = self.presentation(cx);
         // A refused update may be half applied: the next refresh sets everything.
         *shown = match next.apply(item.as_mut(), shown.as_ref()) {
@@ -860,6 +872,8 @@ pub fn install(
         wanted: sources.state.read(cx).config().show_status_item(),
         shown: None,
         taskbars: HashMap::new(),
+        #[cfg(test)]
+        builds: 0,
     }));
     cx.set_global(TaskbarStatus(item.clone()));
     cx.on_window_closed(|cx, id| {
@@ -902,7 +916,12 @@ pub fn install(
     cx.observe(&sources.daemon, {
         let item = item.clone();
         let sources = sources.clone();
-        move |_, cx| sources.refresh(&item, cx)
+        let mut updates = sources.daemon.read(cx).activity_updates();
+        move |daemon, cx| {
+            if updates.changed(daemon.read(cx)) || item.borrow().shown.is_none() {
+                sources.refresh(&item, cx);
+            }
+        }
     })
     .detach();
     // Hiding titles updates pending prompts without reopening the panel.
@@ -2647,6 +2666,9 @@ struct InstalledMenus {
     main: Option<(gpui::WindowId, MainMenuState)>,
     shown: Option<NativeMenuState>,
     targets: NativeMenuTargets,
+    refresh_scheduled: bool,
+    #[cfg(test)]
+    refreshes: usize,
     #[cfg(test)]
     replacements: usize,
 }
@@ -2708,12 +2730,28 @@ impl NativeMenuTargets {
     }
 }
 
+fn schedule_native_menu_refresh(cx: &mut App) {
+    if let Some(installed) = cx.try_global::<InstalledMenus>()
+        && !installed.refresh_scheduled
+    {
+        cx.global_mut::<InstalledMenus>().refresh_scheduled = true;
+        cx.defer(refresh_native_menus);
+    }
+}
+
 fn refresh_native_menus(cx: &mut App) {
-    let Some(installed) = cx.try_global::<InstalledMenus>() else {
+    if !cx.has_global::<InstalledMenus>() {
         return;
+    }
+    let (app, main) = {
+        let installed = cx.global_mut::<InstalledMenus>();
+        installed.refresh_scheduled = false;
+        #[cfg(test)]
+        {
+            installed.refreshes += 1;
+        }
+        (installed.app.clone(), installed.main.clone())
     };
-    let app = installed.app.clone();
-    let main = installed.main.clone();
     let mut state = app.as_ref().map_or_else(NativeMenuState::default, |app| {
         NativeMenuState::from_app(app.read(cx), cx)
     });
@@ -2768,17 +2806,19 @@ fn refresh_native_menus(cx: &mut App) {
 pub(crate) fn publish_main_menu(window: gpui::WindowId, mut state: MainMenuState, cx: &mut App) {
     state.popup_line = None;
     if let Some(installed) = cx.try_global::<InstalledMenus>() {
-        if installed.main.as_ref() != Some(&(window, state.clone())) {
+        let changed = installed
+            .main
+            .as_ref()
+            .is_none_or(|(id, current)| *id != window || *current != state);
+        if changed {
             cx.global_mut::<InstalledMenus>().main = Some((window, state));
         }
-        cx.defer(refresh_native_menus);
+        schedule_native_menu_refresh(cx);
     }
 }
 
 pub(crate) fn window_activation_changed(cx: &mut App) {
-    if cx.try_global::<InstalledMenus>().is_some() {
-        cx.defer(refresh_native_menus);
-    }
+    schedule_native_menu_refresh(cx);
 }
 
 /// Applies `act` to the focused BroScribe window, if any. Shortcuts and
@@ -3213,11 +3253,19 @@ pub fn install_app_menu(
     });
     cx.on_action(|_: &ZoomWindow, cx| active_window(cx, |window| window.zoom_window()));
     cx.on_action(|_: &BringAllToFront, cx| crate::ui::windows::bring_all_to_front(cx));
+    if !cfg!(test)
+        && !has_global_menu_bar(broscribe_platform_native::NativePlatform::host_platform())
+    {
+        return;
+    }
     cx.set_global(InstalledMenus {
         app: state.cloned(),
         main: None,
         shown: None,
         targets: NativeMenuTargets::default(),
+        refresh_scheduled: false,
+        #[cfg(test)]
+        refreshes: 0,
         #[cfg(test)]
         replacements: 0,
     });
@@ -3225,8 +3273,13 @@ pub fn install_app_menu(
         cx.observe(state, |_, cx| window_activation_changed(cx))
             .detach();
         if let Some(daemon) = state.read(cx).daemon().cloned() {
-            cx.observe(&daemon, |_, cx| window_activation_changed(cx))
-                .detach();
+            let mut updates = daemon.read(cx).activity_updates();
+            cx.observe(&daemon, move |daemon, cx| {
+                if updates.changed(daemon.read(cx)) {
+                    window_activation_changed(cx);
+                }
+            })
+            .detach();
         }
         if let Some(host) = state.read(cx).notifications() {
             cx.subscribe(&host, |_, _: &NotificationEvent, cx| {
@@ -3322,6 +3375,7 @@ mod tests {
                 wanted: true,
                 shown: None,
                 taskbars: HashMap::new(),
+                builds: 0,
             }))));
             let windows = std::array::from_fn::<_, 2, _>(|_| {
                 cx.open_window_sync(gpui::WindowOptions::default(), |window, cx| {
@@ -4894,6 +4948,7 @@ mod tests {
                 wanted: true,
                 shown: None,
                 taskbars: HashMap::new(),
+                builds: 0,
             }));
             cx.set_global(TaskbarStatus(status.clone()));
             let window = cx
@@ -5980,5 +6035,133 @@ mod tests {
                 "{notice}"
             );
         });
+    }
+
+    #[gpui::test]
+    fn native_menu_refresh_coalesces_bursts_in_one_turn(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(cx, dir.path());
+        let main = cx.add_window(|_, _| Blank);
+        let window_id = gpui::AnyWindowHandle::from(main).window_id();
+        main.update(cx, |_, window, cx| {
+            window.activate_window();
+            install_app_menu(Some(&app), |_, _| {}, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let before = cx.update(|cx| cx.global::<InstalledMenus>().refreshes);
+
+        cx.update(|cx| {
+            for _ in 0..5 {
+                window_activation_changed(cx);
+                publish_main_menu(window_id, MainMenuState::default(), cx);
+            }
+        });
+        cx.run_until_parked();
+        let after = cx.update(|cx| cx.global::<InstalledMenus>().refreshes);
+        assert_eq!(
+            after - before,
+            1,
+            "multiple triggers in one turn must coalesce into one native menu refresh"
+        );
+    }
+
+    #[gpui::test]
+    fn tray_skips_transcript_only_updates_and_retries_after_apply_failure(cx: &mut TestAppContext) {
+        use broscribe_ipc::{DaemonState, Event, LiveSegment, LiveSpeaker, Track};
+        use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(cx, dir.path());
+        let daemon = cx.update(|cx| DaemonClient::detached(std::sync::Arc::new(Unreachable), cx));
+        let agent = cx.new(|cx| AgentStarter::new(app.clone(), daemon.clone(), cx));
+        let notifications = cx.update(|cx| {
+            NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                dir.path().to_path_buf(),
+                cx,
+            )
+        });
+        let (send, clicks) = futures::channel::mpsc::unbounded();
+        let item = FakeStatusItem::new(send);
+        let builds = |cx: &mut TestAppContext| {
+            cx.update(|cx| cx.global::<TaskbarStatus>().0.borrow().builds)
+        };
+        cx.update(|cx| {
+            install(
+                Some(Box::new(item)),
+                clicks,
+                StatusSources {
+                    state: app.clone(),
+                    daemon: daemon.clone(),
+                    notifications: notifications.clone(),
+                    agent: agent.clone(),
+                },
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let rec = |status| {
+            let state: DaemonState = serde_json::from_value(serde_json::json!({
+                "pid": 42,
+                "version": "test",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": "/synthetic/library",
+                "recording": {
+                    "session_id": "s-tray",
+                    "status": status,
+                    "started_at": "2026-11-23T09:00:00Z",
+                    "elapsed_s": 1.0,
+                    "title": "Synthetic sync",
+                    "health": { "tracks": [] }
+                },
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap();
+            Event::State(Box::new(state))
+        };
+        let transcript = |seq| Event::LiveTranscript {
+            session_id: "s-tray".into(),
+            segment: LiveSegment {
+                track: Track::Mic,
+                start_s: seq as f64,
+                end_s: seq as f64 + 1.0,
+                text: format!("word {seq}"),
+                speaker: LiveSpeaker::Me,
+                words: Vec::new(),
+            },
+        };
+
+        // Start recording -> tray builds once.
+        daemon.update(cx, |d, cx| d.received(rec(RecordingStatus::Recording), cx));
+        cx.run_until_parked();
+        let after_start = builds(cx);
+
+        // Transcript-only updates must NOT rebuild the tray presentation.
+        for seq in 1..=5 {
+            daemon.update(cx, |d, cx| d.received(transcript(seq), cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(builds(cx), after_start);
+
+        // Pause + transcript in one flush -> tray rebuilds once.
+        daemon.update(cx, |d, cx| {
+            d.received(rec(RecordingStatus::Paused), cx);
+            d.received(transcript(6), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(builds(cx), after_start + 1);
+
+        // A previously failed apply (shown == None) still retries on the next daemon notify.
+        cx.update(|cx| {
+            cx.global::<TaskbarStatus>().0.borrow_mut().shown = None;
+        });
+        daemon.update(cx, |d, cx| d.received(transcript(7), cx));
+        cx.run_until_parked();
+        assert_eq!(builds(cx), after_start + 2);
     }
 }
