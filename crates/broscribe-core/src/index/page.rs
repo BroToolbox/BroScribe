@@ -528,6 +528,23 @@ impl Index {
         fingerprint: impl FnOnce(&mut QueryFingerprint) -> Result<()>,
         read: impl FnOnce(Option<&PageKey>, usize) -> Result<Vec<(T, PageKey)>>,
     ) -> Result<Page<T>> {
+        self.read_page_with_snapshot(
+            kind,
+            request,
+            uses_vectors,
+            fingerprint,
+            |_, after, take| read(after, take),
+        )
+    }
+
+    pub(super) fn read_page_with_snapshot<T>(
+        &self,
+        kind: PageKind,
+        request: &CursorRequest,
+        uses_vectors: bool,
+        fingerprint: impl FnOnce(&mut QueryFingerprint) -> Result<()>,
+        read: impl FnOnce(&PageSnapshot<'_>, Option<&PageKey>, usize) -> Result<Vec<(T, PageKey)>>,
+    ) -> Result<Page<T>> {
         let size = request.page_size;
         if !(1..=MAX_PAGE_SIZE).contains(&size) {
             return Err(Error::InvalidInput(format!(
@@ -567,7 +584,12 @@ impl Index {
                     return Err(mismatch());
                 }
             }
-            let mut rows = read(after.as_ref().map(|s| &s.key), size + 1)?;
+            let snap = PageSnapshot {
+                index: &index,
+                vectors: vectors.as_ref(),
+                query: &query,
+            };
+            let mut rows = read(&snap, after.as_ref().map(|s| &s.key), size + 1)?;
             let next_cursor = if rows.len() > size {
                 rows.truncate(size);
                 let key = rows
@@ -594,6 +616,13 @@ impl Index {
             })
         })
     }
+}
+
+/// Snapshot identity and query fingerprint computed inside [`Index::read_page_with_snapshot`].
+pub(super) struct PageSnapshot<'a> {
+    pub index: &'a IndexRevision,
+    pub vectors: Option<&'a IndexRevision>,
+    pub query: &'a str,
 }
 
 #[cfg(test)]

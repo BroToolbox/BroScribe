@@ -18,18 +18,35 @@ use unicode_normalization::char::is_combining_mark;
 
 use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
-    PageKind, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
+    PageKind, PageSnapshot, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
 };
 use super::schema::{INDEX_V18_VERSION, PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
-use super::{Index, db, enum_str, fold, projection_json, text_hashes};
+use super::{Index, db, enum_str, fold, projection_json};
 use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
 use crate::schema::{Assignment, ImportKind, ProcessingStatus, Source, sha256_hex};
 use crate::transcript::OVERLAP_LABEL;
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
+
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+thread_local! {
+    static FUSED_RANKING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn fused_ranking_calls() -> usize {
+    FUSED_RANKING_CALLS.get()
+}
+
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn reset_fused_ranking_calls() {
+    FUSED_RANKING_CALLS.set(0);
+}
 
 /// Marks around matched terms in snippets.
 pub(super) const MARK_START: &str = "**";
@@ -276,12 +293,23 @@ pub enum MetadataMatch {
 }
 
 /// A window text that has no vector yet for the model asked about.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingWindow {
     /// The first meeting (by ID) with a window holding this text.
     pub meeting_id: MeetingId,
     pub text_sha256: String,
     pub text: String,
+}
+
+/// Compact reference to a window whose text still needs a vector, captured
+/// without joining `utterances` so utterance text can be loaded per batch
+/// via [`Index::load_window_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingWindowRef {
+    pub meeting_id: MeetingId,
+    pub window_id: String,
+    pub text_sha256: String,
 }
 
 /// A speaker awaiting confirmation, including named caption-only identities needing review.
@@ -922,7 +950,7 @@ fn as_u32(n: i64) -> Result<u32> {
 }
 
 /// A window's standing in the fused ranking.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Fused {
     score: f64,
     keyword_rank: Option<usize>,
@@ -970,6 +998,31 @@ impl FusedKey {
             keyword: self.keyword,
             window: self.window.clone(),
         }
+    }
+}
+
+/// Cached semantic/hybrid window ranking bound to one index snapshot,
+/// vector-cache revision, and query fingerprint, for paging through
+/// [`Index::search_page_cached`] without re-scanning vectors on later pages.
+#[derive(Clone, Debug)]
+pub struct FusedRanking {
+    index: IndexRevision,
+    vectors: Option<IndexRevision>,
+    query: String,
+    ranked: Vec<(FusedKey, Fused)>,
+}
+
+impl FusedRanking {
+    fn has_identity(snap: &PageSnapshot<'_>) -> bool {
+        !snap.index.instance.is_empty()
+            && snap.vectors.as_ref().is_none_or(|v| !v.instance.is_empty())
+    }
+
+    fn matches(&self, snap: &PageSnapshot<'_>) -> bool {
+        Self::has_identity(snap)
+            && self.index == *snap.index
+            && self.vectors.as_ref() == snap.vectors
+            && self.query == snap.query
     }
 }
 
@@ -1244,6 +1297,21 @@ impl Index {
     /// in one snapshot. Semantic and hybrid pages are also bound to the
     /// vector cache they ranked with. The query's `limit` must be unset.
     pub fn search_page(&self, q: &SearchQuery, page: &CursorRequest) -> Result<Page<SearchHit>> {
+        self.search_page_cached(q, page, None).map(|(page, _)| page)
+    }
+
+    /// Like [`Index::search_page`], reusing `cached` when its index revision,
+    /// vector-cache revision, and query fingerprint still match this snapshot.
+    /// Returns a freshly computed [`FusedRanking`] whenever semantic or hybrid
+    /// ranking ran and another page follows (`next_cursor.is_some()`), or
+    /// `None` when `cached` was reused, the search was keyword-only, or the
+    /// result ended on this page.
+    pub fn search_page_cached(
+        &self,
+        q: &SearchQuery,
+        page: &CursorRequest,
+        cached: Option<&FusedRanking>,
+    ) -> Result<(Page<SearchHit>, Option<FusedRanking>)> {
         unpaged_limit(q.limit)?;
         let fused = q.mode != SearchMode::Keyword && q.text.is_some();
         if fused && q.query_vector.is_some() {
@@ -1251,7 +1319,8 @@ impl Index {
         }
         self.read_snapshot_without_vectors(|| {
             let voices = MeetingVoices::read(self, q)?;
-            self.read_page(
+            let mut fresh_ranking = None;
+            let page = self.read_page_with_snapshot(
                 PageKind::Search,
                 page,
                 fused && q.query_vector.is_some(),
@@ -1270,16 +1339,30 @@ impl Index {
                     }
                     Ok(())
                 },
-                |after, take| {
+                |snap, after, take| {
                     let mut rows = if fused {
-                        self.fused_page_rows(q, after, take, &voices)?
+                        self.fused_page_rows(
+                            q,
+                            after,
+                            take,
+                            &voices,
+                            snap,
+                            cached,
+                            &mut fresh_ranking,
+                        )?
                     } else {
                         self.keyword_page_rows(q, after, take, &voices)?
                     };
                     self.fill_search_details(rows.iter_mut().map(|(hit, _)| hit), &voices)?;
                     Ok(rows)
                 },
-            )
+            )?;
+            let ranking = page
+                .next_cursor
+                .is_some()
+                .then_some(fresh_ranking)
+                .flatten();
+            Ok((page, ranking))
         })
     }
 
@@ -1690,13 +1773,18 @@ impl Index {
     }
 
     /// Up to `take` hits of the fused (semantic or hybrid) ranking after
-    /// `after`.
+    /// `after`, reusing `cached` when it matches `snap` and writing any newly
+    /// computed ranking to `fresh_out`.
+    #[allow(clippy::too_many_arguments)]
     fn fused_page_rows(
         &self,
         q: &SearchQuery,
         after: Option<&PageKey>,
         take: usize,
         voices: &MeetingVoices,
+        snap: &PageSnapshot<'_>,
+        cached: Option<&FusedRanking>,
+        fresh_out: &mut Option<FusedRanking>,
     ) -> Result<Vec<(SearchHit, PageKey)>> {
         let after = match after {
             None => None,
@@ -1713,13 +1801,31 @@ impl Index {
             }),
             Some(_) => return Err(invalid_key()),
         };
+        let slice_after = |ranked: &[(FusedKey, Fused)]| -> Vec<(FusedKey, Fused)> {
+            let start = match &after {
+                None => 0,
+                Some(a) => ranked.partition_point(|(key, _)| key.cmp_rank(a) != Ordering::Greater),
+            };
+            ranked[start..].iter().take(take).cloned().collect()
+        };
         let fts_text = text_match(q).ok().flatten();
-        let mut ranked = self.fused_ranking(q, fts_text.as_deref(), voices)?;
-        if let Some(after) = &after {
-            ranked.retain(|(key, _)| key.cmp_rank(after) == Ordering::Greater);
-        }
-        ranked.truncate(take);
-        let hits = self.fused_hits(q, fts_text.as_deref(), ranked)?;
+        let rows = match cached {
+            Some(hit) if hit.matches(snap) => slice_after(&hit.ranked),
+            _ => {
+                let ranked = self.fused_ranking(q, fts_text.as_deref(), voices)?;
+                let rows = slice_after(&ranked);
+                if FusedRanking::has_identity(snap) {
+                    *fresh_out = Some(FusedRanking {
+                        index: snap.index.clone(),
+                        vectors: snap.vectors.cloned(),
+                        query: snap.query.to_owned(),
+                        ranked,
+                    });
+                }
+                rows
+            }
+        };
+        let hits = self.fused_hits(q, fts_text.as_deref(), rows)?;
         Ok(hits
             .into_iter()
             .map(|(key, hit)| (hit, key.page_key()))
@@ -1733,6 +1839,8 @@ impl Index {
         fts_text: Option<&str>,
         voices: &MeetingVoices,
     ) -> Result<Vec<(FusedKey, Fused)>> {
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        FUSED_RANKING_CALLS.set(FUSED_RANKING_CALLS.get() + 1);
         let semantic = match (&q.query_vector, q.mode) {
             (Some(v), _) => self.semantic_windows(q, v, voices)?,
             (None, SearchMode::Semantic) => {
@@ -2157,27 +2265,10 @@ impl Index {
             .map_err(db)
     }
 
-    /// Every distinct window text hash in the index.
-    pub fn text_hashes(&self) -> Result<HashSet<String>> {
-        text_hashes(&self.conn)
-    }
-
-    /// Distinct non-empty window texts (of one meeting, or all) without a
-    /// vector for `model` in the attached cache; every text when the cache
-    /// is not attached. Texts are rebuilt from the utterances with
-    /// [`window_text`] and checked against their stored hash.
-    pub fn pending_windows(
-        &self,
-        model: &str,
-        meeting: Option<&MeetingId>,
-    ) -> Result<Vec<PendingWindow>> {
-        let has_vectors = self.ensure_vectors();
-        // For full-library checks with an attached vector cache that has both
-        // covering hash indexes (`windows_text` and `vec.vectors_text`), compute
-        // the missing hashes first via an ordered `MERGE (EXCEPT)` over those
-        // tiny covering indexes rather than probing the inline vector B-tree
-        // once per window.
-        let use_ordered_diff = meeting.is_none()
+    /// Whether `windows_text` and `vec.vectors_text` both exist so a full-library
+    /// missing-hash diff can run as an ordered covering-index `MERGE (EXCEPT)`.
+    fn can_ordered_vector_diff(&self, has_vectors: bool, meeting: Option<&MeetingId>) -> bool {
+        meeting.is_none()
             && has_vectors
             && (|| -> rusqlite::Result<bool> {
                 let has_win: bool = self.conn.query_row(
@@ -2192,9 +2283,21 @@ impl Index {
                 )?;
                 Ok(has_win && has_vec)
             })()
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
 
-        let sql = if use_ordered_diff {
+    /// Compact references to non-empty windows (of one meeting, or all) without
+    /// a vector for `model` in the attached cache, ordered by `(meeting_id,
+    /// window_id)` without joining `utterances`. Duplicate `text_sha256` entries
+    /// are preserved so callers can fall back to the next valid window if an
+    /// earlier window is malformed or concurrently modified.
+    pub fn pending_window_refs(
+        &self,
+        model: &str,
+        meeting: Option<&MeetingId>,
+    ) -> Result<Vec<PendingWindowRef>> {
+        let has_vectors = self.ensure_vectors();
+        let sql = if self.can_ordered_vector_diff(has_vectors, meeting) {
             let mut sql = Sql::new(
                 "WITH missing AS MATERIALIZED (
                      SELECT text_sha256
@@ -2211,18 +2314,14 @@ impl Index {
                      WHERE model = ?{m}
                      ORDER BY 1
                  )
-                 SELECT w.meeting_id, w.id, w.text_sha256, u.text
+                 SELECT w.meeting_id, w.id, w.text_sha256
                  FROM missing x
                  CROSS JOIN windows w ON w.text_sha256 = x.text_sha256
-                 CROSS JOIN utterances u ON {WINDOW_LINES}
-                 ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id"
+                 ORDER BY w.meeting_id, w.id"
             ));
             sql
         } else {
-            let mut sql = Sql::new(format!(
-                "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-                 CROSS JOIN utterances u ON {WINDOW_LINES}"
-            ));
+            let mut sql = Sql::new("SELECT w.meeting_id, w.id, w.text_sha256 FROM windows w");
             let empty = sql.bind(sha256_hex(b""));
             sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
             if let Some(id) = meeting {
@@ -2236,59 +2335,92 @@ impl Index {
                                       WHERE v.model = ?{n} AND v.text_sha256 = w.text_sha256)"
                 ));
             }
-            sql.push(" ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id");
+            sql.push(" ORDER BY w.meeting_id, w.id");
             sql
         };
 
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         let mut rows = stmt
             .query(params_from_iter(sql.params.iter()))
             .map_err(db)?;
-        let mut cur_meeting = String::new();
-        let mut cur_window = String::new();
-        let mut cur_hash = String::new();
-        let mut cur_texts: Vec<String> = Vec::new();
-        let flush_window = |meeting: &str,
-                            hash: &str,
-                            texts: &mut Vec<String>,
-                            seen: &mut HashSet<String>,
-                            out: &mut Vec<PendingWindow>|
-         -> Result<()> {
-            if texts.is_empty() {
-                return Ok(());
-            }
-            let text = window_text(texts.iter().map(String::as_str));
-            texts.clear();
-            // A window whose utterances no longer give its hash (duplicate
-            // segment IDs) is skipped rather than cached under a wrong key.
-            if sha256_hex(text.as_bytes()) == hash && seen.insert(hash.to_owned()) {
-                out.push(PendingWindow {
-                    meeting_id: meeting_id(meeting)?,
-                    text_sha256: hash.to_owned(),
-                    text,
-                });
-            }
-            Ok(())
-        };
+        let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(db)? {
-            let win_ref = row
-                .get_ref(1)
+            let mid_ref = row
+                .get_ref(0)
                 .map_err(db)?
                 .as_str()
-                .map_err(|e| bad_row("window ID", e))?;
-            if cur_texts.is_empty() || cur_window != win_ref {
-                flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
-                cur_meeting = row.get(0).map_err(db)?;
-                cur_window.clear();
-                cur_window.push_str(win_ref);
-                cur_hash = row.get(2).map_err(db)?;
-            }
-            cur_texts.push(row.get(3).map_err(db)?);
+                .map_err(|e| bad_row("meeting ID", e))?;
+            out.push(PendingWindowRef {
+                meeting_id: meeting_id(mid_ref)?,
+                window_id: row.get(1).map_err(db)?,
+                text_sha256: row.get(2).map_err(db)?,
+            });
         }
-        flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
         Ok(out)
+    }
+
+    /// Reconstructs one window's text from its utterances via `utterances_meeting`
+    /// (`WINDOW_LINES`) and checks it against `expected_sha256`. Returns `None`
+    /// when the window is absent, empty, or no longer matches `expected_sha256`.
+    pub fn load_window_text(
+        &self,
+        window_id: &str,
+        expected_sha256: &str,
+    ) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT u.text
+                 FROM windows w
+                 CROSS JOIN utterances u ON {WINDOW_LINES}
+                 WHERE w.id = ?1
+                 ORDER BY u.start_s, u.segment_id"
+            ))
+            .map_err(db)?;
+        let texts: Vec<String> = stmt
+            .query_map([window_id], |r| r.get(0))
+            .map_err(db)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db)?;
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let text = window_text(texts.iter().map(String::as_str));
+        if text.is_empty() || sha256_hex(text.as_bytes()) != expected_sha256 {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+
+    /// Distinct non-empty window texts (of one meeting, or all) without a
+    /// vector for `model` in the attached cache; every text when the cache
+    /// is not attached. Delegates to [`Self::pending_window_refs`] and
+    /// [`Self::load_window_text`] inside one snapshot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_windows(
+        &self,
+        model: &str,
+        meeting: Option<&MeetingId>,
+    ) -> Result<Vec<PendingWindow>> {
+        self.read_snapshot(|| {
+            let refs = self.pending_window_refs(model, meeting)?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for r in refs {
+                if seen.contains(&r.text_sha256) {
+                    continue;
+                }
+                if let Some(text) = self.load_window_text(&r.window_id, &r.text_sha256)? {
+                    seen.insert(r.text_sha256.clone());
+                    out.push(PendingWindow {
+                        meeting_id: r.meeting_id,
+                        text_sha256: r.text_sha256,
+                        text,
+                    });
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Distinct non-empty meeting apps, sorted case-insensitively.

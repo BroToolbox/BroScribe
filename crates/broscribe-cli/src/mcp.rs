@@ -441,13 +441,14 @@ enum WorkerJob {
     },
 }
 
-/// The query vector a semantic or hybrid page was ranked with, kept under
-/// the cursor of the page after it.
+/// The query vector and fused ranking a semantic or hybrid page was ranked
+/// with, kept under the cursor of the page after it.
 #[derive(Clone)]
 struct KeptVector {
     mode: SearchMode,
     vector: QueryVector,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// The last [`QUERY_VECTORS`] kept vectors, oldest dropped first. Without
@@ -1071,6 +1072,9 @@ struct CachedTextModel {
 }
 
 struct TextModelCache {
+    /// Holds the local model handle across `spec.load` (a fast doctor/size
+    /// check; heavy ONNX initialization runs lazily on first embed inside the
+    /// shared `Arc<TextModel>`), deduplicating concurrent cold calls.
     slot: Mutex<Option<CachedTextModel>>,
     ttl: std::time::Duration,
     wake: Arc<tokio::sync::Notify>,
@@ -1100,6 +1104,36 @@ impl TextModelCache {
         }
     }
 
+    fn clear(&self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn get_or_load_local(
+        &self,
+        key: &vectors::LocalTextModelKey,
+        load: impl FnOnce() -> Result<vectors::TextModel>,
+    ) -> Result<Arc<vectors::TextModel>> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_mut()
+            && cached.key == *key
+            && cached.last_used.elapsed() < self.ttl
+        {
+            cached.last_used = std::time::Instant::now();
+            return Ok(Arc::clone(&cached.model));
+        }
+        *guard = None;
+        let loaded = Arc::new(load()?);
+        if loaded.embedder().is_some() {
+            *guard = Some(CachedTextModel {
+                key: key.clone(),
+                model: Arc::clone(&loaded),
+                last_used: std::time::Instant::now(),
+            });
+            self.wake.notify_one();
+        }
+        Ok(loaded)
+    }
+
     fn get_or_load(
         &self,
         config: &Config,
@@ -1108,32 +1142,11 @@ impl TextModelCache {
         execution: &ExecutionContext,
     ) -> Result<Arc<vectors::TextModel>> {
         if let Some(spec) = vectors::resolve_local_text_model(config, data_dir) {
-            let now = std::time::Instant::now();
-            {
-                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = guard.as_mut()
-                    && cached.key == spec.key
-                    && now.duration_since(cached.last_used) < self.ttl
-                {
-                    cached.last_used = now;
-                    return Ok(Arc::clone(&cached.model));
-                }
-                *guard = None;
-            }
-            let loaded = Arc::new(spec.load(data_dir)?);
-            if loaded.embedder().is_some() {
-                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
-                    key: spec.key,
-                    model: Arc::clone(&loaded),
-                    last_used: now,
-                });
-                self.wake.notify_one();
-            }
-            return Ok(loaded);
+            return self.get_or_load_local(&spec.key, || spec.load(data_dir));
         }
         // Release any previously cached local model when semantic search is
         // turned off, switched to a remote provider, or unverified.
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear();
         Ok(Arc::new(vectors::text_model(
             config, data_dir, secrets, execution,
         )?))
@@ -3280,6 +3293,7 @@ struct PreparedSearch {
     q: SearchQuery,
     page: Option<CursorRequest>,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// Parses the search, its relative dates resolved at `now` (a continuation:
@@ -3305,7 +3319,7 @@ fn prepare_search(
     let (page, at) = page_at(p.filters.page_size, p.filters.cursor.as_deref(), now)?;
     let mut q = search_query(&p.filters, p.meeting_id.as_deref(), page.is_some(), at)?;
     let requested = p.mode.map(Into::into);
-    let note = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
+    let (note, ranking) = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
         let model = text_models.get_or_load(config, data_dir, secrets, execution)?;
         let reused = page
             .as_ref()
@@ -3322,15 +3336,23 @@ fn prepare_search(
             Some(k) => {
                 q.mode = k.mode;
                 q.query_vector = Some(k.vector);
-                k.note
+                (k.note, k.ranking)
             }
-            None => vectors::prepare_search(lib, &model, &mut q, requested)?,
+            None => (
+                vectors::prepare_search(lib, &model, &mut q, requested)?,
+                None,
+            ),
         }
     } else {
         q.mode = SearchMode::Keyword;
-        None
+        (None, None)
     };
-    Ok(PreparedSearch { q, page, note })
+    Ok(PreparedSearch {
+        q,
+        page,
+        note,
+        ranking,
+    })
 }
 
 fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<Value> {
@@ -3344,7 +3366,8 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
             json!({ "results": results })
         }
         Some(page) => {
-            let page = index.search_page(&s.q, page)?;
+            let (page, fresh_ranking) =
+                index.search_page_cached(&s.q, page, s.ranking.as_deref())?;
             if let (Some(cursor), Some(vector)) = (&page.next_cursor, &s.q.query_vector) {
                 kept.keep(
                     cursor.clone(),
@@ -3352,6 +3375,7 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
                         mode: s.q.mode,
                         vector: vector.clone(),
                         note: s.note.clone(),
+                        ranking: fresh_ranking.map(Arc::new).or(s.ranking),
                     },
                 );
             }
@@ -5680,6 +5704,131 @@ mod tests {
     }
 
     #[test]
+    fn text_model_cache_deduplicates_concurrent_loads_and_handles_retry_and_key_change() {
+        use broscribe_models::text_embedding::FakeTextEmbedder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_key = |id: &str| vectors::LocalTextModelKey {
+            model_id: id.into(),
+            model_dir: tmp.path().join(id),
+            models_bytes: None,
+            verified_bytes: b"{}".to_vec(),
+        };
+        let key1 = make_key("local-a");
+        let key2 = make_key("local-b");
+
+        // 1. Concurrent cold loads for the same key load only once, share the
+        //    same Arc, and stamp `last_used` at completion rather than start.
+        let cache = Arc::new(TextModelCache::default());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let released_at = std::time::Instant::now();
+        release_tx.send(()).unwrap();
+        let m1 = t1.join().unwrap().unwrap();
+        let m2 = t2.join().unwrap().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.last_used >= released_at)
+        );
+
+        // 2. A failed load lets a waiting request retry and populate the cache.
+        cache.clear();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Err(Error::Inference("transient load failure".into()))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_err());
+        assert!(t2.join().unwrap().unwrap().embedder().is_some());
+
+        // 3. Key switch replaces the cached entry, and clear() empties the slot.
+        let m2 = cache
+            .get_or_load_local(&key2, || {
+                Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                    "local-b", 4,
+                ))))
+            })
+            .unwrap();
+        assert!(m2.embedder().is_some());
+        assert_eq!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.key.model_id.as_str()),
+            Some("local-b")
+        );
+        cache.clear();
+        assert!(cache.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn get_transcript_cache_invalidates_on_meeting_and_person_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
@@ -5808,5 +5957,149 @@ mod tests {
                 "{bad}"
             );
         });
+    }
+
+    #[test]
+    fn read_search_caches_fused_ranking_across_pages() {
+        use broscribe_core::index::VectorCache;
+        use broscribe_models::text_embedding::{FakeTextEmbedder, TextEmbedder as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id = MeetingId::parse("m-000011").unwrap();
+        let mut m = broscribe_core::schema::Meeting::new(
+            id.clone(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        for (i, text) in [
+            "budget alpha window",
+            "budget beta window",
+            "budget gamma window",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.segments.push(broscribe_core::schema::Segment {
+                original_text: None,
+                speech_overlap: Vec::new(),
+                id: i as u32,
+                track: "mic".into(),
+                speaker: Some(SpeakerId::new((i as u32 % 2) + 1).unwrap()),
+                start: (i as f64) * 5.0,
+                end: (i as f64) * 5.0 + 3.0,
+                text: text.into(),
+                words: Vec::new(),
+            });
+        }
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let model_id = "multilingual-e5-small";
+        let mut config = Config::default();
+        config.profile.text_embedding = model_id.into();
+        let model_dir = broscribe_models::ModelStore::new(&data_dir)
+            .model_dir(model_id)
+            .unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join(broscribe_models::store::VERIFIED_MARKER),
+            b"{}",
+        )
+        .unwrap();
+        let spec = vectors::resolve_local_text_model(&config, &data_dir).unwrap();
+        let embedder = FakeTextEmbedder::new(model_id, 8);
+        let query_vec = embedder.embed_query("budget").unwrap();
+
+        let ro = Index::open_readonly(lib.root()).unwrap();
+        let pending = ro.pending_windows(model_id, None).unwrap();
+        assert_eq!(pending.len(), 3);
+        let doc_vecs = embedder
+            .embed(&pending.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+            .unwrap();
+        let mut cache = VectorCache::open(lib.root()).unwrap();
+        lib.write(|tx| {
+            cache.insert_owned(
+                tx,
+                model_id,
+                pending
+                    .into_iter()
+                    .zip(doc_vecs)
+                    .map(|(p, v)| (p.text_sha256, v))
+                    .collect(),
+            )
+        })
+        .unwrap();
+
+        let text_models = TextModelCache::default();
+        *text_models.slot.lock().unwrap() = Some(CachedTextModel {
+            key: spec.key,
+            model: Arc::new(vectors::TextModel::Ready(Box::new(embedder))),
+            last_used: std::time::Instant::now(),
+        });
+
+        let expected: Vec<u32> = Index::open_readonly(lib.root())
+            .unwrap()
+            .search(&SearchQuery {
+                text: Some("budget".into()),
+                mode: SearchMode::Hybrid,
+                query_vector: Some(QueryVector {
+                    model: model_id.into(),
+                    vector: query_vec,
+                }),
+                ..SearchQuery::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|h| h.segment_id)
+            .collect();
+        assert_eq!(expected.len(), 3);
+
+        let d = deps(&data_dir);
+        let kept = QueryVectors::default();
+        let now = Utc::now();
+        #[cfg(debug_assertions)]
+        broscribe_core::index::reset_fused_ranking_calls();
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..3 {
+            let params = SearchUtterancesParams {
+                filters: SearchFilters {
+                    query: Some("budget".into()),
+                    page_size: Some(1),
+                    cursor: cursor.take(),
+                    ..SearchFilters::default()
+                },
+                meeting_id: None,
+                mode: Some(SearchModeParam::Hybrid),
+            };
+            let prepared = prepare_search(
+                &lib,
+                &config,
+                &data_dir,
+                d.secrets.as_ref(),
+                &d.execution,
+                &kept,
+                &text_models,
+                params,
+                now,
+            )
+            .unwrap();
+            let index = Index::open_readonly(lib.root()).unwrap();
+            let reply = read_search(&index, &kept, prepared).unwrap();
+            let results = reply["results"].as_array().unwrap();
+            assert_eq!(results.len(), 1);
+            seen.push(results[0]["segment_id"].as_u64().unwrap() as u32);
+            cursor = reply["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, expected);
+        #[cfg(debug_assertions)]
+        assert_eq!(broscribe_core::index::fused_ranking_calls(), 1);
     }
 }

@@ -78,22 +78,25 @@ pub fn normalize_lang(tag: &str) -> Result<String> {
 /// edit, a split, reprocessing) changes it; notes, bookmarks and speaker
 /// naming do not, since none of them is translated.
 pub fn source_fingerprint(meeting: &Meeting) -> String {
+    use sha2::{Digest as _, Sha256};
+
     let mut order: Vec<&Segment> = meeting.segments.iter().collect();
     order.sort_by_key(|s| s.id);
-    let mut bytes = Vec::new();
+    let mut hasher = Sha256::new();
     for s in order {
+        let id = s.id.to_string();
         for field in [
-            s.id.to_string().as_bytes(),
+            id.as_bytes(),
             s.track.as_bytes(),
             &s.start.to_bits().to_be_bytes(),
             &s.end.to_bits().to_be_bytes(),
             s.text.as_bytes(),
         ] {
-            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
-            bytes.extend_from_slice(field);
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
         }
     }
-    sha256_hex(&bytes)
+    crate::schema::hex(&hasher.finalize())
 }
 
 /// Finds the translated text of live segments, only where the segment is
@@ -282,6 +285,22 @@ mod tests {
     #[test]
     fn fingerprint_tracks_segment_text_and_times_only() {
         let a = meeting(vec![segment(1, "hello"), segment(2, "world")]);
+        // Byte-for-byte compatible with the original buffered encoding.
+        let mut ref_bytes = Vec::new();
+        for s in &a.segments {
+            let id = s.id.to_string();
+            for field in [
+                id.as_bytes(),
+                s.track.as_bytes(),
+                &s.start.to_bits().to_be_bytes(),
+                &s.end.to_bits().to_be_bytes(),
+                s.text.as_bytes(),
+            ] {
+                ref_bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+                ref_bytes.extend_from_slice(field);
+            }
+        }
+        assert_eq!(source_fingerprint(&a), sha256_hex(&ref_bytes));
         let mut reordered = a.clone();
         reordered.segments.reverse();
         assert_eq!(source_fingerprint(&a), source_fingerprint(&reordered));

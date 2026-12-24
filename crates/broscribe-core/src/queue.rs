@@ -1901,11 +1901,20 @@ impl Queue {
             Ok(job)
         };
         // The record as this claim writes it, or `None` when it may not run.
-        let claim = || -> Result<Option<Job>> {
-            let mut job = read()?;
-            if !lib.can_run_job(&job) {
-                return Ok(None);
-            }
+        // An unleased claim keeps the fence and queue lock across the initial
+        // read so it passes the already-validated `Job`; reclaiming a lease
+        // drops and reacquires locks and therefore passes `None` for a fresh read.
+        let claim = |preloaded: Option<Job>| -> Result<Option<Job>> {
+            let mut job = match preloaded {
+                Some(job) => job,
+                None => {
+                    let job = read()?;
+                    if !lib.can_run_job(&job) {
+                        return Ok(None);
+                    }
+                    job
+                }
+            };
             let at = self.lease_now();
             let move_recovery = matches!(purpose, Claim::RecoverMove | Claim::RecoverDueMove);
             if move_recovery
@@ -1993,10 +2002,10 @@ impl Queue {
                 lib.write(|_| {
                     let _fence = crate::cleanup::claim_fence(&self.root)?;
                     let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
-                    claim()
+                    claim(None)
                 })?
             } else {
-                claim()?
+                claim(Some(job))?
             }
         };
         Ok(claimed.map(|job| LeaseHandle::start(self.clone(), job, token)))

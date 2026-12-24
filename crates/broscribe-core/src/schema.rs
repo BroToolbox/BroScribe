@@ -2498,6 +2498,24 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&sha256_bytes(bytes))
 }
 
+/// Lowercase hex SHA-256 of `value`'s compact JSON encoding, streamed directly
+/// into the hasher without allocating an intermediate byte buffer.
+pub fn sha256_json(value: &impl Serialize) -> serde_json::Result<String> {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut w, value)?;
+    Ok(hex(&w.0.finalize()))
+}
+
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -3147,6 +3165,39 @@ pub(crate) mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_json_matches_to_vec() {
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000001").unwrap(),
+            Source::Import,
+            ts("2026-11-13T14:00:00Z"),
+        );
+        m.title = Some("Café \"sync\" — 100%".into());
+        m.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(SpeakerId::new(1).unwrap()),
+            start: 0.25,
+            end: 2.5,
+            text: "Hello world".into(),
+            original_text: None,
+            words: vec![Word {
+                text: "Hello".into(),
+                start: 0.25,
+                end: 1.0,
+            }],
+            speech_overlap: vec![[0.5, 1.0]],
+        });
+        assert_eq!(
+            sha256_json(&m).unwrap(),
+            sha256_hex(&serde_json::to_vec(&m).unwrap())
+        );
+        assert_eq!(
+            sha256_json(&(&m.segments, 42u64, "notes")).unwrap(),
+            sha256_hex(&serde_json::to_vec(&(&m.segments, 42u64, "notes")).unwrap())
         );
     }
 

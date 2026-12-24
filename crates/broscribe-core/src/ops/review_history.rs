@@ -3251,6 +3251,9 @@ impl ReviewEdit {
                 // after Undo. A line correction can revoke it without moving audio.
                 super::retract_live_samples(tx, &originals[&meeting.id], &meeting)?;
             }
+            // Revision inputs are settled here; reuse one capture across line
+            // withdrawal, speaker reconfirmation, and centroid refresh below.
+            let mut meeting_revision: Option<crate::publication::TranscriptRevision> = None;
             if change.lines.is_some() && self.merge.is_none() {
                 let before = &originals[&meeting.id].utterance_people;
                 let same_recording = match &change.line_recording {
@@ -3320,8 +3323,9 @@ impl ReviewEdit {
                         true,
                     )?;
                 }
-                let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
-                let _ = super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
+                let revision = meeting_revision
+                    .insert(crate::publication::TranscriptRevision::capture(&meeting)?);
+                let _ = super::withdraw_line_samples(tx, before, &meeting, Some(revision))?;
             }
             let mut dispatch_confirmations = self.line_merge;
             let audio_available = meeting
@@ -3355,7 +3359,11 @@ impl ReviewEdit {
                 }
             }
             if audio_available && !refresh.is_empty() {
-                let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
+                let revision = match &meeting_revision {
+                    Some(rev) => rev,
+                    None => meeting_revision
+                        .insert(crate::publication::TranscriptRevision::capture(&meeting)?),
+                };
                 for (&id, (person, promotion_at)) in &refresh {
                     if let Some(sp) = meeting.speaker(id)
                         && sp.assignment == Assignment::Confirmed
@@ -3375,7 +3383,7 @@ impl ReviewEdit {
                                 id,
                                 person,
                                 &self.model,
-                                &revision,
+                                revision,
                             )?;
                             meeting.pending_confirmations.push(request);
                             dispatch_confirmations = true;
@@ -3418,7 +3426,10 @@ impl ReviewEdit {
                     needs_centroid.push(id);
                 }
                 if !needs_centroid.is_empty() {
-                    let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
+                    let revision = match meeting_revision {
+                        Some(rev) => rev,
+                        None => crate::publication::TranscriptRevision::capture(&meeting)?,
+                    };
                     let mut forget_fences = BTreeMap::new();
                     let mut reconfirm_speakers = BTreeMap::new();
                     let mut reconfirm_live_promotions = BTreeMap::new();

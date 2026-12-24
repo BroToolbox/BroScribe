@@ -30,8 +30,7 @@ pub(super) fn review_min(thresholds: Option<&Thresholds>) -> f32 {
 }
 
 pub(super) fn review_revision(value: &impl Serialize) -> Result<String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| Error::Internal(e.to_string()))?;
-    Ok(crate::schema::sha256_hex(&bytes))
+    crate::schema::sha256_json(value).map_err(|e| Error::Internal(e.to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
