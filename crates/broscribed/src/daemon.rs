@@ -4933,12 +4933,7 @@ fn warning_kind(warning: &CaptureWarning) -> &'static str {
 /// A BCP 47-shaped tag (`en`, `pt-BR`, `zh-Hant-TW`) short enough for a live
 /// language frame, so a session language never breaks the live preview.
 fn valid_language(tag: &str) -> bool {
-    let mut parts = tag.split('-');
-    tag.len() <= broscribe_ipc::live::MAX_LANGUAGE_BYTES
-        && parts.next().is_some_and(|l| {
-            (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic())
-        })
-        && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+    broscribe_core::config::valid_recording_language_tag(tag)
 }
 
 /// The tag that asks recognition to detect the language. As a start or

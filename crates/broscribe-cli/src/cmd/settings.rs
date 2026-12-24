@@ -162,7 +162,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 let value = value.trim();
                 let language = if value.eq_ignore_ascii_case("auto") {
                     None
-                } else if broscribe_core::config::valid_language_tag(value) {
+                } else if broscribe_core::config::valid_recording_language_tag(value) {
                     Some(value.to_owned())
                 } else {
                     return Err(broscribe_core::Error::InvalidInput(

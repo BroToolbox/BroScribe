@@ -903,7 +903,16 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         .as_deref()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(str::to_owned);
+        .map(|l| {
+            if broscribe_core::config::valid_recording_language_tag(l) {
+                Ok(l.to_owned())
+            } else {
+                Err(Error::InvalidInput(
+                    "Use a language such as en or pt-BR, or --auto-language.".into(),
+                ))
+            }
+        })
+        .transpose()?;
     let words = match a.words.take() {
         Some(words) => Some(
             words

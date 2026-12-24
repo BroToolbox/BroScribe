@@ -158,12 +158,7 @@ pub fn parse_participant(text: &str) -> Result<Option<ParticipantSpec>, String> 
 /// A BCP 47-shaped tag: a 2–3 letter language, then 1–8 character
 /// alphanumeric subtags (`en`, `pt-BR`, `zh-Hant-TW`).
 pub fn is_language_tag(tag: &str) -> bool {
-    let mut parts = tag.split('-');
-    let lang_ok = parts
-        .next()
-        .is_some_and(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic()));
-    lang_ok
-        && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+    broscribe_core::config::valid_language_tag(tag)
 }
 
 /// Accepts what `import --date` takes: `YYYY-MM-DD`, `YYYY-MM-DD HH:MM` or

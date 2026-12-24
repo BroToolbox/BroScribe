@@ -1286,7 +1286,7 @@ fn open_retention_confirm_dialog<V: 'static>(
     );
 }
 
-pub(crate) use broscribe_core::config::valid_language_tag;
+pub(crate) use broscribe_core::config::valid_recording_language_tag;
 
 /// A secondary line of text, read as itself (`Role::Label`).
 pub(crate) fn muted(
@@ -3046,7 +3046,7 @@ impl SettingsView {
         if text == self.seen_language || self.saving.contains("language") {
             return;
         }
-        if !text.is_empty() && !valid_language_tag(&text) {
+        if !text.is_empty() && !valid_recording_language_tag(&text) {
             self.report_setting(
                 "language",
                 SettingNotice::Failed(Key::SettingsModelsLanguageTag),
@@ -9796,11 +9796,20 @@ mod tests {
 
     #[test]
     fn language_tags() {
-        for ok in ["en", "pt-BR", "pt-PT", "zh-Hant-TW", "yue"] {
-            assert!(valid_language_tag(ok), "{ok}");
+        let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
+        let too_long = format!("en{}", "-abcdefgh".repeat(7));
+        for ok in [
+            "en",
+            "pt-BR",
+            "pt-PT",
+            "zh-Hant-TW",
+            "yue",
+            max_len.as_str(),
+        ] {
+            assert!(valid_recording_language_tag(ok), "{ok}");
         }
-        for bad in ["", "e", "english", "pt_BR", "pt-", "-BR"] {
-            assert!(!valid_language_tag(bad), "{bad}");
+        for bad in ["", "e", "english", "pt_BR", "pt-", "-BR", too_long.as_str()] {
+            assert!(!valid_recording_language_tag(bad), "{bad}");
         }
     }
 

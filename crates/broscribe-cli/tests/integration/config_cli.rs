@@ -1392,3 +1392,38 @@ fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
     assert!(note.contains("may still be on this computer"), "{note}");
     assert!(!note.contains(kept[0].id.as_str()), "{note}");
 }
+
+#[test]
+fn default_language_enforces_recording_byte_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
+    let too_long = format!("en{}", "-abcdefgh".repeat(7));
+    assert_eq!(max_len.len(), broscribe_core::config::MAX_LANGUAGE_BYTES);
+    assert_eq!(
+        too_long.len(),
+        broscribe_core::config::MAX_LANGUAGE_BYTES + 1
+    );
+
+    let (code, value, _) = command(&deps, &["settings", "default-language", &max_len]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["default_language"], max_len);
+
+    let (code, _, _) = command(&deps, &["settings", "default-language", &too_long]);
+    assert_ne!(code, 0, "65-byte default language must be rejected");
+    assert_eq!(
+        command(&deps, &["settings", "default-language"]).1["default_language"],
+        max_len
+    );
+
+    let (code, _, _) = command(&deps, &["setup", "--non-interactive", "--lang", &too_long]);
+    assert_ne!(code, 0, "65-byte setup --lang must be rejected");
+    assert_eq!(
+        command(&deps, &["settings", "default-language"]).1["default_language"],
+        max_len
+    );
+
+    let (code, value, _) = command(&deps, &["setup", "--non-interactive", "--lang", &max_len]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["language"], max_len);
+}
