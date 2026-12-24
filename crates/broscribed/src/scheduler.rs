@@ -1408,6 +1408,8 @@ pub(crate) mod tests {
                     "-NoLogo".into(),
                     "-NoProfile".into(),
                     "-NonInteractive".into(),
+                    "-InputFormat".into(),
+                    "None".into(),
                     "-Command".into(),
                     // The daemon appends worker arguments; these synthetic
                     // bodies deliberately ignore them, as the Unix scripts do.
