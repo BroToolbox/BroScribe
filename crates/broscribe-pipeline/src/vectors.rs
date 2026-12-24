@@ -306,6 +306,7 @@ pub(crate) fn embed_missing_bound(
 struct PendingEmbeddings {
     windows: Vec<PendingWindow>,
     revisions: HashMap<MeetingId, Option<String>>,
+    vectors_attached: bool,
 }
 
 impl PendingEmbeddings {
@@ -313,7 +314,7 @@ impl PendingEmbeddings {
         let index = Index::open_readonly(lib.root())?;
         // Attach the vector cache before starting the snapshot transaction
         // (SQLite disallows ATTACH inside a transaction).
-        let _ = index.vectors_attached();
+        let vectors_attached = index.vectors_attached();
         index.read_snapshot(|| {
             let windows = index.pending_windows(model, meeting)?;
             let mut revisions = HashMap::new();
@@ -323,7 +324,11 @@ impl PendingEmbeddings {
                     revisions.insert(window.meeting_id.clone(), revision);
                 }
             }
-            Ok(Self { windows, revisions })
+            Ok(Self {
+                windows,
+                revisions,
+                vectors_attached,
+            })
         })
     }
 }
@@ -338,13 +343,18 @@ fn embed_pending(
     let PendingEmbeddings {
         windows: pending,
         revisions,
+        vectors_attached,
     } = snapshot;
     let mut cache = VectorCache::open(lib.root())?;
-    let present = cache.present(&model, pending.iter().map(|p| p.text_sha256.as_str()))?;
-    let missing: Vec<PendingWindow> = pending
-        .into_iter()
-        .filter(|p| !present.contains(&p.text_sha256))
-        .collect();
+    let missing: Vec<PendingWindow> = if vectors_attached || cache.count(Some(&model))? == 0 {
+        pending
+    } else {
+        let present = cache.present(&model, pending.iter().map(|p| p.text_sha256.as_str()))?;
+        pending
+            .into_iter()
+            .filter(|p| !present.contains(&p.text_sha256))
+            .collect()
+    };
 
     let mut report = VectorReport {
         model: model.clone(),

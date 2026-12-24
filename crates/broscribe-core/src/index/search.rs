@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
@@ -2090,6 +2091,36 @@ impl Index {
             )
             .optional()
             .map_err(db)
+    }
+
+    /// Indexed meeting folder for `id` when stored as a normal relative path
+    /// under this library whose folder name still matches `id`.
+    pub fn meeting_dir(&self, id: &MeetingId) -> Result<Option<PathBuf>> {
+        let rel: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT dir FROM meetings WHERE id = ?1",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some(rel) = rel else {
+            return Ok(None);
+        };
+        let rel_path = Path::new(&rel);
+        if rel.is_empty()
+            || !rel_path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let dir = self.lib_root.join(rel_path);
+        if crate::lifecycle::meeting_id_of_folder(&dir).as_ref() != Some(id) {
+            return Ok(None);
+        }
+        Ok(Some(dir))
     }
 
     /// Distinct non-empty window texts (of one meeting, or all) without a

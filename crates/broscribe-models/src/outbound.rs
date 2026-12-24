@@ -475,24 +475,36 @@ pub(crate) fn dispatch<T>(
                     }
                 }
                 let index = Index::open_unmigrated(tx.root())?;
-                let needs_disk_load = revisions
-                    .keys()
-                    .any(|id| verified_publication_id != Some(id));
-                let lookup = needs_disk_load
-                    .then(|| tx.library().meeting_lookup())
-                    .transpose()?;
+                // Local inference (`provider.is_none()`) sends nothing off-machine
+                // and checks `index.window_revision` here and again before storing;
+                // remote providers (`provider_dispatch` always supplies `Some`)
+                // re-verify canonical `meeting.json` via the indexed folder path
+                // first and fall back to scanning folders only on a miss.
+                let mut lookup = None;
                 for (id, revision) in *revisions {
-                    if verified_publication_id != Some(id) {
-                        let current = match lookup
-                            .as_ref()
-                            .expect("lookup built")
-                            .find_without_words(id)
-                        {
-                            Ok((_, meeting)) => meeting,
-                            Err(Error::NotFound(_)) => {
-                                tx.library().load_meeting_without_words(id)?
+                    if provider.is_some() && verified_publication_id != Some(id) {
+                        let indexed = match index.meeting_dir(id)? {
+                            Some(dir) => tx
+                                .library()
+                                .load_meeting_candidate_without_words(&dir)?
+                                .filter(|meeting| meeting.id == *id),
+                            None => None,
+                        };
+                        let current = match indexed {
+                            Some(meeting) => meeting,
+                            None => {
+                                let lookup = match &mut lookup {
+                                    Some(lookup) => lookup,
+                                    None => lookup.insert(tx.library().meeting_lookup()?),
+                                };
+                                match lookup.find_without_words(id) {
+                                    Ok((_, meeting)) => meeting,
+                                    Err(Error::NotFound(_)) => {
+                                        tx.library().load_meeting_without_words(id)?
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             }
-                            Err(e) => return Err(e),
                         };
                         if revision.as_deref() != Some(&meeting_window_revision(&current)) {
                             return Err(denied("the Search window revision changed"));
@@ -846,6 +858,141 @@ mod tests {
         assert_eq!(
             error.to_string(),
             broscribe_core::publication::TRANSLATION_TRANSCRIPT_CHANGED
+        );
+    }
+
+    #[test]
+    fn windows_scope_local_skips_disk_scan_and_remote_uses_indexed_dir() {
+        use broscribe_core::config::ProviderConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let library = Library::open(&lib_dir).unwrap();
+
+        let make_meeting = |text: &str| {
+            let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
+            m.segments.push(broscribe_core::schema::Segment {
+                id: 0,
+                track: "mic".into(),
+                speaker: None,
+                start: 0.0,
+                end: 2.0,
+                text: text.into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            m
+        };
+        let mut m1 = make_meeting("First synthetic meeting.");
+        let m2 = make_meeting("Second synthetic meeting.");
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&m1)?;
+                tx.save_meeting(&m1)?;
+                tx.create_meeting_dir(&m2)?;
+                tx.save_meeting(&m2)?;
+                Index::rebuild(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        let rev1 = meeting_window_revision(&m1);
+        let revisions = HashMap::from([(m1.id.clone(), Some(rev1))]);
+
+        // Local inference: skips meeting_lookup() folder walk and meeting.json re-parse.
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        dispatch(
+            None,
+            None,
+            &RequestScope::Windows {
+                library: &library,
+                revisions: &revisions,
+                job: None,
+                publication: None,
+                approval: SearchApproval::LocalOnly,
+                cancelled: None,
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(broscribe_core::library::scan_meeting_folders_count(), 0);
+            assert_eq!(broscribe_core::library::meeting_reads(), 0);
+        }
+
+        // Remote provider: verifies canonical meeting.json via indexed dir without
+        // walking all library folders, and still rejects unindexed on-disk edits.
+        let mut config = Config::default();
+        config.profile.text_embedding = "openai-embeddings".into();
+        config.providers.insert(
+            "openai-embeddings".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                model: Some("synthetic-embed".into()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+            },
+        );
+        config.save(&data_dir).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.require("openai-embeddings").unwrap();
+        let provider = OutboundProvider::capture(
+            &data_dir,
+            &config,
+            entry,
+            Selection::Search,
+            Some("synthetic-embed"),
+        )
+        .unwrap();
+        let approval_fp = provider
+            .grant
+            .search_fingerprint(Some("synthetic-embed"))
+            .unwrap();
+
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        dispatch(
+            Some(&provider),
+            Some("synthetic-embed"),
+            &RequestScope::Windows {
+                library: &library,
+                revisions: &revisions,
+                job: None,
+                publication: None,
+                approval: SearchApproval::RebuildBound(&approval_fp),
+                cancelled: None,
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(broscribe_core::library::scan_meeting_folders_count(), 0);
+            assert_eq!(broscribe_core::library::meeting_reads(), 1);
+        }
+
+        // Unindexed on-disk transcript change must still refuse remote send.
+        m1.segments[0].text = "Edited on disk only.".into();
+        library.write(|tx| tx.save_meeting(&m1)).unwrap();
+        let err = dispatch(
+            Some(&provider),
+            Some("synthetic-embed"),
+            &RequestScope::Windows {
+                library: &library,
+                revisions: &revisions,
+                job: None,
+                publication: None,
+                approval: SearchApproval::RebuildBound(&approval_fp),
+                cancelled: None,
+            },
+            || -> Result<()> { panic!("stale meeting reached remote provider") },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ConsentRequired(message) if message == SEARCH_APPROVAL_CHANGED)
         );
     }
 }
