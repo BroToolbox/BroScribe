@@ -246,7 +246,9 @@ pub(crate) fn templates_view(
         .iter()
         .map(|t| template_row(t, config))
         .collect::<Result<_>>()?;
-    let mut value = json!({ "templates": rows });
+    let mut value = serde_json::Map::new();
+    value.insert("templates".into(), Value::Array(rows));
+    let mut value = Value::Object(value);
     if let Some(m) = meeting {
         let staleness = ops::Staleness::new(m);
         let results: Vec<Value> = m
@@ -263,7 +265,7 @@ pub(crate) fn templates_view(
             })
             .collect();
         value["meeting_id"] = json!(m.id);
-        value["results"] = json!(results);
+        value["results"] = Value::Array(results);
     }
     Ok(value)
 }

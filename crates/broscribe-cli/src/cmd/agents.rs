@@ -854,6 +854,15 @@ struct VendorFailure {
     output: String,
 }
 
+/// Builds the allow-listed child environment for a vendor CLI on demand.
+fn vendor_env(env: &AgentEnv, program: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let path = agent_child_path(program, &env.search);
+    match &env.vars {
+        crate::AgentVars::Process => child_env(std::env::vars_os(), &path),
+        crate::AgentVars::Explicit(entries) => child_env(entries.iter().cloned(), &path),
+    }
+}
+
 /// One vendor command, its process tree contained by `execution` (ended
 /// with the call on success, failure and timeout).
 fn vendor(
@@ -869,10 +878,7 @@ fn vendor(
     let sandbox = Sandbox::new().map_err(|e| fail(e.to_string()))?;
     // Script launchers (`#!/usr/bin/env node`, Windows `.cmd` shims) find
     // their runtime beside the CLI or in the usual install folders.
-    let vars = child_env(
-        env.vars.iter().cloned(),
-        &agent_child_path(program, &env.search),
-    );
+    let vars = vendor_env(env, program);
     let out = run(
         &RunSpec {
             program,
@@ -1956,5 +1962,35 @@ mod tests {
         assert!(!links_to(&dangling, recorded, &s.canonical()));
         // A dangling link recording the canonical path itself is ours.
         assert!(links_to(&dangling, &s.canonical(), &s.canonical()));
+    }
+
+    #[test]
+    fn vendor_env_reads_process_lazily_and_keeps_empty_explicit_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = tmp.path().join("bin").join("codex");
+
+        let from_proc = AgentEnv::from_process(tmp.path().join("broscribe"));
+        assert_eq!(from_proc.vars, crate::AgentVars::Process);
+
+        let isolated = AgentEnv::isolated(tmp.path());
+        assert_eq!(isolated.vars, crate::AgentVars::Explicit(Vec::new()));
+        let empty_vars = vendor_env(&isolated, &program);
+        assert!(
+            !empty_vars
+                .iter()
+                .any(|(k, _)| k == "HOME" || k == "USERPROFILE"),
+            "empty explicit vars must never inherit host environment: {empty_vars:?}"
+        );
+
+        let mut explicit = isolated;
+        explicit.vars = crate::AgentVars::Explicit(vec![
+            ("HOME".into(), tmp.path().into()),
+            ("CODEX_HOME".into(), tmp.path().join("codex").into()),
+            ("SECRET_TOKEN".into(), "do-not-pass".into()),
+        ]);
+        let filtered = vendor_env(&explicit, &program);
+        assert!(filtered.iter().any(|(k, _)| k == "HOME"));
+        assert!(filtered.iter().any(|(k, _)| k == "CODEX_HOME"));
+        assert!(!filtered.iter().any(|(k, _)| k == "SECRET_TOKEN"));
     }
 }

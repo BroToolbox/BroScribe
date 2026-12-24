@@ -2857,6 +2857,24 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             cli(&deps(&root), &library, &["app", "live-identity", "off"]).0,
             0
         );
+        // Verify set_text_size persists a real change (`changed: true` + revision bump),
+        // then confirm CLI reads it back and repeat MCP/CLI calls agree on `changed: false`.
+        let initial_text_size = cli(&deps(&root), &library, &["settings", "text-size"]).1;
+        assert_eq!(initial_text_size["reading_size"], "standard");
+        let initial_rev = initial_text_size["revision"].as_u64().unwrap();
+        let set_larger = call(&client, "set_text_size", json!({"size":"larger"}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(set_larger["reading_size"], "larger");
+        assert_eq!(set_larger["scale"], 1.5);
+        assert_eq!(set_larger["changed"], true);
+        let larger_rev = set_larger["revision"].as_u64().unwrap();
+        assert!(larger_rev > initial_rev, "{set_larger}");
+        let read_back = cli(&deps(&root), &library, &["settings", "text-size"]).1;
+        assert_eq!(read_back["reading_size"], "larger");
+        assert_eq!(read_back["changed"], false);
+        assert_eq!(read_back["revision"], larger_rev);
         for (tool, args, command) in [
             (
                 "set_text_size",

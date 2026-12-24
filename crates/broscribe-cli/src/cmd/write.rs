@@ -996,7 +996,7 @@ pub(super) fn edit_person(ctx: &mut Ctx<'_>, a: PeopleEditArgs) -> Result<()> {
             &lib,
             || ctx.check_request_cancelled(),
             |tx, index| {
-                let id = person_id_in(tx, &a.person)?;
+                let id = super::require_person_id(tx.library(), &a.person)?;
                 ops::edit_person(tx, index, &id, &spec)
             },
         )
@@ -1033,18 +1033,11 @@ pub(super) fn undo_edit(ctx: &mut Ctx<'_>, person: &str, undo_id: &str) -> Resul
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
-            let id = person_id_in(tx, person)?;
+            let id = super::require_person_id(tx.library(), person)?;
             ops::undo_person_edit(tx, index, &id, undo_id)
         },
     )?;
     emit_person_edit(ctx, &outcome, true)
-}
-
-/// The person `reference` names, read under the write lock.
-fn person_id_in(tx: &broscribe_core::WriteTx<'_>, reference: &str) -> Result<PersonId> {
-    ops::find_person(tx.library(), reference)?
-        .map(|p| p.id)
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
 }
 
 fn emit_person_edit(ctx: &mut Ctx<'_>, outcome: &ops::PersonEditOutcome, undo: bool) -> Result<()> {

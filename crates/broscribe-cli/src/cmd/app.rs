@@ -23,23 +23,6 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::cli::{ReadingSizeArg, SwitchArg};
 
-/// Sets (or, with `None`, only reads) one setting; returns the config as it
-/// now stands and whether this command changed it.
-fn set(ctx: &Ctx<'_>, apply: Option<impl FnOnce(&mut Config)>) -> Result<(Config, bool)> {
-    match apply {
-        None => Ok((ctx.config()?, false)),
-        Some(apply) => {
-            let (config, changed) = Config::update(ctx.data_dir(), |config| {
-                ctx.check_request_cancelled()?;
-                let before = config.clone();
-                apply(config);
-                Ok(*config != before)
-            })?;
-            Ok((config, changed))
-        }
-    }
-}
-
 /// One on/off setting: `name` in JSON, `label` in text.
 fn switch(
     ctx: &mut Ctx<'_>,
@@ -54,7 +37,15 @@ fn switch(
         SwitchArg::On => Some(true),
         SwitchArg::Off => Some(false),
     };
-    let (config, changed) = set(ctx, wanted.map(|on| move |c: &mut Config| write(c, on)))?;
+    let (config, changed) = super::update_config(
+        ctx,
+        wanted.map(|on| {
+            move |c: &mut Config| {
+                write(c, on);
+                Ok(())
+            }
+        }),
+    )?;
     let on = read(&config);
     let mut value = json!({ "changed": changed, "revision": config.revision() });
     value[name] = on.into();
@@ -123,28 +114,26 @@ pub(super) fn uncalibrated_me_suggestions(ctx: &mut Ctx<'_>, state: SwitchArg) -
     )
 }
 
-fn size_name(size: ReadingSize) -> &'static str {
-    match size {
-        ReadingSize::Small => "small",
-        ReadingSize::Standard => "standard",
-        ReadingSize::Large => "large",
-        ReadingSize::Larger => "larger",
-        ReadingSize::Largest => "largest",
-    }
-}
-
 /// `app reading-size [small|standard|large|larger|largest]`: sets the
 /// reading size, or reports it with the available steps.
 pub(super) fn reading_size(ctx: &mut Ctx<'_>, size: Option<ReadingSizeArg>) -> Result<()> {
     let wanted = size.map(ReadingSize::from);
-    let (config, changed) = set(
+    let (config, changed) = super::update_config(
         ctx,
-        wanted.map(|size| move |c: &mut Config| c.appearance.reading_size = size),
+        wanted.map(|size| {
+            move |c: &mut Config| {
+                c.appearance.reading_size = size;
+                Ok(())
+            }
+        }),
     )?;
     let size = config.appearance.reading_size;
-    let steps: Vec<&str> = ReadingSize::ALL.into_iter().map(size_name).collect();
+    let steps: Vec<&str> = ReadingSize::ALL
+        .into_iter()
+        .map(ReadingSize::as_str)
+        .collect();
     let value = json!({
-        "reading_size": size_name(size),
+        "reading_size": size.as_str(),
         "scale": size.scale(),
         "steps": steps,
         "changed": changed,
@@ -154,8 +143,8 @@ pub(super) fn reading_size(ctx: &mut Ctx<'_>, size: Option<ReadingSizeArg>) -> R
         writeln!(
             out,
             "Reading size: {} ({}% of standard)",
-            size_name(size),
-            (size.scale() * 100.0).round()
+            size.as_str(),
+            size.scale() * 100.0
         )
     })
 }
@@ -362,9 +351,10 @@ mod tests {
         for size in ReadingSize::ALL {
             assert_eq!(
                 serde_json::to_value(size).unwrap(),
-                size_name(size),
+                size.as_str(),
                 "the CLI name is the stored name"
             );
         }
+        assert_eq!(format!("{}%", ReadingSize::Small.scale() * 100.0), "87.5%");
     }
 }

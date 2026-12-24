@@ -1,5 +1,6 @@
 use broscribe_core::{
-    Error, Library, PersonId, Result, config::Config, ops, render, schema::VoiceprintKind,
+    Error, Library, MeetingId, PersonId, Result, SpeakerId, config::Config, ops, render,
+    schema::VoiceprintKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,23 +25,13 @@ fn snapshot_with_clips(
     include_clips: bool,
 ) -> Result<Recheck> {
     let id = person
-        .map(|name| {
-            ops::find_person(lib, name)?
-                .map(|person| person.id)
-                .ok_or_else(|| Error::NotFound(format!("person {name}")))
-        })
+        .map(|name| super::require_person_id(lib, name))
         .transpose()?;
     let model = &config.profile.speaker_embedding;
     Ok(Recheck {
         checks: ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)?,
         saved_voices: ops::check_saved_voices(lib, id.as_ref(), model)?,
     })
-}
-
-fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
-    ops::find_person(lib, reference)?
-        .map(|person| person.id)
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
 }
 
 /// Both ends of a stretch, with tenths when they fall in the same second.
@@ -249,6 +240,72 @@ struct ReopenSpec {
     _revision: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ReopenOutcome {
+    pub person_id: PersonId,
+    pub meeting_id: Option<MeetingId>,
+    pub speaker_id: Option<SpeakerId>,
+    pub sample_id: Option<String>,
+    pub reopened: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reopen_locked(
+    lib: &Library,
+    config: &Config,
+    person: &str,
+    meeting: Option<&str>,
+    speaker: Option<&str>,
+    sample: Option<&str>,
+    all: bool,
+    cli_flags: bool,
+    check_cancel: impl Fn() -> Result<()>,
+) -> Result<ReopenOutcome> {
+    let has_meeting_pair = meeting.is_some() || speaker.is_some();
+    let has_sample = sample.is_some();
+    let mode_count = usize::from(all) + usize::from(has_meeting_pair) + usize::from(has_sample);
+    if mode_count != 1 {
+        return Err(Error::InvalidInput(
+            if cli_flags {
+                "give --meeting and --speaker, or --sample, or --all (exactly one)"
+            } else {
+                "pass meeting_id and speaker_id, or sample_id, or all: true (exactly one)"
+            }
+            .into(),
+        ));
+    }
+    if has_meeting_pair && (meeting.is_none() || speaker.is_none()) {
+        return Err(Error::InvalidInput(
+            if cli_flags {
+                "give both --meeting and --speaker"
+            } else {
+                "give both meeting_id and speaker_id"
+            }
+            .into(),
+        ));
+    }
+    let mid = meeting.map(super::meeting_id).transpose()?;
+    let sid = speaker.map(super::speaker_id).transpose()?;
+    let model = &config.profile.speaker_embedding;
+    let (person_id, reopened) = lib.write(|tx| {
+        check_cancel()?;
+        let person_id = super::require_person_id(tx.library(), person)?;
+        let reopened = if let Some(sample_id) = sample {
+            ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
+        } else {
+            ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
+        };
+        Ok((person_id, reopened))
+    })?;
+    Ok(ReopenOutcome {
+        person_id,
+        meeting_id: mid,
+        speaker_id: sid,
+        sample_id: sample.map(str::to_owned),
+        reopened,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reopen(
     ctx: &mut Ctx<'_>,
@@ -282,52 +339,33 @@ pub(super) fn reopen(
             all,
         )
     };
-    let has_meeting_pair = meeting_ref.is_some() || speaker_ref.is_some();
-    let has_sample = sample_ref.is_some();
-    let mode_count =
-        usize::from(reopen_all) + usize::from(has_meeting_pair) + usize::from(has_sample);
-    if mode_count != 1 {
-        return Err(Error::InvalidInput(
-            "give --meeting and --speaker, or --sample, or --all (exactly one)".into(),
-        ));
-    }
-    if has_meeting_pair && (meeting_ref.is_none() || speaker_ref.is_none()) {
-        return Err(Error::InvalidInput(
-            "give both --meeting and --speaker".into(),
-        ));
-    }
-    let mid = meeting_ref.as_deref().map(super::meeting_id).transpose()?;
-    let sid = speaker_ref.as_deref().map(super::speaker_id).transpose()?;
-    let model = &config.profile.speaker_embedding;
-    let (person_id, reopened) = lib.write(|tx| {
-        let person_id = find_person_id(tx.library(), &person_ref)?;
-        let reopened = if let Some(sample_id) = sample_ref.as_deref() {
-            ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
+    let outcome = reopen_locked(
+        &lib,
+        &config,
+        &person_ref,
+        meeting_ref.as_deref(),
+        speaker_ref.as_deref(),
+        sample_ref.as_deref(),
+        reopen_all,
+        true,
+        || ctx.check_request_cancelled(),
+    )?;
+    ctx.emit(to_value(&outcome)?, |out| {
+        if outcome.reopened == 0 {
+            writeln!(out, "No kept check matched.")
         } else {
-            ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
-        };
-        Ok((person_id, reopened))
-    })?;
-    ctx.emit(
-        json!({
-            "person_id": person_id,
-            "meeting_id": mid,
-            "speaker_id": sid,
-            "sample_id": sample_ref,
-            "reopened": reopened,
-        }),
-        |out| {
-            if reopened == 0 {
-                writeln!(out, "No kept check matched.")
-            } else {
-                writeln!(
-                    out,
-                    "Reopened {reopened} kept {}.",
-                    if reopened == 1 { "check" } else { "checks" }
-                )
-            }
-        },
-    )
+            writeln!(
+                out,
+                "Reopened {} kept {}.",
+                outcome.reopened,
+                if outcome.reopened == 1 {
+                    "check"
+                } else {
+                    "checks"
+                }
+            )
+        }
+    })
 }
 
 pub(crate) fn remove_sample_preview(
@@ -335,7 +373,7 @@ pub(crate) fn remove_sample_preview(
     person: &str,
     sample_id: &str,
 ) -> Result<serde_json::Value> {
-    let person_id = find_person_id(lib, person)?;
+    let person_id = super::require_person_id(lib, person)?;
     let preview = ops::remove_voice_sample_preview(lib, &person_id, sample_id)?;
     to_value(&preview)
 }
@@ -364,7 +402,7 @@ pub(super) fn remove_sample(
         });
     }
     let outcome = lib.write(|tx| {
-        let person_id = find_person_id(tx.library(), person)?;
+        let person_id = super::require_person_id(tx.library(), person)?;
         ops::remove_voice_sample(tx, &person_id, sample_id)
     })?;
     let agent_notified = super::kick_recheck(ctx);

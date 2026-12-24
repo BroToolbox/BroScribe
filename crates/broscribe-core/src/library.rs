@@ -800,6 +800,24 @@ impl Library {
             .any(|dir| crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id)))
     }
 
+    /// The lexicographically first candidate meeting folder matching `id`'s
+    /// short hex suffix without opening `meeting.json`, or `None` when none
+    /// exists or a calendar branch could not be listed (callers fall back to
+    /// authoritative lookup).
+    pub fn first_meeting_candidate_dir(&self, id: &MeetingId) -> Result<Option<PathBuf>> {
+        let suffix = format!("-{}", id.short_hex());
+        let mut skipped = Vec::new();
+        let folders = self.scan_meeting_folders(&mut skipped)?;
+        if !skipped.is_empty() {
+            return Ok(None);
+        }
+        Ok(folders.into_iter().find(|dir| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix))
+        }))
+    }
+
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
         self.find_meeting_with(id, |d| self.load_meeting_candidate(d), |_, m| m)
     }

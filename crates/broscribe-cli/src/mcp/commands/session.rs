@@ -4,14 +4,6 @@ use super::input::*;
 use super::*;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum SessionActionStatus {
-    Open,
-    Done,
-    Dropped,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionActionEdit {
     /// Local person ID.
@@ -112,7 +104,7 @@ enum SessionEdit {
     ActionStatus {
         meeting: String,
         id: String,
-        status: SessionActionStatus,
+        status: ActionStatusArg,
     },
     EditAction {
         meeting: String,

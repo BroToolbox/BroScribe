@@ -148,12 +148,6 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
     )
 }
 
-fn person(lib: &Library, reference: &str) -> Result<PersonId> {
-    ops::find_person(lib, reference)?
-        .map(|p| p.id)
-        .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
-}
-
 /// The CLI projects provenance only. Voice embeddings never leave the library.
 #[derive(Serialize)]
 struct Sample<'a> {
@@ -248,7 +242,7 @@ fn sample_row<'a, 'lib>(
 
 pub(super) fn samples(ctx: &mut Ctx<'_>, reference: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
-    let id = person(&lib, reference)?;
+    let id = super::require_person_id(&lib, reference)?;
     let prints = lib.load_voiceprints(&id)?;
     let mut lookup = None;
     let mut meetings = Meetings::new();
@@ -302,7 +296,7 @@ pub(super) fn person_clip(
     path: &Path,
 ) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
-    let id = person(&lib, reference)?;
+    let id = super::require_person_id(&lib, reference)?;
     let prints = lib.load_voiceprints(&id)?;
     let clip = prints
         .embeddings

@@ -15,7 +15,7 @@ use broscribe_core::{Error, Library, PersonId, Result, ops};
 use serde_json::{Value, json};
 
 use super::meeting_id;
-use crate::cli::{ActionStatusArg, ActionsArgs, ActionsCmd, DecisionsArgs};
+use crate::cli::{ActionsArgs, ActionsCmd, DecisionsArgs};
 use crate::query::{
     ActionFilters, DecisionFilters, action_list, action_query, decision_query, page_request,
     resolve_at,
@@ -38,14 +38,6 @@ struct ActionsStdin {
 struct DecisionsStdin {
     #[serde(default)]
     query: Option<String>,
-}
-
-pub(crate) fn status_of(s: ActionStatusArg) -> ActionStatus {
-    match s {
-        ActionStatusArg::Open => ActionStatus::Open,
-        ActionStatusArg::Done => ActionStatus::Done,
-        ActionStatusArg::Dropped => ActionStatus::Dropped,
-    }
 }
 
 fn status_str(s: ActionStatus) -> &'static str {
@@ -83,7 +75,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
         &ActionFilters {
             source: a.source.map(Into::into),
             owner: a.owner.as_deref(),
-            status: a.status.map(status_of),
+            status: a.status.map(Into::into),
             due: a.due,
             since: a.since.as_deref(),
             until: a.until.as_deref(),
@@ -221,7 +213,7 @@ pub(super) fn change(ctx: &mut Ctx<'_>, cmd: ActionsCmd) -> Result<()> {
             expected,
         } => {
             let key = key(&target, action.as_deref())?;
-            let status = status_of(status);
+            let status = status.into();
             let updated = set_status(&lib, check, key, status, expected.as_deref())?;
             ctx.emit(updated, |out| {
                 write!(out, "{}", target.trim())?;
