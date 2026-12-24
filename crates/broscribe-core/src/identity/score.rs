@@ -166,6 +166,18 @@ pub struct Resolution {
     pub runner_up_score: Option<f32>,
 }
 
+impl Resolution {
+    /// An empty resolution that clears any non-confirmed assignment.
+    pub const fn none() -> Self {
+        Self {
+            assignment: Assignment::None,
+            person_id: None,
+            score: None,
+            runner_up_score: None,
+        }
+    }
+}
+
 /// One candidate of [`rank`]: the raw [`score`] and the score the order uses
 /// (`raw` plus the roster boost for people on the meeting's roster).
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -291,12 +303,7 @@ pub fn resolve(
 /// raw score and raw lead.
 pub fn resolve_ranked(ranked: &[Ranked], thresholds: Option<&Thresholds>) -> Resolution {
     let Some(best) = ranked.first() else {
-        return Resolution {
-            assignment: Assignment::None,
-            person_id: None,
-            score: None,
-            runner_up_score: None,
-        };
+        return Resolution::none();
     };
     let runner_up_score = ranked[1..].iter().map(|r| r.score).max_by(f32::total_cmp);
     let calibrated = thresholds.filter(|t| t.auto_name.is_some() || t.suggest.is_some());

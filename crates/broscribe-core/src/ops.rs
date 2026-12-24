@@ -1286,19 +1286,65 @@ fn apply_guarded_resolution(
         .speaker_mut(id)
         .expect("resolving an existing speaker");
     if conflict.is_some() || (has_live && res.assignment == Assignment::Auto) {
-        apply_resolution(
-            speaker,
-            &Resolution {
-                assignment: Assignment::None,
-                person_id: None,
-                score: None,
-                runner_up_score: None,
-            },
-        );
+        apply_resolution(speaker, &Resolution::none());
     } else {
         apply_resolution(speaker, res);
     }
     speaker.identity_conflict = conflict;
+}
+
+fn speaker_centroid(meeting: &Meeting, id: SpeakerId, model: &str) -> Result<Option<Vec<f32>>> {
+    match meeting
+        .speaker(id)
+        .and_then(|s| s.centroid.as_ref())
+        .filter(|c| c.model == model)
+    {
+        Some(c) => identity::usable_vector(&c.vector_b64, c.dim),
+        None => Ok(None),
+    }
+}
+
+/// Decodes `speaker_id`'s `model` centroid, resolves it against `load` (or
+/// [`Resolution::none`] when it has no usable centroid), and applies the
+/// guarded resolution to `meeting`.
+fn resolve_voice_of(
+    meeting: &mut Meeting,
+    speaker_id: SpeakerId,
+    model: &str,
+    rejected: &[PersonId],
+    thresholds: Option<&Thresholds>,
+    load: impl FnOnce(&Meeting) -> Result<(PeopleSamples, BTreeSet<PersonId>)>,
+) -> Result<()> {
+    let res = match speaker_centroid(meeting, speaker_id, model)? {
+        Some(c) => {
+            let (people, roster) = load(meeting)?;
+            identity::resolve_voice_entries(
+                &c,
+                people.for_meeting_entries(&meeting.id),
+                rejected,
+                thresholds,
+                Some(&roster),
+                None,
+            )
+        }
+        None => Resolution::none(),
+    };
+    let evidence = UserSpeakerEvidence::of(meeting);
+    apply_guarded_resolution(meeting, speaker_id, &evidence, &res);
+    Ok(())
+}
+
+fn caption_separation(speaker_id: SpeakerId, kept: SpeakerId, person_id: &PersonId) -> Separation {
+    Separation {
+        speaker_id,
+        kept,
+        reason: SeparationReason::Captions,
+        person_id: person_id.clone(),
+        message: format!(
+            "{speaker_id} was named {person_id} by the meeting captions; it was separated — name \
+             it separately if the captions are wrong"
+        ),
+    }
 }
 
 /// Clear an automatic assignment the user's lines contradict, including a
@@ -1350,15 +1396,7 @@ fn guard_automatic_names_after(
         if conflict.is_some()
             || (before.assignment == Assignment::Auto && evidence.has_live_line(id))
         {
-            apply_resolution(
-                speaker,
-                &Resolution {
-                    assignment: Assignment::None,
-                    person_id: None,
-                    score: None,
-                    runner_up_score: None,
-                },
-            );
+            apply_resolution(speaker, &Resolution::none());
         }
         speaker.identity_conflict = conflict;
         let after = SpeakerState::of(speaker);
@@ -1523,11 +1561,7 @@ pub fn resolve_rejected_kept(
         {
             continue;
         }
-        let centroid = match s.centroid.as_ref().filter(|c| c.model == model) {
-            Some(c) => identity::usable_vector(&c.vector_b64, c.dim)?,
-            None => None,
-        };
-        let res = match centroid {
+        let res = match speaker_centroid(meeting, id, model)? {
             // Its current person is rejected: any name it gets is new.
             Some(c) => identity::resolve_voice_entries(
                 &c,
@@ -1537,12 +1571,7 @@ pub fn resolve_rejected_kept(
                 roster,
                 None,
             ),
-            None => Resolution {
-                assignment: Assignment::None,
-                person_id: None,
-                score: None,
-                runner_up_score: None,
-            },
+            None => Resolution::none(),
         };
         apply_guarded_resolution(meeting, id, &evidence, &res);
         let after = SpeakerState::of(meeting.speaker(id).expect("existing speaker"));
@@ -2401,16 +2430,7 @@ fn name_group(
                 out.renamed.push((m, q.clone()));
             }
         } else if let Some(p) = proven.get(&m).filter(|p| *p != person) {
-            out.separated.push(Separation {
-                speaker_id: m,
-                kept,
-                reason: SeparationReason::Captions,
-                person_id: p.clone(),
-                message: format!(
-                    "{m} was named {p} by the meeting captions; it was separated — name it \
-                     separately if the captions are wrong"
-                ),
-            });
+            out.separated.push(caption_separation(m, kept, p));
         }
     }
     Ok(out)
@@ -2483,16 +2503,7 @@ pub fn reject_suggestion(
                 )));
             }
             if proven.get(&m) == Some(&rejected) {
-                separated.push(Separation {
-                    speaker_id: m,
-                    kept: speaker_id,
-                    reason: SeparationReason::Captions,
-                    person_id: rejected.clone(),
-                    message: format!(
-                        "{m} was named {rejected} by the meeting captions; it was separated — \
-                         name it separately if the captions are wrong"
-                    ),
-                });
+                separated.push(caption_separation(m, speaker_id, &rejected));
             }
         }
     }
@@ -2519,33 +2530,20 @@ pub fn reject_suggestion(
     let points_at_rejected = current.assignment != Assignment::Confirmed
         && current.person_id.as_ref() == Some(&rejected);
     if points_at_rejected {
-        let centroid = match s.centroid.as_ref().filter(|c| c.model == model) {
-            Some(c) => identity::usable_vector(&c.vector_b64, c.dim)?,
-            None => None,
-        };
-        let res = match centroid {
-            // It pointed at the rejected person: any name it gets is new.
-            Some(c) => {
-                let people = load_person_samples(&lib, model)?;
-                let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
-                identity::resolve_voice_entries(
-                    &c,
-                    people.for_meeting_entries(meeting_id),
-                    &rejections,
-                    thresholds,
-                    Some(&roster),
-                    None,
-                )
-            }
-            None => Resolution {
-                assignment: Assignment::None,
-                person_id: None,
-                score: None,
-                runner_up_score: None,
+        // It pointed at the rejected person: any name it gets is new.
+        resolve_voice_of(
+            &mut meeting,
+            speaker_id,
+            model,
+            &rejections,
+            thresholds,
+            |m| {
+                Ok((
+                    load_person_samples(&lib, model)?,
+                    m.roster_person_ids(lib.invitees_for_suggestions()),
+                ))
             },
-        };
-        let evidence = UserSpeakerEvidence::of(&meeting);
-        apply_guarded_resolution(&mut meeting, speaker_id, &evidence, &res);
+        )?;
         let s = meeting.speaker(speaker_id).expect("existing speaker");
         changed = true;
         changes.push(SpeakerChange {
@@ -3571,16 +3569,7 @@ fn unconfirm_speaker_inner(
             if s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(&previous) {
                 unconfirmed_members.push(m);
             } else if proven.get(&m) == Some(&previous) {
-                separated.push(Separation {
-                    speaker_id: m,
-                    kept: speaker_id,
-                    reason: SeparationReason::Captions,
-                    person_id: previous.clone(),
-                    message: format!(
-                        "{m} was named {previous} by the meeting captions; it was separated — \
-                         name it separately if the captions are wrong"
-                    ),
-                });
+                separated.push(caption_separation(m, speaker_id, &previous));
             }
         }
     }
@@ -3602,8 +3591,8 @@ fn unconfirm_speaker_inner(
     for sep in &separated {
         grouping::separate_member(&mut meeting, sep.speaker_id);
     }
-    for &m in &unconfirmed_members {
-        if let Some(s) = meeting.speaker_mut(m) {
+    for &id in &affected_speakers {
+        if let Some(s) = meeting.speaker_mut(id) {
             s.assignment = Assignment::None;
             s.person_id = None;
             s.score = None;
@@ -3618,52 +3607,19 @@ fn unconfirm_speaker_inner(
         }
     }
 
-    let s = meeting
-        .speaker_mut(speaker_id)
-        .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
-    s.assignment = Assignment::None;
-    s.person_id = None;
-    s.score = None;
-    s.suggestion = None;
-    s.live_promotion = None;
-    s.live_suggestion_lines = None;
-    s.live_speaker_override = true;
-    s.review_dismissed_at = None;
-    if !s.rejected_person_ids.contains(&previous) {
-        s.rejected_person_ids.push(previous.clone());
-    }
-
     // Re-resolve against the remaining non-rejected people (`previous` is
     // already in `rejections`, so it cannot be re-selected).
     let people = load_person_samples(&lib, model)?;
     let roster = meeting.roster_person_ids(lib.invitees_for_suggestions());
     let rejections = effective_rejections(&meeting, speaker_id);
-    let centroid = match meeting
-        .speaker(speaker_id)
-        .and_then(|s| s.centroid.as_ref())
-        .filter(|c| c.model == model)
-    {
-        Some(c) => identity::usable_vector(&c.vector_b64, c.dim)?,
-        None => None,
-    };
-    let res = match centroid {
-        Some(c) => identity::resolve_voice_entries(
-            &c,
-            people.for_meeting_entries(meeting_id),
-            &rejections,
-            thresholds,
-            Some(&roster),
-            None,
-        ),
-        None => Resolution {
-            assignment: Assignment::None,
-            person_id: None,
-            score: None,
-            runner_up_score: None,
-        },
-    };
-    let evidence = UserSpeakerEvidence::of(&meeting);
-    apply_guarded_resolution(&mut meeting, speaker_id, &evidence, &res);
+    resolve_voice_of(
+        &mut meeting,
+        speaker_id,
+        model,
+        &rejections,
+        thresholds,
+        |_| Ok((people, roster)),
+    )?;
     let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     let changes = vec![SpeakerChange {
         meeting_id: meeting_id.clone(),
