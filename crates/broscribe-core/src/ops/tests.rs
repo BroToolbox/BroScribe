@@ -8436,9 +8436,7 @@ fn edit_bookmark_at(
 
 #[test]
 fn undo_of_a_bookmark_takes_that_very_one_or_none() {
-    // Saving this time and reading it back changes its last bit.
-    let long = 1_234.567_890_123_456_7;
-    let (_tmp, lib) = bookmarked(&[1.0, 1.0012, long]);
+    let (_tmp, lib) = bookmarked(&[1.0, 1.0012]);
     let edit = |at_s, remove, copies| edit_bookmark_at(&lib, at_s, remove, copies);
     let shown = || bookmark_times(&lib);
     let changed = Err("bookmark_changed".to_owned());
@@ -8458,9 +8456,6 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
     assert_eq!(edit(1.0, true, None), Ok(2));
     assert_eq!(edit(1.0, false, Some(2)), Ok(2));
     assert_eq!(edit(1.0, true, Some(2)), Ok(2));
-    assert_eq!(edit(long, true, Some(1)), Ok(1));
-    assert_eq!(edit(long, false, Some(1)), Ok(1));
-    assert_eq!(edit(long, true, Some(1)), Ok(1));
     assert_eq!(shown(), [1.0, 1.0012]);
 
     // A nanosecond before is another bookmark, shown one second earlier.
@@ -8485,15 +8480,30 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
 
 #[test]
 fn a_bookmark_has_the_time_that_the_file_gives_back() {
-    // Left alone, this one would change with every save.
+    // As they are, these would move on save, some of them every time.
     let tiny = 1.667_965_492_991_966_6e-9;
+    let moving = [
+        1_234.567_890_123_456_7,
+        tiny,
+        1.000_003e-17,
+        2.563_007_024_525_567_5e-18,
+        1e-24,
+    ];
+    let (_tmp, lib) = bookmarked(&[]);
+    for at_s in moving {
+        let new = schema::Bookmark { at_s, label: None };
+        let (added, like) = edit_mark(&lib, &new, false, None).unwrap();
+        assert_eq!((bookmark_times(&lib), like), (vec![added.at_s], 1));
+        assert_eq!(edit_mark(&lib, &added, true, Some(1)), Ok((added, 1)));
+        assert!(bookmark_times(&lib).is_empty());
+    }
     let times = (1..20_000).map(|n| f64::from(n) * 0.123_456_789_012_345_6);
-    for at_s in times.chain([tiny]) {
-        let saved = bookmark(at_s, None);
-        assert!((saved.at_s - at_s).abs() < at_s * 1e-6, "{at_s}");
+    for at_s in times.chain(moving).chain([f64::MIN_POSITIVE]) {
+        let saved = super::meeting_edits::stable_time(at_s);
+        assert!((saved - at_s).abs() <= at_s * 1e-15, "{at_s}");
         let text = serde_json::to_string(&saved).unwrap();
-        let read: schema::Bookmark = serde_json::from_str(&text).unwrap();
-        assert_eq!(read.at_s.to_bits(), saved.at_s.to_bits(), "{at_s}");
+        let read: f64 = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.to_bits(), saved.to_bits(), "{at_s}");
     }
 
     // Another tool wrote a zero with a sign: still the same bookmark.
@@ -8510,16 +8520,22 @@ fn a_bookmark_has_the_time_that_the_file_gives_back() {
     assert_eq!((restored.at_s.to_bits(), like), (0, 1));
     let bits: Vec<_> = bookmark_times(&lib).into_iter().map(f64::to_bits).collect();
     assert_eq!(bits, [0]);
+}
 
-    // And one that moves: Remove takes it, Undo would not find it again.
-    let (_tmp, lib) = bookmarked(&[tiny]);
-    let (removed, like) = edit_mark(&lib, &bookmark(tiny, None), true, None).unwrap();
-    assert_eq!(like, 1);
+#[test]
+fn a_bookmark_that_moves_on_save_is_removed_and_not_the_one_beside_it() {
+    // Another tool wrote it. Undo would not find it again.
+    let tiny = 1.667_965_492_991_966_6e-9;
+    let beside = 1.667_965e-9;
+    let (_tmp, lib) = bookmarked(&[beside, tiny]);
+    let shown = bookmark(bookmark_times(&lib)[1], None);
+    let (removed, like) = edit_mark(&lib, &shown, true, None).unwrap();
+    assert_eq!((&removed, like), (&shown, 1));
     assert_eq!(
         edit_mark(&lib, &removed, false, Some(1)).unwrap_err(),
         "bookmark_changed"
     );
-    assert!(bookmark_times(&lib).is_empty());
+    assert_eq!(bookmark_times(&lib), [beside]);
 }
 
 /// Its hashes of queued jobs and kept checks hold times as its reader gave
