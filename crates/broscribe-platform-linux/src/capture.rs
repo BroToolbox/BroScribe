@@ -18,7 +18,9 @@ use crate::audio_ring::{
 };
 use crate::default_nodes::DefaultNodes;
 use crate::mic_watch::MicWatch;
-use crate::pipewire_error::{MicErrorKind, ProxyRetirements, mic_error_is_fatal, note_core_error};
+use crate::pipewire_error::{
+    RetiredProxies, is_bound_sink_class, mic_error_is_fatal, note_core_error,
+};
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
@@ -253,13 +255,6 @@ impl MicCapture for LinuxMicCapture {
         }
     }
 }
-fn mic_error_kind(kind: cpal::ErrorKind) -> MicErrorKind {
-    match kind {
-        cpal::ErrorKind::Xrun => MicErrorKind::Xrun,
-        cpal::ErrorKind::DeviceChanged => MicErrorKind::DeviceChanged,
-        _ => MicErrorKind::Other,
-    }
-}
 fn mic_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -289,7 +284,7 @@ where
                 });
             },
             move |error| {
-                if mic_error_is_fatal(mic_error_kind(error.kind())) {
+                if mic_error_is_fatal(matches!(error.kind(), cpal::ErrorKind::Xrun)) {
                     failed.store(true, Ordering::Release);
                 }
             },
@@ -391,12 +386,12 @@ struct Node {
     running: Option<bool>,
 }
 type BoundProxies = Rc<RefCell<HashSet<u32>>>;
-type HeldBinding = (u64, Box<dyn std::any::Any>);
-type RetiringProxies = Rc<RefCell<ProxyRetirements<Box<dyn std::any::Any>>>>;
+type HeldBinding = (Rc<Cell<bool>>, Box<dyn std::any::Any>);
+type RetiringProxies = Rc<RefCell<RetiredProxies<Box<dyn std::any::Any>>>>;
 
 #[derive(Clone)]
 struct NodeBinding {
-    token: u64,
+    removed: Rc<Cell<bool>>,
     // Drop listeners before the proxy so hooks unregister before pw_proxy_destroy.
     _proxy_listener: Rc<pw::proxy::ProxyListener>,
     _listener: Rc<pw::node::NodeListener>,
@@ -404,17 +399,13 @@ struct NodeBinding {
     mute_writable: Rc<Cell<bool>>,
 }
 fn retire_bindings(retiring: &RetiringProxies, old: impl IntoIterator<Item = HeldBinding>) {
-    let to_drop = {
-        let mut retiring = retiring.borrow_mut();
-        let mut ready = retiring.take_ready();
-        for (token, binding) in old {
-            if let Some(drop_now) = retiring.retire(token, binding) {
-                ready.push(drop_now);
-            }
+    let mut ready = retiring.borrow_mut().take_ready();
+    for (removed, binding) in old {
+        if let Some(drop_now) = retiring.borrow_mut().retire(removed, binding) {
+            ready.push(drop_now);
         }
-        ready
-    };
-    drop(to_drop);
+    }
+    drop(ready);
 }
 struct Graph {
     _listener: pw::registry::Listener,
@@ -435,11 +426,10 @@ impl Graph {
         let removed = revision.clone();
         let clients = Rc::new(RefCell::new(HashMap::<u32, HashMap<String, String>>::new()));
         let proxies = Rc::new(RefCell::new(HashMap::<u32, HeldBinding>::new()));
-        let default_meta = Rc::new(Cell::new(None::<u32>));
         let links = Rc::new(RefCell::new(HashMap::new()));
         let defaults = Rc::new(RefCell::new(DefaultNodes::default()));
         let bindings = Rc::new(RefCell::new(HashMap::new()));
-        let retiring: RetiringProxies = Rc::new(RefCell::new(ProxyRetirements::default()));
+        let retiring: RetiringProxies = Rc::new(RefCell::new(RetiredProxies::default()));
         let (c, cr, p, pr) = (
             clients.clone(),
             clients.clone(),
@@ -450,30 +440,23 @@ impl Graph {
         let (d, removed_defaults) = (defaults.clone(), defaults.clone());
         let (b, br) = (bindings.clone(), bindings.clone());
         let (rg_retiring, rr_retiring) = (retiring.clone(), retiring.clone());
-        let removed_meta = default_meta.clone();
         let r = registry.clone();
         let listener = registry
             .add_listener_local()
             .global(move |global| {
                 let watch_proxy = |proxy: &pw::proxy::Proxy| {
                     let proxy_id = proxy.id();
-                    let token = rg_retiring.borrow_mut().allocate();
-                    let bound_on_bind = bound.clone();
+                    let removed = Rc::new(Cell::new(false));
+                    let flag = removed.clone();
                     let bound_on_remove = bound.clone();
-                    let retiring_on_remove = Rc::downgrade(&rg_retiring);
                     let listener = proxy
                         .add_listener_local()
-                        .bound(move |_| {
-                            bound_on_bind.borrow_mut().insert(proxy_id);
-                        })
                         .removed(move || {
                             bound_on_remove.borrow_mut().remove(&proxy_id);
-                            if let Some(retiring) = retiring_on_remove.upgrade() {
-                                retiring.borrow_mut().on_removed(token);
-                            }
+                            flag.set(true);
                         })
                         .register();
-                    (proxy_id, token, listener)
+                    (proxy_id, removed, listener)
                 };
                 let empty;
                 let properties = match global.props {
@@ -495,15 +478,13 @@ impl Graph {
                                 .collect(),
                         );
                         if let Ok(client) = r.bind::<pw::client::Client, _>(global) {
-                            let (proxy_id, token, proxy_listener) =
+                            let (_, proxy_removed, proxy_listener) =
                                 watch_proxy(client.upcast_ref());
                             let clients = c.clone();
                             let changed = changed.clone();
-                            let bound = bound.clone();
                             let listener = client
                                 .add_listener_local()
                                 .info(move |info| {
-                                    bound.borrow_mut().insert(proxy_id);
                                     // The crate's `change_mask()` panics on an unknown bit.
                                     let mask = info.as_raw().change_mask;
                                     let mask = ClientChangeMask::from_bits_retain(mask);
@@ -516,9 +497,10 @@ impl Graph {
                                 })
                                 .register();
                             // Tuple fields drop in order: listeners before proxy.
-                            replaced = p
-                                .borrow_mut()
-                                .insert(id, (token, Box::new((proxy_listener, listener, client))));
+                            replaced = p.borrow_mut().insert(
+                                id,
+                                (proxy_removed, Box::new((proxy_listener, listener, client))),
+                            );
                         }
                     }
                     pw::types::ObjectType::Node => {
@@ -534,7 +516,8 @@ impl Graph {
                             },
                         );
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
-                            let (proxy_id, token, proxy_listener) = watch_proxy(node.upcast_ref());
+                            let (proxy_id, proxy_removed, proxy_listener) =
+                                watch_proxy(node.upcast_ref());
                             let nodes = n.clone();
                             let changed = changed.clone();
                             let bound = bound.clone();
@@ -543,7 +526,6 @@ impl Graph {
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
-                                    bound.borrow_mut().insert(proxy_id);
                                     let mask = info.change_mask();
                                     if mask.contains(pw::node::NodeChangeMask::PARAMS) {
                                         writable.set(info.params().iter().any(|param| {
@@ -562,6 +544,13 @@ impl Graph {
                                             mask.contains(pw::node::NodeChangeMask::PROPS),
                                             info.props(),
                                         );
+                                        if is_bound_sink_class(
+                                            node.properties.get("media.class").map(String::as_str),
+                                        ) {
+                                            bound.borrow_mut().insert(proxy_id);
+                                        } else {
+                                            bound.borrow_mut().remove(&proxy_id);
+                                        }
                                         changed.set(changed.get().wrapping_add(1));
                                     }
                                 })
@@ -571,14 +560,14 @@ impl Graph {
                                 .insert(
                                     id,
                                     NodeBinding {
-                                        token,
+                                        removed: proxy_removed,
                                         _proxy_listener: Rc::new(proxy_listener),
                                         _listener: Rc::new(listener),
                                         _node: Rc::new(node),
                                         mute_writable,
                                     },
                                 )
-                                .map(|old| (old.token, Box::new(old) as _));
+                                .map(|old| (old.removed.clone(), Box::new(old) as _));
                         }
                     }
                     pw::types::ObjectType::Link => {
@@ -597,22 +586,22 @@ impl Graph {
                         if properties.get("metadata.name") == Some("default") =>
                     {
                         if let Ok(metadata) = r.bind::<pw::metadata::Metadata, _>(global) {
-                            let (proxy_id, token, proxy_listener) =
+                            let (_, proxy_removed, proxy_listener) =
                                 watch_proxy(metadata.upcast_ref());
                             let defaults = d.clone();
-                            let bound = bound.clone();
                             let listener = metadata
                                 .add_listener_local()
                                 .property(move |subject, key, _, value| {
-                                    bound.borrow_mut().insert(proxy_id);
-                                    defaults.borrow_mut().set(subject, key, value);
+                                    defaults.borrow_mut().set(id, subject, key, value);
                                     0
                                 })
                                 .register();
-                            default_meta.set(Some(id));
                             replaced = p.borrow_mut().insert(
                                 id,
-                                (token, Box::new((proxy_listener, listener, metadata))),
+                                (
+                                    proxy_removed,
+                                    Box::new((proxy_listener, listener, metadata)),
+                                ),
                             );
                         }
                     }
@@ -625,14 +614,11 @@ impl Graph {
                 nr.borrow_mut().remove(&id);
                 lr.borrow_mut().remove(&id);
                 cr.borrow_mut().remove(&id);
-                if removed_meta.get() == Some(id) {
-                    removed_meta.set(None);
-                    removed_defaults.borrow_mut().clear();
-                }
+                removed_defaults.borrow_mut().remove_provider(id);
                 let old_node = br
                     .borrow_mut()
                     .remove(&id)
-                    .map(|old| (old.token, Box::new(old) as _));
+                    .map(|old| (old.removed.clone(), Box::new(old) as _));
                 let old_proxy = pr.borrow_mut().remove(&id);
                 retire_bindings(&rr_retiring, old_node.into_iter().chain(old_proxy));
                 removed.set(removed.get().wrapping_add(1));
@@ -1755,19 +1741,28 @@ mod tests {
         );
     }
 
-    /// Unbound `-ENOENT`/`-ESTALE` (vanished bind or dying-target monitor)
-    /// leaves the segment running; bound-proxy, core, other-code, own-stream,
-    /// and output-route failures still end it. Mic `Xrun` stays non-fatal.
+    /// Non-sink `-ENOENT`/`-ESTALE` (vanished bind or dying-target monitor on
+    /// both its stream proxy and Graph's monitor-node proxy) leaves the segment
+    /// running; bound `Audio/Sink`, core, other-code, own-stream, and
+    /// output-route failures still end it. Mic `Xrun` stays non-fatal.
     #[test]
     fn vanished_object_error_mid_recording_keeps_segment_while_own_stream_or_core_ends_it() {
         let error = RefCell::new(None);
-        let mut bound = HashSet::new();
+        let mut bound_sinks = HashSet::new();
+        if is_bound_sink_class(Some("Audio/Sink")) {
+            bound_sinks.insert(9);
+        }
+        if is_bound_sink_class(Some("Stream/Input/Audio")) {
+            bound_sinks.insert(16);
+        }
         let present = |id| id == 12;
 
-        // Pending bind race and WirePlumber's `-ENOENT` on a dying app's monitor.
-        note_error(&error, &bound, 9, -libc::ENOENT, "no global 40");
-        note_error(&error, &bound, 10, -libc::ESTALE, "stale global 41");
-        note_error(&error, &bound, 15, -libc::ENOENT, "target not found");
+        // Pending bind race plus both WirePlumber `-ENOENT` deliveries on a
+        // dying app's monitor (stream proxy 15 and Graph's monitor proxy 16).
+        note_error(&error, &bound_sinks, 10, -libc::ENOENT, "no global 40");
+        note_error(&error, &bound_sinks, 11, -libc::ESTALE, "stale global 41");
+        note_error(&error, &bound_sinks, 15, -libc::ENOENT, "target not found");
+        note_error(&error, &bound_sinks, 16, -libc::ENOENT, "target not found");
         assert!(check_segment_health(&error, 1, 1).is_ok());
         assert_eq!(reaped_monitors(&[11], present), Ok(vec![11]));
 
@@ -1779,29 +1774,23 @@ mod tests {
         assert_eq!(reaped_monitors(&[12], present), Err(12));
         assert!(check_segment_health(&error, 2, 1).is_err());
 
-        // Already-bound graph proxy (e.g. default sink), core, and other codes fail.
-        bound.insert(9);
+        // Unrelated bound `Audio/Sink`, core, and other error codes fail.
         for (id, code, msg) in [
             (9, -libc::ENOENT, "bound sink vanished"),
             (9, -libc::ESTALE, "bound sink stale"),
             (pw::core::PW_ID_CORE, -libc::ENOENT, "core gone"),
-            (10, -libc::EPERM, "permission denied"),
+            (16, -libc::EPERM, "permission denied"),
         ] {
             let err = RefCell::new(None);
-            note_error(&err, &bound, id, code, msg);
+            note_error(&err, &bound_sinks, id, code, msg);
             assert!(check_segment_health(&err, 1, 1).is_err(), "{msg}");
         }
 
-        assert!(!mic_error_is_fatal(mic_error_kind(cpal::ErrorKind::Xrun)));
-        assert!(mic_error_is_fatal(mic_error_kind(
-            cpal::ErrorKind::DeviceChanged
-        )));
-        assert!(mic_error_is_fatal(mic_error_kind(
-            cpal::ErrorKind::DeviceNotAvailable
-        )));
-        assert!(mic_error_is_fatal(mic_error_kind(
-            cpal::ErrorKind::StreamInvalidated
-        )));
+        let mic_fatal = |kind| mic_error_is_fatal(matches!(kind, cpal::ErrorKind::Xrun));
+        assert!(!mic_fatal(cpal::ErrorKind::Xrun));
+        assert!(mic_fatal(cpal::ErrorKind::DeviceChanged));
+        assert!(mic_fatal(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(mic_fatal(cpal::ErrorKind::StreamInvalidated));
     }
 
     #[test]
