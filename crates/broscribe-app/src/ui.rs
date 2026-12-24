@@ -15066,6 +15066,196 @@ mod tests {
         assert!(draw(cx).is_empty());
     }
 
+    #[gpui::test]
+    fn switching_speaker_model_clears_previous_recheck_and_keeps_explicit_older_forget(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::MeetingId;
+        use broscribe_core::learning::{self, AffectedMeeting};
+
+        let SpeakersTab {
+            _dir,
+            lib,
+            s,
+            model,
+            state,
+            window,
+            shell,
+            meeting,
+            ..
+        } = speakers_tab(cx);
+        let named = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    let keep = |nodes: Vec<(String, Role, String)>, prefix: &str| {
+                        nodes
+                            .into_iter()
+                            .filter(|(id, _, _)| id.starts_with(prefix))
+                            .collect::<Vec<_>>()
+                    };
+                    let tab = meeting.update(cx, |view, cx| {
+                        spoken_log::while_building(|| Render::render(view, window, cx)).1
+                    });
+                    let review = shell.read(cx).review_view().cloned().map(|review| {
+                        review.update(cx, |view, cx| {
+                            spoken_log::while_building(|| Render::render(view, window, cx)).1
+                        })
+                    });
+                    (
+                        keep(tab, "speaker-recheck"),
+                        review.map(|nodes| keep(nodes, "review-recheck")),
+                    )
+                })
+                .unwrap()
+        };
+        let switch_model = |next_model: &str, cx: &mut TestAppContext| {
+            state.update(cx, |st, cx| {
+                let mut config = st.config().clone();
+                config.profile.speaker_embedding = next_model.into();
+                st.set_config(config, cx);
+            });
+        };
+
+        // 1. Model A finishes a recheck requested from this meeting; both
+        //    Speakers tab and Review show its counts.
+        let req_a = lib
+            .write(|tx| learning::request(tx, &model, Some(&s.meeting)))
+            .unwrap();
+        finish_recheck(
+            &lib,
+            &req_a.job_id,
+            vec![AffectedMeeting {
+                meeting_id: MeetingId::random(),
+                source: false,
+                newly_named: 2,
+                replaced: 0,
+                demoted: 0,
+                suggested: 0,
+                cleared: 0,
+                changes: Vec::new(),
+            }],
+        );
+        state.update(cx, |st, cx| {
+            st.recheck_requested(req_a.clone(), cx);
+            st.navigate(Route::Review, cx);
+        });
+        cx.run_until_parked();
+        let (tab_a, review_a) = named(cx);
+        assert!(!tab_a.is_empty(), "Speakers tab shows model A recheck");
+        assert!(
+            !review_a.as_ref().expect("Review is open").is_empty(),
+            "Review shows model A recheck"
+        );
+
+        // 2. Start a read for A, then immediately switch A -> B (no B job)
+        //    via config-only update before the A read finishes.
+        state.update(cx, |st, cx| st.refresh_recheck(cx));
+        switch_model("synthetic-model-b", cx);
+        // Old model's cached status is cleared synchronously before the B read lands.
+        state.read_with(cx, |st, _| {
+            assert!(st.recheck().status.is_none());
+            assert!(st.recheck_request().is_none());
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert!(
+                st.recheck().status.is_none(),
+                "delayed model A read must not publish after switching to model B"
+            );
+        });
+        let (tab_b, review_b) = named(cx);
+        assert!(
+            tab_b.is_empty(),
+            "Speakers tab must not keep A's report or get stuck checking: {tab_b:?}"
+        );
+        assert!(
+            review_b.expect("Review is open").is_empty(),
+            "Review must not show A's report after switching to B"
+        );
+
+        // 3. Active-model forget (source_meeting: None) under model B must not
+        //    pin Review to model B once the user switches B -> C (no C job).
+        let req_b = lib
+            .write(|tx| learning::request(tx, "synthetic-model-b", None))
+            .unwrap();
+        finish_recheck(
+            &lib,
+            &req_b.job_id,
+            vec![AffectedMeeting {
+                meeting_id: MeetingId::random(),
+                source: false,
+                newly_named: 1,
+                replaced: 0,
+                demoted: 0,
+                suggested: 0,
+                cleared: 0,
+                changes: Vec::new(),
+            }],
+        );
+        state.update(cx, |st, cx| st.recheck_requested(req_b.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-model-b")
+        );
+        switch_model("synthetic-model-c", cx);
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert!(
+                st.recheck().status.is_none(),
+                "active-model forget for B must not survive switch to C"
+            );
+        });
+
+        // 4. Switching C -> B (which HAS a report) loads B's report.
+        switch_model("synthetic-model-b", cx);
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-model-b")
+        );
+
+        // 5. An explicit older-model forget request (targeting model X != B)
+        //    must be preserved across a switch B -> C.
+        let req_x = lib
+            .write(|tx| learning::request(tx, "synthetic-older-x", None))
+            .unwrap();
+        finish_recheck(&lib, &req_x.job_id, Vec::new());
+        state.update(cx, |st, cx| st.recheck_requested(req_x.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(cx, |st, _| st
+                    .recheck()
+                    .status
+                    .as_ref()
+                    .map(|s| s.model.clone()))
+                .as_deref(),
+            Some("synthetic-older-x")
+        );
+        switch_model("synthetic-model-c", cx);
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert_eq!(st.recheck_request(), Some(&req_x));
+            assert_eq!(
+                st.recheck().status.as_ref().map(|s| s.model.as_str()),
+                Some("synthetic-older-x")
+            );
+        });
+    }
+
     /// Any other job's Activity announcement is its name and step, live, with its
     /// percentage in a non-live popover label: a moving percentage says
     /// nothing, and the line speaks again only when the step changes.
