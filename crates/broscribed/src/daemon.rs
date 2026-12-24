@@ -8554,6 +8554,10 @@ pub(crate) mod tests {
 
         choose(&d, &teams.recording_policy_id().unwrap(), Choice::Auto).await;
         assert_eq!(zoom_state(&d), DetectState::Asking);
+        // The Teams row speaks of its own call, not of Zoom's question.
+        let row = agenda(&d).await.remove(1);
+        let shown = (row.effective_policy, row.meeting_app_detected);
+        assert_eq!(shown, (Some(Choice::Auto), false));
         // Nor does saving it again once the call's own row says so too.
         let own = zoom.recording_policy_id().unwrap();
         let data = &d.shared.cfg.data_dir;
@@ -8562,6 +8566,12 @@ pub(crate) mod tests {
         choose(&d, &teams.recording_policy_id().unwrap(), Choice::Auto).await;
         assert_eq!(zoom_state(&d), DetectState::Asking);
         assert!(d.shared.has_detection_ask());
+        // The copy leaves that meeting again. What is saved for Teams is not Zoom's any more.
+        block.start += chrono::TimeDelta::hours(1);
+        block.end += chrono::TimeDelta::hours(1);
+        store(&d, &[&block, &zoom, &teams]);
+        choose(&d, &teams.recording_policy_id().unwrap(), Choice::Never).await;
+        assert_eq!(zoom_state(&d), DetectState::Asking);
         // Saved for the call's own row, it is the answer.
         choose(&d, &own, Choice::Auto).await;
         until("the call is recorded", || d.state().recording.is_some()).await;
@@ -8618,6 +8628,78 @@ pub(crate) mod tests {
             );
             assert!(!d.shared.has_detection_ask());
         }
+    }
+
+    /// Zoom's call waits with a meeting of Google's only. The Mac's copy joins it, Google can't
+    /// be read any more, and the user says "Don't record" on the row that is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_call_learns_a_copy_that_joins_its_meeting() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, Policy};
+        use broscribe_integrations::{IntegrationId, account_dir};
+        let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+        let link = Some("https://zoom.us/j/1");
+        let web = two_source_event(soon, "google", "remote", Some("uid"), link);
+        let mac = two_source_event(soon, "system-calendar", "local", None, link);
+        let engine = Arc::new(Engine::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let on_mic = zoom_on_mic();
+        let d = two_source_daemon_on(engine.clone(), tmp.path(), Policy::Auto, on_mic, &[&web]);
+        let start = d.handle(call(Call::RecordStart(RecordStartParams {
+            app: Some("teams".into()),
+            ..Default::default()
+        })));
+        start.await.outcome.unwrap();
+        let session_id = d.state().recording.unwrap().session_id;
+        crate::detection::tick(&d).await;
+        assert_eq!(zoom_state(&d), DetectState::Active);
+        store(&d, &[&mac, &web]);
+        let id = mac.recording_policy_id().unwrap();
+        choose(&d, &id, Choice::Auto).await;
+        let google = account_dir(&d.shared.cfg.data_dir, IntegrationId::Google);
+        std::fs::write(google.join("calendar.json"), "not json").unwrap();
+        choose(&d, &id, Choice::Never).await;
+        let stop = d.handle(call(Call::RecordStop { session_id }));
+        stop.await.outcome.unwrap();
+        assert_eq!(zoom_state(&d), DetectState::Ignored);
+        assert_eq!(lock(&engine.started).len(), 1, "only Teams' devices");
+        assert!(!d.shared.has_detection_ask());
+        d.finish().await;
+    }
+
+    /// Zoom is joined six minutes early, when its meeting does not count yet, and the Mac's
+    /// calendar can't be read. Two minutes later "Don't record" for it ends the question.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_visible_exclusion_ends_the_question_of_a_call_joined_early() {
+        use broscribe_core::calendar::EventRecordingPolicy as Choice;
+        use broscribe_detect::{DetectState, FakeClock, Policy};
+        use broscribe_integrations::{IntegrationId, account_dir};
+        let start = chrono::Utc::now() + chrono::TimeDelta::minutes(6);
+        let link = Some("https://zoom.us/j/1");
+        let web = two_source_event(start, "google", "remote", Some("uid"), link);
+        let tmp = tempfile::tempdir().unwrap();
+        let d = two_source_daemon(tmp.path(), Policy::Auto, Vec::new(), &[&web]);
+        let clock = Arc::new(FakeClock::new());
+        let mic = broscribe_platform::fakes::FakeMicUsageMonitor::new(zoom_on_mic());
+        *lock(&d.shared.detector) = Some(broscribe_detect::Detector::new(
+            broscribe_detect::DetectRules::builtin().unwrap(),
+            Box::new(mic),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(SharedClock(clock.clone())),
+        ));
+        let mac = account_dir(&d.shared.cfg.data_dir, IntegrationId::SystemCalendar);
+        std::fs::write(mac.join("calendar.json"), "not json").unwrap();
+        crate::detection::tick(&d).await;
+        until("the user is asked", || d.shared.has_detection_ask()).await;
+        let id = web.recording_policy_id().unwrap();
+        // Still too early for the meeting to count.
+        choose(&d, &id, Choice::Never).await;
+        assert_eq!(zoom_state(&d), DetectState::Asking);
+        clock.advance(Duration::from_secs(120));
+        choose(&d, &id, Choice::Never).await;
+        assert_eq!(zoom_state(&d), DetectState::Ignored);
+        assert!(!d.shared.has_detection_ask(), "nothing left to answer");
+        d.finish().await;
     }
 
     /// "Record automatically" was saved for this event, but the user joined too early for

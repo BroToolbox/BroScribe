@@ -224,10 +224,9 @@ fn pending_for<'a>(
 ) -> Option<&'a OpenDetection> {
     open.iter()
         .find(|detection| {
-            detection
-                .sample
-                .as_ref()
-                .is_some_and(|sample| same_occurrence(&sample.occurrence_ids, ids))
+            let sample = detection.sample.as_ref();
+            suits(event, &detection.app_id)
+                && sample.is_some_and(|sample| same_occurrence(&sample.occurrence_ids, ids))
         })
         .or_else(|| {
             open.iter().find(|detection| {
@@ -356,9 +355,9 @@ fn suits(event: &CalendarEvent, app: &str) -> bool {
 
 /// What the calendar says now about a call of `app`. A call that already has its meeting
 /// (`known`) follows the most careful choice of every row with one of its IDs, whatever its
-/// time is now: copies join and separate while it runs. `None`: there is nothing new, as the
-/// meeting is gone or can't be read. Any other call is matched by the time it was detected, or
-/// by `now` if it was in no meeting then.
+/// time is now: copies join and separate while it runs, and it learns the IDs of those that
+/// join. `None`: there is nothing new, as the meeting is gone or can't be read. Any other call
+/// is matched by the time it was detected, or by `now` if no meeting could be seen then.
 pub(crate) fn call_policy(
     shared: &Shared,
     read: Option<&CalendarRead>,
@@ -371,27 +370,38 @@ pub(crate) fn call_policy(
         return Some(at(now));
     };
     if known.occurrence_ids.is_empty() {
-        return Some(match at(known.detected_at.into()) {
-            (PolicyChoice::Cap(Policy::Auto), ids) if ids.is_empty() => at(now),
-            found => found,
-        });
+        let detected = known.detected_at.into();
+        let mut seen = read.iter().flat_map(|read| &read.cache.events);
+        let fitted = seen.any(|event| event.is_detection_candidate(app, detected));
+        return Some(at(if fitted { detected } else { now }));
     }
-    let (read, ids) = (read?, &known.occurrence_ids);
+    let (read, mut ids) = (read?, known.occurrence_ids.clone());
     let listed: Vec<_> = ids.iter().map(|id| read.ids(id).swap_remove(0)).collect();
-    let rows = read.cache.events.iter().filter(|event| {
+    let mut rules = Vec::new();
+    for event in &read.cache.events {
         let id = event.recording_policy_id();
-        id.is_some_and(|id| listed.contains(&id))
-    });
-    let mut rules = rows.map(|event| {
-        let rule = Saved::read(shared, read, event).rule();
-        // A copy can have joined another app's meeting. Its Auto is not for this call.
-        rule.map(|rule| rule.filter(|rule| suits(event, app) || rule.policy != EventPolicy::Auto))
-    });
-    let first = rules.next()?;
-    let chosen = rules.chain([first]).filter(|rule| *rule != Ok(None));
+        if !id.is_some_and(|id| listed.contains(&id)) {
+            continue;
+        }
+        // A copy can have joined another app's meeting. Its Auto is not for this call, nor
+        // are its other IDs.
+        let ours = suits(event, app);
+        let saved = Saved::read(shared, read, event);
+        let rule = saved.rule();
+        rules.push(rule.map(|rule| rule.filter(|rule| ours || rule.policy != EventPolicy::Auto)));
+        for id in saved.ids {
+            if ours && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    let chosen = rules.into_iter().filter(|rule| *rule != Ok(None));
     let choice = sampled_choice(chosen.collect::<Result<_, _>>().map(most_careful));
     // While another calendar can't be read, this one can only restrict.
-    (!read.incomplete || choice == choice.at_most_ask()).then(|| (choice, ids.clone()))
+    (!read.incomplete || choice == choice.at_most_ask()).then_some((choice, ids))
 }
 
 /// [`policy_at`] for one poll, which reads the calendars only when an app holds the mic.
