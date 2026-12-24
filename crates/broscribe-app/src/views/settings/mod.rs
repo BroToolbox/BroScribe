@@ -1491,6 +1491,13 @@ struct MicOption {
     selected: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum MicResult {
+    Pinned(String),
+    DefaultSaved,
+    Failed(CliError),
+}
+
 #[derive(Default)]
 struct MicsModel {
     /// The last list `audio devices` returned; `None` until one loaded, or
@@ -1498,10 +1505,10 @@ struct MicsModel {
     devices: Option<Vec<InputDevice>>,
     loading: bool,
     generation: u64,
-    error: Option<String>,
+    error: Option<CliError>,
     /// An `audio pin` child is running.
     pinning: bool,
-    result: Option<std::result::Result<String, String>>,
+    result: Option<MicResult>,
 }
 
 /// "Start BroScribe at login" (`app open-at-login`).
@@ -1665,7 +1672,7 @@ pub struct SettingsView {
     meeting_apps_generation: u64,
     detection_off: bool,
     detection_results: BTreeMap<String, (StatusKind, SettingNotice)>,
-    permissions: Option<std::result::Result<Value, String>>,
+    permissions: Option<std::result::Result<Value, setup::SetupCause>>,
     permission_generation: u64,
     audio_check_names: Option<(String, String)>,
     notifications_permission: Option<&'static str>,
@@ -2848,7 +2855,6 @@ impl SettingsView {
         let generation = self.permission_generation;
         let state = self.state.read(cx);
         let measured = last_audio_check(state.config()).cloned();
-        let locale = i18n::locale(cx);
         let data = state.paths().data_dir.clone();
         let task = cx.background_executor().spawn(async move {
             let opener = NativePlatform::system_settings();
@@ -2856,7 +2862,7 @@ impl SettingsView {
                 || opener.supports(SettingsPane::SystemAudio)
             {
                 let (call, timeout) = setup::permission_call(None);
-                setup::helper_call(&data, call, timeout).map_err(|error| error.text_in(locale))
+                setup::helper_call(&data, call, timeout)
             } else {
                 Ok(Value::Null)
             };
@@ -3409,11 +3415,7 @@ impl SettingsView {
                     }
                     Err(e) => {
                         this.mics.devices = None;
-                        this.mics.error = Some(failure_text(
-                            i18n::t(Key::FeedbackSettingsListMics, cx),
-                            &e.user_text_in(i18n::locale(cx)),
-                            "",
-                        ));
+                        this.mics.error = Some(e);
                     }
                 }
                 cx.notify();
@@ -3448,26 +3450,10 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let Ok(reload) = this.update(cx, |this, cx| {
-                let locale = crate::i18n::locale(cx);
                 this.mics.result = Some(match (result, name) {
-                    (Ok(_), Some(name)) => Ok(crate::i18n::fmt_in(
-                        locale,
-                        crate::i18n::Key::SettingsRecordingMicPinned,
-                        &[("name", &name)],
-                    )),
-                    (Ok(_), None) => Ok(crate::i18n::t_in(
-                        locale,
-                        crate::i18n::Key::SettingsRecordingMicDefaultSaved,
-                    )
-                    .to_owned()),
-                    (Err(e), _) => Err(failure_text(
-                        crate::i18n::t_in(
-                            locale,
-                            crate::i18n::Key::SettingsRecordingMicChangeFailed,
-                        ),
-                        &e.user_text_in(i18n::locale(cx)),
-                        "",
-                    )),
+                    (Ok(_), Some(name)) => MicResult::Pinned(name),
+                    (Ok(_), None) => MicResult::DefaultSaved,
+                    (Err(e), _) => MicResult::Failed(e),
                 });
                 this.load_mics(cx);
                 reload_config(&this.state, cx)
@@ -5255,7 +5241,7 @@ mod tests {
         pinned.save(&data_dir).unwrap();
         window
             .update(cx, |this, _, _| {
-                this.mics.result = Some(Ok("An earlier message.".into()))
+                this.mics.result = Some(MicResult::DefaultSaved)
             })
             .unwrap();
         assert_eq!(listings(), 1);
@@ -5296,10 +5282,7 @@ mod tests {
         assert!(log().contains("--json audio pin --clear"), "{}", log());
         window
             .update(cx, |this, _, _| {
-                assert_eq!(
-                    this.mics.result,
-                    Some(Ok("Recording with the system default microphone.".into()))
-                );
+                assert_eq!(this.mics.result, Some(MicResult::DefaultSaved));
             })
             .unwrap();
 
@@ -5341,9 +5324,7 @@ mod tests {
                 assert!(!this.mics.pinning);
                 assert_eq!(
                     this.mics.result,
-                    Some(Ok(
-                        "Recording with Synthetic USB Mic while it is connected.".into()
-                    ))
+                    Some(MicResult::Pinned("Synthetic USB Mic".into()))
                 );
             })
             .unwrap();
@@ -6673,10 +6654,11 @@ mod tests {
         // Failures read as alerts, each beside its control.
         let failed = named(cx, &|this, cx| {
             this.mics.loading = false;
-            this.mics.error = Some("Couldn't list the microphones. Synthetic cause.".into());
-            this.mics.result = Some(Err(
-                "Couldn't change the microphone. Synthetic cause.".into()
-            ));
+            this.mics.error = Some(CliError::answered("synthetic", "Synthetic cause."));
+            this.mics.result = Some(MicResult::Failed(CliError::answered(
+                "synthetic",
+                "Synthetic cause.",
+            )));
             fail_models(this, cx);
             this.enrollment.loaded = true;
             let cause = setup::SetupCause::Label(Key::FeedbackCauseCanceled);
@@ -6753,7 +6735,7 @@ mod tests {
 
         // Successes are statuses with their words.
         let done = named(cx, &|this, cx| {
-            this.mics.result = Some(Ok("Recording with the system default microphone.".into()));
+            this.mics.result = Some(MicResult::DefaultSaved);
             let catalog = this.state.read(cx).model_catalog().clone();
             catalog.update(cx, |c, _| {
                 *c.doctor_mut_for_tests() = Some(Ok(serde_json::json!({"ok": true, "models": []})));
