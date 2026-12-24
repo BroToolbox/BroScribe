@@ -197,8 +197,9 @@ pub(super) fn add(
                 .keys()
                 .map(String::as_str)
                 .chain(reg.providers.iter().map(|e| e.id.as_str()))
-                .chain(config.profile.llm.iter().map(String::as_str)),
-        );
+                .chain(config.profile.llm.iter().map(String::as_str))
+                .chain(config.last_custom_http_provider_id.as_deref()),
+        )?;
         let pc = ProviderConfig {
             custom: true,
             name: name.clone(),
@@ -207,6 +208,7 @@ pub(super) fn add(
             ..Default::default()
         };
         reg.insert_custom_http(&id, &pc)?;
+        config.last_custom_http_provider_id = Some(id.clone());
         config.providers.insert(id.clone(), pc);
         let shown = reg.display_name(config, &id);
         Ok((id, shown))
@@ -273,7 +275,7 @@ fn remove_with_hook(ctx: &mut Ctx<'_>, id: &str, between_phases: impl FnOnce()) 
         }
         if config
             .provider(id)
-            .is_some_and(|p| p.enabled || p.is_consented() || p.consented_at.is_some())
+            .is_some_and(|p| p.enabled || p.consented_at.is_some())
         {
             return Err(Error::Service {
                 code: broscribe_core::config::CONFIG_STALE,
@@ -1823,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_remove_calls_idempotent_delete_for_orphan_chunks_and_survives_phase3_write_failure() {
+    fn custom_remove_calls_idempotent_delete_for_orphan_chunks_and_survives_phase2_write_failure() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         struct OrphanChunkSecretStore {
@@ -1873,16 +1875,16 @@ mod tests {
             "remove must call idempotent delete even when get() returns None"
         );
 
-        // Two-phase durability: if Phase 3 config removal fails after Phase 2 deletes
+        // Two-phase durability: if Phase 2 config removal fails after deleting
         // the key, consent is already revoked on disk and retry finishes cleanly.
-        struct Phase3SabotageStore {
+        struct Phase2SabotageStore {
             inner: FakeSecretStore,
             data_dir: std::path::PathBuf,
             provider_id: String,
             sabotage_once: AtomicBool,
             consent_was_already_revoked: AtomicBool,
         }
-        impl SecretStore for Phase3SabotageStore {
+        impl SecretStore for Phase2SabotageStore {
             fn set(&self, k: &str, v: &str) -> Result<()> {
                 self.inner.set(k, v)
             }
@@ -1898,7 +1900,7 @@ mod tests {
                 }
                 self.inner.delete(k)?;
                 if self.sabotage_once.swap(false, Ordering::SeqCst) {
-                    // Fail Phase 3 atomic publication after Phase 1 committed revocation
+                    // Fail Phase 2 atomic publication after Phase 1 committed revocation
                     // and Phase 2 deleted the secret.
                     #[cfg(unix)]
                     {
@@ -1940,7 +1942,7 @@ mod tests {
         );
         assert_eq!(code, 0, "{added2}");
         let durable_id = added2["id"].as_str().unwrap().to_owned();
-        let sabotage = Arc::new(Phase3SabotageStore {
+        let sabotage = Arc::new(Phase2SabotageStore {
             inner: FakeSecretStore::default(),
             data_dir: data2.clone(),
             provider_id: durable_id.clone(),
@@ -1986,7 +1988,12 @@ mod tests {
             );
         }
 
-        // First real removal fails in Phase 3 after Phase 1 revoked consent and Phase 2 deleted the key.
+        // First real removal fails during Phase 2 config publication after Phase 1 revoked consent
+        // and Phase 2 deleted the key.
+        #[cfg(not(unix))]
+        let orig_perms = std::fs::metadata(Config::path(&data2))
+            .unwrap()
+            .permissions();
         assert_ne!(
             run_json(&d2_sabotage, &["providers", "remove", &durable_id]).0,
             0
@@ -1997,12 +2004,7 @@ mod tests {
             std::fs::set_permissions(&data2, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         #[cfg(not(unix))]
-        {
-            let cfg_path = Config::path(&data2);
-            let mut perms = std::fs::metadata(&cfg_path).unwrap().permissions();
-            perms.set_readonly(false);
-            std::fs::set_permissions(&cfg_path, perms).unwrap();
-        }
+        std::fs::set_permissions(Config::path(&data2), orig_perms).unwrap();
         assert!(
             sabotage.consent_was_already_revoked.load(Ordering::SeqCst),
             "Phase 1 must commit consent revocation before Phase 2 deletes the secret"
@@ -2017,7 +2019,7 @@ mod tests {
         let mid_pc = mid.provider(&durable_id).unwrap();
         assert!(!mid_pc.enabled && mid_pc.consented_at.is_none() && !mid_pc.word_list);
 
-        // Clearing the Phase 3 blocker lets retry complete cleanly.
+        // Clearing the Phase 2 blocker lets retry complete cleanly.
         let (code, rm2) = run_json(&d2_sabotage, &["providers", "remove", &durable_id]);
         assert_eq!(code, 0, "{rm2}");
         assert_eq!(
@@ -2038,9 +2040,14 @@ mod tests {
 
         // Part A: `delete_stored_key` runs inside Phase 2's config lock so a
         // concurrent `providers set-key` cannot slip in after delete and strand a key.
+        struct DeleteHandshake {
+            entered: mpsc::Sender<()>,
+            started: mpsc::Receiver<()>,
+            done: mpsc::Receiver<()>,
+        }
         struct RacingDeleteStore {
             inner: FakeSecretStore,
-            on_delete: Mutex<Option<mpsc::Sender<()>>>,
+            on_delete: Mutex<Option<DeleteHandshake>>,
         }
         impl SecretStore for RacingDeleteStore {
             fn set(&self, k: &str, v: &str) -> Result<()> {
@@ -2051,11 +2058,17 @@ mod tests {
             }
             fn delete(&self, k: &str) -> Result<()> {
                 self.inner.delete(k)?;
-                if let Some(tx) = self.on_delete.lock().unwrap().take() {
-                    let _ = tx.send(());
-                    // Give a concurrent `set-key` plenty of time to race if
-                    // `ConfigLock` were not held across delete + config removal.
-                    std::thread::sleep(Duration::from_millis(120));
+                if let Some(handshake) = self.on_delete.lock().unwrap().take() {
+                    let _ = handshake.entered.send(());
+                    // Wait until the concurrent `set-key` thread is actively
+                    // running, then give it a bounded window (well below
+                    // `CONFIG_LOCK_WAIT`) so an unlocked delete would let it
+                    // complete and strand its key while a locked delete holds it off.
+                    handshake
+                        .started
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("concurrent set-key thread failed to start in time");
+                    let _ = handshake.done.recv_timeout(Duration::from_millis(200));
                 }
                 Ok(())
             }
@@ -2063,9 +2076,16 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
         let store = Arc::new(RacingDeleteStore {
             inner: FakeSecretStore::default(),
-            on_delete: Mutex::new(Some(entered_tx)),
+            on_delete: Mutex::new(Some(DeleteHandshake {
+                entered: entered_tx,
+                started: started_rx,
+                done: done_rx,
+            })),
         });
         let mut d = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
         d.secrets = store.clone();
@@ -2092,21 +2112,29 @@ mod tests {
         let store_for_set = store.clone();
         let id_for_set = race_id.clone();
         let setter = std::thread::spawn(move || {
-            entered_rx.recv().unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("remove did not enter delete within timeout");
             let mut set_deps = deps(&tmp_path, Arc::new(FakeSecretStore::default()));
             set_deps.secrets = store_for_set;
-            set_key_json_with_origin(
+            let _ = started_tx.send(());
+            let res = set_key_json_with_origin(
                 &set_deps,
                 &id_for_set,
                 Some("https://race.example.invalid"),
                 "sk-stranded-candidate\n",
                 false,
             )
-            .0
+            .0;
+            let _ = done_tx.send(());
+            let _ = result_tx.send(res);
         });
 
         let (rm_code, rm_out) = run_json(&d, &["providers", "remove", &race_id]);
-        let set_result = setter.join().unwrap();
+        let set_result = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent set-key thread did not finish within timeout");
+        setter.join().unwrap();
         assert_eq!(rm_code, 0, "{rm_out}");
         assert!(
             set_result.is_err(),
@@ -2251,5 +2279,123 @@ mod tests {
         assert_eq!(retry_out["removed"], true);
         assert_eq!(retry_out["key_deleted"], true);
         assert!(secrets.get(&api_key_secret(&id2)).unwrap().is_none());
+    }
+
+    #[test]
+    fn persisted_high_water_mark_prevents_stale_remove_from_deleting_readded_server_after_clock_rollback()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let d = deps(tmp.path(), secrets.clone());
+        let data = resolve_paths(d.paths.as_ref()).unwrap().data_dir;
+
+        // Seed a future-dated custom server (simulating a backwards system clock
+        // rollback relative to earlier allocations) with empty `profile.llm`.
+        let future_id = "openai-http-030000000000";
+        Config::update(&data, |c| {
+            c.profile.llm.clear();
+            c.last_custom_http_provider_id = Some(future_id.into());
+            c.providers.insert(
+                future_id.into(),
+                ProviderConfig {
+                    custom: true,
+                    name: Some("Future Seed".into()),
+                    base_url: Some("https://seed.example.invalid/v1".into()),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Add A -> gets 030000000001 and advances persisted high-water mark.
+        let (code, added_a) = run_json(
+            &d,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Server A",
+                "--base-url",
+                "https://alpha.example.invalid/v1",
+                "--model",
+                "m",
+            ],
+        );
+        assert_eq!(code, 0, "{added_a}");
+        let id_a = added_a["id"].as_str().unwrap().to_owned();
+        assert_eq!(id_a, "openai-http-030000000001");
+        assert_eq!(
+            Config::load(&data)
+                .unwrap()
+                .last_custom_http_provider_id
+                .as_deref(),
+            Some(id_a.as_str())
+        );
+
+        // Pause A's removal between Phase 1 and Phase 2; meanwhile another caller
+        // removes A, adds B at another origin, and stores B's API key. Because
+        // `last_custom_http_provider_id` is never cleared on removal, B gets
+        // 030000000002 (never reusing A's 030000000001), so the resumed stale
+        // removal of A fails cleanly without touching B or B's key.
+        let paths = resolve_paths(d.paths.as_ref()).unwrap();
+        let (mut out, mut err_buf) = (Vec::new(), Vec::new());
+        let mut id_b = String::new();
+        let stale_err = Ctx::scoped(&d, true, None, paths, None, &mut out, &mut err_buf, |ctx| {
+            remove_with_hook(ctx, &id_a, || {
+                let (rm_code, rm_out) = run_json(&d, &["providers", "remove", &id_a]);
+                assert_eq!(rm_code, 0, "{rm_out}");
+                assert_eq!(
+                    Config::load(&data)
+                        .unwrap()
+                        .last_custom_http_provider_id
+                        .as_deref(),
+                    Some(id_a.as_str()),
+                    "remove must never clear or lower last_custom_http_provider_id"
+                );
+                let (add_code, added_b) = run_json(
+                    &d,
+                    &[
+                        "providers",
+                        "add",
+                        "--name",
+                        "Server B",
+                        "--base-url",
+                        "https://beta.example.invalid/v1",
+                        "--model",
+                        "m",
+                    ],
+                );
+                assert_eq!(add_code, 0, "{added_b}");
+                id_b = added_b["id"].as_str().unwrap().to_owned();
+                set_key_json_with_origin(
+                    &d,
+                    &id_b,
+                    Some("https://beta.example.invalid"),
+                    "sk-server-b-secret\n",
+                    false,
+                )
+                .0
+                .unwrap();
+            })
+        })
+        .unwrap_err();
+        assert_eq!(id_b, "openai-http-030000000002");
+        assert_eq!(stale_err.code(), "not_found");
+        let after = Config::load(&data).unwrap();
+        assert!(after.provider(&id_a).is_none());
+        let b_cfg = after
+            .provider(&id_b)
+            .expect("Server B must survive stale removal of Server A");
+        assert_eq!(
+            b_cfg.base_url.as_deref(),
+            Some("https://beta.example.invalid/v1")
+        );
+        assert_eq!(
+            secrets.get(&api_key_secret(&id_b)).unwrap().as_deref(),
+            Some("sk-server-b-secret"),
+            "Server B's stored key must survive stale removal of Server A"
+        );
     }
 }

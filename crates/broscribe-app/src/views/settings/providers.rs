@@ -1939,6 +1939,13 @@ impl ProvidersView {
                             );
                         }
                         Err(e) => {
+                            if created_id.is_some() && add_warning {
+                                this.tell(
+                                    String::new(),
+                                    ProviderControl::Key,
+                                    Ok(ProviderText::Label(Key::SettingsProvidersAddSavedWarning)),
+                                );
+                            }
                             let err_k = if created_id.is_some() {
                                 Key::SettingsProvidersSetupSaveFailed
                             } else {
@@ -8134,6 +8141,16 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(add_calls.load(Ordering::SeqCst), 2);
         assert_eq!(set_key_calls.load(Ordering::SeqCst), 1);
+        // Even before retrying (or if the user cancels the key retry), the sync
+        // warning from `providers add` is already surfaced beside Add server.
+        view.read_with(cx, |this, _| {
+            let notice = this.result("", ProviderControl::Key).unwrap().unwrap();
+            assert_eq!(
+                notice,
+                i18n::t_in(Locale::EnUs, Key::SettingsProvidersAddSavedWarning)
+            );
+            assert!(!notice.contains("/private/data/dir"));
+        });
         view.update_in(&mut visual, |this, window, cx| {
             this.save_http_form(window, cx);
         });

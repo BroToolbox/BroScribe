@@ -88,6 +88,11 @@ pub struct Config {
     pub import_handling: Handling,
     /// Terms passed to models that accept hotwords.
     pub hotwords: Vec<String>,
+    /// Monotonic high-water mark of allocated custom HTTP provider IDs
+    /// (`openai-http-<12 hex>`); never cleared or lowered on removal so a
+    /// clock rollback after deletion cannot reuse an older ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_custom_http_provider_id: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub dictation: DictationConfig,
     pub profile: Profile,
@@ -1227,24 +1232,41 @@ fn custom_http_provider_ms(id: &str) -> Option<u64> {
 /// Allocates a chronological 48-bit millisecond custom HTTP provider ID
 /// (`openai-http-<12 hex>`) strictly greater than any existing custom ID in
 /// `existing` (protecting against system clock rollbacks) and distinct from
-/// every ID in `existing`.
-pub fn next_custom_http_provider_id<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
-    const MASK: u64 = 0xffff_ffff_ffff;
+/// every ID in `existing`. Fails closed instead of wrapping past the 48-bit
+/// maximum (`0xffff_ffff_ffff`).
+pub fn next_custom_http_provider_id<'a>(
+    existing: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    const MAX_MS: u64 = 0xffff_ffff_ffff;
     let taken: HashSet<&'a str> = existing.into_iter().collect();
-    let now_ms = (crate::schema::now().timestamp_millis().max(0) as u64) & MASK;
-    let floor_ms = taken
+    let now_ms = u64::try_from(crate::schema::now().timestamp_millis().max(0)).unwrap_or(u64::MAX);
+    if now_ms > MAX_MS {
+        return Err(Error::InvalidInput(
+            "custom provider ID counter exceeded its 48-bit maximum".into(),
+        ));
+    }
+    let floor_ms = match taken
         .iter()
         .filter_map(|id| custom_http_provider_ms(id))
-        .filter(|&ms| ms < MASK)
         .max()
-        .map_or(0, |max_ms| max_ms + 1);
+    {
+        Some(max_ms) => max_ms
+            .checked_add(1)
+            .filter(|&n| n <= MAX_MS)
+            .ok_or_else(|| {
+                Error::InvalidInput("custom provider ID counter exceeded its 48-bit maximum".into())
+            })?,
+        None => 0,
+    };
     let mut ms = now_ms.max(floor_ms);
     loop {
         let id = format!("openai-http-{ms:012x}");
         if !taken.contains(id.as_str()) {
-            return id;
+            return Ok(id);
         }
-        ms = ms.wrapping_add(1) & MASK;
+        ms = ms.checked_add(1).filter(|&n| n <= MAX_MS).ok_or_else(|| {
+            Error::InvalidInput("custom provider ID counter exceeded its 48-bit maximum".into())
+        })?;
     }
 }
 
@@ -3456,16 +3478,52 @@ mod tests {
             .is_err()
         );
 
-        // Backwards clock rollback: an existing future-dated custom ID forces the
-        // next allocation to advance strictly past it, while 0xffffffffffff wraps safely.
+        // Backwards clock rollback: an existing future-dated custom ID or
+        // persisted `last_custom_http_provider_id` high-water mark (even after
+        // the provider entry is removed from `config.providers`) forces the next
+        // allocation strictly forward, and the 48-bit maximum fails closed
+        // instead of wrapping to 0.
         let future = "openai-http-030000000000";
-        let next = next_custom_http_provider_id(["openai-http", future]);
+        let next = next_custom_http_provider_id(["openai-http", future]).unwrap();
         assert_eq!(next, "openai-http-030000000001");
         assert!(next.as_str() > future);
 
-        let wrapped = next_custom_http_provider_id(["openai-http-ffffffffffff"]);
-        assert!(is_custom_http_provider_id(&wrapped), "{wrapped}");
-        assert_ne!(wrapped, "openai-http-ffffffffffff");
+        // Persisted high-water mark stays omitted when None and keeps IDs
+        // monotonic after the entry is removed from `config.providers`.
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert!(
+            !default_toml.contains("last_custom_http_provider_id"),
+            "default config serialization must omit last_custom_http_provider_id"
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut hwm_cfg = Config {
+            last_custom_http_provider_id: Some(future.into()),
+            ..Default::default()
+        };
+        hwm_cfg.save(dir2.path()).unwrap();
+        let reloaded = Config::load(dir2.path()).unwrap();
+        assert!(reloaded.providers.is_empty());
+        assert_eq!(
+            reloaded.last_custom_http_provider_id.as_deref(),
+            Some(future)
+        );
+        let after_remove = next_custom_http_provider_id(
+            reloaded
+                .providers
+                .keys()
+                .map(String::as_str)
+                .chain(reloaded.last_custom_http_provider_id.as_deref()),
+        )
+        .unwrap();
+        assert_eq!(after_remove, "openai-http-030000000001");
+
+        // Reaching 0xffffffffffff succeeds once from 0xfffffffffffe, then fails closed.
+        assert_eq!(
+            next_custom_http_provider_id(["openai-http-fffffffffffe"]).unwrap(),
+            "openai-http-ffffffffffff"
+        );
+        let overflow = next_custom_http_provider_id(["openai-http-ffffffffffff"]).unwrap_err();
+        assert_eq!(overflow.code(), "invalid_input");
     }
 
     #[test]
