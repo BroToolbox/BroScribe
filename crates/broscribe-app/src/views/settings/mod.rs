@@ -14906,4 +14906,199 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             crate::i18n::apply_locale(crate::i18n::Locale::EnUs, cx);
         });
     }
+
+    #[gpui::test]
+    fn second_transcription_language_choice_blocked_while_first_save_is_in_flight(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.profile.asr = "parakeet-en-fr".into();
+        cfg.default_language = Some("en".into());
+        cfg.set_preferred_languages(["en", "fr", "pt"]).unwrap();
+        let listing = serde_json::json!({
+            "models": [{
+                "id": "parakeet-en-fr",
+                "display_name": "Parakeet EN/FR",
+                "roles": ["asr"],
+                "languages": ["en", "fr"],
+                "state": "installed",
+                "active_for": ["asr"],
+                "license": "CC-BY-4.0",
+                "license_verified": true,
+                "platform_supported": true
+            }],
+            "profiles": [{
+                "id": "parakeet-en-fr",
+                "description": "Parakeet EN/FR",
+                "asr": "parakeet-en-fr",
+                "languages": ["en", "fr"],
+                "active": true
+            }]
+        });
+        let list_for_cli = listing.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("models list") {
+                return Ok(list_for_cli.clone());
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (state, view, visual) = settings_root_window_with(cx, dir.path(), cfg, cli);
+        let data_dir = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                let list = parse_models_list(&listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        visual.run_until_parked();
+
+        // Open the language picker and select French, then before the first write settles
+        // attempt to open the picker and select Portuguese.
+        let trigger = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.value() == Some("English")
+                })
+                .expect("settings-language-picker ComboBox")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger.center().x, trigger.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let fr_center = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Français · French")
+                })
+                .expect("French option")
+                .bounds()
+                .center()
+        });
+        let click_without_parking =
+            |visual: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+                visual.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+            };
+        // Click French without parking so the first config write is in flight.
+        click_without_parking(visual, fr_center);
+        assert!(view.read_with(visual, |this, _| this.saving.contains("language")));
+
+        // While saving, clicking the picker must not open a second selection for Portuguese.
+        let trigger_during_save = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.label() == Some("Meeting language")
+                })
+                .expect("settings-language-picker while saving")
+                .bounds()
+        });
+        click_without_parking(
+            visual,
+            gpui::point(
+                trigger_during_save.center().x,
+                trigger_during_save.top() + gpui::px(12.),
+            ),
+        );
+        let pt_option = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Português · Portuguese")
+                })
+                .map(|node| node.bounds().center())
+        });
+        if let Some(pt_center) = pt_option {
+            click_without_parking(visual, pt_center);
+        }
+        assert!(
+            pt_option.is_none(),
+            "picker must stay disabled while language write is in flight"
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            Config::load(&data_dir).unwrap().default_language.as_deref(),
+            Some("fr")
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(view.read(cx).language.read(cx).value().as_ref(), "fr");
+            assert!(tree.all("settings-language-support").is_empty());
+        });
+
+        // A failed write still rolls back both the selected language and unsupported warning.
+        std::fs::remove_file(data_dir.join("config.toml")).unwrap();
+        std::fs::create_dir_all(data_dir.join("config.toml")).unwrap();
+        let trigger_after = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ComboBox)
+                        && node.label() == Some("Meeting language")
+                })
+                .expect("settings-language-picker after save")
+                .bounds()
+        });
+        visual.simulate_click(
+            gpui::point(trigger_after.center().x, trigger_after.top() + gpui::px(12.)),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        let pt_center = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.role() == Some(gpui::Role::ListItem)
+                        && node.label() == Some("Português · Portuguese")
+                })
+                .expect("Portuguese option")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(pt_center, Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(view.read(cx).language.read(cx).value().as_ref(), "fr");
+            assert!(tree.all("settings-language-support").is_empty());
+        });
+    }
 }
