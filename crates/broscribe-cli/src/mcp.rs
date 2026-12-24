@@ -1060,8 +1060,19 @@ struct CachedTextModel {
     last_used: std::time::Instant,
 }
 
+#[derive(Default)]
+struct TextModelSlot {
+    cached: Option<CachedTextModel>,
+    /// Incremented whenever the cache is cleared or a new load starts so a
+    /// stale load cannot overwrite a newer clear or model switch.
+    generation: u64,
+}
+
 struct TextModelCache {
-    slot: Mutex<Option<CachedTextModel>>,
+    slot: Mutex<TextModelSlot>,
+    /// Serialises cold local loads so concurrent searches share one ONNX load
+    /// instead of loading duplicate copies into memory.
+    load_lock: Mutex<()>,
     ttl: std::time::Duration,
     wake: Arc<tokio::sync::Notify>,
 }
@@ -1069,7 +1080,8 @@ struct TextModelCache {
 impl Default for TextModelCache {
     fn default() -> Self {
         Self {
-            slot: Mutex::new(None),
+            slot: Mutex::new(TextModelSlot::default()),
+            load_lock: Mutex::new(()),
             ttl: TEXT_MODEL_CACHE_TTL,
             wake: Arc::new(tokio::sync::Notify::new()),
         }
@@ -1081,13 +1093,65 @@ impl TextModelCache {
     /// expiry deadline if a live model remains cached.
     fn evict_if_idle(&self) -> Option<std::time::Instant> {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_ref()?;
+        let entry = guard.cached.as_ref()?;
         if entry.last_used.elapsed() >= self.ttl {
-            *guard = None;
+            guard.cached = None;
+            guard.generation = guard.generation.wrapping_add(1);
             None
         } else {
             Some(entry.last_used + self.ttl)
         }
+    }
+
+    fn clear(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cached = None;
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    fn get_or_load_local(
+        &self,
+        key: &vectors::LocalTextModelKey,
+        load: impl FnOnce() -> Result<vectors::TextModel>,
+    ) -> Result<Arc<vectors::TextModel>> {
+        // Fast path: reuse an unexpired entry without taking `load_lock`.
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.cached.as_mut()
+                && cached.key == *key
+                && cached.last_used.elapsed() < self.ttl
+            {
+                cached.last_used = std::time::Instant::now();
+                return Ok(Arc::clone(&cached.model));
+            }
+        }
+        let _loading = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.cached.as_mut()
+                && cached.key == *key
+                && cached.last_used.elapsed() < self.ttl
+            {
+                cached.last_used = std::time::Instant::now();
+                return Ok(Arc::clone(&cached.model));
+            }
+            guard.cached = None;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.generation
+        };
+        let loaded = Arc::new(load()?);
+        if loaded.embedder().is_some() {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation {
+                guard.cached = Some(CachedTextModel {
+                    key: key.clone(),
+                    model: Arc::clone(&loaded),
+                    last_used: std::time::Instant::now(),
+                });
+                self.wake.notify_one();
+            }
+        }
+        Ok(loaded)
     }
 
     fn get_or_load(
@@ -1098,32 +1162,11 @@ impl TextModelCache {
         execution: &ExecutionContext,
     ) -> Result<Arc<vectors::TextModel>> {
         if let Some(spec) = vectors::resolve_local_text_model(config, data_dir) {
-            let now = std::time::Instant::now();
-            {
-                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = guard.as_mut()
-                    && cached.key == spec.key
-                    && now.duration_since(cached.last_used) < self.ttl
-                {
-                    cached.last_used = now;
-                    return Ok(Arc::clone(&cached.model));
-                }
-                *guard = None;
-            }
-            let loaded = Arc::new(spec.load(data_dir)?);
-            if loaded.embedder().is_some() {
-                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
-                    key: spec.key,
-                    model: Arc::clone(&loaded),
-                    last_used: now,
-                });
-                self.wake.notify_one();
-            }
-            return Ok(loaded);
+            return self.get_or_load_local(&spec.key, || spec.load(data_dir));
         }
         // Release any previously cached local model when semantic search is
         // turned off, switched to a remote provider, or unverified.
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear();
         Ok(Arc::new(vectors::text_model(
             config, data_dir, secrets, execution,
         )?))
@@ -5831,7 +5874,8 @@ mod tests {
         let data_dir = tmp.path();
         let d = deps(data_dir);
         let cache = TextModelCache {
-            slot: Mutex::new(None),
+            slot: Mutex::new(TextModelSlot::default()),
+            load_lock: Mutex::new(()),
             ttl: std::time::Duration::from_millis(20),
             wake: Arc::new(tokio::sync::Notify::new()),
         };
@@ -5843,10 +5887,10 @@ mod tests {
             .get_or_load(&remote_cfg, data_dir, d.secrets.as_ref(), &d.execution)
             .unwrap();
         assert!(loaded.embedder().is_none());
-        assert!(cache.slot.lock().unwrap().is_none());
+        assert!(cache.slot.lock().unwrap().cached.is_none());
 
         // An entry older than TTL is evicted immediately by `evict_if_idle`.
-        *cache.slot.lock().unwrap() = Some(CachedTextModel {
+        cache.slot.lock().unwrap().cached = Some(CachedTextModel {
             key: vectors::LocalTextModelKey {
                 model_id: "fake-local".into(),
                 model_dir: data_dir.join("models").join("fake-local"),
@@ -5857,7 +5901,182 @@ mod tests {
             last_used: std::time::Instant::now() - std::time::Duration::from_secs(1),
         });
         assert!(cache.evict_if_idle().is_none());
-        assert!(cache.slot.lock().unwrap().is_none());
+        assert!(cache.slot.lock().unwrap().cached.is_none());
+    }
+
+    #[test]
+    fn text_model_cache_deduplicates_concurrent_loads_and_handles_retry_and_key_change() {
+        use broscribe_models::text_embedding::FakeTextEmbedder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_key = |id: &str| vectors::LocalTextModelKey {
+            model_id: id.into(),
+            model_dir: tmp.path().join(id),
+            models_bytes: None,
+            verified_bytes: b"{}".to_vec(),
+        };
+        let key1 = make_key("local-a");
+        let key2 = make_key("local-b");
+
+        // 1. Concurrent cold loads for the same key load only once, share the
+        //    same Arc, and stamp `last_used` at completion rather than start.
+        let cache = Arc::new(TextModelCache::default());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let released_at = std::time::Instant::now();
+        release_tx.send(()).unwrap();
+        let m1 = t1.join().unwrap().unwrap();
+        let m2 = t2.join().unwrap().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .cached
+                .as_ref()
+                .is_some_and(|c| c.last_used >= released_at)
+        );
+
+        // 2. A failed load lets a waiting request retry and populate the cache.
+        cache.clear();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Err(Error::Inference("transient load failure".into()))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_err());
+        assert!(t2.join().unwrap().unwrap().embedder().is_some());
+
+        // 3. Clearing mid-load (switching to remote/off) prevents stale publish.
+        cache.clear();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        cache.clear();
+        release_tx.send(()).unwrap();
+        let _ = t1.join().unwrap().unwrap();
+        assert!(cache.slot.lock().unwrap().cached.is_none());
+
+        // 4. Key change mid-load leaves the newer key in the cache, never stale key1.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let key = key2.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-b", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        let _ = t1.join().unwrap().unwrap();
+        let _ = t2.join().unwrap().unwrap();
+        assert_eq!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .cached
+                .as_ref()
+                .map(|c| c.key.model_id.as_str()),
+            Some("local-b")
+        );
     }
 
     #[test]
