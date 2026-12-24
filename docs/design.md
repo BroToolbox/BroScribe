@@ -1459,6 +1459,20 @@ Queued voice confirmations carry the edit’s transcript revision for retention 
 | `agent-cli` | child process | LLM role through installed agent CLIs (§8.4) |
 | vendor plug-ins | HTTP | pyannoteAI, AssemblyAI, ElevenLabs, Deepgram |
 
+**Text vectors are stored as IEEE 754 half-precision floats (`f16`, schema version 2)** (decision, 2026-12-24). Storing one byte per value (`int8`) with a per-vector scale shrinks `vectors.sqlite` to a third or a quarter of the size, but changes ranking order below the 99 % hybrid top-10 exact-match bar. Measured with the app's own index and search on synthetic meetings in English, Portuguese and French and 60 queries (names, common words, paraphrases, short and long), against 32-bit float vectors:
+
+| Measure | `multilingual-e5-small`, 24,000 windows | `bge-m3`, 20,000 windows |
+|---|---|---|
+| Hybrid top 10, hits in the same place: int8 / f16 | 89.3 % / 99.3 % | 92.8 % / 99.3 % |
+| Hybrid top 10, hits still in it: int8 / f16 | 99.0 % / 100 % | 99.5 % / 100 % |
+| Hybrid top 50, hits still in it: int8 / f16 | 99.1 % / 99.97 % | 99.2 % / 100 % |
+| Semantic top 10, hits in the same place: int8 / f16 | 86.2 % / 98.7 % | 91.7 % / 99.3 % |
+| Bytes per window in the file: f32 / f16 / int8 | 1,716 / 939 / 546 | 4,761 / 2,264 / 1,208 |
+| CPU of one scan in memory (original measurement): f32 / int8 | 8.8 / 5.7 ms | 13.9 / 5.9 ms |
+| Dot-product scan in release, Apple Silicon (20,000 vectors): f32 / f16 (NEON) | 0.45 / 0.34 ms | 1.13 / 1.01 ms |
+
+`int8` keeps only 89.3 % and 92.8 % of hybrid top-10 places (92.5 % and 95.2 % after subtracting the mean vector), because its score error (median 0.0001 and 0.0003) swaps close neighbours, whereas `f16` clears the 99 % bar at 99.3 % / 99.3 % exact place match and 100 % / 100 % top-10 recall while cutting `vectors.sqlite` roughly in half (939 B and 2,264 B per window). `.index/vectors.sqlite` schema version 2 stores L2-normalised little-endian IEEE 754 `f16` blobs (hardware-accelerated on arm64 and x86_64 with a scalar fallback); opening an existing v1 cache keeps every row and bumps `schema_version = 2` so v0.6.0 safely ignores or rebuilds a v2 file instead of misreading `f16` blobs as `f32`, while read-only search scores both v1 and v2 rows (filtering on `dim`) with zero downtime. Maintenance (`broscribed`, `embed_missing`, `index rebuild`, `library repair`) converts remaining v1 `f32` rows to `f16` in bounded, resumable primary-key batches without re-embedding or contacting a remote provider, and recovers hot rollback journals on read-write open if a prior crash left one behind. Once conversion completes, disk space is reclaimed separately when idle (hourly in `broscribed`, never while recording) via a non-blocking, headroom-gated `VACUUM INTO` into a private staging file inside `.index/` followed by a brief revision-checked atomic rename so concurrent searches stay online and writes are never lost.
+
 ### 8.3 Manifest and profiles
 
 ```toml

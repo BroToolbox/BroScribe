@@ -84,7 +84,7 @@ pub use search::{
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub use search::{fused_ranking_calls, reset_fused_ranking_calls};
-pub use vectors::{VECTORS_DB, VectorCache};
+pub use vectors::{COMPACT_HEADROOM_BYTES, CompactOutcome, VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::manual_actions::{self, ManualAction};
@@ -1646,7 +1646,7 @@ fn attach_vectors(conn: &Connection, lib_root: &Path) -> bool {
         [],
         |r| r.get(0),
     );
-    let ok = version.is_ok_and(|v| v == vectors::CACHE_SCHEMA_VERSION.to_string())
+    let ok = version.is_ok_and(|v| vectors::is_readable_schema_version(&v))
         && tables.is_ok_and(|n| n == 1);
     if !ok {
         let _ = conn.execute_batch("DETACH DATABASE vec");

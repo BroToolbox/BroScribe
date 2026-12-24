@@ -74,10 +74,12 @@ fn main() -> broscribe_core::Result<()> {
         // A broken config.toml or detect.toml never stops normal capture startup.
         let config = broscribed::daemon::config_or_default(&paths.data_dir);
         let library = paths.library(args.library.as_deref(), config.library.as_deref());
+        let system_info: Arc<dyn broscribe_platform::SystemInfo> =
+            Arc::from(NativePlatform::system_info());
         let engine = broscribe_capture::Recorder::new(
             Arc::from(NativePlatform::mic_capture()),
             NativePlatform::system_audio_capture(),
-            Arc::from(NativePlatform::system_info()),
+            Arc::clone(&system_info),
             NativePlatform::process_priority(),
         );
         let worker = args
@@ -94,6 +96,7 @@ fn main() -> broscribe_core::Result<()> {
             Arc::from(NativePlatform::process_probe()),
             admission,
         )?;
+        daemon.set_system_info(system_info);
         daemon.start_detection(
             NativePlatform::mic_usage_monitor(),
             NativePlatform::window_inspector(),

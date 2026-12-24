@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use broscribe_core::config::Config;
 use broscribe_core::confirmation::{self, Preview};
-use broscribe_core::index::{Index, IndexDatabase, IndexHealth, IndexRepairScope};
+use broscribe_core::index::{Index, IndexDatabase, IndexHealth, IndexRepairScope, VectorCache};
 use broscribe_core::lifecycle;
 use broscribe_core::ops;
 use broscribe_core::queue::{PruneCriteria, PruneKeep, Queue};
@@ -1118,6 +1118,7 @@ pub(super) fn library_repair(
                     if narrowed {
                         value["narrowed_since_preview"] = true.into();
                     }
+                    maintain_vectors_after_repair(ctx, &lib)?;
                     let health = Index::health_for(&lib)?;
                     value["database"] = json!(health.database);
                     let mut pending = json!({
@@ -1181,6 +1182,29 @@ pub(super) fn library_repair(
         ctx.exit_code = Some(1);
     }
     super::daemon::emit(ctx, report)
+}
+
+fn maintain_vectors_after_repair(ctx: &Ctx<'_>, lib: &Library) -> Result<()> {
+    let mut cursor = None;
+    if let Err(err) = VectorCache::convert_f32_in_turns(lib, None, &mut cursor, || {
+        ctx.check_request_cancelled().is_err()
+    }) {
+        ctx.check_request_cancelled()?;
+        tracing::warn!(code = err.code(), "converting legacy f32 vectors to f16");
+    }
+    ctx.check_request_cancelled()?;
+    let system = NativePlatform::system_info();
+    if let Err(err) = VectorCache::compact_migrated_cache(
+        lib,
+        |path| system.free_disk_bytes(path),
+        &[],
+        || false,
+        || ctx.check_request_cancelled().is_err(),
+    ) {
+        ctx.check_request_cancelled()?;
+        tracing::warn!(code = err.code(), "compacting migrated vector cache");
+    }
+    Ok(())
 }
 
 fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
@@ -1374,5 +1398,154 @@ mod tests {
         let counts = count_by([PruneKeep::Held, PruneKeep::Held, PruneKeep::Unreadable]);
         assert_eq!(counts["held"], 2);
         assert_eq!(counts["unreadable"], 1);
+    }
+
+    #[test]
+    fn library_repair_index_reports_success_when_vector_migration_fails_and_maps_cancel() {
+        use broscribe_core::MeetingId;
+        use broscribe_core::schema::{Meeting, Segment, Source};
+        use broscribe_platform::fakes::FakePaths;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::tests::deps();
+        deps.paths = Box::new(FakePaths::new(dir.path()));
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        let lib = Library::open(paths.library(None, None)).unwrap();
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-000001").unwrap(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some("Synthetic repair check".into());
+        meeting.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: None,
+            start: 0.0,
+            end: 3.0,
+            text: "Synthetic repair transcript window.".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        });
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+        // Use the real window hash so Index::rebuild -> prune_against_index keeps
+        // the legacy row and the BEFORE UPDATE trigger genuinely fires.
+        let real_hash = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows("m", None)
+            .unwrap()[0]
+            .text_sha256
+            .clone();
+
+        // Force a missing index + failing vector migration (non-cancellation error).
+        let _ = std::fs::remove_dir_all(lib.root().join(broscribe_core::paths::INDEX_DIR));
+        VectorCache::seed_v1_f32_for_test(
+            lib.root(),
+            &[("m", &real_hash, vec![1.0, 0.0, 0.0, 0.0])],
+        );
+        VectorCache::install_update_blocker_for_test(lib.root());
+
+        // 1. Confirmed preview repair: non-cancellation vector migration failure
+        //    still reports `"status": "done"` (`repaired`, `database`, `pending`)
+        //    with exit 0, and the legacy row genuinely failed conversion rather
+        //    than being pruned away.
+        let mut preview_out = Vec::new();
+        let mut preview_err = Vec::new();
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut preview_out,
+            &mut preview_err,
+            |ctx| library_repair(ctx, &[RepairScopeArg::Index], true, None, None),
+        )
+        .unwrap();
+        let preview_token =
+            serde_json::from_slice::<Value>(&preview_out).unwrap()["preview_confirmation"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (res, exit_code) = Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                let r = library_repair(
+                    ctx,
+                    &[RepairScopeArg::Index],
+                    false,
+                    None,
+                    Some(&preview_token),
+                );
+                (r, ctx.exit_code)
+            },
+        );
+        res.expect("non-cancellation vector failure must not fail library repair");
+        assert_eq!(exit_code, None);
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["status"], "done");
+        let index_scope = &value["scopes"]["index"];
+        assert_eq!(index_scope["status"], "done");
+        assert_eq!(index_scope["repaired"]["rebuilt"]["meetings"], 1);
+        assert_eq!(index_scope["database"], "ready");
+        assert_eq!(index_scope["pending"]["rebuild"], false);
+        assert!(
+            VectorCache::needs_f32_conversion(lib.root()).unwrap(),
+            "trigger must have fired on the surviving legacy row"
+        );
+        assert_eq!(
+            VectorCache::open(lib.root())
+                .unwrap()
+                .count_non_f16()
+                .unwrap(),
+            1
+        );
+
+        // 2. After removing the blocker, request cancellation during conversion
+        //    maps to `"cancelled"`, never `"interrupted"`, leaving the row unconverted.
+        VectorCache::remove_update_blocker_for_test(lib.root());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let cancel_err = Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                ctx.request_cancel = Some(Arc::new(AtomicBool::new(true)));
+                maintain_vectors_after_repair(ctx, &lib).unwrap_err()
+            },
+        );
+        assert_eq!(cancel_err.code(), "cancelled");
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        // 3. Uncancelled maintenance completes conversion cleanly.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            maintain_vectors_after_repair(ctx, &lib).unwrap();
+        });
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
     }
 }

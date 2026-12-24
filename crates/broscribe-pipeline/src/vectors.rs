@@ -293,12 +293,58 @@ impl Default for EmbeddingApproval<'_> {
     }
 }
 
+fn is_cancellation(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Service {
+            code: "interrupted" | "cancelled",
+            ..
+        }
+    )
+}
+
+fn convert_legacy_vectors(lib: &Library, cancelled: Option<&AtomicBool>) -> Result<()> {
+    let mut cursor = None;
+    match VectorCache::convert_f32_in_turns(lib, None, &mut cursor, || {
+        cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }) {
+        Ok(_) => Ok(()),
+        Err(err) if is_cancellation(&err) => Err(err),
+        Err(err) => {
+            tracing::warn!(code = err.code(), "converting legacy f32 vectors to f16");
+            Ok(())
+        }
+    }
+}
+
+fn compact_legacy_vectors(
+    lib: &Library,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    match VectorCache::compact_migrated_cache(
+        lib,
+        free_disk_bytes,
+        &[],
+        || false,
+        || cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)),
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) if is_cancellation(&err) => Err(err),
+        Err(err) => {
+            tracing::warn!(code = err.code(), "compacting migrated vector cache");
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn embed_missing_bound(
     lib: &Library,
     embedder: &dyn TextEmbedder,
     meeting: Option<&MeetingId>,
     approval: EmbeddingApproval<'_>,
 ) -> Result<VectorReport> {
+    convert_legacy_vectors(lib, approval.cancelled)?;
     let snapshot = PendingEmbeddings::read(lib, embedder.model_key(), meeting)?;
     embed_pending(lib, embedder, snapshot, approval)
 }
@@ -340,7 +386,6 @@ fn embed_pending(
     if refs.is_empty() {
         return Ok(report);
     }
-    let mut cache = VectorCache::open(lib.root())?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut stale_hashes: HashSet<String> = HashSet::new();
     let mut refs_iter = refs.into_iter().peekable();
@@ -409,9 +454,15 @@ fn embed_pending(
         if batch_meta.is_empty() {
             break;
         }
-        // Re-check live cache presence per bounded batch so vectors written
-        // concurrently after the snapshot are never re-embedded or rewritten.
-        let present = cache.present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?;
+        // Re-check live cache presence on a short-lived handle dropped before
+        // inference so concurrent compaction can replace `vectors.sqlite`
+        // without causing `SQLITE_READONLY_DBMOVED` on write-back.
+        let present = if VectorCache::path(lib.root()).is_file() {
+            VectorCache::open(lib.root())?
+                .present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?
+        } else {
+            HashSet::new()
+        };
         if !present.is_empty() {
             let mut kept_meta = Vec::with_capacity(batch_meta.len());
             let mut kept_texts = Vec::with_capacity(texts.len());
@@ -470,7 +521,11 @@ fn embed_pending(
                     stale += 1;
                 }
             }
-            let stored = cache.insert_owned(tx, &model, accepted)?;
+            let stored = if accepted.is_empty() {
+                0
+            } else {
+                VectorCache::open(tx.root())?.insert_owned(tx, &model, accepted)?
+            };
             Ok((stored, stale))
         })?;
         report.embedded += stored;
@@ -745,6 +800,7 @@ fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<R
         snapshot,
         SearchApproval::LocalOnly,
         None,
+        |_| Ok(u64::MAX),
     )
 }
 
@@ -753,6 +809,7 @@ fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<R
 pub fn rebuild_index_checked(
     lib: &Library,
     cancelled: Option<&AtomicBool>,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
     admit: impl FnOnce() -> Result<(Option<TextModel>, String)>,
 ) -> Result<RebuildOutcome> {
     let (index, snapshot, model, approval) =
@@ -768,6 +825,7 @@ pub fn rebuild_index_checked(
         snapshot,
         SearchApproval::RebuildBound(&approval),
         cancelled,
+        free_disk_bytes,
     )
 }
 
@@ -787,11 +845,13 @@ fn complete_rebuild(
     snapshot: Option<Result<PendingEmbeddings>>,
     approval: SearchApproval<'_>,
     cancelled: Option<&AtomicBool>,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
 ) -> Result<RebuildOutcome> {
     let mut out = RebuildOutcome {
         index,
         ..RebuildOutcome::default()
     };
+    convert_legacy_vectors(lib, cancelled)?;
     if let Some((e, snapshot)) = embedder.zip(snapshot) {
         let approval = EmbeddingApproval {
             approval,
@@ -800,15 +860,11 @@ fn complete_rebuild(
         };
         match snapshot.and_then(|snapshot| embed_pending(lib, e, snapshot, approval)) {
             Ok(r) => out.vectors = Some(r),
-            Err(
-                err @ Error::Service {
-                    code: "interrupted" | "cancelled",
-                    ..
-                },
-            ) => return Err(err),
+            Err(err) if is_cancellation(&err) => return Err(err),
             Err(err) => out.vectors_error = Some(err.to_string()),
         }
     }
+    compact_legacy_vectors(lib, free_disk_bytes, cancelled)?;
     Ok(out)
 }
 
@@ -1612,16 +1668,21 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicUsize::new(0));
-        let err = rebuild_index_checked(&lib, Some(&cancel), || {
-            let confirmation = SearchDestination::local().preview()?.token;
-            Ok((
-                Some(TextModel::Ready(Box::new(CancellingEmbedder {
-                    cancel: Arc::clone(&cancel),
-                    calls: Arc::clone(&calls),
-                }))),
-                confirmation,
-            ))
-        })
+        let err = rebuild_index_checked(
+            &lib,
+            Some(&cancel),
+            |_| Ok(u64::MAX),
+            || {
+                let confirmation = SearchDestination::local().preview()?.token;
+                Ok((
+                    Some(TextModel::Ready(Box::new(CancellingEmbedder {
+                        cancel: Arc::clone(&cancel),
+                        calls: Arc::clone(&calls),
+                    }))),
+                    confirmation,
+                ))
+            },
+        )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1768,5 +1829,198 @@ mod tests {
             .unwrap()
             .search_page(&q, &CursorRequest::after(cursor, 1))
             .unwrap();
+    }
+
+    fn seed_legacy_v1_vectors(lib: &Library, fake: &FakeTextEmbedder) {
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows(fake.model_key(), None)
+            .unwrap();
+        let owned: Vec<(String, Vec<f32>)> = pending
+            .into_iter()
+            .map(|w| (w.text_sha256, fake.vector(&w.text)))
+            .collect();
+        let entries: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| (fake.model_key(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &entries);
+    }
+
+    #[test]
+    fn embed_missing_converts_legacy_v1_vectors_in_place_without_reembedding() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        seed_legacy_v1_vectors(&lib, &fake);
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let q = query("marketing budget", SearchMode::Hybrid, &fake);
+        let before_hits = search(&lib, &q);
+        assert!(!before_hits.is_empty());
+
+        let report = embed_missing(&lib, &fake, None).unwrap();
+        assert_eq!(fake.calls(), 0, "must never re-embed or contact provider");
+        assert_eq!((report.pending, report.embedded, report.stale), (0, 0, 0));
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let cache = VectorCache::open(lib.root()).unwrap();
+        assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
+        assert_eq!(cache.count_non_f16().unwrap(), 0);
+        assert_eq!(cache.count(Some(fake.model_key())).unwrap(), 5);
+
+        let after_hits = search(&lib, &q);
+        assert_eq!(keys(&after_hits), keys(&before_hits));
+    }
+
+    #[test]
+    fn rebuild_index_converts_legacy_v1_vectors_even_without_embedder() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        seed_legacy_v1_vectors(&lib, &fake);
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        let out = rebuild_index(&lib, None).unwrap();
+        assert!(out.vectors.is_none());
+        assert!(out.vectors_error.is_none());
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+        assert!(!VectorCache::needs_compaction(lib.root()).unwrap());
+
+        let cache = VectorCache::open(lib.root()).unwrap();
+        assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
+        assert_eq!(cache.count_non_f16().unwrap(), 0);
+        let hits = search(
+            &lib,
+            &query("marketing budget", SearchMode::Semantic, &fake),
+        );
+        assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn complete_rebuild_embeds_missing_windows_despite_vector_migration_failure() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows(fake.model_key(), None)
+            .unwrap();
+        assert!(pending.len() >= 2);
+        // Seed all but the last window as legacy v1 f32 vectors, then force
+        // `UPDATE vectors` (used by f32->f16 conversion) to fail with a
+        // non-cancellation database error while fresh `INSERT`s still succeed.
+        let cached: Vec<(String, Vec<f32>)> = pending[..pending.len() - 1]
+            .iter()
+            .map(|w| (w.text_sha256.clone(), fake.vector(&w.text)))
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = cached
+            .iter()
+            .map(|(h, v)| (fake.model_key(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        VectorCache::install_update_blocker_for_test(lib.root());
+
+        let (index, snapshot) = lib.write(|tx| rebuild_snapshot(tx, Some(&fake))).unwrap();
+        let out = complete_rebuild(
+            &lib,
+            index,
+            Some(&fake),
+            snapshot,
+            SearchApproval::LocalOnly,
+            None,
+            |_| Err(Error::Internal("disk stats unavailable".into())),
+        )
+        .unwrap();
+        assert!(out.vectors_error.is_none());
+        let report = out.vectors.expect("embed_pending must still run");
+        assert_eq!((report.pending, report.embedded, report.stale), (1, 1, 0));
+        assert_eq!(
+            fake.calls(),
+            1,
+            "only the single missing window should reach the embedder"
+        );
+    }
+
+    #[test]
+    fn embed_pending_survives_concurrent_compaction_during_inference() {
+        use broscribe_core::index::CompactOutcome;
+
+        struct CompactingEmbedder<'a> {
+            lib: &'a Library,
+            calls: AtomicUsize,
+            outcome: std::sync::Mutex<Option<CompactOutcome>>,
+        }
+        impl TextEmbedder for CompactingEmbedder<'_> {
+            fn model_key(&self) -> &str {
+                "fake-text"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                // Run full VACUUM INTO + atomic rename while inference is in flight.
+                let outcome = VectorCache::compact_migrated_cache(
+                    self.lib,
+                    |_| Ok(u64::MAX),
+                    &[],
+                    || false,
+                    || false,
+                )?;
+                *self.outcome.lock().unwrap() = Some(outcome);
+                Ok(vec![vec![1.0; 1024]; texts.len()])
+            }
+        }
+
+        let (_tmp, lib) = setup();
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows("fake-text", None)
+            .unwrap();
+        assert!(pending.len() >= 2);
+        let missing_hash = pending.last().unwrap().text_sha256.clone();
+
+        // Seed all but the last window + 35 padding rows so compaction genuinely shrinks.
+        let mut owned: Vec<(String, String, Vec<f32>)> = pending[..pending.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let mut v = vec![0.0f32; 1024];
+                v[i % 1024] = 1.0;
+                ("fake-text".to_owned(), w.text_sha256.clone(), v)
+            })
+            .collect();
+        for i in 0..35usize {
+            let mut v = vec![0.0f32; 1024];
+            v[(i + 10) % 1024] = 1.0;
+            owned.push(("z-pad".to_owned(), format!("pad-{i:04}"), v));
+        }
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(m, h, v)| (m.as_str(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+
+        let embedder = CompactingEmbedder {
+            lib: &lib,
+            calls: AtomicUsize::new(0),
+            outcome: std::sync::Mutex::new(None),
+        };
+        let report = embed_missing(&lib, &embedder, None).unwrap();
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!((report.pending, report.embedded, report.stale), (1, 1, 0));
+        let outcome = embedder.outcome.lock().unwrap().expect("compaction ran");
+        #[cfg(unix)]
+        assert_eq!(outcome, CompactOutcome::Compacted);
+        #[cfg(windows)]
+        assert!(matches!(
+            outcome,
+            CompactOutcome::Compacted | CompactOutcome::Deferred
+        ));
+        let present = VectorCache::open(lib.root())
+            .unwrap()
+            .present("fake-text", [missing_hash.as_str()])
+            .unwrap();
+        assert!(
+            present.contains(&missing_hash),
+            "newly embedded vector must be written to the live compacted cache"
+        );
     }
 }
