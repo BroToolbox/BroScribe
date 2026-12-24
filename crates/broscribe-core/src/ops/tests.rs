@@ -37,17 +37,7 @@ fn spk(n: u32, voice: Option<Vec<f32>>) -> Speaker {
 }
 
 fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
-    Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id,
-        track: "t0".into(),
-        speaker: Some(sid(speaker)),
-        start,
-        end: start + 2.0,
-        text: text.into(),
-        words: Vec::new(),
-    }
+    Segment::new(id, "t0", Some(sid(speaker)), start, start + 2.0, text)
 }
 
 /// Without saved clean speech, new samples stop at a long silence. Finding
@@ -966,16 +956,8 @@ fn sample_outliers_catch_bad_enrollment_and_corrupted_clip_and_remove_with_undo(
         dim: basis(1).len(),
         vector_b64: schema::encode_vector(&basis(1)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some("ee".repeat(32)),
-            start: 0.0,
-            end: 5.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 5.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -4807,16 +4789,8 @@ fn remove_voice_sample_rejects_embedded_person_id_mismatch_without_touching_file
         dim: basis(0).len(),
         vector_b64: schema::encode_vector(&basis(0)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some("aa".repeat(32)),
-            start: 0.0,
-            end: 3.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -4862,16 +4836,8 @@ fn sample_outlier_keep_reopen_undo_and_auto_reopen_on_closer_person() {
         dim: vec.len(),
         vector_b64: schema::encode_vector(vec),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some(sha.repeat(32)),
-            start: 0.0,
-            end: 3.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -5049,16 +5015,8 @@ fn closer_person_strong_trigger_ignores_single_recording_shadow_candidate() {
         dim: v.len(),
         vector_b64: schema::encode_vector(v),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some(sha.repeat(32)),
-            start: 0.0,
-            end: 3.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -5334,16 +5292,8 @@ fn closer_person_threshold_boundaries_uncalibrated_and_calibrated() {
             dim: 3,
             vector_b64: schema::encode_vector(&v),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some(sha.repeat(32)),
-                start: 0.0,
-                end: 3.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -5529,16 +5479,8 @@ fn remove_voice_sample_learning_reports_removed_samples_model() {
         dim: 2,
         vector_b64: schema::encode_vector(&[1.0, 0.0]),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some("cc".repeat(32)),
-            start: 0.0,
-            end: 3.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -5686,16 +5628,8 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
         dim: DIM,
         vector_b64: schema::encode_vector(&basis(3)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some("ca".repeat(32)),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -5720,16 +5654,8 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
             dim: DIM,
             vector_b64: schema::encode_vector(&basis(1)),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some("b1".repeat(32)),
-                start: 0.0,
-                end: 4.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -5813,16 +5739,8 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
         dim: DIM,
         vector_b64: schema::encode_vector(&basis(1)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some("c1".repeat(32)),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -5848,16 +5766,8 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
             dim: DIM,
             vector_b64: schema::encode_vector(&basis(2)),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some("b2".repeat(32)),
-                start: 0.0,
-                end: 4.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -6361,16 +6271,8 @@ fn closer_thresholds_preserve_disabled_above_one_and_zero_margin() {
             dim: 3,
             vector_b64: schema::encode_vector(&bia_margin_v),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some("bb".repeat(32)),
-                start: 0.0,
-                end: 4.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -6564,16 +6466,8 @@ fn kept_check_stays_kept_when_closer_person_disappears_and_reopens_on_different_
                 dim: DIM,
                 vector_b64: schema::encode_vector(&basis(1)),
                 source: VoiceprintSource {
-                    kind: VoiceprintKind::Enrollment,
-                    meeting_id: None,
                     sha256: Some("cc".repeat(32)),
-                    start: 0.0,
-                    end: 4.0,
-                    ranges: Vec::new(),
-                    speaker_id: None,
-                    speaker_track: None,
-                    speaker_namespace: String::new(),
-                    line: None,
+                    ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
                 },
                 device: None,
                 strength: Strength::Confirmed,
@@ -6616,16 +6510,8 @@ fn kept_key_parsing_handles_model_ids_containing_slashes() {
         dim: v.len(),
         vector_b64: schema::encode_vector(v),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some(sha.repeat(32)),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -6919,16 +6805,11 @@ fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stal
         dim: DIM,
         vector_b64: schema::encode_vector(&basis(2)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Captions,
             meeting_id: Some(mid(MA)),
             sha256: loaded.recording.as_ref().map(|r| r.sha256.clone()),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
             speaker_id: Some(sid(2)),
-            speaker_track: None,
             speaker_namespace: loaded.speaker_namespace.clone(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Weak,
@@ -7434,16 +7315,11 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
         dim: DIM,
         vector_b64: schema::encode_vector(&basis(2)),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Captions,
             meeting_id: Some(mid(MA)),
             sha256: loaded_a.recording.as_ref().map(|r| r.sha256.clone()),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
             speaker_id: Some(sid(2)),
-            speaker_track: None,
             speaker_namespace: loaded_a.speaker_namespace.clone(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Weak,
@@ -7536,28 +7412,8 @@ fn unconfirm_preserves_ambiguous_legacy_auto_sample_when_two_tracks_share_span()
     m.speakers[1].person_id = Some(ana.clone());
     // Both tracks speak over the exact same [0.0, 4.0] span.
     m.segments = vec![
-        Segment {
-            original_text: None,
-            id: 1,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 0.0,
-            end: 4.0,
-            text: "Mic track".into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        },
-        Segment {
-            original_text: None,
-            id: 2,
-            track: "t1".into(),
-            speaker: Some(sid(2)),
-            start: 0.0,
-            end: 4.0,
-            text: "System track".into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        },
+        Segment::new(1, "t0", Some(sid(1)), 0.0, 4.0, "Mic track"),
+        Segment::new(2, "t1", Some(sid(2)), 0.0, 4.0, "System track"),
     ];
     let (_tmp, lib) = setup(
         vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
@@ -7617,16 +7473,8 @@ fn remove_voice_sample_recovers_and_captures_undo_after_failure_between_writes()
         dim: v.len(),
         vector_b64: schema::encode_vector(v),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some(sha.repeat(32)),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -7826,16 +7674,8 @@ fn remove_voice_sample_survives_post_rename_dir_sync_failure_with_undo() {
         dim: v.len(),
         vector_b64: schema::encode_vector(v),
         source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
             sha256: Some(sha.repeat(32)),
-            start: 0.0,
-            end: 4.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
         },
         device: None,
         strength: Strength::Confirmed,
@@ -8100,28 +7940,8 @@ fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_di
     m.speakers[1].centroid.as_mut().unwrap().ranges = vec![[1.0, 3.0]];
     // Distinct transcript segment spans, yet identical centroid ranges -> same weak_sample ID!
     m.segments = vec![
-        Segment {
-            original_text: None,
-            id: 1,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 0.0,
-            end: 4.0,
-            text: "Mic span 0..4".into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        },
-        Segment {
-            original_text: None,
-            id: 2,
-            track: "t1".into(),
-            speaker: Some(sid(2)),
-            start: 1.0,
-            end: 5.0,
-            text: "Sys span 1..5".into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        },
+        Segment::new(1, "t0", Some(sid(1)), 0.0, 4.0, "Mic span 0..4"),
+        Segment::new(2, "t1", Some(sid(2)), 1.0, 5.0, "Sys span 1..5"),
     ];
     let (_tmp, lib) = setup(
         vec![(Person::new(ana.clone(), "Ana Example"), vec![])],

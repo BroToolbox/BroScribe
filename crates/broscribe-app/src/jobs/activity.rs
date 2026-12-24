@@ -2272,28 +2272,15 @@ mod tests {
         feed.update(cx, |feed, cx| {
             let at = now();
             let mut local = ActivityItem {
-                id: "import-sheet:1".into(),
-                kind: ActivityKind::Import,
-                label: "Importing synthetic.wav".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::Running,
-                confirmation: None,
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: at,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "Importing".into(),
-                },
-                actions: Vec::new(),
-                expires_at: None,
-                related_meetings: Vec::new(),
                 import_path: Some("synthetic.wav".into()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    "import-sheet:1",
+                    ActivityKind::Import,
+                    "Importing synthetic.wav",
+                    ActivityState::Running,
+                    "Importing",
+                    at,
+                )
             };
             feed.set_local_items("imports", vec![local.clone()], cx);
             assert_eq!(feed.items()[0].id, "import-sheet:1");
@@ -2326,29 +2313,10 @@ mod tests {
             let at = now();
             let path = PathBuf::from("synthetic-failed.wav");
             let sheet_failed = ActivityItem {
-                id: "import-sheet:7".into(),
-                kind: ActivityKind::Import,
-                label: "Import failed".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::Failed,
-                confirmation: None,
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: at,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "Couldn't import the recording.".into(),
-                },
-                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                expires_at: None,
-                related_meetings: Vec::new(),
-                import_path: Some(path.clone()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
-            };
+actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+import_path: Some(path.clone()),
+..ActivityItem::new("import-sheet:7", ActivityKind::Import, "Import failed", ActivityState::Failed, "Couldn't import the recording.", at)
+};
             let queue_failed = ActivityItem {
                 id: "j-0123456789abcdef".into(),
                 failure_attempt: Some("queue:3:2026-01-01T00:00:00+00:00".into()),
@@ -2816,7 +2784,7 @@ mod tests {
         use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
         use crate::state::{AppState, AppStateInit};
         use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot, ActivityState,
+            ActivityItem, ActivityKind, ActivitySnapshot, ActivityState,
         };
         use broscribe_core::config::Config;
         use broscribe_core::maintenance::ModeLease;
@@ -2882,53 +2850,24 @@ mod tests {
             let snap = ActivitySnapshot {
                 items: vec![
                     ActivityItem {
-                        id: "j-branch1".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summary failed".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Failed,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Failed".into(),
-                        },
-                        started_at: broscribe_core::schema::now(),
                         failure_attempt: Some("queue:1".into()),
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "j-branch1",
+                            ActivityKind::Summary,
+                            "Summary failed",
+                            ActivityState::Failed,
+                            "Failed",
+                            broscribe_core::schema::now(),
+                        )
                     },
-                    ActivityItem {
-                        id: "j-inflight".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summarizing".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Queued,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Waiting".into(),
-                        },
-                        started_at: broscribe_core::schema::now(),
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
-                    },
+                    ActivityItem::new(
+                        "j-inflight",
+                        ActivityKind::Summary,
+                        "Summarizing",
+                        ActivityState::Queued,
+                        "Waiting",
+                        broscribe_core::schema::now(),
+                    ),
                 ],
                 next_lease_check: None,
                 cleanup_details: Default::default(),
@@ -3027,29 +2966,15 @@ mod tests {
         let inference_id = "translate-inference".to_owned();
         let foreign_id = "translate-foreign".to_owned();
         let profile_explanation = "This job belongs to another or unconfirmed BroScribe profile.";
-        let item = |id: &str| ActivityItem {
-            id: id.into(),
-            kind: ActivityKind::Translation,
-            label: "Translation failed".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now(),
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Failed".into(),
-            },
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
+        let item = |id: &str| {
+            ActivityItem::new(
+                id,
+                ActivityKind::Translation,
+                "Translation failed",
+                ActivityState::Failed,
+                "Failed",
+                now(),
+            )
         };
         let mut foreign = item(&foreign_id);
         foreign.copy_meta = Some(ActivityCopyMeta {
@@ -3103,30 +3028,14 @@ mod tests {
     #[test]
     fn queue_only_refresh_preserves_older_storage_row_and_cleanup_details() {
         let older_id = broscribe_core::ledger::older::ROW;
-        let older_row = ActivityItem {
-            id: older_id.into(),
-            kind: ActivityKind::Other,
-            label: "Older recordings".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::DoneWithProblems,
-            confirmation: None,
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now(),
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Waiting".into(),
-            },
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
-        };
+        let older_row = ActivityItem::new(
+            older_id,
+            ActivityKind::Other,
+            "Older recordings",
+            ActivityState::DoneWithProblems,
+            "Waiting",
+            now(),
+        );
         let folder = PathBuf::from("/tmp/broscribe-older-test");
         let mut prior_cleanup = HashMap::from([(
             older_id.to_string(),

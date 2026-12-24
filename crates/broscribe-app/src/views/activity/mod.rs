@@ -746,31 +746,21 @@ mod tests {
         // Stale Operation::Dismiss and Operation::Item(ActivityVerb::Dismiss) on a
         // daemon-managed row must be rejected without mutating dismissed_job_failures.
         let daemon_item = ActivityItem {
-            id: "j-daemon-managed".into(),
-            kind: ActivityKind::Transcription,
-            label: "Blocked recording".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Recording couldn't be recovered automatically.".into(),
-            },
-            started_at: broscribe_core::schema::now(),
             failure_attempt: Some("queue:1".into()),
-            needs_model: false,
-            holds_only_copy: false,
             actions: vec![ActivityAction::app(ActivityVerb::Dismiss)],
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
             session_id: Some("s-managed".into()),
-            missing_model_id: None,
             copy_meta: Some(ActivityCopyMeta {
                 daemon_managed_non_dismissible: true,
                 ..Default::default()
             }),
+            ..ActivityItem::new(
+                "j-daemon-managed",
+                ActivityKind::Transcription,
+                "Blocked recording",
+                ActivityState::Failed,
+                "Recording couldn't be recovered automatically.",
+                broscribe_core::schema::now(),
+            )
         };
         feed.update(cx, |feed, cx| {
             feed.set_local_items("test-managed", vec![daemon_item], cx);
@@ -830,77 +820,42 @@ mod tests {
         let feed = state.read_with(cx, |s, _| s.activity().clone());
 
         let running_item = |fraction: f64, words: &str| ActivityItem {
-            id: "j-running".into(),
-            kind: ActivityKind::ModelDownload,
-            label: "Downloading speech models".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Running,
-            confirmation: None,
             progress: ActivityProgress {
                 fraction: Some(fraction),
                 words: words.into(),
             },
-            started_at: broscribe_core::schema::now(),
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
+            ..ActivityItem::new(
+                "j-running",
+                ActivityKind::ModelDownload,
+                "Downloading speech models",
+                ActivityState::Running,
+                "",
+                broscribe_core::schema::now(),
+            )
         };
         let missing_model_item = ActivityItem {
-            id: "j-missing-model".into(),
-            kind: ActivityKind::Transcription,
-            label: "Transcription failed".into(),
-            meeting: None,
             target: Some("Weekly sync".into()),
-            state: ActivityState::Failed,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: "A speech model it needs isn't installed.".into(),
-            },
-            started_at: broscribe_core::schema::now(),
             failure_attempt: Some("attempt:1".into()),
             needs_model: true,
-            holds_only_copy: false,
             actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
             missing_model_id: Some("whisper-large-v3".into()),
-            copy_meta: None,
+            ..ActivityItem::new(
+                "j-missing-model",
+                ActivityKind::Transcription,
+                "Transcription failed",
+                ActivityState::Failed,
+                "A speech model it needs isn't installed.",
+                broscribe_core::schema::now(),
+            )
         };
-        let worker_starting_item = ActivityItem {
-            id: model::WORKER_STARTING_ROW.into(),
-            kind: ActivityKind::Other,
-            label: i18n::t_in(i18n::Locale::EnUs, i18n::Key::ActivityStateWorkerStarting).into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Running,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: String::new(),
-            },
-            started_at: broscribe_core::schema::now(),
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
-        };
+        let worker_starting_item = ActivityItem::new(
+            model::WORKER_STARTING_ROW,
+            ActivityKind::Other,
+            i18n::t_in(i18n::Locale::EnUs, i18n::Key::ActivityStateWorkerStarting),
+            ActivityState::Running,
+            String::new(),
+            broscribe_core::schema::now(),
+        );
 
         feed.update(cx, |feed, cx| {
             feed.set_local_items(

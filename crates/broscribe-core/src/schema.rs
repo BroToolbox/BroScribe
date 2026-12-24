@@ -1639,6 +1639,29 @@ pub struct Segment {
     pub speech_overlap: Vec<[f64; 2]>,
 }
 
+impl Segment {
+    pub fn new(
+        id: u32,
+        track: impl Into<String>,
+        speaker: Option<SpeakerId>,
+        start: f64,
+        end: f64,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            track: track.into(),
+            speaker,
+            start,
+            end,
+            text: text.into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,
@@ -2398,6 +2421,21 @@ pub struct VoiceprintSource {
 }
 
 impl VoiceprintSource {
+    pub fn new(kind: VoiceprintKind, start: f64, end: f64) -> Self {
+        Self {
+            kind,
+            meeting_id: None,
+            sha256: None,
+            start,
+            end,
+            ranges: Vec::new(),
+            speaker_id: None,
+            speaker_track: None,
+            speaker_namespace: String::new(),
+            line: None,
+        }
+    }
+
     /// The ID for this source, including line provenance when present.
     pub fn id_for(&self, person: &PersonId, model: &str, origin: VoiceprintOrigin<'_>) -> String {
         self.sample_key(person.as_str(), model, origin)

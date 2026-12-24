@@ -335,6 +335,42 @@ pub struct ActivityItem {
     pub copy_meta: Option<ActivityCopyMeta>,
 }
 
+impl ActivityItem {
+    pub fn new(
+        id: impl Into<String>,
+        kind: ActivityKind,
+        label: impl Into<String>,
+        state: ActivityState,
+        words: impl Into<String>,
+        started_at: DateTime<FixedOffset>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            label: label.into(),
+            meeting: None,
+            target: None,
+            state,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: words.into(),
+            },
+            started_at,
+            failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: None,
+            copy_meta: None,
+        }
+    }
+}
+
 pub fn sort(items: &mut [ActivityItem]) {
     items.sort_by(|a, b| {
         a.state

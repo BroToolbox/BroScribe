@@ -1534,40 +1534,26 @@ fn row_button(
 
 #[cfg(test)]
 mod tests {
-    use broscribe_core::activity::{
-        ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress, ActivityState,
-    };
+    use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityMeeting, ActivityState};
 
     use super::{AnnouncementKey, format_announcement};
     use crate::i18n::Locale;
 
     fn row(id: &str, meeting: Option<&str>) -> ActivityItem {
         ActivityItem {
-            id: format!("cleanup-recording:{id}"),
-            kind: ActivityKind::Other,
-            label: "Recording deletion needs attention".into(),
             meeting: meeting.map(|title| ActivityMeeting {
                 id: broscribe_core::MeetingId::parse(id).unwrap(),
                 title: title.into(),
             }),
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: "1 item may still be in use. Move the listed items…".into(),
-            },
-            started_at: broscribe_core::schema::now(),
             failure_attempt: Some("digest".into()),
-            needs_model: false,
-            holds_only_copy: false,
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
+            ..ActivityItem::new(
+                format!("cleanup-recording:{id}"),
+                ActivityKind::Other,
+                "Recording deletion needs attention",
+                ActivityState::Failed,
+                "1 item may still be in use. Move the listed items…",
+                broscribe_core::schema::now(),
+            )
         }
     }
 
@@ -1676,28 +1662,16 @@ mod tests {
     ) -> Row {
         Row {
             item: ActivityItem {
-                id: id.into(),
-                kind: ActivityKind::Other,
-                label: label.into(),
-                meeting: None,
-                target: None,
-                state,
                 confirmation,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "Synthetic".into(),
-                },
-                started_at: broscribe_core::schema::now(),
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
                 actions,
-                expires_at: None,
-                related_meetings: Vec::new(),
-                import_path: None,
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    id,
+                    ActivityKind::Other,
+                    label,
+                    state,
+                    "Synthetic",
+                    broscribe_core::schema::now(),
+                )
             },
             show_import: false,
             open_models: false,

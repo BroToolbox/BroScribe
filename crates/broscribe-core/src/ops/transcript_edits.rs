@@ -3390,38 +3390,25 @@ mod tests {
         ]);
         m.segments = vec![
             Segment {
-                id: 0,
-                track: "t0".into(),
-                speaker: Some(sid(1)),
-                start: 1.0,
-                end: 9.0,
-                text: "Sim, concordo. Beleza, vou enviar hoje.".into(),
-                original_text: None,
                 words,
-                speech_overlap: Vec::new(),
+                ..Segment::new(
+                    0,
+                    "t0",
+                    Some(sid(1)),
+                    1.0,
+                    9.0,
+                    "Sim, concordo. Beleza, vou enviar hoje.",
+                )
             },
-            Segment {
-                id: 1,
-                track: "t0".into(),
-                speaker: Some(sid(1)),
-                start: 12.0,
-                end: 14.0,
-                text: "Outra fala da primeira pessoa.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 2,
-                track: "t0".into(),
-                speaker: Some(sid(2)),
-                start: 15.0,
-                end: 18.0,
-                text: "Combinado então.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
+            Segment::new(
+                1,
+                "t0",
+                Some(sid(1)),
+                12.0,
+                14.0,
+                "Outra fala da primeira pessoa.",
+            ),
+            Segment::new(2, "t0", Some(sid(2)), 15.0, 18.0, "Combinado então."),
         ];
         m
     }
@@ -3468,16 +3455,10 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
-                sha256: None,
-                start: 1.0,
-                end: 9.0,
                 ranges: vec![[1.0, 9.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
                 line: Some(fp.clone()),
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 1.0, 9.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -3751,16 +3732,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[0.6, 0.8]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
                 sha256: Some("aa".repeat(32)),
-                start: 1.0,
-                end: 9.0,
                 ranges: vec![[1.0, 9.0]],
                 speaker_id: Some(sid(1)),
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 1.0, 9.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -3773,16 +3749,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[0.6, 0.8]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
                 sha256: Some("aa".repeat(32)),
-                start: 12.0,
-                end: 14.0,
                 ranges: vec![[12.0, 14.0]],
                 speaker_id: Some(sid(1)),
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 12.0, 14.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -3940,17 +3911,7 @@ mod tests {
 
     #[test]
     fn split_without_word_timings_interpolates_and_accepts_explicit_time() {
-        let seg = Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 10.0,
-            end: 20.0,
-            text: "aa bbbbbbbb".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
+        let seg = Segment::new(0, "t0", Some(sid(1)), 10.0, 20.0, "aa bbbbbbbb");
         let (left, right, split_t) = split_segment_at_word(&seg, 1, None, 1).unwrap();
         assert_eq!(left.text, "aa");
         assert_eq!(right.text, "bbbbbbbb");
@@ -3974,17 +3935,14 @@ mod tests {
         m.segments[0].speech_overlap = vec![[2.0, 5.0]];
         m.speakers[0].clean_speech = vec![[12.0, 14.0]];
         // Add a third S1 segment after S2 (id=2) to test non-contiguous rejection.
-        m.segments.push(Segment {
-            id: 3,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 19.0,
-            end: 20.0,
-            text: "Mais tarde pela primeira voz.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
+        m.segments.push(Segment::new(
+            3,
+            "t0",
+            Some(sid(1)),
+            19.0,
+            20.0,
+            "Mais tarde pela primeira voz.",
+        ));
 
         lib.write(|tx| {
             tx.create_meeting_dir(&m)?;
@@ -4173,16 +4131,9 @@ mod tests {
 
             let mut vps = tx.library().load_voiceprints(&bruno.id)?;
             let mut src = VoiceprintSource {
-                kind: VoiceprintKind::Auto,
                 meeting_id: Some(m.id.clone()),
-                sha256: None,
-                start: 3.0,
-                end: 9.0,
                 ranges: vec![[3.0, 9.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Auto, 3.0, 9.0)
             };
             src.set_speaker(&loaded, outcome.new_speaker);
             vps.embeddings.push(Voiceprint {
@@ -4221,16 +4172,9 @@ mod tests {
         m.speakers[1].assignment = Assignment::Confirmed;
         let mut existing_vps = schema::Voiceprints::empty(bruno.id.clone());
         let mut orig_src = VoiceprintSource {
-            kind: VoiceprintKind::Confirmation,
             meeting_id: Some(m.id.clone()),
-            sha256: None,
-            start: 15.0,
-            end: 18.0,
             ranges: vec![[15.0, 18.0]],
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Confirmation, 15.0, 18.0)
         };
         orig_src.set_speaker(&m, sid(2));
         existing_vps.embeddings.push(Voiceprint {
@@ -4273,16 +4217,9 @@ mod tests {
             let loaded = tx.library().load_meeting(&m.id)?;
             let mut vps = tx.library().load_voiceprints(&bruno.id)?;
             let mut new_src = VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
-                sha256: None,
-                start: 3.0,
-                end: 9.0,
                 ranges: vec![[3.0, 9.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 3.0, 9.0)
             };
             new_src.set_speaker(&loaded, sid(2));
             vps.embeddings.push(Voiceprint {
@@ -4396,15 +4333,9 @@ mod tests {
 
         // Explicit split time keeps words strictly inside their saved segment bounds.
         let timed = Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 0.0,
-            end: 10.0,
-            text: "first second".into(),
             original_text: Some("first wrong".into()),
             words: make_words(&[("first", 0.0, 5.0), ("second", 5.0, 10.0)]),
-            speech_overlap: Vec::new(),
+            ..Segment::new(0, "t0", Some(sid(1)), 0.0, 10.0, "first second")
         };
         let (l, r, t) = split_segment_at_word(&timed, 1, Some(8.0), 5).unwrap();
         assert!((t - 8.0).abs() < 1e-6);
@@ -4752,16 +4683,8 @@ mod tests {
         m.speakers[1].assignment = Assignment::Confirmed;
         let mut orig_vps = schema::Voiceprints::empty(bruno.id.clone());
         let mut centroid_src = VoiceprintSource {
-            kind: VoiceprintKind::Confirmation,
             meeting_id: Some(m.id.clone()),
-            sha256: None,
-            start: 15.0,
-            end: 18.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Confirmation, 15.0, 18.0)
         };
         centroid_src.set_speaker(&m, sid(2));
         orig_vps.embeddings.push(Voiceprint {
@@ -4808,16 +4731,9 @@ mod tests {
             let mut vps = tx.library().load_voiceprints(&bruno.id)?;
             vps.embeddings.retain(|vp| vp.id != "vp-bruno-centroid");
             let mut ranged_src = VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
-                sha256: None,
-                start: 3.0,
-                end: 9.0,
                 ranges: vec![[3.0, 9.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 3.0, 9.0)
             };
             ranged_src.set_speaker(&loaded, sid(2));
             vps.embeddings.push(Voiceprint {
@@ -4997,16 +4913,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(meeting.id.clone()),
-                sha256: None,
-                start: 12.0,
-                end: 14.0,
                 ranges: vec![[12.0, 14.0]],
                 speaker_id: Some(sid(1)),
-                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 12.0, 14.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -5148,16 +5059,15 @@ mod tests {
                 dim: 2,
                 vector_b64: schema::encode_vector(&[0.6, 0.8]),
                 source: schema::VoiceprintSource {
-                    kind: VoiceprintKind::Confirmation,
                     meeting_id: Some(m.id.clone()),
                     sha256: Some("aa".repeat(32)),
-                    start: f64::from(from),
-                    end: f64::from(to),
                     ranges: vec![[from, to]],
                     speaker_id: Some(sid(1)),
-                    speaker_track: None,
-                    speaker_namespace: String::new(),
-                    line: None,
+                    ..schema::VoiceprintSource::new(
+                        VoiceprintKind::Confirmation,
+                        f64::from(from),
+                        f64::from(to),
+                    )
                 },
                 device: None,
                 strength: Strength::Confirmed,
@@ -5409,16 +5319,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(meeting.id.clone()),
-                sha256: None,
-                start,
-                end,
                 ranges: vec![[start as f32, end as f32]],
                 speaker_id: Some(speaker),
-                speaker_track: None,
                 speaker_namespace: meeting.speaker_namespace.clone(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, start, end)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -5761,39 +5666,9 @@ mod tests {
             schema::GroupOrigin::Auto { score: 0.9 },
         ));
         m.segments = vec![
-            Segment {
-                id: 0,
-                track: "t0".into(),
-                speaker: Some(sid(1)),
-                start: 1.0,
-                end: 9.0,
-                text: "First speaker stays.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 1,
-                track: "t0".into(),
-                speaker: Some(sid(2)),
-                start: 10.0,
-                end: 11.5,
-                text: "Second speaker keeps.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 2,
-                track: "t0".into(),
-                speaker: Some(sid(3)),
-                start: 12.0,
-                end: 14.0,
-                text: "Grouped member moves.".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
+            Segment::new(0, "t0", Some(sid(1)), 1.0, 9.0, "First speaker stays."),
+            Segment::new(1, "t0", Some(sid(2)), 10.0, 11.5, "Second speaker keeps."),
+            Segment::new(2, "t0", Some(sid(3)), 12.0, 14.0, "Grouped member moves."),
         ];
         let (_tmp, lib) = merge_library(&m, &[&ana]);
         let spec = plan_line_merge(&m, &[1], MergeKeep::First).unwrap();
@@ -5818,16 +5693,10 @@ mod tests {
         m2.speakers[1].score = Some(0.89);
         let mut prints = schema::Voiceprints::empty(bruno.id.clone());
         let mut src = VoiceprintSource {
-            kind: VoiceprintKind::Auto,
             meeting_id: Some(m2.id.clone()),
             sha256: Some("aa".repeat(32)),
-            start: 1.0,
-            end: 3.0,
             ranges: vec![[1.0, 3.0]],
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Auto, 1.0, 3.0)
         };
         src.set_speaker(&m2, sid(2));
         prints.embeddings.push(Voiceprint {
@@ -6001,16 +5870,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[0.0, 1.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
                 sha256: Some("aa".repeat(32)),
-                start: fp2.start,
-                end: fp2.end,
                 ranges: vec![[fp2.start as f32, fp2.end as f32]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
                 line: Some(fp2.clone()),
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, fp2.start, fp2.end)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -6099,16 +5963,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(MeetingId::parse("m-999999").unwrap()),
                 sha256: Some("bb".repeat(32)),
-                start: 1.0,
-                end: 4.0,
                 ranges: vec![[1.0, 4.0]],
                 speaker_id: Some(sid(1)),
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 1.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -6129,16 +5988,10 @@ mod tests {
                 ("vp-post-live", VoiceprintKind::LiveConfirmation),
             ] {
                 let mut src = VoiceprintSource {
-                    kind,
                     meeting_id: Some(m.id.clone()),
                     sha256: Some("aa".repeat(32)),
-                    start: 15.0,
-                    end: 18.0,
                     ranges: vec![[15.0, 18.0]],
-                    speaker_id: None,
-                    speaker_track: None,
-                    speaker_namespace: String::new(),
-                    line: None,
+                    ..VoiceprintSource::new(kind, 15.0, 18.0)
                 };
                 src.set_speaker(&after_merge, sid(1));
                 vps.embeddings.push(Voiceprint {
@@ -6190,50 +6043,17 @@ mod tests {
             [sid(3)],
             schema::GroupOrigin::Auto { score: 0.9 },
         ));
-        let seg0 = Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(sid(2)),
-            start: 1.0,
-            end: 4.0,
-            text: "Kept S2 opening.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        let seg1 = Segment {
-            id: 1,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 5.0,
-            end: 7.0,
-            text: "Raw S1 part of moved run.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        let seg2 = Segment {
-            id: 2,
-            track: "t0".into(),
-            speaker: Some(sid(3)),
-            start: 8.0,
-            end: 11.0,
-            text: "Grouped S3 part of moved run.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        let seg3 = Segment {
-            id: 3,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 15.0,
-            end: 18.0,
-            text: "Remaining S1 tail.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
+        let seg0 = Segment::new(0, "t0", Some(sid(2)), 1.0, 4.0, "Kept S2 opening.");
+        let seg1 = Segment::new(1, "t0", Some(sid(1)), 5.0, 7.0, "Raw S1 part of moved run.");
+        let seg2 = Segment::new(
+            2,
+            "t0",
+            Some(sid(3)),
+            8.0,
+            11.0,
+            "Grouped S3 part of moved run.",
+        );
+        let seg3 = Segment::new(3, "t0", Some(sid(1)), 15.0, 18.0, "Remaining S1 tail.");
         m.utterance_people.push(UtterancePerson {
             track: "t0".into(),
             start: seg3.start,
@@ -6272,39 +6092,9 @@ mod tests {
             required_lines: 2,
             at: schema::now(),
         });
-        let seg0 = Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 1.0,
-            end: 4.0,
-            text: "First live turn.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        let seg1 = Segment {
-            id: 1,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 5.0,
-            end: 8.0,
-            text: "Second live turn.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        let seg2 = Segment {
-            id: 2,
-            track: "t0".into(),
-            speaker: Some(sid(2)),
-            start: 9.0,
-            end: 12.0,
-            text: "Next speaker.".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 4.0, "First live turn.");
+        let seg1 = Segment::new(1, "t0", Some(sid(1)), 5.0, 8.0, "Second live turn.");
+        let seg2 = Segment::new(2, "t0", Some(sid(2)), 9.0, 12.0, "Next speaker.");
         for (decision, seg) in [(1u64, &seg0), (2u64, &seg1)] {
             m.live_attributions
                 .push(crate::live_identity::LiveAttribution {
@@ -6349,16 +6139,10 @@ mod tests {
             ("vp-live-2", 5.0_f64, 8.0_f64),
         ] {
             let mut src = VoiceprintSource {
-                kind: VoiceprintKind::LiveConfirmation,
                 meeting_id: Some(m.id.clone()),
                 sha256: Some("aa".repeat(32)),
-                start,
-                end,
                 ranges: vec![[start as f32, end as f32]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::LiveConfirmation, start, end)
             };
             src.set_speaker(&m, sid(1));
             prints.embeddings.push(Voiceprint {
@@ -6681,16 +6465,10 @@ mod tests {
         m.speakers[1].clean_speech = Vec::new();
         let mut prints = schema::Voiceprints::empty(ana.id.clone());
         let mut pre_src = VoiceprintSource {
-            kind: VoiceprintKind::Confirmation,
             meeting_id: Some(m.id.clone()),
             sha256: Some("aa".repeat(32)),
-            start: 1.0,
-            end: 4.0,
             ranges: vec![[1.0, 4.0]],
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(VoiceprintKind::Confirmation, 1.0, 4.0)
         };
         pre_src.set_speaker(&m, sid(1));
         prints.embeddings.push(Voiceprint {
@@ -6709,16 +6487,11 @@ mod tests {
             dim: 2,
             vector_b64: schema::encode_vector(&[0.0, 1.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(MeetingId::parse("m-222222").unwrap()),
                 sha256: Some("bb".repeat(32)),
-                start: 1.0,
-                end: 4.0,
                 ranges: vec![[1.0, 4.0]],
                 speaker_id: Some(sid(1)),
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 1.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -6736,16 +6509,10 @@ mod tests {
             let mut vps = tx.library().load_voiceprints(&ana.id)?;
             vps.embeddings.retain(|vp| vp.id != "vp-pre-conf");
             let mut post_src = VoiceprintSource {
-                kind: VoiceprintKind::Confirmation,
                 meeting_id: Some(m.id.clone()),
                 sha256: Some("aa".repeat(32)),
-                start: 15.0,
-                end: 18.0,
                 ranges: vec![[15.0, 18.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Confirmation, 15.0, 18.0)
             };
             post_src.set_speaker(&after_merge, sid(1));
             vps.embeddings.push(Voiceprint {

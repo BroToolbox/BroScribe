@@ -7920,17 +7920,7 @@ mod tests {
     }
 
     fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
-        Segment {
-            original_text: None,
-            speech_overlap: Vec::new(),
-            id,
-            track: "t0".into(),
-            speaker: Some(sid(speaker)),
-            start,
-            end: start + 2.0,
-            text: text.into(),
-            words: Vec::new(),
-        }
+        Segment::new(id, "t0", Some(sid(speaker)), start, start + 2.0, text)
     }
 
     fn meeting() -> Meeting {
@@ -9317,16 +9307,15 @@ mod tests {
     /// well past a row in every layout.
     pub(super) fn long_transcript(m: &mut Meeting, _: &Synthetic) {
         m.duration_s = 400.;
-        m.segments.extend((4..44).map(|n| Segment {
-            original_text: None,
-            speech_overlap: Vec::new(),
-            id: n,
-            track: "t0".into(),
-            speaker: Some(sid(1 + n % 3)),
-            start: f64::from(n) * 8.,
-            end: f64::from(n) * 8. + 5.,
-            text: format!("synthetic line {n} about the observatory rota"),
-            words: Vec::new(),
+        m.segments.extend((4..44).map(|n| {
+            Segment::new(
+                n,
+                "t0",
+                Some(sid(1 + n % 3)),
+                f64::from(n) * 8.,
+                f64::from(n) * 8. + 5.,
+                format!("synthetic line {n} about the observatory rota"),
+            )
         }));
     }
 
@@ -9775,17 +9764,14 @@ mod tests {
 
     /// Voice 1 says segments 1 and 4 back to back (one line).
     fn merged(m: &mut Meeting, _: &Synthetic) {
-        m.segments.push(Segment {
-            original_text: None,
-            speech_overlap: Vec::new(),
-            id: 4,
-            track: "t0".into(),
-            speaker: Some(sid(1)),
-            start: 8.5,
-            end: 9.5,
-            text: "more from one".into(),
-            words: Vec::new(),
-        });
+        m.segments.push(Segment::new(
+            4,
+            "t0",
+            Some(sid(1)),
+            8.5,
+            9.5,
+            "more from one",
+        ));
     }
 
     fn draw(window: &WindowHandle<MeetingView>, cx: &mut TestAppContext) {
@@ -11652,16 +11638,15 @@ mod tests {
         let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), listing_cli());
         let mut meeting = lib.load_meeting(&fixture.meeting).unwrap();
         meeting.segments = (0..60)
-            .map(|id| Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id,
-                track: "mic".into(),
-                speaker: Some(sid(1 + id % 2)),
-                start: f64::from(id) * 10.,
-                end: f64::from(id) * 10. + 1.,
-                text: format!("Synthetic orbit line {id}"),
-                words: vec![],
+            .map(|id| {
+                Segment::new(
+                    id,
+                    "mic",
+                    Some(sid(1 + id % 2)),
+                    f64::from(id) * 10.,
+                    f64::from(id) * 10. + 1.,
+                    format!("Synthetic orbit line {id}"),
+                )
             })
             .collect();
         meeting.duration_s = 600.;
@@ -14860,16 +14845,15 @@ mod tests {
             for speaker in &mut meeting.speakers {
                 speaker.talk_s = 10.;
             }
-            meeting.segments.extend([1, 2].map(|n| Segment {
-                original_text: None,
-                id: n + 4,
-                track: "t0".into(),
-                speaker: Some(sid(n)),
-                start: 20. + f64::from(n) * 4.,
-                end: 22. + f64::from(n) * 4.,
-                text: format!("Synthetic sample {n}"),
-                words: vec![],
-                speech_overlap: vec![],
+            meeting.segments.extend([1, 2].map(|n| {
+                Segment::new(
+                    n + 4,
+                    "t0",
+                    Some(sid(n)),
+                    20. + f64::from(n) * 4.,
+                    22. + f64::from(n) * 4.,
+                    format!("Synthetic sample {n}"),
+                )
             }));
         });
         let (shell, window) =
@@ -15980,16 +15964,15 @@ mod tests {
     fn speaker_filter_preserves_original_transcript_indices(cx: &mut TestAppContext) {
         let (handle, _, _, _, _dir) = open_edited(cx, |m, _| {
             m.segments = (0..4)
-                .map(|i| broscribe_core::schema::Segment {
-                    original_text: None,
-                    speech_overlap: Vec::new(),
-                    id: i + 100,
-                    track: "mixed".into(),
-                    speaker: Some(sid(i % 2 + 1)),
-                    start: f64::from(10 * i),
-                    end: f64::from(10 * i + 5),
-                    text: format!("Synthetic words {}", i + 1),
-                    words: Vec::new(),
+                .map(|i| {
+                    broscribe_core::schema::Segment::new(
+                        i + 100,
+                        "mixed",
+                        Some(sid(i % 2 + 1)),
+                        f64::from(10 * i),
+                        f64::from(10 * i + 5),
+                        format!("Synthetic words {}", i + 1),
+                    )
                 })
                 .collect();
         });
@@ -16943,16 +16926,8 @@ mod tests {
                 ),
             ]
             .into_iter()
-            .map(|(id, start, end, text)| broscribe_core::schema::Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id,
-                track: "mixed".into(),
-                speaker: Some(sid(1)),
-                start,
-                end,
-                text: text.into(),
-                words: Vec::new(),
+            .map(|(id, start, end, text)| {
+                broscribe_core::schema::Segment::new(id, "mixed", Some(sid(1)), start, end, text)
             })
             .collect();
         });
@@ -18648,19 +18623,16 @@ mod lane_tests {
             at_s: 7.,
             text: "Read synthetic test".into(),
         }];
-        meeting
-            .segments
-            .extend((10..100).map(|id| broscribe_core::schema::Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
+        meeting.segments.extend((10..100).map(|id| {
+            broscribe_core::schema::Segment::new(
                 id,
-                track: "t0".into(),
-                start: f64::from(id) * 5.,
-                end: f64::from(id) * 5. + 2.,
-                text: format!("Invented line {id}"),
-                speaker: Some(SpeakerId::new(id % 2 + 1).unwrap()),
-                words: Vec::new(),
-            }));
+                "t0",
+                Some(SpeakerId::new(id % 2 + 1).unwrap()),
+                f64::from(id) * 5.,
+                f64::from(id) * 5. + 2.,
+                format!("Invented line {id}"),
+            )
+        }));
         meeting.duration_s = 510.;
         meeting.set_review_notes(ReviewSource::LivePreview, ["Check the notes".to_owned()]);
         lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
@@ -19572,17 +19544,14 @@ mod lane_tests {
                 sp.assignment = Assignment::None;
                 sp.centroid = Some(Centroid::new(&embed_model_setup, &[0.0, 1.0, 0.0, 0.0], 1));
                 m.speakers.push(sp);
-                m.segments.push(Segment {
-                    id: 99,
-                    track: "system".into(),
-                    start: 50.0,
-                    end: 52.0,
-                    text: "Brief remark".into(),
-                    original_text: None,
-                    speaker: Some(sid(9)),
-                    words: Vec::new(),
-                    speech_overlap: Vec::new(),
-                });
+                m.segments.push(Segment::new(
+                    99,
+                    "system",
+                    Some(sid(9)),
+                    50.0,
+                    52.0,
+                    "Brief remark",
+                ));
             });
 
         // Initially S9 is too short to appear in `needs_names`.
@@ -19609,17 +19578,14 @@ mod lane_tests {
         sp2.assignment = Assignment::None;
         sp2.centroid = Some(Centroid::new(&embed_model, &[0.0, 1.0, 0.0, 0.0], 1));
         second.speakers.push(sp2);
-        second.segments.push(Segment {
-            id: 1,
-            track: "system".into(),
-            start: 0.0,
-            end: 9.0,
-            text: "Follow up remark".into(),
-            original_text: None,
-            speaker: Some(sid(1)),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
+        second.segments.push(Segment::new(
+            1,
+            "system",
+            Some(sid(1)),
+            0.0,
+            9.0,
+            "Follow up remark",
+        ));
         ops::with_index(&lib, |tx, index| {
             tx.create_meeting_dir(&second)?;
             tx.save_meeting(&second)?;
@@ -20169,15 +20135,8 @@ mod lane_tests {
         let (meeting, visual, _app, lib, s, _dir) =
             fixture::open_edited_rooted(cx, |meeting, _| {
                 let mk = |id, speaker, start, end, text: &str, orig: Option<&str>| Segment {
-                    id,
-                    track: "system".into(),
-                    start,
-                    end,
-                    text: text.into(),
                     original_text: orig.map(str::to_owned),
-                    speaker: Some(speaker),
-                    words: Vec::new(),
-                    speech_overlap: Vec::new(),
+                    ..Segment::new(id, "system", Some(speaker), start, end, text)
                 };
                 meeting.segments = vec![
                     mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
@@ -20262,16 +20221,8 @@ mod lane_tests {
         let s2 = SpeakerId::new(2).unwrap();
         let (meeting, visual, _app, lib, s, _dir) =
             fixture::open_edited_rooted(cx, |meeting, _| {
-                let mk = |id, speaker, start, end, text: &str| Segment {
-                    id,
-                    track: "system".into(),
-                    start,
-                    end,
-                    text: text.into(),
-                    original_text: None,
-                    speaker: Some(speaker),
-                    words: Vec::new(),
-                    speech_overlap: Vec::new(),
+                let mk = |id, speaker, start, end, text: &str| {
+                    Segment::new(id, "system", Some(speaker), start, end, text)
                 };
                 meeting.segments = vec![mk(7, s1, 1.0, 2.0, "Alpha"), mk(8, s2, 3.0, 4.0, "Bravo")];
             });
@@ -20288,17 +20239,8 @@ mod lane_tests {
         // Introduce a duplicate segment ID 7 on disk before saving.
         lib.write(|tx| {
             let mut m = tx.load_meeting(&s.meeting)?;
-            m.segments.push(Segment {
-                id: 7,
-                track: "system".into(),
-                start: 5.0,
-                end: 6.0,
-                text: "Shadow".into(),
-                original_text: None,
-                speaker: Some(s2),
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            });
+            m.segments
+                .push(Segment::new(7, "system", Some(s2), 5.0, 6.0, "Shadow"));
             tx.save_meeting(&m)
         })
         .unwrap();
@@ -20342,16 +20284,8 @@ mod lane_tests {
         let s1 = SpeakerId::new(1).unwrap();
         let s2 = SpeakerId::new(2).unwrap();
         let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
-            let mk = |id, speaker, start, end, text: &str| Segment {
-                id,
-                track: "system".into(),
-                start,
-                end,
-                text: text.into(),
-                original_text: None,
-                speaker: Some(speaker),
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
+            let mk = |id, speaker, start, end, text: &str| {
+                Segment::new(id, "system", Some(speaker), start, end, text)
             };
             meeting.segments = vec![mk(7, s1, 1.0, 2.0, "No"), mk(8, s2, 3.0, 4.0, "Yes")];
         });
