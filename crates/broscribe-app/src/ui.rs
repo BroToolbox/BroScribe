@@ -7943,6 +7943,170 @@ mod tests {
     }
 
     #[gpui::test]
+    fn deleting_visible_row_during_held_search_keeps_neighbour_selected(cx: &mut TestAppContext) {
+        use broscribe_core::index::SearchQuery;
+        use broscribe_core::schema::{Meeting, Source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    |_, _| Ok(serde_json::json!({ "results": [] })),
+                ),
+                cx,
+            )
+        });
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let now = broscribe_core::schema::now();
+        let make = |title: &str, days_ago: i64| {
+            let mut m = Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                Source::Import,
+                now - chrono::TimeDelta::days(days_ago),
+            );
+            m.title = Some(title.into());
+            m
+        };
+        let a = make("Alpha meeting", 0);
+        let b = make("Beta meeting", 1);
+        let c = make("Needle C", 2);
+        let d = make("Needle D", 3);
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            for m in [&a, &b, &c, &d] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+        let list = main.read_with(visual, |m, _| m.library.clone());
+
+        // Prime initial index reconciliation so returning to Meetings does not treat
+        // the already-loaded index as an unseen external change and cancel the held search.
+        let rev = broscribe_core::index::Index::open_unmigrated(lib.root())
+            .unwrap()
+            .read_revision()
+            .unwrap();
+        state.update(visual, |s, cx| {
+            s.reconcile_index(lib.root().to_path_buf(), Some(rev), cx)
+        });
+        visual.run_until_parked();
+
+        // Select C in the loaded [A, B, C, D] list.
+        visual.update(|window, cx| {
+            list.update(cx, |view, cx| view.focus_list(window, cx));
+        });
+        for _ in 0..3 {
+            visual.simulate_keystrokes("down");
+        }
+        assert_eq!(
+            list.read_with(visual, |v, _| v.selected_meeting().cloned()),
+            Some(c.id.clone()),
+            "precondition: C is selected in loaded Meetings list"
+        );
+
+        // Start a held text search matching only C and D while [A, B, C, D] remain visible.
+        let held = state.update(visual, |s, cx| {
+            s.hold_search_query_for_test(
+                SearchQuery {
+                    text: Some("Needle".into()),
+                    prefix: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        visual.update(|window, cx| {
+            let input = list.read(cx).test_search_input().clone();
+            input.update(cx, |input, cx| input.set_value("Needle", window, cx));
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            list.read_with(visual, |v, cx| v.filters(cx).text),
+            "Needle",
+            "precondition: search box holds the pending text query"
+        );
+        assert_eq!(
+            state.read_with(visual, |s, _| (
+                s.search().generation(),
+                s.search().loading(),
+                s.search().results().len()
+            )),
+            (
+                held.generation(),
+                Some(crate::views::library::pages::Load::Search),
+                4
+            ),
+            "precondition: held text search is still in flight while [A, B, C, D] remain visible"
+        );
+
+        // Open C from the still-visible rows so Back history captures the Meetings place.
+        visual.update(|window, cx| {
+            list.update(cx, |view, cx| view.focus_list(window, cx));
+        });
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |s, _| (
+                s.route().selected_meeting().cloned(),
+                s.search().generation()
+            )),
+            (Some(c.id.clone()), held.generation()),
+            "opening C must keep held search active"
+        );
+
+        // Delete C while the text search is still held.
+        state.update(visual, |s, cx| {
+            s.meeting_deleted(
+                c.id.clone(),
+                Some("Needle C"),
+                0,
+                &serde_json::Value::Null,
+                false,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |s, _| (s.route().clone(), s.search().generation())),
+            (Route::Meetings, held.generation()),
+            "returning to Meetings after delete must keep held search active"
+        );
+
+        // Remove C from the index and release the held search; it finishes with [D]
+        // and D must remain selected.
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            index.remove_meeting(tx, &c.id)?;
+            Ok(())
+        })
+        .unwrap();
+        let generation = held.generation();
+        let outcome = state.read_with(visual, |s, _| held.run(lib.root(), s.cli(), s.config()));
+        let applied = state.update(visual, |s, cx| s.apply_search(generation, outcome, cx));
+        assert!(applied, "held search must still be the active generation");
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            let ids: Vec<_> = s.search().results().iter().map(|h| &h.meeting_id).collect();
+            assert_eq!(ids, vec![&d.id]);
+        });
+        assert_eq!(
+            list.read_with(visual, |v, _| v.selected_meeting().cloned()),
+            Some(d.id.clone()),
+            "deleting visible row C during a held search must keep neighbour D selected"
+        );
+    }
+
+    #[gpui::test]
     fn back_scans_the_library_at_most_once(cx: &mut TestAppContext) {
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
 

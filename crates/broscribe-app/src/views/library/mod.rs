@@ -1426,7 +1426,9 @@ impl LibraryView {
         neighbours: [Option<MeetingId>; 2],
         cx: &mut Context<Self>,
     ) {
-        if self.rows.is_empty() || !self.state.read(cx).search().lists_current_query() {
+        let search = self.state.read(cx).search();
+        let row = meeting_row(&self.rows, search.results(), id);
+        if row.is_none() && !search.lists_current_query() {
             self.pending_delete_selection = Some((id.clone(), neighbours));
             self.selected = None;
             self.selected_id = None;
@@ -1434,8 +1436,7 @@ impl LibraryView {
             return;
         }
         self.pending_delete_selection = None;
-        let row =
-            meeting_row(&self.rows, self.state.read(cx).search().results(), id).or(self.selected);
+        let row = row.or(self.selected);
         let next = next_meeting_row(&self.rows, row, true)
             .or_else(|| row.and_then(|row| next_meeting_row(&self.rows, Some(row), false)));
         self.selected = next;

@@ -2956,8 +2956,17 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn hold_search_for_test(&mut self, cx: &mut Context<Self>) -> PageJob {
+        self.hold_search_query_for_test(SearchQuery::default(), cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_search_query_for_test(
+        &mut self,
+        query: SearchQuery,
+        cx: &mut Context<Self>,
+    ) -> PageJob {
         self.search_refresh_pending = false;
-        let job = self.search.start(SearchQuery::default());
+        let job = self.search.start(query);
         cx.notify();
         job
     }
