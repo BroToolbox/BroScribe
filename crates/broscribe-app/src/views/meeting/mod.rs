@@ -17314,6 +17314,34 @@ mod lane_tests {
         })
         .unwrap();
 
+        // Connect a daemon with an active live recording so LibraryView already
+        // has a `Now` row even though Meetings has not loaded yet.
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                std::sync::Arc::new(crate::daemon::SocketTransport::new(
+                    dir.path().to_path_buf(),
+                )),
+                cx,
+            )
+        });
+        app.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(
+                serde_json::from_value(json!({
+                    "session_id": "s-live-delete",
+                    "status": "recording",
+                    "started_at": base.started_at,
+                    "elapsed_s": 10.0,
+                    "app": "zoom",
+                    "title": "Active call",
+                    "health": {"tracks": []}
+                }))
+                .unwrap(),
+            );
+            cx.notify();
+        });
+
         app.update(cx, |state, cx| state.open_meeting(c.id.clone(), cx));
         fixture::reply(
             dir.path(),
@@ -17328,6 +17356,10 @@ mod lane_tests {
             app.read_with(&visual, |s, _| s.search().generation()),
             0,
             "Meetings query stays deferred while on Meeting C"
+        );
+        assert!(
+            main.read_with(&visual, |m, cx| m.library_view().read(cx).has_meetings()),
+            "active live recording already populates the Now row before Meetings loads"
         );
 
         visual.update(|window, cx| {
@@ -17358,7 +17390,7 @@ mod lane_tests {
             assert_eq!(
                 library.read(cx).selected_meeting(),
                 Some(&d.id),
-                "deleting C from [A, B, C, D] before Meetings loads must select neighbour D, not A ({})",
+                "deleting C from [A, B, C, D] before Meetings loads must select neighbour D, not Now or A ({})",
                 a.id
             );
         });

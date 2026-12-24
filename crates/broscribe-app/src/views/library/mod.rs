@@ -1426,7 +1426,7 @@ impl LibraryView {
         neighbours: [Option<MeetingId>; 2],
         cx: &mut Context<Self>,
     ) {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() || !self.state.read(cx).search().lists_current_query() {
             self.pending_delete_selection = Some((id.clone(), neighbours));
             self.selected = None;
             self.selected_id = None;

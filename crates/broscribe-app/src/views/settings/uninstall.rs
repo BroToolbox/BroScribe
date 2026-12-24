@@ -581,11 +581,6 @@ impl SettingsView {
         });
     }
 
-    #[cfg(test)]
-    pub(super) fn uninstall_applying(&self) -> bool {
-        matches!(self.uninstall.phase, Phase::Applying)
-    }
-
     pub(super) fn load_uninstall(
         &mut self,
         apply: bool,
@@ -861,7 +856,7 @@ mod tests {
         let null_ids: Report = serde_json::from_value(serde_json::json!({
             "ready": true,
             "confirmation": "synthetic-null-token",
-            "manual_steps": ["Review permissions"],
+            "manual_steps": [UninstallManualStep::ReviewPermissions.english()],
             "manual_step_ids": null,
             "steps": [{
                 "status": "planned",
@@ -875,6 +870,7 @@ mod tests {
         assert_eq!(null_ids.steps[0].resolved_action(), None);
         assert!(null_ids.has_unknown_planned_action());
         assert!(!null_ids.can_confirm());
+        assert_eq!(null_ids.manual_step_ids, Some(Vec::new()));
         assert_eq!(null_ids.manual_step(0), None);
         for locale in Locale::ALL {
             assert_eq!(

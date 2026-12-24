@@ -8539,7 +8539,7 @@ mod tests {
             view2.update(cx, |this, cx| this.load_uninstall(true, window, cx));
         });
         assert!(
-            !view2.read_with(vcx2, |view, _| view.uninstall_applying()),
+            !view2.read_with(vcx2, |view, _| view.uninstall.applying()),
             "apply must refuse unknown planned actions without entering Applying"
         );
     }
