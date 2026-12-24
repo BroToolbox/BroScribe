@@ -5067,9 +5067,12 @@ fn forget_subject(
 /// [`Library::list_people`] skips it.
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
-/// Extension of the second copy of each mark but the ID's that forgetting a
-/// person leaves: forgetting the voice of a namesake replaces only the first.
-const PERSON_MARK: &str = "person";
+/// Ends every mark but the ID's when only a voice was forgotten, which says
+/// nothing about an address.
+const VOICE_ONLY: &str = "voice";
+/// After [`VOICE_ONLY`]: when a person known by that key was forgotten, from
+/// the mark this one replaced.
+const PERSON_BEFORE: &str = "person:";
 
 pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
     root.join(FORGOTTEN_DIR).join(key_digest(key))
@@ -5139,13 +5142,9 @@ pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<Fixed
     Ok(mark.as_deref().and_then(mark_time))
 }
 
-/// The time and nonce in a tombstone, the same in all of one forget.
 fn read_mark(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(text) => {
-            let mark = text.split_once(SCRUB_PENDING).map_or(&*text, |(at, _)| at);
-            Ok(Some(mark.trim().to_owned()))
-        }
+        Ok(mark) => Ok(Some(mark)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io_at(path, e)),
     }
@@ -5153,6 +5152,20 @@ fn read_mark(path: &Path) -> Result<Option<String>> {
 
 fn mark_time(mark: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(mark.split_whitespace().next()?).ok()
+}
+
+/// When the mark at `path` says a person was forgotten, not only a voice.
+fn person_forgotten_at(lib: &Library, path: &Path) -> Result<Option<DateTime<FixedOffset>>> {
+    let Some(mark) = read_mark(path)? else {
+        return Ok(None);
+    };
+    let mut tokens = mark.split_whitespace();
+    if let Some(at) = tokens.find_map(|token| token.strip_prefix(PERSON_BEFORE)) {
+        return Ok(mark_time(at));
+    }
+    let mut tokens = mark.split_whitespace();
+    let voice = tokens.any(|token| token == VOICE_ONLY) || is_old_voice_mark(lib, &mark)?;
+    Ok(mark_time(&mark).filter(|_| !voice))
 }
 
 /// When a person whose name or alias reads as `name` under caption
@@ -5187,26 +5200,25 @@ pub fn address_forgotten_since(
 ) -> Result<bool> {
     let names = name.map(name_keys).into_iter().flatten();
     for key in std::iter::once(fold(address)).chain(names) {
-        let path = tombstone_path(lib.root(), &key);
-        let later = |mark: &String| mark_time(mark).is_some_and(|at| at >= since);
-        if read_mark(&path.with_extension(PERSON_MARK))?.is_some_and(|mark| later(&mark)) {
-            return Ok(true);
-        }
-        if let Some(mark) = read_mark(&path)?.filter(later)
-            && !of_voice_only(lib, &mark)?
-        {
+        if person_forgotten_at(lib, &tombstone_path(lib.root(), &key))? >= Some(since) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether `mark` is from forgetting only a voice: the profile it was for is
-/// still here, and not because forgetting the person was interrupted.
-fn of_voice_only(lib: &Library, mark: &str) -> Result<bool> {
+/// Whether `mark`, from a version that did not write [`VOICE_ONLY`], is from
+/// forgetting only a voice: the profile it was for is still here, and not
+/// because forgetting the person was interrupted.
+fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
+    // All marks of one forget have its time and nonce.
+    fn forget(mark: &str) -> impl Iterator<Item = &str> {
+        let tokens = mark.split_whitespace();
+        tokens.take_while(|token| !token.starts_with(SCRUB_PENDING))
+    }
     for person in lib.list_people()? {
         let own = read_mark(&tombstone_path(lib.root(), person.id.as_str()))?;
-        if own.as_deref() == Some(mark) {
+        if own.is_some_and(|own| forget(&own).eq(forget(mark))) {
             let leaving = crate::cleanup::Target::Person(person.id);
             return Ok(crate::cleanup::pending_entry(lib.root(), &leaving)?.is_none());
         }
@@ -5238,22 +5250,23 @@ fn prepare_tombstone(root: &Path, keys: &HintKeys) -> Result<String> {
 }
 
 /// Finish the other tombstones using the saved digests even when the profile
-/// was removed by an earlier attempt.
-fn write_tombstones(root: &Path, keys: &HintKeys, at: &str, anonymise: bool) -> Result<()> {
+/// was removed by an earlier attempt. `notes` ends the mark of a digest.
+fn write_tombstones(
+    root: &Path,
+    keys: &HintKeys,
+    at: &str,
+    notes: &BTreeMap<String, String>,
+) -> Result<()> {
     let dir = root.join(FORGOTTEN_DIR);
     let id_digest = key_digest(&keys.id);
-    let line = format!("{at}\n");
     for digest in keys.tombstone_digests() {
         if digest != id_digest {
-            let path = dir.join(digest);
-            if anonymise {
-                fsutil::write_atomic(&path.with_extension(PERSON_MARK), line.as_bytes())?;
-            }
-            fsutil::write_atomic(&path, line.as_bytes())?;
+            let note = notes.get(&digest).map_or("", String::as_str);
+            fsutil::write_atomic(&dir.join(digest), format!("{at}{note}\n").as_bytes())?;
         }
     }
     if keys.is_self {
-        fsutil::write_atomic(&tombstone_path(root, "self"), line.as_bytes())?;
+        fsutil::write_atomic(&tombstone_path(root, "self"), format!("{at}\n").as_bytes())?;
     }
     Ok(())
 }
@@ -5578,10 +5591,22 @@ fn forget(
             if anonymise {
                 tx.person_dir_leaving(id)?;
             }
-            prepare_tombstone(&root, &keys)
+            let mut notes = BTreeMap::new();
+            if !anonymise {
+                // Before the ID's mark changes: it tells an old mark of this
+                // voice from the mark of a person.
+                for digest in keys.tombstone_digests() {
+                    let path = root.join(FORGOTTEN_DIR).join(&digest);
+                    let person = person_forgotten_at(&lib, &path)?.map_or_else(String::new, |at| {
+                        format!(" {PERSON_BEFORE}{}", at.to_rfc3339())
+                    });
+                    notes.insert(digest, format!(" {VOICE_ONLY}{person}"));
+                }
+            }
+            Ok((prepare_tombstone(&root, &keys)?, notes))
         };
-        let record = |tx: &mut WriteTx<'_>, at: String| {
-            write_tombstones(&root, &keys, &at, anonymise)?;
+        let record = |tx: &mut WriteTx<'_>, (at, notes): (String, BTreeMap<_, _>)| {
+            write_tombstones(&root, &keys, &at, &notes)?;
             if !actions.is_empty() {
                 let mut items = crate::manual_actions::load(&lib)?;
                 for item in &mut items {

@@ -178,6 +178,7 @@ fn offered_addresses(
     use crate::fold;
     use crate::names::folded_name;
     use crate::schema::{Assignment, Participant, Person};
+    use std::collections::HashSet;
     let rows = &meeting.participants;
     let has = |person: &Person, address: &str| person.emails.iter().any(|e| fold(e) == address);
     // An address belongs to the one live profile that has it, else to the
@@ -188,22 +189,19 @@ fn offered_addresses(
         holders.next().filter(|_| holders.next().is_none())
     };
     let linked = |row: &Participant| people.get(row.person_id.as_ref()?);
-    let is_user = |person: &Person| {
-        let own = |row: &Participant| {
-            let holder = holder(row).map(|holder| &holder.id);
-            row.is_self && [holder, row.person_id.as_ref()].contains(&Some(&person.id))
-        };
-        person.is_self || rows.iter().any(own)
-    };
-    let is_users = |address: &str| {
-        let theirs = |row: &Participant| {
-            row.is_self && (row.email.as_deref()).is_some_and(|own| fold(own) == address)
-        };
-        rows.iter().any(theirs)
-            || people
-                .iter()
-                .any(|person| is_user(person) && has(person, address))
-    };
+    // The user's profiles and addresses.
+    let own: Vec<_> = rows.iter().filter(|row| row.is_self).collect();
+    let own_ids: HashSet<_> = (own.iter())
+        .flat_map(|row| [row.person_id.as_ref(), holder(row).map(|person| &person.id)])
+        .flatten()
+        .chain(people.iter().filter(|p| p.is_self).map(|p| &p.id))
+        .collect();
+    let own_addresses: HashSet<_> = (people.iter())
+        .filter(|person| own_ids.contains(&person.id))
+        .flat_map(|person| &person.emails)
+        .chain(own.iter().filter_map(|row| row.email.as_ref()))
+        .map(|address| fold(address))
+        .collect();
 
     let calendar = |row: &&Participant| row.evidence.iter().any(|e| e == "calendar");
     let invited = rows.iter().filter(calendar).filter_map(|row| {
@@ -218,10 +216,16 @@ fn offered_addresses(
         .filter_map(|(_, _, name)| name.map(folded_name))
         .filter(|name| !name.is_empty())
         .collect();
-    let by_user = |row: &&Participant| row.evidence.iter().any(|e| e == "user");
+    // By the user: while recording, or in an import by an address of theirs.
+    let chosen = rows.iter().filter_map(|row| {
+        let person = linked(row)?;
+        let address = row.email.as_deref().filter(|_| row.evidence.is_empty());
+        let imported = address.is_some_and(|address| has(person, &fold(address)));
+        (imported || row.evidence.iter().any(|e| e == "user")).then_some(person)
+    });
     let voices = meeting.speakers.iter();
     let voices = voices.filter(|speaker| speaker.assignment == Assignment::Confirmed);
-    let certain = (rows.iter().filter(by_user).filter_map(linked))
+    let certain = chosen
         .chain(voices.filter_map(|speaker| people.get(speaker.person_id.as_ref()?)))
         .filter(|person| {
             let mut names = std::iter::once(&person.name).chain(&person.aliases);
@@ -244,7 +248,7 @@ fn offered_addresses(
             };
             fold(address) == key || person.is_some_and(theirs)
         });
-        let users = person.is_some_and(is_user) || is_users(&key);
+        let users = person.is_some_and(|p| own_ids.contains(&p.id)) || own_addresses.contains(&key);
         if !taken && !users && check_address(address).is_ok() && !forgotten(&key, name) {
             offered.push((person, address));
         }
@@ -810,6 +814,15 @@ mod tests {
         // earlier version copied theirs into the row, and Ada has it now.
         let chosen = row("user", BO, "Bo Example", "ada@work.test");
         assert_eq!(offered(&[chosen], &[]), ["bo@new.test"]);
+        // An import by an address of theirs, not by a name.
+        let imported = |email: &str| {
+            let evidence = vec![];
+            let row = row("", ADA, "Ada Example", email);
+            offered(&[Participant { evidence, ..row }], &[])
+        };
+        assert_eq!(imported("Ada@work.test"), ["ada@home.test"]);
+        assert_eq!(imported(""), NONE);
+        assert_eq!(imported("bo@new.test"), NONE);
         // A name may be the other Sam's. A guest without an invitation, and
         // a person whose profile is gone, have no address to offer.
         for unknown in [

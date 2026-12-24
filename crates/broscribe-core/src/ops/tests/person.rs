@@ -1800,6 +1800,15 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
     }
 }
 
+/// Leaves only the time in every mark, as the first versions wrote them.
+fn as_old_marks(lib: &Library) {
+    for entry in fs::read_dir(lib.root().join(FORGOTTEN_DIR)).unwrap() {
+        let path = entry.unwrap().path();
+        let mark = fs::read_to_string(&path).unwrap();
+        fs::write(&path, mark.split_whitespace().next().unwrap()).unwrap();
+    }
+}
+
 /// Typing a name on a voice makes a profile without an address, and leaves the
 /// invited guest of that name unlinked.
 #[test]
@@ -1818,13 +1827,55 @@ fn a_guest_forgotten_by_name_is_not_offered() {
         let meeting = lib.load_meeting(&mid(MA)).unwrap();
         FollowUp::participant_addresses(&lib, &meeting).unwrap()
     };
-    with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
-    assert_eq!(offered(), ["ana@work.example"]);
+    let forget_voice_of =
+        |id: &str| with_index(&lib, |tx, index| forget_voice(tx, index, id)).unwrap();
+    // Also when an earlier version forgot the voice, and again after that.
+    for _ in 0..2 {
+        forget_voice_of(ANA);
+        assert_eq!(offered(), ["ana@work.example"]);
+        as_old_marks(&lib);
+        assert_eq!(offered(), ["ana@work.example"]);
+    }
     with_index(&lib, |tx, index| forget_person(tx, index, ANA)).unwrap();
+    as_old_marks(&lib);
     assert!(offered().is_empty());
     // The voice of a namesake later does not bring the address back.
-    with_index(&lib, |tx, index| forget_voice(tx, index, CAI)).unwrap();
-    assert!(offered().is_empty());
+    for _ in 0..2 {
+        forget_voice_of(CAI);
+        assert!(offered().is_empty());
+    }
+}
+
+/// The merge removes the profile that the marks of the voice were for.
+#[test]
+fn a_voice_forgotten_before_a_merge_hides_no_address() {
+    use crate::follow_up::FollowUp;
+    let mut ana = Person::new(pid(ANA), "Ana Example");
+    ana.emails = vec!["ana@work.example".into()];
+    let mut invited = meeting(MA, 1, vec![]);
+    invited.participants = vec![Participant {
+        name: Some("Ana Example".into()),
+        email: Some("ana@work.example".into()),
+        person_id: Some(pid(ANA)),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    }];
+    let bia = Person::new(pid(BIA), "Bia Example");
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (bia, vec![])], vec![invited]);
+    with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    })
+    .unwrap();
+    let meeting = lib.load_meeting(&mid(MA)).unwrap();
+    let offered = FollowUp::participant_addresses(&lib, &meeting).unwrap();
+    assert_eq!(offered, ["ana@work.example"]);
 }
 
 #[test]

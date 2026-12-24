@@ -309,6 +309,7 @@
     "files": [
       ".lock",
       ".lock-waiters",
+      "actions.json",
       ".index/broscribe.sqlite",
       ".index/broscribe.sqlite-wal",
       ".index/broscribe.sqlite-shm",
@@ -330,6 +331,7 @@
       "people/.merge-redirects/p-^.json",
       ".live/*.json",
       ".queue/.lock",
+      ".queue/.cleanup-fence",
       ".queue/batch-[.json",
       ".queue/j-[/job.json",
       ".queue/.quarantine/]/job.json",
@@ -379,6 +381,7 @@
     ],
     "trees": [],
     "atomic": [
+      "actions.json",
       ".index/pending.json",
       ".index/cleanup-receipt-).json",
       ".reresolve-in-flight.json",
