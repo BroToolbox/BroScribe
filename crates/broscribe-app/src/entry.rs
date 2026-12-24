@@ -1241,7 +1241,7 @@ fn launched(
     .detach();
 
     // Where the windows are, for the next launch.
-    cx.on_app_quit(ui_state::save).detach();
+    cx.on_app_quit(ui_state::flush_on_quit).detach();
 
     state.update(cx, |state, cx| state.refresh_all(cx));
 }
