@@ -877,7 +877,6 @@ mod tests {
             .unwrap();
         let rev1 = meeting_window_revision(&m1);
         let rev2 = meeting_window_revision(&m2);
-        let rev3 = meeting_window_revision(&m3);
         let revisions = HashMap::from([(m1.id.clone(), Some(rev1))]);
 
         // Local inference: skips folder walk and meeting.json re-parse.
@@ -998,6 +997,7 @@ mod tests {
         // Moving a meeting folder out and replacing it with a symlink must refuse remote send.
         #[cfg(unix)]
         {
+            let rev3 = meeting_window_revision(&m3);
             let m3_dir = library.meeting_dir(&m3.id).unwrap();
             let external = tmp.path().join("external-copy");
             std::fs::rename(&m3_dir, &external).unwrap();

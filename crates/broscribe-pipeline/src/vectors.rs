@@ -311,9 +311,6 @@ struct PendingEmbeddings {
 impl PendingEmbeddings {
     fn read(lib: &Library, model: &str, meeting: Option<&MeetingId>) -> Result<Self> {
         let index = Index::open_readonly(lib.root())?;
-        // Attach the vector cache before starting the snapshot transaction
-        // (SQLite disallows ATTACH inside a transaction).
-        let _ = index.vectors_attached();
         index.read_snapshot(|| {
             let refs = index.pending_window_refs(model, meeting)?;
             let mut revisions = HashMap::new();
