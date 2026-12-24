@@ -2984,6 +2984,24 @@ fn present(
     ) else {
         return;
     };
+    let install = |handle: WindowHandle<gpui::component::Root>,
+                   panel: WeakEntity<RecordingPanel>,
+                   mode: OverlayCapability,
+                   window: &mut Option<PanelWindow>,
+                   cx: &mut App| {
+        if reason != PanelReason::Automatic {
+            handle
+                .update(cx, |_, window, _| {
+                    focus_panel(window, mode, overlay.as_ref(), reason, panel.clone());
+                })
+                .ok();
+        }
+        *window = Some(PanelWindow {
+            handle,
+            panel,
+            mode,
+        });
+    };
     if reason != PanelReason::Automatic {
         view.update(cx, |panel, _| panel.keep_open());
     }
@@ -2993,51 +3011,16 @@ fn present(
             panel.overlay_note = true;
             cx.notify();
         });
-        if reason != PanelReason::Automatic {
-            handle
-                .update(cx, |_, window, _| {
-                    focus_panel(
-                        window,
-                        capability,
-                        overlay.as_ref(),
-                        reason,
-                        view.downgrade(),
-                    );
-                })
-                .ok();
-        }
-        *window = Some(PanelWindow {
-            handle,
-            panel: view.downgrade(),
-            mode: capability,
-        });
+        install(handle, view.downgrade(), capability, window, cx);
         return;
     }
-    let overlay = overlay.clone();
     let presented = handle.update(cx, |_, window, _| overlay.present_new(&*window, placement));
     match presented {
         // The presence lives (and its observer stays) exactly as long as
         // the panel.
         Ok(Ok(presence)) => {
             view.update(cx, |panel, _| panel._overlay = Some(presence));
-            if reason != PanelReason::Automatic {
-                handle
-                    .update(cx, |_, window, _| {
-                        focus_panel(
-                            window,
-                            capability,
-                            overlay.as_ref(),
-                            reason,
-                            view.downgrade(),
-                        );
-                    })
-                    .ok();
-            }
-            *window = Some(PanelWindow {
-                handle,
-                panel: view.downgrade(),
-                mode: capability,
-            });
+            install(handle, view.downgrade(), capability, window, cx);
             return;
         }
         Ok(Err(e)) => {
@@ -3054,7 +3037,7 @@ fn present(
     drop(view);
     let fallback = open_panel(
         OverlayCapability::Standard,
-        &overlay,
+        overlay,
         main,
         daemon,
         notifications,
@@ -3069,24 +3052,7 @@ fn present(
         let panel = panel.downgrade();
         warn_in_panel(&panel, cx);
         // Only the user's own request may focus the ordinary window.
-        if reason != PanelReason::Automatic {
-            fallback
-                .update(cx, |_, window, _| {
-                    focus_panel(
-                        window,
-                        OverlayCapability::Standard,
-                        overlay.as_ref(),
-                        reason,
-                        panel.clone(),
-                    );
-                })
-                .ok();
-        }
-        *window = Some(PanelWindow {
-            handle: fallback,
-            panel,
-            mode: OverlayCapability::Standard,
-        });
+        install(fallback, panel, OverlayCapability::Standard, window, cx);
     }
     post_overlay_notice(notifications, cx);
 }
