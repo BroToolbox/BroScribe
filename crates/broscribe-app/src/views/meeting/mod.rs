@@ -16118,6 +16118,146 @@ mod tests {
     }
 
     #[gpui::test]
+    fn copy_visible_lines_copies_filtered_lines_only_and_preserves_full_copy(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::{
+            Bookmark, Note, TranscriptTranslation, TranslatedSegment, now, sha256_hex,
+        };
+        let (handle, _, _, s, _dir) = open_edited(cx, |m, s| {
+            header_meeting(m, s);
+            // Line 0 (Voice 1, t=5): uncorrected overlap -> excluded from Ana & Voice 1
+            m.segments[0].speech_overlap = vec![[5., 8.]];
+            // Line 1 (Ana Silva via utterance_people, t=10): corrected overlap
+            m.segments[1].speech_overlap = vec![[10., 13.]];
+            // Line 3 (Ana Silva via utterance_people, t=20): clean second line
+            let mut ana_second = m.segments[1].clone();
+            ana_second.id = 40;
+            (ana_second.start, ana_second.end) = (20., 23.);
+            ana_second.text = "line 4".into();
+            ana_second.speech_overlap.clear();
+            m.utterance_people.push(overlay_entry(&ana_second, &s.ana));
+            m.segments.push(ana_second);
+            // Private marks and Saved Notes must never appear in visible-line copies.
+            m.notes_body = Some("Private saved note secret".into());
+            m.notes.push(Note {
+                at_s: 11.,
+                text: "Private timed note secret".into(),
+            });
+            m.bookmarks.push(Bookmark {
+                at_s: 12.,
+                label: Some("Private bookmark secret".into()),
+            });
+            m.translations.insert(
+                "fr".into(),
+                TranscriptTranslation {
+                    target_lang: "fr".into(),
+                    provider: "fixture".into(),
+                    destination: None,
+                    model: None,
+                    translated_at: now(),
+                    source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+                    segments: vec![
+                        // Current translation for Ana's first line
+                        TranslatedSegment {
+                            segment_id: m.segments[1].id,
+                            track: m.segments[1].track.clone(),
+                            start: m.segments[1].start,
+                            end: m.segments[1].end,
+                            source_text_sha256: sha256_hex(m.segments[1].text.as_bytes()),
+                            text: "Ligne traduite 2".into(),
+                        },
+                        // Stale translation for Ana's second line -> must fall back to original
+                        TranslatedSegment {
+                            segment_id: 40,
+                            track: "mixed".into(),
+                            start: 20.,
+                            end: 23.,
+                            source_text_sha256: sha256_hex(b"outdated source"),
+                            text: "Traduction obsolete".into(),
+                        },
+                    ],
+                },
+            );
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.all("transcript-copy-visible").is_empty(),
+            "Copy visible lines must stay hidden without a speaker filter"
+        );
+
+        let ana_key = s.ana.to_string();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.set_transcript_speaker(&ana_key, window, cx);
+            })
+            .unwrap();
+        click_meeting_control(&mut visual, "transcript-copy-visible");
+        let copied = visual.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            copied,
+            "[00:00:10] Ana Silva (Overlapping speech): line 2\n[00:00:20] Ana Silva: line 4"
+        );
+        for excluded in [
+            "line 1",
+            "line 3",
+            "Voice 3",
+            "Private saved note secret",
+            "Private timed note secret",
+            "Private bookmark secret",
+        ] {
+            assert!(
+                !copied.contains(excluded),
+                "unexpected {excluded} in {copied}"
+            );
+        }
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("transcript-copy-status")).1,
+            "Visible lines copied."
+        );
+
+        // Full Copy transcript keeps every line unchanged even while filtered.
+        handle
+            .update(&mut visual, |view, _, cx| view.copy_transcript(cx))
+            .unwrap();
+        let full = visual.read_from_clipboard().unwrap().text().unwrap();
+        assert!(full.contains("line 1") && full.contains("line 3") && full.contains("line 4"));
+
+        // Translation overlay uses translated current lines and falls back to original on stale lines.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_translation("fr", window, cx);
+            })
+            .unwrap();
+        click_meeting_control(&mut visual, "transcript-copy-visible");
+        assert_eq!(
+            visual.read_from_clipboard().unwrap().text().unwrap(),
+            "[00:00:10] Ana Silva (Overlapping speech): Ligne traduite 2\n[00:00:20] Ana Silva: line 4"
+        );
+
+        // Uncorrected overlap filter copies only overlap lines without leaking speaker/person names.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_translation("", window, cx);
+                view.set_transcript_speaker(broscribe_core::transcript::OVERLAP_LABEL, window, cx);
+            })
+            .unwrap();
+        click_meeting_control(&mut visual, "transcript-copy-visible");
+        assert_eq!(
+            visual.read_from_clipboard().unwrap().text().unwrap(),
+            "[00:00:05] Overlapping speech: line 1"
+        );
+
+        // Clearing the filter hides the action and clears the visible-copy status.
+        click_meeting_control(&mut visual, "transcript-show-all");
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("transcript-copy-visible").is_empty());
+        assert!(tree.all("transcript-copy-status").is_empty());
+    }
+
+    #[gpui::test]
     fn clicking_words_in_a_long_turn_seeks_to_their_segment(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("synthetic.m4a");

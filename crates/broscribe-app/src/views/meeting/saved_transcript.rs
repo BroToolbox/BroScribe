@@ -268,6 +268,7 @@ fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyStatus {
     Line,
+    Visible,
     Transcript,
 }
 
@@ -598,6 +599,9 @@ impl MeetingView {
                 .any(|line| line_speaker_key(line) == self.transcript_speaker)
         {
             self.transcript_speaker.clear();
+            if self.transcript_copy_status == Some(CopyStatus::Visible) {
+                self.transcript_copy_status = None;
+            }
         }
         let key = |entry: Entry, lines: &[TranscriptLine]| match entry {
             Entry::Line(ix) => lines[ix]
@@ -2236,6 +2240,9 @@ impl MeetingView {
         self.dismiss_line_naming(window, cx);
         self.pending_focus_segment = self.pending_focus_segment.map(|(id, _)| (id, false));
         self.transcript_speaker = key.to_owned();
+        if self.transcript_copy_status == Some(CopyStatus::Visible) {
+            self.transcript_copy_status = None;
+        }
         self.sync_transcript_rows(None, self.timeline.clone(), window, cx);
         self.update_find(cx);
         cx.notify();
@@ -2699,6 +2706,39 @@ impl MeetingView {
         }
     }
 
+    pub(crate) fn copy_visible_lines(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_speaker.is_empty() {
+            return;
+        }
+        let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        let locale = i18n::locale(cx);
+        let text = self
+            .transcript_entries
+            .iter()
+            .filter_map(|entry| match *entry {
+                Entry::Line(ix) => data.lines.get(ix).map(|line| (ix, line)),
+                Entry::Marker(_) => None,
+            })
+            .map(|(ix, line)| {
+                transcript::format_line(
+                    line.start,
+                    &qualified_label_in(locale, data, line),
+                    self.translation.text(ix, &line.text),
+                    NameStyle::Raw,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.transcript_copy_status = Some(CopyStatus::Visible);
+        cx.notify();
+    }
+
     pub(crate) fn copy_transcript(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref().filter(|data| !data.lines.is_empty()) {
             if self.translation.active() {
@@ -2883,6 +2923,19 @@ impl MeetingView {
                         ),
                         cx,
                     ))
+                    .when(count > 0, |tools| {
+                        tools.child(
+                            button(
+                                "transcript-copy-visible",
+                                i18n::t_in(locale, Key::MeetingTranscriptCopyVisible),
+                                true,
+                                cx,
+                                |this, _, cx| this.copy_visible_lines(cx),
+                            )
+                            .ghost()
+                            .small(),
+                        )
+                    })
                     .child(
                         button(
                             "transcript-show-all",

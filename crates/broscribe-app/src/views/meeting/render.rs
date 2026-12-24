@@ -962,13 +962,19 @@ impl MeetingView {
                         ),
                 )
             })
-            .when(
-                self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
-                |tools| {
+            .when_some(
+                match self.transcript_copy_status {
+                    Some(saved_transcript::CopyStatus::Line) => Some(Key::MeetingLineCopied),
+                    Some(saved_transcript::CopyStatus::Visible) => {
+                        Some(Key::MeetingTranscriptVisibleCopied)
+                    }
+                    _ => None,
+                },
+                |tools, key| {
                     tools.child(kit::status_line(
                         "transcript-copy-status",
                         StatusKind::Done,
-                        i18n::t(Key::MeetingLineCopied, cx),
+                        i18n::t(key, cx),
                         cx,
                     ))
                 },
