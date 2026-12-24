@@ -552,12 +552,17 @@ impl DetectionMachine {
             let Some(sample) = pending.sample.as_mut().filter(|_| judged(app)) else {
                 continue;
             };
-            let Some((mut choice, ids)) = read(app, sample) else {
+            let Some((now, ids)) = read(app, sample) else {
                 continue;
             };
-            if asking && choice != sample.choice && !answers(app, &ids) {
-                choice = choice.at_most_ask();
-            }
+            let choice = match now {
+                // A doubt about a meeting that is known leaves what was decided.
+                PolicyChoice::IncompleteCalendar if !sample.occurrence_ids.is_empty() => {
+                    sample.choice
+                }
+                now if asking && now != sample.choice && !answers(app, &ids) => now.at_most_ask(),
+                now => now,
+            };
             (sample.choice, sample.occurrence_ids) = (choice, ids);
         }
     }

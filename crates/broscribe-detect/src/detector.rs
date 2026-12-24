@@ -397,12 +397,19 @@ impl Detector {
         self.machine.reclassify(&self.rules, &self.policies, judged)
     }
 
-    /// The open calls as [`resample`](Self::resample) would leave them now, to show them.
+    /// The open calls as [`resample`](Self::resample) would leave them now, to show them. The
+    /// calls themselves only learn the IDs of copies that have joined their meeting.
     pub fn outlook(
-        &self,
+        &mut self,
         judged: impl Fn(&str) -> bool,
         read: impl Fn(&str, &PolicySample) -> Option<(PolicyChoice, Vec<String>)>,
     ) -> Vec<OpenDetection> {
+        let learn = |app: &str, call: &PolicySample| {
+            let known = !call.occurrence_ids.is_empty();
+            let (_, ids) = known.then(|| read(app, call))??;
+            Some((call.choice, ids))
+        };
+        self.machine.resample(&judged, |_, _| false, learn);
         let mut machine = self.machine.clone();
         machine.resample(&judged, |_, _| false, read);
         machine.reclassify(&self.rules, &self.policies, judged);

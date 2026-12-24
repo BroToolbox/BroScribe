@@ -82,15 +82,15 @@ pub(crate) fn upcoming(
     let (apps, open) = {
         let session = lock(&shared.session);
         let recording = session.as_ref().and_then(|active| active.app.as_deref());
-        let detector = lock(&shared.detector);
+        let mut detector = lock(&shared.detector);
         // What is not recorded yet is shown as its start will decide it.
-        let calls = |detector: &Detector| {
+        let calls = |detector: &mut Detector| {
             let judged = |app: &str| Some(app) != recording;
             detector.outlook(judged, |app, call| {
                 call_policy(shared, Some(&read), app, Some(call), now)
             })
         };
-        let open = detector.as_ref().map(calls).unwrap_or_default();
+        let open = detector.as_mut().map(calls).unwrap_or_default();
         (app_policies(detector.as_ref()), open)
     };
 
@@ -356,8 +356,8 @@ fn suits(event: &CalendarEvent, app: &str) -> bool {
 /// What the calendar says now about a call of `app`. A call that already has its meeting
 /// (`known`) follows the most careful choice of every row with one of its IDs, whatever its
 /// time is now: copies join and separate while it runs, and it learns the IDs of those that
-/// join. `None`: there is nothing new, as the meeting is gone or can't be read. Any other call
-/// is matched by the time it was detected, or by `now` if no meeting could be seen then.
+/// have joined. `None`: there is nothing new, as the meeting is gone or can't be read. Any other
+/// call is matched by the time it was detected, or by `now` if no meeting could be seen then.
 pub(crate) fn call_policy(
     shared: &Shared,
     read: Option<&CalendarRead>,
@@ -400,8 +400,14 @@ pub(crate) fn call_policy(
     }
     let chosen = rules.into_iter().filter(|rule| *rule != Ok(None));
     let choice = sampled_choice(chosen.collect::<Result<_, _>>().map(most_careful));
-    // While another calendar can't be read, this one can only restrict.
-    (!read.incomplete || choice == choice.at_most_ask()).then_some((choice, ids))
+    // While another calendar can't be read, this one can only restrict. The rest is a doubt.
+    let doubt = read.incomplete && choice != choice.at_most_ask();
+    let choice = if doubt {
+        PolicyChoice::IncompleteCalendar
+    } else {
+        choice
+    };
+    Some((choice, ids))
 }
 
 /// [`policy_at`] for one poll, which reads the calendars only when an app holds the mic.

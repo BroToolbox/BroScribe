@@ -7646,11 +7646,12 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    /// The calendar cache a test's reminders and recordings read, and what
-    /// happens while the next read is under way.
+    /// The calendar cache a test's reminders and recordings read, what happens
+    /// while the next read is under way, and whether an account can't be read.
     struct CachedCalendar(
         Mutex<Vec<broscribe_integrations::CalendarEvent>>,
         Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        bool,
     );
 
     impl crate::integrations::IntegrationMaintenance for CachedCalendar {
@@ -7708,7 +7709,7 @@ pub(crate) mod tests {
             }
             Ok(crate::integrations::CalendarRead {
                 cache: broscribe_integrations::CalendarCache { events },
-                incomplete: false,
+                incomplete: self.2,
                 ..Default::default()
             })
         }
@@ -7864,8 +7865,11 @@ pub(crate) mod tests {
         );
         let _ = detector.set_policies([("zoom".to_owned(), rule)].into(), None, false);
         *lock(&d.shared.detector) = Some(detector);
-        *lock(&d.shared.integrations) =
-            Some(Arc::new(CachedCalendar(Mutex::default(), Mutex::default())));
+        *lock(&d.shared.integrations) = Some(Arc::new(CachedCalendar(
+            Mutex::default(),
+            Mutex::default(),
+            false,
+        )));
         store(&d, events);
         d
     }
@@ -8211,6 +8215,7 @@ pub(crate) mod tests {
                     assert_eq!(row.effective_policy, Some(choice));
                     let series = broscribe_integrations::upcoming::PolicySource::Series;
                     assert_eq!(row.decided_by, Some(series));
+                    assert_eq!(zoom_state(&d), DetectState::Active, "only shown");
                 }
             }
             open_tx.send(()).unwrap();
@@ -8631,40 +8636,59 @@ pub(crate) mod tests {
     }
 
     /// Zoom's call waits with a meeting of Google's only. The Mac's copy joins it, Google can't
-    /// be read any more, and the user says "Don't record" on the row that is left.
+    /// be read any more, and the user says "Don't record" on the row that is left. In between
+    /// the call saw the copy: by a save, by one that a third calendar in doubt held back, or
+    /// only because the agenda was read.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_waiting_call_learns_a_copy_that_joins_its_meeting() {
         use broscribe_core::calendar::EventRecordingPolicy as Choice;
         use broscribe_detect::{DetectState, Policy};
         use broscribe_integrations::{IntegrationId, account_dir};
-        let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
-        let link = Some("https://zoom.us/j/1");
-        let web = two_source_event(soon, "google", "remote", Some("uid"), link);
-        let mac = two_source_event(soon, "system-calendar", "local", None, link);
-        let engine = Arc::new(Engine::default());
-        let tmp = tempfile::tempdir().unwrap();
-        let on_mic = zoom_on_mic();
-        let d = two_source_daemon_on(engine.clone(), tmp.path(), Policy::Auto, on_mic, &[&web]);
-        let start = d.handle(call(Call::RecordStart(RecordStartParams {
-            app: Some("teams".into()),
-            ..Default::default()
-        })));
-        start.await.outcome.unwrap();
-        let session_id = d.state().recording.unwrap().session_id;
-        crate::detection::tick(&d).await;
-        assert_eq!(zoom_state(&d), DetectState::Active);
-        store(&d, &[&mac, &web]);
-        let id = mac.recording_policy_id().unwrap();
-        choose(&d, &id, Choice::Auto).await;
-        let google = account_dir(&d.shared.cfg.data_dir, IntegrationId::Google);
-        std::fs::write(google.join("calendar.json"), "not json").unwrap();
-        choose(&d, &id, Choice::Never).await;
-        let stop = d.handle(call(Call::RecordStop { session_id }));
-        stop.await.outcome.unwrap();
-        assert_eq!(zoom_state(&d), DetectState::Ignored);
-        assert_eq!(lock(&engine.started).len(), 1, "only Teams' devices");
-        assert!(!d.shared.has_detection_ask());
-        d.finish().await;
+        for how in ["saved", "saved in doubt", "agenda"] {
+            let soon = chrono::Utc::now() + chrono::TimeDelta::seconds(50);
+            let link = Some("https://zoom.us/j/1");
+            let web = two_source_event(soon, "google", "remote", Some("uid"), link);
+            let mac = two_source_event(soon, "system-calendar", "local", None, link);
+            let engine = Arc::new(Engine::default());
+            let tmp = tempfile::tempdir().unwrap();
+            let on_mic = zoom_on_mic();
+            let d = two_source_daemon_on(engine.clone(), tmp.path(), Policy::Auto, on_mic, &[&web]);
+            let start = d.handle(call(Call::RecordStart(RecordStartParams {
+                app: Some("teams".into()),
+                ..Default::default()
+            })));
+            start.await.outcome.unwrap();
+            let session_id = d.state().recording.unwrap().session_id;
+            crate::detection::tick(&d).await;
+            store(&d, &[&mac, &web]);
+            let id = mac.recording_policy_id().unwrap();
+            if how == "saved in doubt" {
+                let doubt = CachedCalendar(Mutex::default(), Mutex::default(), true);
+                *lock(&d.shared.integrations) = Some(Arc::new(doubt));
+            }
+            if how == "agenda" {
+                // It shows a choice the call was not judged by yet, and leaves the call's own.
+                let (data, web) = (&d.shared.cfg.data_dir, web.recording_policy_id().unwrap());
+                let ask = Choice::Ask;
+                broscribe_integrations::upcoming::set_event_policy(data, &web, ask, true).unwrap();
+                assert_eq!(agenda(&d).await[0].effective_policy, Some(ask));
+                let open = lock(&d.shared.detector).as_ref().unwrap().open_detections();
+                let own = open[0].sample.as_ref().unwrap().choice;
+                assert_eq!(own, broscribe_detect::PolicyChoice::Cap(Policy::Auto));
+            } else {
+                choose(&d, &id, Choice::Auto).await;
+            }
+            assert_eq!(zoom_state(&d), DetectState::Active, "{how}");
+            let google = account_dir(&d.shared.cfg.data_dir, IntegrationId::Google);
+            std::fs::write(google.join("calendar.json"), "not json").unwrap();
+            choose(&d, &id, Choice::Never).await;
+            let stop = d.handle(call(Call::RecordStop { session_id }));
+            stop.await.outcome.unwrap();
+            assert_eq!(zoom_state(&d), DetectState::Ignored, "{how}");
+            assert_eq!(lock(&engine.started).len(), 1, "only Teams' devices: {how}");
+            assert!(!d.shared.has_detection_ask());
+            d.finish().await;
+        }
     }
 
     /// Zoom is joined six minutes early, when its meeting does not count yet, and the Mac's
@@ -9090,6 +9114,7 @@ pub(crate) mod tests {
         let calendar = Arc::new(CachedCalendar(
             Mutex::new(vec![event("Ana Example")]),
             Mutex::default(),
+            false,
         ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let first = start(&d).await;
@@ -9147,7 +9172,11 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let event_id = event.recording_policy_id().unwrap();
-        let calendar = Arc::new(CachedCalendar(Mutex::new(vec![event]), Mutex::default()));
+        let calendar = Arc::new(CachedCalendar(
+            Mutex::new(vec![event]),
+            Mutex::default(),
+            false,
+        ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let reminder = |valid: chrono::TimeDelta| crate::reminders::CalendarReminder {
             data_dir: d.shared.cfg.data_dir.clone(),
