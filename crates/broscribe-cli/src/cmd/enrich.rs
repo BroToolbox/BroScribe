@@ -36,8 +36,8 @@ use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
     ApprovalAtSave, EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, TEMPLATE_CHANGED,
-    automatic_confirmation, enqueue_enrich, enqueue_enrich_request, enqueue_requested_enrich,
-    has_input, run_enrich_interactive, template_digest,
+    TemplateSnapshot, automatic_confirmation, enqueue_enrich, enqueue_enrich_request,
+    enqueue_requested_enrich, has_input, resolve_template_snapshot, run_enrich_interactive,
 };
 use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
@@ -476,7 +476,7 @@ fn bulk_preview(
     config: &Config,
     a: &EnrichArgs,
     targets: &[EnrichTarget],
-) -> Result<Preview<Value>> {
+) -> Result<(Preview<Value>, TemplateSnapshot)> {
     let count = targets.len();
     let replacing = replacing_count(targets);
     let missing = count - replacing;
@@ -485,26 +485,17 @@ fn bulk_preview(
     } else {
         "missing_and_outdated"
     };
-    let template_id = match a.template_choice() {
-        Some("") => None,
-        Some(id) => Some(id),
-        None => config
-            .enrichment
-            .default_template
-            .as_deref()
-            .filter(|id| !id.is_empty()),
-    };
-    let template_confirmation = template_digest(a.template_choice(), config, ctx.data_dir())?;
+    let tpl = resolve_template_snapshot(a.template_choice(), config, ctx.data_dir())?;
     let mut report = json!({
         "dry_run": true,
         "scope": scope,
         "meetings": count,
         "missing": missing,
         "replacing": replacing,
-        "template": template_id.map(|id| {
-            let name = templates::get(ctx.data_dir(), id).ok().map(|t| t.name);
-            json!({ "id": id, "name": name })
-        }),
+        "template": tpl
+            .id
+            .as_deref()
+            .map(|id| json!({ "id": id, "name": tpl.name })),
     });
     if count > 0 {
         match summary_destinations(ctx, config, a, None) {
@@ -520,7 +511,7 @@ fn bulk_preview(
             .collect();
         report["after_save"] = super::after_identity_preview(ctx, lib, config, &ids)?;
     }
-    super::maintenance_preview(
+    let preview = super::maintenance_preview(
         lib,
         "bulk-summary",
         report,
@@ -529,13 +520,27 @@ fn bulk_preview(
             targets,
             &a.provider,
             &a.model,
-            template_id,
-            &template_confirmation,
+            tpl.id.as_deref(),
+            &tpl.digest,
         ),
-    )
+    )?;
+    Ok((preview, tpl))
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
+    run_with_confirm(ctx, a, |ctx, question| {
+        if ctx.json || !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        confirm_on_terminal(ctx, question).map(Some)
+    })
+}
+
+fn run_with_confirm(
+    ctx: &mut Ctx<'_>,
+    a: EnrichArgs,
+    confirm: impl FnOnce(&mut Ctx<'_>, &str) -> Result<Option<bool>>,
+) -> Result<()> {
     if let Some(m) = &a.model {
         validate_model_name(m)?;
     }
@@ -570,7 +575,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
         let count = targets.len();
         let replacing = replacing_count(&targets);
         let missing = count - replacing;
-        let value = super::preview_value(bulk_preview(ctx, &lib, &config, &a, &targets)?);
+        let (preview, _) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+        let value = super::preview_value(preview);
         return ctx.emit(value, |out| {
             if replacing > 0 {
                 writeln!(
@@ -582,15 +588,19 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             }
         });
     }
-    let (config, targets, destinations, search) = if let Some(expected) = &a.expect_preview {
+    let (config, targets, destinations, search, tpl) = if let Some(expected) = &a.expect_preview {
         lib.admit(|| {
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
             let targets = select_targets()?;
+            let mut admitted_tpl = None;
             let shown = confirmation::admit(Some(expected.as_str()), || {
-                bulk_preview(ctx, &lib, &config, &a, &targets)
+                let (preview, tpl) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+                admitted_tpl = Some(tpl);
+                Ok(preview)
             })?
             .label;
+            let tpl = admitted_tpl.ok_or_else(confirmation::changed)?;
             let number = targets.len();
             let destinations = if number == 0 {
                 None
@@ -617,7 +627,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             {
                 return Err(confirmation::changed());
             }
-            Ok((config, targets, destinations, search.clone()))
+            Ok((config, targets, destinations, search.clone(), tpl))
         })?
     } else if a.expect_search.is_some() || a.expect_providers.is_some() {
         lib.admit(|| {
@@ -633,13 +643,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
                 "remote_search_provider": search.label,
                 "search_confirmation": search.token,
             });
-            Ok((config, targets, Some(destinations), search))
+            let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
+            Ok((config, targets, Some(destinations), search, tpl))
         })?
     } else {
         let targets = select_targets()?;
         let destinations = summary_destinations(ctx, &config, &a, None)?;
         let search = super::search_preview(ctx, &config)?;
-        (config, targets, Some(destinations), search)
+        let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
+        (config, targets, Some(destinations), search, tpl)
     };
     let ids: Vec<_> = targets
         .iter()
@@ -664,15 +676,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             "Send the dates and transcripts of {} meeting(s){replace_note}, with your word list, to {names}?{search} [y/N]",
             ids.len(),
         );
-        let interactive = !ctx.json && std::io::stdin().is_terminal();
-        if !interactive {
-            return Err(Error::InvalidInput(format!(
-                "enrich --all would send the dates and transcripts of {} meeting(s){replace_note}, with your word list, to {names}; add --yes to confirm",
-                ids.len(),
-            )));
-        }
-        if !confirm_on_terminal(ctx, &question)? {
-            return Err(Error::InvalidInput("nothing was enriched".into()));
+        match confirm(ctx, &question)? {
+            None => {
+                return Err(Error::InvalidInput(format!(
+                    "enrich --all would send the dates and transcripts of {} meeting(s){replace_note}, with your word list, to {names}; add --yes to confirm",
+                    ids.len(),
+                )));
+            }
+            Some(false) => {
+                return Err(Error::InvalidInput("nothing was enriched".into()));
+            }
+            Some(true) => {}
         }
     }
     let expected_search = a.expect_search.as_deref().or_else(|| {
@@ -698,18 +712,6 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
         .iter()
         .map(|target| (target.meeting(), target))
         .collect();
-    let batch_template = a.template_choice().map(str::to_owned).or_else(|| {
-        a.all.then(|| {
-            config
-                .enrichment
-                .default_template
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .unwrap_or("")
-                .to_owned()
-        })
-    });
-    let expected_template = template_digest(batch_template.as_deref(), &config, ctx.data_dir())?;
     let batch = enrich_each(&ids, a.all, &cancelled, |id| {
         let target = targets_by_meeting[id];
         let provider_token = a
@@ -728,12 +730,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
-            batch_template.as_deref(),
+            Some(tpl.pinned_choice()),
             &cancelled,
             missing_only,
             expected_enrichment,
             provider_token,
-            Some(expected_template.as_str()),
+            Some(tpl.digest.as_str()),
             retention.as_ref(),
             || check_summary_admission(ctx, &a, expected_search, provider_token).map(drop),
         )
@@ -873,7 +875,7 @@ fn queue(
                 a.expect_search.as_deref(),
                 a.expect_providers.as_deref(),
             )?;
-            let tpl = template_digest(a.template_choice(), &config, ctx.data_dir())?;
+            let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
             Ok((confirmation, tpl))
         },
         |tx, (confirmation, tpl)| {
@@ -882,15 +884,18 @@ fn queue(
                 .load_meeting(&id)?
                 .enrichment
                 .map(|result| result.created_at);
+            // Carry a resolved default template ID so deleting it before worker
+            // claim still routes through the documented Standard fallback.
+            let queued_template = a.template_choice().or(tpl.id.as_deref());
             let job = enqueue_enrich_request(
                 tx,
                 &id,
                 a.provider.as_deref(),
                 a.model.as_deref(),
                 instructions,
-                a.template_choice(),
+                queued_template,
                 Some(&confirmation),
-                Some(&tpl),
+                Some(tpl.digest.as_str()),
             )?;
             let run = broscribe_core::queue::Queue::open(tx.root())?
                 .get(&job)?
@@ -1438,5 +1443,251 @@ mod tests {
         assert_eq!(skipped.done.len(), 2);
         assert_eq!(skipped.skipped_existing, 1);
         assert!(skipped.failed.is_empty());
+    }
+
+    #[test]
+    fn f33_body_edit_during_confirmation_is_refused_without_sending() {
+        use std::sync::atomic::AtomicUsize;
+
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::schema::{Note, Source, now};
+        use broscribe_platform::fakes::{
+            FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
+            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps {
+            clock: crate::system_clock(),
+            paths: Box::new(FakePaths::new(root)),
+            updates: crate::UpdateDeps::with_transport(
+                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
+                    root.join("install"),
+                    "synthetic-test-target",
+                )),
+                Arc::new(broscribe_updates::FakeTransport::default()),
+            ),
+            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
+            decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
+                broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
+            )]),
+            process: Box::new(FakeProcessProbe::new(std::process::id())),
+            mic: Box::new(FakeMicCapture::new(16_000)),
+            secrets: Arc::new(FakeSecretStore::default()),
+            browser: Arc::new(FakeBrowserLauncher::default()),
+            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
+            autostart: Box::new(FakeAutostart::default()),
+            agents: crate::AgentEnv::isolated(root),
+            execution: broscribe_models::ExecutionContext::new(
+                Arc::new(FakeProcessTreeControl::default()),
+                Arc::new(FakeTrustStore::default()),
+            ),
+            daemon_stop_wait: None,
+        };
+        let mut paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        paths.data_dir = root.join("data");
+        paths.cache_dir = root.join("cache");
+        paths.library_from_env = None;
+        paths.default_library_dir = root.join("library");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        let mut meeting =
+            Meeting::new(MeetingId::parse("m-0000c1").unwrap(), Source::Import, now());
+        meeting.import_kind = ImportKind::Meeting;
+        meeting.notes.push(Note {
+            at_s: 0.0,
+            text: "Synthetic transcript line.".into(),
+        });
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = hits.clone();
+        let stop_bg = stop.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let reply_json = json!({
+                "choices": [{
+                    "message": {
+                        "content": json!({
+                            "title": null,
+                            "summary": "Unexpected provider call.",
+                            "decisions": [],
+                            "actions": [],
+                            "topics": [],
+                            "keywords": [],
+                            "tags": []
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = stream.unwrap();
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).unwrap();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                    reply_json.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.enrichment.default_template = Some("weekly-confirm".into());
+        config.save(&paths.data_dir).unwrap();
+
+        // Case 1: `--all --expect-preview` followed by a body-only template edit
+        // during the interactive `[y/N]` prompt (after `lib.admit` succeeded).
+        templates::save_user(
+            &paths.data_dir,
+            "weekly-confirm",
+            "Weekly confirm",
+            "",
+            "Original approved body.",
+        )
+        .unwrap();
+        let mut dry_out = Vec::new();
+        let mut dry_err = Vec::new();
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut dry_out,
+            &mut dry_err,
+            |ctx| {
+                run(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .unwrap();
+        let preview: Value = serde_json::from_slice(&dry_out).unwrap();
+        let preview_token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+
+        let data_dir = paths.data_dir.clone();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = Ctx::scoped(
+            &deps,
+            false,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run_with_confirm(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        expect_preview: Some(preview_token),
+                        ..Default::default()
+                    },
+                    |_, _| {
+                        templates::save_user(
+                            &data_dir,
+                            "weekly-confirm",
+                            "Weekly confirm",
+                            "",
+                            "Mutated during preview confirmation.",
+                        )?;
+                        Ok(Some(true))
+                    },
+                )
+            },
+        );
+        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Case 2: plain `--all` (no `--expect-preview`) followed by a body-only
+        // edit during the interactive `[y/N]` prompt.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = Ctx::scoped(
+            &deps,
+            false,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run_with_confirm(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        ..Default::default()
+                    },
+                    |_, _| {
+                        templates::save_user(
+                            &data_dir,
+                            "weekly-confirm",
+                            "Weekly confirm",
+                            "",
+                            "Mutated during plain terminal confirmation.",
+                        )?;
+                        Ok(Some(true))
+                    },
+                )
+            },
+        );
+        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(
+            library
+                .load_meeting(&meeting.id)
+                .unwrap()
+                .enrichment
+                .is_none()
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
     }
 }

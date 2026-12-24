@@ -15903,11 +15903,8 @@ fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_sta
     })
     .to_string();
 
-    // Mock provider handles 2 requests (`first_id`, then `third_id`? Wait:
-    // on request 1 (`first_id`), mutate `second_id`'s stale summary AND simulate
-    // a background worker finishing a fresh summary on `third_id` before replying!
-    // Result: only 1 provider call (`first_id`), `second_id` records `summary_changed`,
-    // `third_id` is skipped via `summary_already_exists` without overwriting either!).
+    // While `first_id` is in flight, edit `second_id`'s stale summary and finish a fresh
+    // summary on `third_id` so `second_id` reports `summary_changed` and `third_id` skips.
     let lib_root = f.lib().to_path_buf();
     let second_clone = second_id.clone();
     let third_clone = third_id.clone();
@@ -16259,4 +16256,162 @@ fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_c
         "{maint}"
     );
     f.json(&["maintenance", "disable"]);
+}
+
+#[test]
+fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when_edited() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use broscribe_core::queue::JobId;
+
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        let id = f.json(&["import", path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        MeetingId::parse(&id).unwrap()
+    };
+    let first_id = import_distinct("f33-queued-1.wav", 0.14);
+    let second_id = import_distinct("f33-queued-2.wav", 0.28);
+
+    let summary_reply = serde_json::json!({
+        "title": null,
+        "summary": "Queued standard fallback summary.",
+        "decisions": [],
+        "actions": [],
+        "topics": [],
+        "keywords": [],
+        "tags": []
+    });
+    let body = serde_json::json!({
+        "choices": [{"message": {"content": summary_reply.to_string()}}]
+    })
+    .to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let payloads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hits_bg = hits.clone();
+    let stop_bg = stop.clone();
+    let payloads_bg = payloads.clone();
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for stream in listener.incoming() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut stream = stream.unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            payloads_bg
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&payload).into_owned());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    enable_http(&f, "openai-http", port);
+
+    // Part A: queue with a saved default template (no `--template` flag), delete
+    // the template via the real `templates delete` command before worker claim,
+    // and assert the worker falls back cleanly to Standard summary with a notice.
+    f.json_stdin(
+        &["templates", "new", "weekly-queued", "--stdin"],
+        r#"{"name":"Weekly queued","body":"SENTINEL_DELETED_TEMPLATE_BODY"}"#,
+    );
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+
+    let queued_first = f.json(&["enrich", first_id.as_str(), "--queue"]);
+    let job1_id = JobId::parse(queued_first["job_id"].as_str().unwrap()).unwrap();
+    let queue = Queue::open(f.lib()).unwrap();
+    assert_eq!(
+        queue.get(&job1_id).unwrap().input["template"],
+        "weekly-queued"
+    );
+
+    f.json(&["templates", "delete", "weekly-queued"]);
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(
+            "template weekly-queued is unavailable (not_found): the standard summary was used"
+        ),
+        "expected Standard fallback notice in worker stderr: {err}"
+    );
+    assert!(
+        queue.get(&job1_id).is_err() || queue.get(&job1_id).unwrap().state == JobState::Done,
+        "deleted default template job should complete cleanly"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !payloads.lock().unwrap()[0].contains("SENTINEL_DELETED_TEMPLATE_BODY"),
+        "fallback run must use Standard summary instructions"
+    );
+    let lib = f.library();
+    assert_eq!(
+        lib.load_meeting(&first_id)
+            .unwrap()
+            .enrichment
+            .expect("first meeting should complete with Standard fallback")
+            .summary,
+        "Queued standard fallback summary."
+    );
+
+    // Part B: re-create default template, queue a second meeting, apply a
+    // body-only edit via `templates edit`, and assert `queue work` fails
+    // permanently on the first attempt with zero additional provider calls.
+    f.json_stdin(
+        &["templates", "new", "weekly-queued", "--stdin"],
+        r#"{"name":"Weekly queued","body":"Original queued instructions."}"#,
+    );
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+    let queued_second = f.json(&["enrich", second_id.as_str(), "--queue"]);
+    let job2_id = JobId::parse(queued_second["job_id"].as_str().unwrap()).unwrap();
+
+    f.json_stdin(
+        &["templates", "edit", "weekly-queued", "--stdin"],
+        r#"{"body":"Edited queued instructions."}"#,
+    );
+    let _ = f.run(&["queue", "work", "--once"]);
+    let job2 = queue.get(&job2_id).unwrap();
+    assert_eq!(job2.state, JobState::Failed, "{job2:?}");
+    assert!(
+        job2.attempts >= broscribe_core::queue::MAX_ATTEMPTS,
+        "template_changed must fail terminally without retrying: {job2:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "provider must not be contacted after a body-only template edit"
+    );
+    assert!(lib.load_meeting(&second_id).unwrap().enrichment.is_none());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    server.join().unwrap();
 }

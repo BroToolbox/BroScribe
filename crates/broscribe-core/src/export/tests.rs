@@ -1082,7 +1082,15 @@ fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
     );
 
     // Invalid filenames refused before touching disk.
-    for bad_name in ["", ".", "..", "../escape.md", "sub/file.md", "bad:name.md"] {
+    for bad_name in [
+        "",
+        ".",
+        "..",
+        "../escape.md",
+        "sub/file.md",
+        "file.md/",
+        "bad\0name.md",
+    ] {
         assert_eq!(
             checked
                 .write_new_private_file(OsStr::new(bad_name), b"x")
@@ -1099,6 +1107,45 @@ fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
             "invalid_input",
             "{bad_name}"
         );
+    }
+
+    #[cfg(windows)]
+    for bad_name in ["bad:name.md", r"bad\name.md"] {
+        assert_eq!(
+            checked
+                .write_new_private_file(OsStr::new(bad_name), b"x")
+                .unwrap_err()
+                .code(),
+            "invalid_input",
+            "{bad_name}"
+        );
+        assert_eq!(
+            checked
+                .entry_exists(OsStr::new(bad_name))
+                .unwrap_err()
+                .code(),
+            "invalid_input",
+            "{bad_name}"
+        );
+    }
+
+    // Valid Unix clip filenames with colons write cleanly through CheckedExportDir.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let colon_name = OsStr::new("Standup 10:30.wav");
+        checked
+            .write_new_private_file(colon_name, b"clip-bytes")
+            .unwrap();
+        assert!(checked.entry_exists(colon_name).unwrap());
+        assert_eq!(std::fs::read(out.join(colon_name)).unwrap(), b"clip-bytes");
+        let mode = std::fs::metadata(out.join(colon_name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "Unix colon export file must be mode 0600");
+        std::fs::remove_file(out.join(colon_name)).unwrap();
     }
 
     // Multi-file exclusive writes succeed, refuse to clobber, and leave ZERO

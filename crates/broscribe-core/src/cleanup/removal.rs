@@ -2665,18 +2665,18 @@ impl CheckedExportDir {
 
 fn validate_export_file_name(name: &std::ffi::OsStr) -> Result<()> {
     let mut components = Path::new(name).components();
-    let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
+    let valid = matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
         && components.next().is_none()
         && !name.is_empty()
         && !name
             .as_encoded_bytes()
             .iter()
-            .any(|b| matches!(b, 0 | b'/' | b'\\' | b':'));
+            .any(|&b| b == 0 || b == b'/' || (cfg!(windows) && matches!(b, b'\\' | b':')));
     if valid {
         Ok(())
     } else {
         Err(Error::InvalidInput(
-            "Choose a plain export filename without folders or colons.".into(),
+            "Choose a plain filename without folder separators.".into(),
         ))
     }
 }

@@ -179,45 +179,99 @@ pub fn effective_instructions(job: Option<&str>, config: &Config) -> Result<Opti
     Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
-/// Stable digest of a resolved template result (ID, name, description, and
-/// body, or a distinct Standard / unavailable sentinel) without exposing
-/// template instructions.
-fn template_state_digest(
-    requested_id: Option<&str>,
-    loaded: Option<&std::result::Result<Template, Error>>,
-) -> Result<String> {
-    let state = match (requested_id, loaded) {
-        (None, _) => serde_json::json!({ "kind": "standard" }),
-        (Some(_), Some(Ok(template))) => serde_json::json!({
-            "kind": "template",
-            "id": template.id,
-            "name": template.name,
-            "description": template.description,
-            "body": template.body,
-        }),
-        (Some(id), Some(Err(error))) => serde_json::json!({
-            "kind": "unavailable",
-            "id": id,
-            "code": error.code(),
-        }),
-        (Some(id), None) => serde_json::json!({
-            "kind": "unavailable",
-            "id": id,
-            "code": "not_found",
-        }),
-    };
-    broscribe_core::confirmation::digest(&state)
+/// Resolved summary template snapshot captured at preview/admission/queue time
+/// so execution enforces the exact template definition the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSnapshot {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub digest: String,
 }
 
-/// Stable digest of the resolved summary template for `job` / `config` in
-/// `data_dir` (binding ID, name, description, and body without printing the
-/// instructions).
-pub fn template_digest(job: Option<&str>, config: &Config, data_dir: &Path) -> Result<String> {
-    let requested_id = job
-        .or(config.enrichment.default_template.as_deref())
-        .filter(|id| !id.is_empty());
-    let loaded = requested_id.map(|id| templates::get(data_dir, id));
-    template_state_digest(requested_id, loaded.as_ref())
+impl TemplateSnapshot {
+    /// Explicit template choice to pass downstream (`""` pins the Standard
+    /// summary even if `[enrichment] default_template` changes later).
+    pub fn pinned_choice(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+}
+
+enum ResolvedTemplate<'a> {
+    Standard,
+    Loaded(Template),
+    Unavailable(&'a str, Error),
+}
+
+impl<'a> ResolvedTemplate<'a> {
+    fn load(job: Option<&'a str>, config: &'a Config, data_dir: &Path) -> Self {
+        let Some(id) = job
+            .or(config.enrichment.default_template.as_deref())
+            .filter(|id| !id.is_empty())
+        else {
+            return Self::Standard;
+        };
+        match templates::get(data_dir, id) {
+            Ok(template) => Self::Loaded(template),
+            Err(error) => Self::Unavailable(id, error),
+        }
+    }
+
+    fn digest(&self) -> Result<String> {
+        let state = match self {
+            Self::Standard => serde_json::json!({ "kind": "standard" }),
+            Self::Loaded(template) => serde_json::json!({
+                "kind": "template",
+                "id": template.id,
+                "name": template.name,
+                "description": template.description,
+                "body": template.body,
+            }),
+            Self::Unavailable(id, error) => serde_json::json!({
+                "kind": "unavailable",
+                "id": id,
+                "code": error.code(),
+            }),
+        };
+        broscribe_core::confirmation::digest(&state)
+    }
+
+    fn snapshot(&self) -> Result<TemplateSnapshot> {
+        let (id, name) = match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template.id.clone()), Some(template.name.clone())),
+            Self::Unavailable(id, _) => (Some((*id).to_owned()), None),
+        };
+        Ok(TemplateSnapshot {
+            id,
+            name,
+            digest: self.digest()?,
+        })
+    }
+
+    fn into_effective(self) -> (Option<Template>, Option<String>) {
+        match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template), None),
+            Self::Unavailable(id, error) => (
+                None,
+                Some(format!(
+                    "template {id} is unavailable ({}): the standard summary was used",
+                    error.code()
+                )),
+            ),
+        }
+    }
+}
+
+/// Resolves the active summary template once, returning its ID, display name,
+/// and stable content digest (binding ID, name, description, and body without
+/// exposing instructions).
+pub fn resolve_template_snapshot(
+    job: Option<&str>,
+    config: &Config,
+    data_dir: &Path,
+) -> Result<TemplateSnapshot> {
+    ResolvedTemplate::load(job, config, data_dir).snapshot()
 }
 
 /// The template a summary follows: the job's own (`""`: the Standard
@@ -230,22 +284,7 @@ pub fn effective_template(
     config: &Config,
     data_dir: &Path,
 ) -> (Option<Template>, Option<String>) {
-    let Some(id) = job
-        .or(config.enrichment.default_template.as_deref())
-        .filter(|id| !id.is_empty())
-    else {
-        return (None, None);
-    };
-    match templates::get(data_dir, id) {
-        Ok(template) => (Some(template), None),
-        Err(error) => (
-            None,
-            Some(format!(
-                "template {id} is unavailable ({}): the standard summary was used",
-                error.code()
-            )),
-        ),
-    }
+    ResolvedTemplate::load(job, config, data_dir).into_effective()
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
@@ -559,36 +598,24 @@ fn run_with_providers(
 ) -> Result<EnrichOutcome> {
     check_llm_confirmation(config, registry, provider, expected, auto)?;
     let instructions = effective_instructions(instructions, config)?;
-    let requested_id = template
-        .or(config.enrichment.default_template.as_deref())
-        .filter(|id| !id.is_empty());
-    let loaded = requested_id.map(|id| templates::get(data_dir, id));
-    // A template deleted mid-batch falls back safely to the built-in Standard
-    // summary with a notice (zero unapproved instructions sent); any loaded
-    // template whose definition changed (including body-only edits or
-    // recreation after deletion) is refused before contacting a provider.
+    let resolved = ResolvedTemplate::load(template, config, data_dir);
+    // A template deleted after confirmation/queuing falls back safely to the
+    // built-in Standard summary with a notice (zero unapproved instructions
+    // sent); any loaded template whose definition changed (including body-only
+    // edits or recreation after deletion) is refused before contacting a
+    // provider.
     if let Some(expected_tpl) = expected_template
-        && !matches!(loaded.as_ref(), Some(Err(_)))
+        && !matches!(resolved, ResolvedTemplate::Unavailable(_, _))
+        && resolved.digest()? != expected_tpl
     {
-        let current_tpl = template_state_digest(requested_id, loaded.as_ref())?;
-        if current_tpl != expected_tpl {
-            return Err(Error::Service {
-                code: TEMPLATE_CHANGED,
-                message: "The summary template changed after confirmation. Preview again before summarizing.".into(),
-            });
-        }
+        return Err(Error::Service {
+            code: TEMPLATE_CHANGED,
+            message:
+                "The summary template changed after confirmation. Preview again before summarizing."
+                    .into(),
+        });
     }
-    let (template, fallback) = match (requested_id, loaded) {
-        (Some(_), Some(Ok(template))) => (Some(template), None),
-        (Some(id), Some(Err(error))) => (
-            None,
-            Some(format!(
-                "template {id} is unavailable ({}): the standard summary was used",
-                error.code()
-            )),
-        ),
-        _ => (None, None),
-    };
+    let (template, fallback) = resolved.into_effective();
     if let Some(note) = &fallback {
         env.say(format_args!("{meeting_id}: {note}"));
     }
@@ -6497,7 +6524,9 @@ endpoint = "chat/completions"
 
         let registry = ProviderRegistry::load(&fx.input).unwrap();
         let (_, provider_conf) = llm_confirmation(&config, &registry, None).unwrap();
-        let tpl_conf = template_digest(None, &config, &fx.input).unwrap();
+        let tpl_conf = resolve_template_snapshot(None, &config, &fx.input)
+            .unwrap()
+            .digest;
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job = fx
             .lib

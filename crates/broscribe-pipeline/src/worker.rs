@@ -1221,7 +1221,9 @@ fn processing_job(
             if matches!(kind.as_str(), ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND)
                 && matches!(
                     error.code(),
-                    "consent_required" | broscribe_core::publication::STALE_TRANSCRIPT
+                    "consent_required"
+                        | broscribe_core::publication::STALE_TRANSCRIPT
+                        | crate::enrich::TEMPLATE_CHANGED
                 )
             {
                 let _ = lease.fail_terminal(env.lib, error.to_string());

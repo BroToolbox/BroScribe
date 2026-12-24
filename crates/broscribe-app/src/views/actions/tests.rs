@@ -2524,6 +2524,7 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     })
     .unwrap();
 
+    let lib_root = lib.root().to_path_buf();
     let app = state(cx, dir.path(), lib);
     let (view, visual) = mount(app, cx);
     visual.simulate_resize(size(px(1280.), px(800.)));
@@ -2569,8 +2570,10 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     });
 
     // While a debounced filter read is still pending, Copy list is disabled and
-    // refuses to copy the stale rows from the previous filter.
-    let clipboard_before_pending = visual.read_from_clipboard().and_then(|item| item.text());
+    // refuses to overwrite a distinct clipboard sentinel with stale rows.
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "SENTINEL_PRIOR_CLIPBOARD".into(),
+    ));
     view.update(visual, |view, cx| {
         view.filters.words = "unmatched-pending-token".into();
         view.filter_changed(true, cx);
@@ -2594,8 +2597,8 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
     assert_eq!(
         visual.read_from_clipboard().and_then(|item| item.text()),
-        clipboard_before_pending,
-        "copy_list must not copy stale rows while a filter read is pending"
+        Some("SENTINEL_PRIOR_CLIPBOARD".into()),
+        "copy_list must not overwrite clipboard with stale rows while a filter read is pending"
     );
 
     // Clear filter so both Open and Done actions are visible, and copy again.
@@ -2715,5 +2718,48 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     assert_eq!(
         visual.read_from_clipboard().and_then(|item| item.text()),
         before
+    );
+
+    // On a failed filter read while stale results remain loaded, Copy list is
+    // disabled and refuses to overwrite the clipboard.
+    view.update_in(visual, |view, window, cx| view.clear(window, cx));
+    visual.run_until_parked();
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "SENTINEL_FAILED_READ_CLIPBOARD".into(),
+    ));
+    std::fs::remove_dir_all(lib_root.join(".index")).unwrap();
+    view.update(visual, |view, cx| {
+        view.filters.words = "triggers-failed-read".into();
+        view.filter_changed(false, cx);
+    });
+    visual.run_until_parked();
+    assert!(
+        view.read_with(visual, |view, _| {
+            view.results.is_some() && view.read_error.is_some()
+        }),
+        "failed filter read should retain stale results while setting read_error"
+    );
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("actions-read-error");
+        let copy_snap = gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|n| {
+                n.path()
+                    .last()
+                    .is_some_and(|part| part.to_string() == "actions-copy-list")
+            })
+            .expect("Copy list button snapshot on failed read");
+        assert_eq!(
+            copy_snap.disabled(),
+            Some(true),
+            "Copy list must be disabled after a failed filter read"
+        );
+    });
+    view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        Some("SENTINEL_FAILED_READ_CLIPBOARD".into()),
+        "copy_list must not overwrite clipboard after a failed filter read"
     );
 }
