@@ -17,7 +17,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::ui::kit::ChoiceGroup;
 use crate::ui::select::{OptionItem, Picker};
 use crate::views::dictation::popup::{self, Palette};
-use crate::views::dictation::{keycap, notice_pane, notice_text, open_pane, shortcut_name};
+use crate::views::dictation::{keycap, notice_rows, shortcut_name};
 
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::*;
@@ -605,33 +605,13 @@ impl SettingsView {
             .dictation_controller(cx)
             .map(|ctl| ctl.read(cx).notices(cx))
             .unwrap_or_default();
-        let permission_rows = notices.into_iter().enumerate().map(|(index, notice)| {
-            let line = kit::status_line(
-                ("settings-dictation-notice", index),
-                StatusKind::Attention,
-                notice_text(notice, locale),
-                cx,
-            );
-            let open = notice_pane(notice).map(|(pane, label)| {
-                Button::new(("settings-dictation-notice-open", index))
-                    .label(i18n::t_in(locale, label))
-                    .outline()
-                    .on_click(move |_, _, cx| open_pane(pane, cx))
-            });
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(kit::SPACE_2)
-                .child(
-                    div()
-                        .flex_grow(1.)
-                        .flex_basis(rems(14.))
-                        .min_w_0()
-                        .child(line),
-                )
-                .children(open)
-        });
+        let permission_rows = notice_rows(
+            "settings-dictation-notice",
+            "settings-dictation-notice-open",
+            notices,
+            locale,
+            cx,
+        );
         settings_section(
             "settings-dictation-shortcuts-heading",
             i18n::t_in(locale, Key::SettingsDictationShortcutsHeading),
