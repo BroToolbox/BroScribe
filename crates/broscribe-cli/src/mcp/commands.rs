@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rmcp::handler::server::router::tool::ToolRoute;
+use rmcp::handler::server::tool::ToolCallContext;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::*;
@@ -268,23 +270,128 @@ fn check_command(command: &Command) -> Result<()> {
     Ok(())
 }
 
+type FixedCommand = (&'static str, &'static str, fn() -> Command);
+
+fn fixed_routes(
+    mut router: ToolRouter<Server>,
+    write: bool,
+    specs: &[FixedCommand],
+) -> ToolRouter<Server> {
+    for &(name, description, build) in specs {
+        let tool = rmcp::model::Tool::new(
+            name,
+            description,
+            rmcp::handler::server::common::schema_for_empty_input(),
+        );
+        router.add_route(ToolRoute::new_dyn(
+            tool,
+            move |context: ToolCallContext<'_, Server>| {
+                let command = build();
+                Box::pin(async move {
+                    let result = context
+                        .service
+                        .run_command(&context.request_context, command, None, write)
+                        .await;
+                    Ok(reply_value(result).into())
+                })
+            },
+        ));
+    }
+    router
+}
+
+fn param_route<P>(
+    name: &'static str,
+    description: &'static str,
+    write: bool,
+    build: impl Fn(P) -> (Command, Option<String>) + Send + Sync + 'static,
+) -> ToolRoute<Server>
+where
+    P: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    let schema = rmcp::handler::server::common::schema_for_input::<P>().unwrap_or_else(|e| {
+        panic!(
+            "Invalid input schema for `{}`: {e}",
+            std::any::type_name::<P>()
+        )
+    });
+    let tool = rmcp::model::Tool::new(name, description, schema);
+    ToolRoute::new_dyn(tool, move |mut context: ToolCallContext<'_, Server>| {
+        let parsed = rmcp::handler::server::tool::parse_json_object::<P>(
+            context.arguments.take().unwrap_or_default(),
+        )
+        .map(&build);
+        Box::pin(async move {
+            let (command, input) = parsed?;
+            let result = context
+                .service
+                .run_command(&context.request_context, command, input, write)
+                .await;
+            Ok(reply_value(result).into())
+        })
+    })
+}
+
+fn read_route<P>(
+    name: &'static str,
+    description: &'static str,
+    build: impl Fn(P) -> Command + Send + Sync + 'static,
+) -> ToolRoute<Server>
+where
+    P: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    param_route(name, description, false, move |p| (build(p), None))
+}
+
+fn write_route<P>(
+    name: &'static str,
+    description: &'static str,
+    build: impl Fn(P) -> Command + Send + Sync + 'static,
+) -> ToolRoute<Server>
+where
+    P: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    param_route(name, description, true, move |p| (build(p), None))
+}
+
+fn write_stdin_route<P>(
+    name: &'static str,
+    description: &'static str,
+    build: impl Fn(P) -> (Command, String) + Send + Sync + 'static,
+) -> ToolRoute<Server>
+where
+    P: serde::de::DeserializeOwned + JsonSchema + 'static,
+{
+    param_route(name, description, true, move |p| {
+        let (command, input) = build(p);
+        (command, Some(input))
+    })
+}
+
 impl Server {
     async fn command_read(
         &self,
         ctx: &RequestContext<RoleServer>,
         command: Command,
-        input: Option<String>,
     ) -> CallToolResult {
-        reply_value(self.run_command(ctx, command, input, false).await)
+        reply_value(self.run_command(ctx, command, None, false).await)
     }
 
     async fn command_write(
         &self,
         ctx: &RequestContext<RoleServer>,
         command: Command,
-        input: Option<String>,
     ) -> CallToolResult {
-        reply_value(self.run_command(ctx, command, input, true).await)
+        reply_value(self.run_command(ctx, command, None, true).await)
+    }
+
+    async fn command_write_stdin(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        command: Command,
+        input: String,
+    ) -> CallToolResult {
+        reply_value(self.run_command(ctx, command, Some(input), true).await)
     }
 
     async fn run_command(

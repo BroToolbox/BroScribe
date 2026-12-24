@@ -182,12 +182,7 @@ struct SessionEditInput {
 #[tool_router(router = session_writes, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
-        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm`, `remove_sample` and `replace_text` preview first.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
+        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm`, `remove_sample` and `replace_text` preview first."
     )]
     async fn edit_meeting_session(
         &self,
@@ -355,12 +350,12 @@ impl Server {
             }),
             other => json!(other),
         };
-        self.command_write(
+        self.command_write_stdin(
             &ctx,
             Command::Identity {
                 action: IdentityCmd::EditSession,
             },
-            Some(payload.to_string()),
+            payload.to_string(),
         )
         .await
     }
