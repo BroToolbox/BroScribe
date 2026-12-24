@@ -484,72 +484,14 @@ pub fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// A second launch whose handoff failed: says the app is already running
-/// and where its icon is (SHL-14), then exits with a failure status when
-/// closed. Nothing else starts.
-fn already_running(place: StatusIconPlace, preferred_locales: Vec<String>) -> ExitCode {
-    let app = gpui::application().with_assets(ui::assets::Assets);
-    let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
-    app.on_reopen({
-        let window = window.clone();
-        move |cx| {
-            if let Some(window) = window.borrow().as_ref() {
-                window
-                    .update(cx, |_, window, _| window.activate_window())
-                    .ok();
-            }
-        }
-    });
-    app.run(move |cx| {
-        crate::i18n::set_system_locales(preferred_locales, cx);
-        let locale =
-            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
-        crate::i18n::apply_locale(locale, cx);
-        ui::theme::init(cx);
-        ui::install_announcer(NativePlatform::announcer(), cx);
-        let about = Rc::new(RefCell::new(None));
-        menu::install_app_menu(
-            None,
-            move |command, cx| match command {
-                AppCommand::Quit => cx.quit(),
-                AppCommand::About | AppCommand::Diagnostics | AppCommand::Licences => {
-                    show_help(&mut about.borrow_mut(), command, cx);
-                }
-                _ => {}
-            },
-            cx,
-        );
-        // `terminate:` would otherwise exit with success.
-        cx.on_app_quit(|_| -> futures::future::Ready<()> { std::process::exit(1) })
-            .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        match ui::open_already_running_window(place, |cx| cx.quit(), cx) {
-            Ok(handle) => *window.borrow_mut() = Some(handle),
-            Err(e) => {
-                tracing::error!("cannot open the already-running notice: {e}");
-                std::process::exit(1);
-            }
-        }
-        // The user launched BroScribe: the notice comes forward.
-        cx.activate(true);
-    });
-    ExitCode::FAILURE
-}
-
-/// Intentional control-only startup, using the startup-notice window path.
-fn maintenance_started(
-    data_dir: std::path::PathBuf,
-    admission: Arc<broscribe_core::maintenance::ModeLease>,
+fn run_notice(
+    app: gpui::Application,
     accessory: bool,
+    fail_exit: bool,
     preferred_locales: Vec<String>,
+    kind: &'static str,
+    open: impl FnOnce(&mut App) -> gpui::Result<WindowHandle<Root>> + 'static,
 ) -> ExitCode {
-    let _admission = admission;
-    let app = gpui::application().with_assets(ui::assets::Assets);
     let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
     app.on_reopen({
         let window = window.clone();
@@ -583,24 +525,67 @@ fn maintenance_started(
             },
             cx,
         );
+        if fail_exit {
+            // `terminate:` would otherwise exit with success.
+            cx.on_app_quit(|_| -> futures::future::Ready<()> { std::process::exit(1) })
+                .detach();
+        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        match ui::open_maintenance_window(data_dir, cx) {
+        match open(cx) {
             Ok(handle) => *window.borrow_mut() = Some(handle),
             Err(error) => {
-                tracing::error!("cannot open maintenance window: {error}");
+                tracing::error!(notice = kind, %error, "cannot open startup notice");
                 std::process::exit(1);
             }
         }
+        // An accessory launch (the agent's) shows the window without
+        // taking focus; a launch from the Finder brings it forward.
         if !accessory {
             cx.activate(true);
         }
     });
-    ExitCode::SUCCESS
+    if fail_exit {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// A second launch whose handoff failed: says the app is already running
+/// and where its icon is (SHL-14), then exits with a failure status when
+/// closed. Nothing else starts.
+fn already_running(place: StatusIconPlace, preferred_locales: Vec<String>) -> ExitCode {
+    run_notice(
+        gpui::application().with_assets(ui::assets::Assets),
+        false,
+        true,
+        preferred_locales,
+        "already-running",
+        move |cx| ui::open_already_running_window(place, |cx| cx.quit(), cx),
+    )
+}
+
+/// Intentional control-only startup, using the startup-notice window path.
+fn maintenance_started(
+    data_dir: std::path::PathBuf,
+    admission: Arc<broscribe_core::maintenance::ModeLease>,
+    accessory: bool,
+    preferred_locales: Vec<String>,
+) -> ExitCode {
+    let _admission = admission;
+    run_notice(
+        gpui::application().with_assets(ui::assets::Assets),
+        accessory,
+        false,
+        preferred_locales,
+        "maintenance",
+        move |cx| ui::open_maintenance_window(data_dir, cx),
+    )
 }
 
 /// Shows why the launch failed until the user quits or closes the window,
@@ -613,66 +598,17 @@ fn startup_failed(
 ) -> ExitCode {
     tracing::error!("cannot start: {failure}");
     let _admission = failure.admission();
-    let window: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
     let app = gpui::application()
         .with_assets(ui::assets::Assets)
         .with_restart_arguments(std::env::args_os().skip(1).collect());
-    app.on_reopen({
-        let window = window.clone();
-        move |cx| {
-            if let Some(window) = window.borrow().as_ref() {
-                window
-                    .update(cx, |_, window, _| window.activate_window())
-                    .ok();
-            }
-        }
-    });
-    app.run(move |cx| {
-        crate::i18n::set_system_locales(preferred_locales, cx);
-        let locale =
-            broscribe_core::config::AppLanguage::System.resolve(crate::i18n::system_locales(cx));
-        crate::i18n::apply_locale(locale, cx);
-        ui::theme::init(cx);
-        ui::install_announcer(NativePlatform::announcer(), cx);
-        if accessory {
-            cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
-        }
-        let about = Rc::new(RefCell::new(None));
-        menu::install_app_menu(
-            None,
-            move |command, cx| match command {
-                AppCommand::Quit => cx.quit(),
-                AppCommand::About | AppCommand::Diagnostics | AppCommand::Licences => {
-                    show_help(&mut about.borrow_mut(), command, cx);
-                }
-                // Nothing else exists while the launch has failed.
-                _ => {}
-            },
-            cx,
-        );
-        // `terminate:` would otherwise exit with success.
-        cx.on_app_quit(|_| -> futures::future::Ready<()> { std::process::exit(1) })
-            .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        match ui::open_startup_error_window(failure, |cx| cx.quit(), cx) {
-            Ok(handle) => *window.borrow_mut() = Some(handle),
-            Err(e) => {
-                tracing::error!("cannot open the startup error window: {e}");
-                std::process::exit(1);
-            }
-        }
-        // An accessory launch (the agent's) shows the window without
-        // taking focus; a launch from the Finder brings it forward.
-        if !accessory {
-            cx.activate(true);
-        }
-    });
-    ExitCode::FAILURE
+    run_notice(
+        app,
+        accessory,
+        true,
+        preferred_locales,
+        "startup-error",
+        move |cx| ui::open_startup_error_window(failure, |cx| cx.quit(), cx),
+    )
 }
 
 /// Maps transient or session-only sections to Today at launch (D20) while
