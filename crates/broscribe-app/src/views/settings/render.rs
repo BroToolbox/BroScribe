@@ -112,9 +112,6 @@ impl SettingsView {
                 {
                     return None;
                 }
-                if visible_asr_cards.iter().any(|visible| visible == id) {
-                    return None;
-                }
                 if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
                     if on_models_page && self.shows_speech_card(row, cx) {
                         return None;
