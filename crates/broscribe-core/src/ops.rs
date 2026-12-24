@@ -52,6 +52,7 @@ mod recording;
 mod review;
 mod review_history;
 mod review_voice_files;
+mod saved_voices;
 mod short_review;
 mod transcript_edits;
 
@@ -62,11 +63,15 @@ pub(crate) use identity_review::GroupEvidence;
 
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
-    RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
-    identity_checks, identity_checks_for_person_indexed, identity_checks_indexed,
-    identity_checks_indexed_with_clips, is_live_auto_sample, is_live_auto_sample_in_meeting,
-    keep_identification, keep_sample_outlier, remove_voice_sample, remove_voice_sample_preview,
-    reopen_identification, reopen_sample_outlier,
+    RemoveSampleOutcome, RemoveSamplePreview, SAMPLE_CHANGED, SampleOutlier, SampleOutlierDecision,
+    check_sample_open, identity_checks, identity_checks_for_person_indexed,
+    identity_checks_indexed, identity_checks_indexed_with_clips, is_live_auto_sample,
+    is_live_auto_sample_in_meeting, keep_identification, keep_sample, keep_sample_outlier,
+    remove_voice_sample, remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
+};
+
+pub use saved_voices::{
+    SavedVoice, SavedVoiceDoubt, SavedVoices, check_saved_voices, check_saved_voices_while,
 };
 
 pub(crate) use attribution::generated_is_stale;
@@ -81,12 +86,11 @@ pub use attribution::{
 pub use grouping::{
     AutoGroupBatchItem, AutoGroupBatchTurn, AutoGroupOutcome, DuplicateSuggestion, GroupOutcome,
     GroupingChange, NotSameOutcome, SpeakerFence, UngroupOutcome, apply_auto_groups,
-    auto_group_meeting, auto_group_meeting_if_changed, auto_group_meetings_batch, caption_proven,
-    caption_proven_with, check_overlay, check_speaker_fence, check_speaker_fence_at,
-    check_speaker_revision, drop_member_auto_samples, duplicate_suggestions, effective_rejections,
-    effective_speaker, effective_speakers, effective_talk_s, group_of, group_speakers,
-    is_grouped_member, mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision,
-    ungroup_speakers,
+    auto_group_meetings_batch, caption_proven, caption_proven_with, check_overlay,
+    check_speaker_fence, check_speaker_fence_at, check_speaker_revision, drop_member_auto_samples,
+    duplicate_suggestions, effective_rejections, effective_speaker, effective_speakers,
+    effective_talk_s, group_of, group_speakers, is_grouped_member, mark_not_same,
+    reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
     ConflictHint, ConflictName, IdentityConflict, UserSpeakerEvidence, conflict_names,
@@ -94,7 +98,6 @@ pub use identity_conflict::{
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
-    identity_groups,
 };
 pub use live_speaker::{
     carry_live_speaker_overrides, reconcile_live_speakers, retract_live_samples,
@@ -681,6 +684,7 @@ impl PeopleSamples {
 
     /// Evaluation pool excluding all evidence from the held-out meeting,
     /// including confirmed hints and enrollment derived from that meeting.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_benchmark(&self, meeting: &MeetingId) -> Self {
         let mut out = Self::default();
         for (i, person) in self.people.iter().enumerate() {
@@ -985,7 +989,7 @@ impl TrackedPeopleSamples {
 /// Every person's stored samples for embedding `model` (confirmed and weak);
 /// people without samples for that model are left out. A stored sample
 /// that is not a finite vector is skipped: it never ranks or names anyone
-/// ([`identity_check`] reports it, [`repair_identity`] removes it). A profile
+/// ([`identity_check`] reports it, [`repair_identity_with_search`] removes it). A profile
 /// whose embedded `voiceprints.json` owner does not match its folder is logged
 /// and skipped so one misplaced file cannot block identification for the rest
 /// of the library.
@@ -3783,11 +3787,7 @@ pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQ
 /// (e.g. `speakers review`). Grouping affects entry classification exclusively
 /// through short-voice promotion, so when no entry is initially `too_short`,
 /// skip complete-link vector clustering entirely.
-pub fn configured_review_entries(lib: &Library, config: &Config) -> Result<Vec<ReviewEntry>> {
-    configured_review_entries_using(lib, config, &mut ReviewFiles::new(lib))
-}
-
-/// [`configured_review_entries`] sharing `files` with sibling review queries.
+/// Shares `files` with sibling review queries.
 pub fn configured_review_entries_using(
     lib: &Library,
     config: &Config,
@@ -4672,8 +4672,7 @@ fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVo
 /// an 8-entry LRU cache keyed on `(lib_root, IndexRevision, review config)`
 /// whenever no full rebuild is pending, `pending` is empty and no disk probe
 /// ran. Shared across library search (`MeetingVoices`), meeting views
-/// (`meeting_voice_review`) and library-wide badge counts
-/// (`library_review_speaker_counts`).
+/// (`meeting_voice_review`) and library-wide badge counts.
 pub(crate) fn indexed_meeting_voice_reviews(
     lib: &Library,
     index: &Index,
@@ -4898,70 +4897,8 @@ pub fn meeting_voice_review(
     Ok(reviews.get(&meeting.id).cloned().unwrap_or_default())
 }
 
-/// How many voices of `meeting` are still to be named in Review: the
-/// number the library list, the Today card and the meeting's notice show
-/// as "N speakers to check" ([`speakers_to_check`]).
-pub fn meeting_needs_names_count(
-    lib: &Library,
-    config: &Config,
-    meeting: &Meeting,
-) -> Result<usize> {
-    Ok(meeting_voice_review(lib, config, meeting)?
-        .needs_names
-        .len())
-}
-
-/// Voices to name across the library: the meetings that have some and how
-/// many each, read from one queue snapshot.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct LibrarySpeakerCounts {
-    /// Meetings with at least one voice to name.
-    pub per_meeting: BTreeMap<MeetingId, usize>,
-    /// The sum of `per_meeting`.
-    pub total: usize,
-}
-
-/// The per-meeting counts of [`meeting_needs_names_count`] for the whole
-/// library, from the same queue as the index's `unnamed_voice_count`, so
-/// the Today cards, the Meetings list and Review summaries agree.
-pub fn library_review_speaker_counts(
-    lib: &Library,
-    config: &Config,
-) -> Result<LibrarySpeakerCounts> {
-    let reviews = meeting_voice_reviews(lib, config)?;
-    let mut per_meeting = BTreeMap::new();
-    let mut total = 0usize;
-    for (id, review) in reviews.iter() {
-        let count = review.needs_names.len();
-        if count > 0 {
-            per_meeting.insert(id.clone(), count);
-            total += count;
-        }
-    }
-    Ok(LibrarySpeakerCounts { per_meeting, total })
-}
-
-/// `1 speaker to check`, `3 speakers to check`: the one wording of the
-/// count that [`meeting_needs_names_count`] and
-/// [`library_review_speaker_counts`] produce.
-pub fn speakers_to_check(count: usize) -> String {
-    format!(
-        "{count} {} to check",
-        if count == 1 { "speaker" } else { "speakers" }
-    )
-}
-
-/// Actionable unnamed speakers for the meeting's voice notice.
-pub fn meeting_naming_voices(
-    lib: &Library,
-    config: &Config,
-    meeting: &Meeting,
-) -> Result<Vec<SpeakerId>> {
-    Ok(meeting_voice_review(lib, config, meeting)?.needs_names)
-}
-
 /// Independent SQLite-oracle cross-check used in tests to verify that
-/// `Index::search_meetings`'s `unnamed_voice_count` matches [`library_review_speaker_counts`].
+/// `Index::search_meetings`'s `unnamed_voice_count` matches [`meeting_voice_review`].
 #[cfg(test)]
 pub(crate) fn review_naming_counts(
     lib: &Library,
@@ -5766,7 +5703,7 @@ pub struct IdentityCheck {
     /// Stored samples read, usable or not.
     pub samples: usize,
     /// People with samples that never rank, merge or enroll; removable with
-    /// [`repair_identity`].
+    /// [`repair_identity_with_search`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unusable: Vec<UnusableSamples>,
     /// People whose `voiceprints.json` cannot be read at all (left alone by
@@ -5844,7 +5781,7 @@ pub fn identity_check(lib: &Library) -> Result<IdentityCheck> {
     Ok(out)
 }
 
-/// Result of [`repair_identity`].
+/// Result of [`repair_identity_with_search`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct IdentityRepair {
     /// Unusable samples removed.
@@ -5860,10 +5797,6 @@ pub struct IdentityRepair {
 /// finite vector (they never ranked, merged or enrolled), after requesting
 /// reevaluation of their models as every sample-changing write does.
 /// Unreadable files and sidecars are never touched. Idempotent.
-pub fn repair_identity(tx: &mut WriteTx<'_>) -> Result<IdentityRepair> {
-    repair_identity_with_search(tx, None, None)
-}
-
 pub fn repair_identity_with_search(
     tx: &mut WriteTx<'_>,
     search_confirmation: Option<&str>,
@@ -6873,14 +6806,16 @@ fn holds_own_speech(
         .speaker(speaker)
         .is_some_and(|own| has_saved_speech(meeting, &own.track));
     let own = learnable_speech(meeting, speaker);
-    !analysed
-        || ranges.all(|range| {
-            let [start, end] = range.map(f64::from);
-            let inside = own
-                .iter()
-                .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
-            attribution::continues_turn(inside.sum(), end - start)
-        })
+    !analysed || ranges.all(|range| is_own_speech(&own, range))
+}
+
+/// One range of [`holds_own_speech`], with the speaker's learnable speech.
+fn is_own_speech(own: &[(f64, f64)], range: [f32; 2]) -> bool {
+    let [start, end] = range.map(f64::from);
+    let inside = own
+        .iter()
+        .map(|&(a, b)| (b.min(end) - a.max(start)).max(0.0));
+    attribution::continues_turn(inside.sum(), end - start)
 }
 
 /// `speaker`'s runs of consecutive segments on each track (time-ordered;

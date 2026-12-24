@@ -1393,10 +1393,6 @@ impl CliError {
     /// [`Self::user_text`] for a model download (`models pull`): the CLI's
     /// `io` there is the download (an HTTP error, a checksum mismatch, a
     /// full disk), so it says "The download didn't finish.".
-    pub fn download_text(&self) -> String {
-        self.download_text_in(Locale::EnUs)
-    }
-
     pub fn download_text_in(&self, locale: Locale) -> String {
         if self.from_cli && self.code == "io" {
             i18n::t_in(locale, Key::FeedbackCauseDownload).to_owned()
@@ -1511,6 +1507,7 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
             Key::MeetingFailureTranscriptChanged
         }
         LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
+        broscribe_core::ops::SAMPLE_CHANGED => Key::FeedbackCauseSampleChanged,
         _ if message
             .trim_end_matches('.')
             .ends_with(broscribe_core::ops::RECORDING_CHANGED) =>
@@ -1761,10 +1758,6 @@ pub fn meeting_user_text_in(locale: Locale, error: &Error) -> String {
     }
 }
 
-pub fn meeting_user_text(error: &Error) -> String {
-    meeting_user_text_in(Locale::EnUs, error)
-}
-
 /// Hide the path and system error number even for local file failures.
 pub fn io_user_text_in(locale: Locale, error: &std::io::Error) -> String {
     i18n::t_in(locale, io_cause_key(error)).to_owned()
@@ -1776,10 +1769,6 @@ pub(crate) fn io_cause_key(error: &std::io::Error) -> Key {
         std::io::ErrorKind::PermissionDenied => Key::FeedbackCausePermission,
         _ => Key::FeedbackCauseFile,
     }
-}
-
-pub fn io_user_text(error: &std::io::Error) -> String {
-    io_user_text_in(Locale::EnUs, error)
 }
 
 /// `text` as a sentence of a message: trimmed, without a leading "invalid
@@ -3159,6 +3148,11 @@ mod tests {
             ] {
                 assert_eq!(text, i18n::t_in(locale, Key::FeedbackCauseRecordingChanged));
             }
+            let sample = Error::InvalidInput(broscribe_core::ops::SAMPLE_CHANGED.into());
+            assert_eq!(
+                core_user_text_in(locale, &sample),
+                i18n::t_in(locale, Key::FeedbackCauseSampleChanged)
+            );
             let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
             let file = CliError::answered("io", private);
             let tool = CliError::new("io", private);
@@ -3256,7 +3250,10 @@ mod tests {
             "BroScribe couldn't read or write a file."
         );
         assert_eq!(
-            io_user_text(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            io_user_text_in(
+                Locale::EnUs,
+                &std::io::Error::from(std::io::ErrorKind::NotFound)
+            ),
             "It no longer exists."
         );
     }
@@ -3346,15 +3343,15 @@ mod tests {
         }
         // A meeting's own data says so.
         assert_eq!(
-            meeting_user_text(&Error::Schema(path.to_owned())),
+            meeting_user_text_in(Locale::EnUs, &Error::Schema(path.to_owned())),
             "BroScribe couldn't read this meeting's data."
         );
         assert_eq!(
-            meeting_user_text(&Error::Decode(path.to_owned())),
+            meeting_user_text_in(Locale::EnUs, &Error::Decode(path.to_owned())),
             "BroScribe couldn't read this meeting's data."
         );
         assert_eq!(
-            meeting_user_text(&Error::NotFound(path.to_owned())),
+            meeting_user_text_in(Locale::EnUs, &Error::NotFound(path.to_owned())),
             "It no longer exists."
         );
         // Words written for the user stay.
@@ -3514,13 +3511,16 @@ mod tests {
             "BroScribe couldn't read or write a file."
         );
         let checksum = CliError::answered("io", "checksum mismatch for /synthetic/models/x.onnx");
-        assert_eq!(checksum.download_text(), "The download didn't finish.");
+        assert_eq!(
+            checksum.download_text_in(Locale::EnUs),
+            "The download didn't finish."
+        );
         assert_ne!(checksum.user_text(), tool_stopped);
         // The app's own failure around the child keeps its words.
         let timed_out = CliError::new("io", "the CLI timed out");
         assert!(!timed_out.from_cli);
         assert_eq!(timed_out.user_text(), tool_stopped);
-        assert_eq!(timed_out.download_text(), tool_stopped);
+        assert_eq!(timed_out.download_text_in(Locale::EnUs), tool_stopped);
         for (code, message, words) in [
             (
                 "schema",
@@ -3688,7 +3688,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.from_cli);
-        assert_eq!(error.download_text(), "The download didn't finish.");
+        assert_eq!(
+            error.download_text_in(Locale::EnUs),
+            "The download didn't finish."
+        );
         let text = log.text();
         assert!(
             text.contains("models pull") && text.contains("code=\"io\""),

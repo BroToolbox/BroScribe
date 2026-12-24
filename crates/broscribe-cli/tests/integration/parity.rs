@@ -4194,6 +4194,7 @@ fn a_saved_translation_exports_the_same_on_cli_and_mcp_or_says_what_changed() {
         let translation = TranscriptTranslation {
             target_lang: "pt-BR".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(m),
@@ -4732,19 +4733,15 @@ fn mixed_voice_naming_counts_agree_across_cli_mcp_and_core_fallbacks() {
 
     let expected = [(&m0_id, 2usize), (&m1_id, 1usize), (&m2_id, 1usize)];
     let check_surfaces = |label: &str| {
-        let counts = ops::library_review_speaker_counts(&lib, &config).unwrap();
-        assert_eq!(counts.total, 4, "{label}");
         for (id, want) in expected {
-            assert_eq!(
-                counts.per_meeting.get(id).copied().unwrap_or(0),
-                want,
-                "{label} library_review_speaker_counts for {id}"
-            );
             let meeting = lib.load_meeting(id).unwrap();
             assert_eq!(
-                ops::meeting_needs_names_count(&lib, &config, &meeting).unwrap(),
+                ops::meeting_voice_review(&lib, &config, &meeting)
+                    .unwrap()
+                    .needs_names
+                    .len(),
                 want,
-                "{label} meeting_needs_names_count for {id}"
+                "{label} meeting_voice_review for {id}"
             );
         }
 
@@ -4790,13 +4787,13 @@ fn mixed_voice_naming_counts_agree_across_cli_mcp_and_core_fallbacks() {
     // Without .index/, core fallback helpers must keep agreeing (including recurring 2s promotion).
     std::fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
     assert!(!Index::path(lib.root()).exists());
-    let no_index = ops::library_review_speaker_counts(&lib, &config).unwrap();
-    assert_eq!(no_index.total, 4);
     for (id, want) in expected {
-        assert_eq!(no_index.per_meeting.get(id).copied().unwrap_or(0), want);
         let meeting = lib.load_meeting(id).unwrap();
         assert_eq!(
-            ops::meeting_needs_names_count(&lib, &config, &meeting).unwrap(),
+            ops::meeting_voice_review(&lib, &config, &meeting)
+                .unwrap()
+                .needs_names
+                .len(),
             want
         );
     }
@@ -4842,6 +4839,7 @@ fn transcript_pages_and_compact_text_match_between_cli_and_mcp() {
         let translation = TranscriptTranslation {
             target_lang: "es".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: broscribe_core::schema::now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(&m),

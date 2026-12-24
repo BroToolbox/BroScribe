@@ -310,14 +310,6 @@ pub trait CuePlayer: Send + Sync {
     fn play(&self, samples: Arc<[f32]>, sample_rate: u32) -> Result<CueDone>;
 }
 
-pub struct UnsupportedCuePlayer;
-
-impl CuePlayer for UnsupportedCuePlayer {
-    fn play(&self, _: Arc<[f32]>, _: u32) -> Result<CueDone> {
-        Err(Error::Unsupported("sound output is unavailable".into()))
-    }
-}
-
 pub struct UnsupportedGlobalHotkeyMonitor;
 
 impl GlobalHotkeyMonitor for UnsupportedGlobalHotkeyMonitor {

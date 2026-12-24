@@ -9087,7 +9087,7 @@ mod tests {
         use broscribe_core::{
             cleanup,
             ledger::{Owner, Store},
-            lifecycle::{DeleteOptions, remember_delete_refusal},
+            lifecycle::{DeleteOptions, remember_delete_refusal_checked},
         };
         use broscribe_platform::fakes::FakeProcessProbe;
 
@@ -9128,7 +9128,9 @@ mod tests {
             journal_root: dir.path().join("journal"),
             cache_dir: None,
         };
-        let refused = remember_delete_refusal(&lib, &FakeProcessProbe::new(1), &opts, &id).unwrap();
+        let refused =
+            remember_delete_refusal_checked(&lib, &FakeProcessProbe::new(1), &opts, &id, || Ok(()))
+                .unwrap();
         assert!(refused.pending.unwrap().preview_only);
         let pending = lib.root().join(cleanup::PENDING_FILE);
         let target = format!("meeting:{id}");

@@ -60,6 +60,7 @@ fn seed(lib_dir: &Path) -> String {
         TranscriptTranslation {
             target_lang: "pt-BR".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: Some("synthetic-model".into()),
             translated_at: broscribe_core::schema::now(),
             source_fingerprint: source_fingerprint(&m),

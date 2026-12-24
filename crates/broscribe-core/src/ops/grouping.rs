@@ -925,7 +925,7 @@ pub fn mark_not_same(
     })
 }
 
-/// Result of [`auto_group_meeting`].
+/// What automatic grouping did to one meeting.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AutoGroupOutcome {
     pub meeting_id: MeetingId,
@@ -937,63 +937,6 @@ pub struct AutoGroupOutcome {
     /// Why the meeting was left alone: not done, or a job is working on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
-}
-
-enum AutoGroupIndex<'a> {
-    Direct(&'a mut Index),
-    Lazy(&'a mut Option<Index>),
-    Ephemeral,
-}
-
-/// Applies automatic grouping ([`apply_auto_groups`]) to an existing `done`
-/// meeting in this write; meetings not done or busy are skipped, not
-/// errors. Existing groups and `not_same` pairs are respected, so a second
-/// run adds nothing. The enrichment is marked stale when grouping changed.
-pub fn auto_group_meeting(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    meeting_id: &MeetingId,
-    model: &str,
-    thresholds: Option<&Thresholds>,
-) -> Result<AutoGroupOutcome> {
-    let mut vp_cache = std::collections::HashMap::new();
-    let (out, _) = auto_group_meeting_inner(
-        tx,
-        AutoGroupIndex::Direct(index),
-        None,
-        meeting_id,
-        model,
-        thresholds,
-        None,
-        &mut vp_cache,
-        None,
-    )?;
-    Ok(out)
-}
-
-/// [`auto_group_meeting`] for batch callers (`speakers merge --auto --all`):
-/// probes the lightweight meeting metadata first, opens the SQLite index and
-/// reloads full word timings only when grouping actually changes, and returns
-/// the captured [`TranscriptRevision`] whenever a write occurred.
-pub fn auto_group_meeting_if_changed(
-    tx: &mut WriteTx<'_>,
-    dir_hint: Option<&Path>,
-    meeting_id: &MeetingId,
-    model: &str,
-    thresholds: Option<&Thresholds>,
-) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
-    let mut vp_cache = std::collections::HashMap::new();
-    auto_group_meeting_inner(
-        tx,
-        AutoGroupIndex::Ephemeral,
-        dir_hint,
-        meeting_id,
-        model,
-        thresholds,
-        None,
-        &mut vp_cache,
-        None,
-    )
 }
 
 /// Per-entry outcome of [`auto_group_meetings_batch`].
@@ -1034,7 +977,7 @@ const AUTO_GROUP_MAX_WRITES_PER_TURN: usize = 4;
 /// one entry has been processed.
 const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// Applies [`auto_group_meeting_if_changed`] across a bounded prefix of
+/// Applies automatic grouping ([`apply_auto_groups`]) to a bounded prefix of
 /// `entries` inside one [`WriteTx`], reusing `tx`'s directory cache, a single
 /// preliminary [`crate::queue::ActiveJobSnapshot`], one voiceprint cache and at
 /// most one SQLite [`Index`] handle. Whenever a meeting actually changes,
@@ -1044,6 +987,10 @@ const AUTO_GROUP_TURN_BUDGET: std::time::Duration = std::time::Duration::from_mi
 /// remaining entries on the next turn once the write or wall-clock budget is
 /// reached, and can still run post-commit follow-up for every persisted meeting
 /// (including late failures after canonical `publish_meeting_edit`).
+///
+/// Meetings not `done` or busy are skipped, not errors. Existing groups and
+/// `not_same` pairs are respected, so a second run adds nothing. The
+/// enrichment is marked stale when grouping changed.
 pub fn auto_group_meetings_batch(
     tx: &mut WriteTx<'_>,
     entries: &[(Option<std::path::PathBuf>, MeetingId)],
@@ -1092,14 +1039,14 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
         let mut committed: Option<(AutoGroupOutcome, TranscriptRevision)> = None;
         match auto_group_meeting_inner(
             tx,
-            AutoGroupIndex::Lazy(&mut index),
+            &mut index,
             dir_hint.as_deref(),
             meeting_id,
             model,
             thresholds,
-            Some(&active_jobs),
+            &active_jobs,
             &mut vp_cache,
-            Some(&mut committed),
+            &mut committed,
         ) {
             Ok((outcome, publication)) => {
                 if publication.is_some() {
@@ -1148,14 +1095,14 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
 #[allow(clippy::too_many_arguments)]
 fn auto_group_meeting_inner(
     tx: &mut WriteTx<'_>,
-    index_mode: AutoGroupIndex<'_>,
+    index: &mut Option<Index>,
     dir_hint: Option<&Path>,
     meeting_id: &MeetingId,
     model: &str,
     thresholds: Option<&Thresholds>,
-    active_jobs: Option<&crate::queue::ActiveJobSnapshot>,
+    active_jobs: &crate::queue::ActiveJobSnapshot,
     vp_cache: &mut std::collections::HashMap<PersonId, Voiceprints>,
-    committed_out: Option<&mut Option<(AutoGroupOutcome, TranscriptRevision)>>,
+    committed_out: &mut Option<(AutoGroupOutcome, TranscriptRevision)>,
 ) -> Result<(AutoGroupOutcome, Option<TranscriptRevision>)> {
     let lib = tx.library().clone();
     let mut out = AutoGroupOutcome {
@@ -1186,14 +1133,12 @@ fn auto_group_meeting_inner(
     };
     let editable_err = match meeting.processing.status {
         ProcessingStatus::Done if waiting.is_some() => waiting,
-        ProcessingStatus::Done => match active_jobs.filter(|_| !queued) {
-            Some(snapshot) => snapshot
-                .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
-                .err(),
-            None => crate::queue::Queue::open(tx.root())?
-                .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
-                .err(),
-        },
+        ProcessingStatus::Done if queued => crate::queue::Queue::open(tx.root())?
+            .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+            .err(),
+        ProcessingStatus::Done => active_jobs
+            .check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])
+            .err(),
         ProcessingStatus::Failed => Some(Error::InvalidInput(format!(
             "{meeting_id} failed processing; reprocess it before changing its speakers"
         ))),
@@ -1281,21 +1226,11 @@ fn auto_group_meeting_inner(
         // meeting that receives follow-up and counts toward the write budget.
         let revision = TranscriptRevision::capture(&full)?;
         let mut follow_up_err = tx.publish_meeting_edit(&full)?;
-        if let Some(slot) = committed_out {
-            *slot = Some((out.clone(), revision.clone()));
-        }
-        let index_res = match index_mode {
-            AutoGroupIndex::Direct(idx) => idx.upsert_meeting(tx, &full),
-            AutoGroupIndex::Lazy(slot) => match slot {
-                Some(idx) => idx.upsert_meeting(tx, &full),
-                None => Index::open(tx.root()).and_then(|opened| {
-                    let idx = slot.insert(opened);
-                    idx.upsert_meeting(tx, &full)
-                }),
-            },
-            AutoGroupIndex::Ephemeral => {
-                Index::open(tx.root()).and_then(|mut opened| opened.upsert_meeting(tx, &full))
-            }
+        *committed_out = Some((out.clone(), revision.clone()));
+        let index_res = match index {
+            Some(idx) => idx.upsert_meeting(tx, &full),
+            None => Index::open(tx.root())
+                .and_then(|opened| index.insert(opened).upsert_meeting(tx, &full)),
         };
         if let Err(err) = index_res {
             follow_up_err.get_or_insert(err);

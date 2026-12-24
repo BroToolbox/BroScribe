@@ -55,7 +55,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
-use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages, segment_runs};
+use crate::analyze::{AnalyzeOptions, TRACK_ID, Turn, analyze_with_languages};
 use crate::audio::{CheckedFiles, decode_16k};
 use crate::finish::{
     CachedPeopleSamples, file_mtime, finish_meeting_with_cache, meeting_json_version,
@@ -1070,6 +1070,7 @@ fn embed_one_source_hints(
         for sample in &mut person.samples {
             sample.start += source.offset_s;
             sample.end += source.offset_s;
+            sample.track = Some(track.clone());
         }
     }
     Ok((people, labelled))
@@ -1628,7 +1629,7 @@ impl Run<'_, '_> {
     }
 
     /// A meeting already in the library: hint embeddings from its stored
-    /// segments (no ASR, no diarization), and the manifest's metadata merged
+    /// speech (no ASR, no diarization), and the manifest's metadata merged
     /// in where the existing values were derived from the file. Returns how
     /// many hinted people were dropped as forgotten meanwhile.
     fn embed_existing(
@@ -1644,12 +1645,30 @@ impl Run<'_, '_> {
         let path = &entry.audio_path;
         self.env
             .say(format_args!("  already in the library as {}", existing.id));
+        // What naming would learn from, or for a speaker without any line,
+        // their speech outside every line.
+        let mut turns = Vec::new();
+        for s in &existing.speakers {
+            let lines = existing.segments.iter().filter(|l| l.track == s.track);
+            let speech = if lines.clone().any(|l| l.speaker == Some(s.id)) {
+                ops::learnable_speech(existing, s.id)
+            } else {
+                let clean: Vec<_> = s.clean_speech.iter().map(|&[a, b]| (a, b)).collect();
+                let lines: Vec<_> = lines.map(|l| (l.start, l.end)).collect();
+                crate::ranges::subtract(&clean, &lines)
+            };
+            turns.extend(speech.into_iter().map(|(start, end)| Turn {
+                start,
+                end,
+                speaker: s.id,
+            }));
+        }
         let (people, speakers, created_at) = if entry.sources.is_empty() {
             let decoded = decode_16k(env.decoders, path)?;
             let groups = group_hints(&entry.hints, &self.people);
             let (people, speakers) = embed_hints(
                 &decoded.samples,
-                &segment_runs(existing),
+                &turns,
                 &existing.speakers,
                 &groups,
                 models.embedder.as_ref(),
@@ -1658,7 +1677,6 @@ impl Run<'_, '_> {
         } else {
             // Decode, embed hints, and drop one source track at a time so
             // existing-meeting hint refreshes stay bounded to one track in RAM.
-            let turns = segment_runs(existing);
             let mut people = Vec::new();
             let mut speakers = Vec::new();
             for (i, source) in entry.sources.iter().enumerate() {
@@ -2578,6 +2596,7 @@ fn enrollment_plans<'f>(
                     sha: f.sha256.clone(),
                     start: s.start,
                     end: s.end,
+                    track: s.track.clone(),
                 });
             }
         }
@@ -2746,6 +2765,7 @@ struct PooledSample {
     sha: String,
     start: f64,
     end: f64,
+    track: Option<String>,
 }
 
 fn hint_voiceprint(person: &PersonId, model: &str, s: &PooledSample) -> Voiceprint {
@@ -2769,7 +2789,7 @@ fn hint_voiceprint(person: &PersonId, model: &str, s: &PooledSample) -> Voicepri
             end: s.end,
             ranges: vec![[s.start as f32, s.end as f32]],
             speaker_id: None,
-            speaker_track: None,
+            speaker_track: s.track.clone(),
             speaker_namespace: String::new(),
             line: None,
         },

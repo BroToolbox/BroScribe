@@ -499,7 +499,7 @@ fn follow_live(
         // retained, then deduplicated against the snapshot's revisions.
         let subscription = super::daemon::connect(&data_dir, Duration::from_secs(5))?
             .ok_or_else(daemon_unavailable)?
-            .subscribe()
+            .watch()
             .map_err(super::daemon::call_error)?;
         let (send, events) = mpsc::sync_channel::<Event>(FOLLOW_BUFFER);
         std::thread::spawn(move || {

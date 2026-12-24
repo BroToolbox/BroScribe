@@ -299,10 +299,22 @@ impl Client {
         Ok(None)
     }
 
-    /// Subscribes to events; the connection then only carries events.
+    /// Subscribes to events as the desktop app; the connection then only
+    /// carries events.
     pub fn subscribe(mut self) -> Result<Subscription, CallError> {
         self.call(Call::Subscribe)?;
         Ok(Subscription { lines: self.lines })
+    }
+
+    /// The same events for a client that only looks at them.
+    pub fn watch(mut self) -> Result<Subscription, CallError> {
+        match self.call(Call::Watch) {
+            // An agent from before `watch` still knows `subscribe`.
+            Err(CallError::Remote(error)) if error.code == IpcError::INVALID_REQUEST => {
+                self.subscribe()
+            }
+            answer => answer.map(|_| Subscription { lines: self.lines }),
+        }
     }
 
     /// Writes `request` before `deadline`; a short write reports how much of

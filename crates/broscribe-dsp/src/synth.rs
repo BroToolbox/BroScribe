@@ -8,6 +8,8 @@
 mod fixtures;
 
 #[cfg(any(test, feature = "fixtures"))]
+pub use crate::fft::convolve;
+#[cfg(any(test, feature = "fixtures"))]
 pub use fixtures::{
     EchoScene, EchoSceneSpec, Voice, apply_drift, echo_scene, keep_spans, noise,
     room_impulse_response, speech_like,

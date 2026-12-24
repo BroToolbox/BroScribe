@@ -50,7 +50,7 @@ use broscribe_core::{Library, Result, config::Config};
 use broscribe_ipc::{Call, Event, IpcError};
 use broscribe_platform::{
     AppUiReader, AxChange, AxChangeCallback, AxLimits, AxObservation, AxScope, AxScopePolicy,
-    AxTree, NoVisualTileReader, VisualTileReader,
+    AxTree, VisualTileReader,
 };
 use broscribe_platform_native::NativePlatform;
 use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Client, Endpoint};
@@ -749,7 +749,8 @@ impl AppReaders {
             cx,
         )
     }
-    pub fn with_reader(
+    #[cfg(test)]
+    pub(crate) fn with_reader(
         reader: Arc<dyn AppUiReader>,
         link: Arc<dyn ReaderLink>,
         data_dir: PathBuf,
@@ -758,7 +759,7 @@ impl AppReaders {
     ) -> Entity<Self> {
         Self::with_factory(
             Box::new(move || Arc::clone(&reader)),
-            Arc::new(NoVisualTileReader),
+            Arc::new(broscribe_platform::NoVisualTileReader),
             link,
             data_dir,
             None,
@@ -831,7 +832,7 @@ impl AppReaders {
         cx.new(|cx| {
             Self::parts(
                 make,
-                Arc::new(NoVisualTileReader),
+                Arc::new(broscribe_platform::NoVisualTileReader),
                 link,
                 data_dir,
                 outgoing,

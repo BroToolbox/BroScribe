@@ -31,6 +31,68 @@ fn similarity_reason(below: usize, total: usize, cx: &App) -> String {
     )
 }
 
+pub(super) fn is_unchecked(voice: &ops::SavedVoice) -> bool {
+    voice.doubt == ops::SavedVoiceDoubt::Unchecked
+}
+
+/// Whether the user still has to decide on it.
+pub(super) fn is_open(voice: &ops::SavedVoice) -> bool {
+    !voice.kept && !is_unchecked(voice)
+}
+
+/// The outcome of a check of saved voices, for the list or one person.
+pub(super) fn voices_checked(result: &Result<ops::SavedVoices>, cx: &App) -> (StatusKind, String) {
+    match result {
+        Ok(found) => {
+            let open = found.samples.iter().filter(|s| is_open(s)).count();
+            let unchecked = found.samples.iter().filter(|s| is_unchecked(s)).count();
+            let words = |key, n: usize| i18n::plural(key, n as u64, cx);
+            let mut all = vec![words(PluralKey::PeopleStateVoicesChecked, found.checked)];
+            if found.checked > 0 {
+                all.push(words(PluralKey::PeopleStateVoicesOpen, open));
+            }
+            if unchecked > 0 {
+                all.push(words(PluralKey::PeopleStateVoicesUnchecked, unchecked));
+            }
+            let (meetings, profiles) = (found.unreadable_meetings, found.unreadable_profiles);
+            for (key, n) in [
+                (PluralKey::PeopleSectionSkippedMeetings, meetings),
+                (PluralKey::PeopleSectionSkippedProfiles, profiles),
+            ] {
+                if n > 0 {
+                    all.push(crate::jobs::sentence(&words(key, n)));
+                }
+            }
+            // One of unknown origin is nothing to act on.
+            let kind = match open + meetings + profiles {
+                0 => StatusKind::Done,
+                _ => StatusKind::Attention,
+            };
+            (kind, all.join(" "))
+        }
+        Err(error) => {
+            let key = Key::PeopleStateCheckVoicesFailed;
+            (StatusKind::Failed, people_failure(key, error, cx))
+        }
+    }
+}
+
+/// Why a saved sample needs a listen, or that it could not be checked.
+fn doubt_reason(voice: &ops::SavedVoice, spoken: bool, cx: &App) -> String {
+    let Some([from, to]) = voice.stretch else {
+        return i18n::t(Key::PeopleSectionUncheckedReason, cx).into();
+    };
+    let at = |seconds| match spoken {
+        true => format::spoken_position_in(i18n::locale(cx), seconds),
+        false => format::format_clock(seconds),
+    };
+    let key = match voice.doubt {
+        ops::SavedVoiceDoubt::OtherVoice => Key::PeopleSectionOtherVoice,
+        _ => Key::PeopleSectionPause,
+    };
+    i18n::fmt(key, &[("from", &at(from)), ("to", &at(to.ceil()))], cx)
+}
+
 impl PeopleView {
     pub(super) fn person_voice(
         &self,
@@ -55,11 +117,15 @@ impl PeopleView {
                     .iter()
                     .filter(|sample| sample.outlier.is_none()),
             );
-        let shown = if self.samples_expanded {
-            detail.samples.len()
-        } else {
-            PERSON_SAMPLES_SHOWN.min(detail.samples.len())
+        // The check of saved voices ends after the rows are shown: a sample to
+        // listen to joins them at the end, so that none moves under the focus.
+        let mut rows: Vec<_> = ordered_samples.enumerate().collect();
+        let always = |ix: usize, sample: &VoiceSample| {
+            ix < PERSON_SAMPLES_SHOWN || detail.doubt(&sample.id).is_some_and(is_open)
         };
+        let some_hide = rows.iter().any(|(ix, sample)| !always(*ix, sample));
+        rows.retain(|(ix, sample)| self.samples_expanded || always(*ix, sample));
+        let shown = rows.len();
         let section = kit::stack()
             .w_full()
             .gap(kit::SPACE_2)
@@ -118,6 +184,11 @@ impl PeopleView {
                         .w_full(),
                     )
                 })
+                .children(detail.saved_voices.as_ref().and_then(|result| {
+                    let (kind, words) = voices_checked(result, cx);
+                    let line = kit::status_line("person-voices-checked", kind, words, cx);
+                    (kind != StatusKind::Done).then(|| line.w_full())
+                }))
         };
         section
             .when(detail.person.is_self, |section| {
@@ -157,16 +228,22 @@ impl PeopleView {
                             .aria_label(i18n::t(Key::PeopleSectionSamples, cx))
                             .flex()
                             .flex_col()
-                            .children(ordered_samples.take(shown).enumerate().map(
-                                |(ix, sample)| {
+                            .children(rows.into_iter().enumerate().map(
+                                |(position, (ix, sample))| {
                                     kit::focus_target(
-                                        self.sample_row(ix, &detail.person.id, sample, cx)
-                                            .in_set(ix, shown),
+                                        self.sample_row(
+                                            ix,
+                                            &detail.person.id,
+                                            sample,
+                                            detail.doubt(&sample.id),
+                                            cx,
+                                        )
+                                        .in_set(position, shown),
                                     )
                                 },
                             )),
                     )
-                    .when(detail.samples.len() > PERSON_SAMPLES_SHOWN, |pane| {
+                    .when(some_hide, |pane| {
                         let words = if self.samples_expanded {
                             i18n::t(Key::PeopleSectionFewer, cx).into()
                         } else {
@@ -541,11 +618,12 @@ impl PeopleView {
                                         i18n::t(Key::PeopleSectionReopenAll, cx),
                                         can_mutate,
                                         cx,
-                                        move |this: &mut Self, _, cx| {
+                                        move |this: &mut Self, window, cx| {
                                             this.reopen_kept_check(
                                                 reopen_all_person.clone(),
                                                 None,
                                                 None,
+                                                window,
                                                 cx,
                                             );
                                         },
@@ -734,11 +812,12 @@ impl PeopleView {
                             i18n::t(Key::PeopleSectionReopen, cx),
                             can_mutate,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.reopen_kept_check(
                                     person_id.clone(),
                                     Some(meeting_id.clone()),
                                     Some(speaker_id),
+                                    window,
                                     cx,
                                 );
                             },
@@ -865,10 +944,11 @@ impl PeopleView {
                             i18n::t(Key::PeopleSectionReopen, cx),
                             can_mutate,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.reopen_sample_outlier(
                                     person_id.clone(),
                                     sample_id.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -1062,9 +1142,20 @@ impl PeopleView {
         ix: usize,
         person_id: &PersonId,
         sample: &VoiceSample,
+        doubt: Option<&ops::SavedVoice>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         use gpui::assets::IconName;
+        let part = doubt.and_then(|doubt| doubt.stretch);
+        // Only the part in doubt plays, when there is one.
+        let clip = sample.clip.clone().map(|clip| match part {
+            Some([start_s, end_s]) => Clip {
+                start_s,
+                end_s,
+                ..clip
+            },
+            None => clip,
+        });
         let kind = sample_kind(sample.kind, cx);
         let locale = i18n::locale(cx);
         let title = sample.meeting_title.as_deref().unwrap_or(
@@ -1085,7 +1176,7 @@ impl PeopleView {
             facts.push(format::local_date_in(locale, date));
             spoken_facts.push(format::spoken_local_date_in(locale, date));
         }
-        if let Some(clip) = &sample.clip {
+        if let Some(clip) = &clip {
             let duration = clip.end_s - clip.start_s;
             facts.push(format::length_in(locale, duration));
             spoken_facts.push(format::spoken_length_in(locale, duration));
@@ -1099,6 +1190,7 @@ impl PeopleView {
         if sample.outlier.is_some() {
             spoken_facts.push(i18n::t(Key::PeopleSectionDifferent, cx).into());
         }
+        spoken_facts.extend(doubt.map(|doubt| doubt_reason(doubt, true, cx)));
         let spoken = std::iter::once(title.to_owned())
             .chain(spoken_facts)
             .collect::<Vec<_>>()
@@ -1123,9 +1215,11 @@ impl PeopleView {
         let status = self.playback.status_of(&key);
         let pending = self.playback.is_pending(&key);
         let playing = self.playback.is_playing(&key) || pending;
-        let play = sample.clip.clone().map(|clip| {
+        let play = clip.clone().map(|clip| {
             let (label, icon) = if playing {
                 (i18n::t(Key::PeopleSectionStop, cx), IconName::Square)
+            } else if part.is_some() {
+                (i18n::t(Key::PeopleSectionPlayPart, cx), IconName::Play)
             } else {
                 (i18n::t(Key::PeopleSectionPlay, cx), IconName::Play)
             };
@@ -1143,24 +1237,42 @@ impl PeopleView {
             .icon(icon)
             .ghost()
             .small()
-            .accessibility_label(i18n::fmt(
-                Key::PeopleSectionSampleAction,
-                &[("action", label), ("description", &spoken)],
-                cx,
-            ))
+            .accessibility_label(if part.is_some() {
+                i18n::fmt(
+                    Key::PeopleSectionClipAction,
+                    &[("action", label), ("label", &spoken)],
+                    cx,
+                )
+            } else {
+                i18n::fmt(
+                    Key::PeopleSectionSampleAction,
+                    &[("action", label), ("description", &spoken)],
+                    cx,
+                )
+            })
             .debug_selector(move || format!("person-sample-play-{ix}"))
         });
         let can_mutate =
             !self.identity_busy() && !self.forgetting_selected() && !self.merge_blocks_selected();
-        let keep_outlier = sample.outlier.as_ref().map(|outlier| {
-            let decision = outlier.decision();
+        let saved = doubt.and_then(|doubt| {
+            Some(ops::SampleOutlierDecision {
+                person_id: person_id.clone(),
+                sample_id: sample.id.clone(),
+                revision: doubt.revision.clone()?,
+            })
+        });
+        let outlier = sample.outlier.iter().map(|outlier| outlier.decision());
+        let decisions: Vec<_> = outlier.chain(saved).collect();
+        let shown = decisions.clone();
+        let keep_outlier = (!decisions.is_empty()).then(|| {
+            let person_id = person_id.clone();
             button(
                 ("sample-keep", ix),
                 i18n::t(Key::PeopleSectionKeepSample, cx),
                 can_mutate,
                 cx,
-                move |this: &mut Self, _, cx| {
-                    this.keep_outlier_sample(decision.clone(), cx);
+                move |this: &mut Self, window, cx| {
+                    this.keep_sample(person_id.clone(), decisions.clone(), window, cx);
                 },
             )
             .ghost()
@@ -1178,13 +1290,21 @@ impl PeopleView {
         let remove = sample.removable.then(|| {
             let remove_person = person_id.clone();
             let remove_sample_id = sample.id.clone();
+            let in_meeting = sample.meeting_id.is_some();
             button(
                 ("sample-remove", ix),
                 i18n::t(Key::PeopleSectionRemoveSample, cx),
                 can_mutate,
                 cx,
-                move |this: &mut Self, _, cx| {
-                    this.remove_sample(remove_person.clone(), remove_sample_id.clone(), cx);
+                move |this: &mut Self, window, cx| {
+                    this.remove_sample(
+                        remove_person.clone(),
+                        remove_sample_id.clone(),
+                        shown.clone(),
+                        in_meeting,
+                        window,
+                        cx,
+                    );
                 },
             )
             .ghost()
@@ -1225,6 +1345,7 @@ impl PeopleView {
                 .into_any_element()
         };
         kit::list_row(("sample-row", ix), false, false, cx)
+            .debug_selector(move || format!("person-sample-row-{ix}"))
             .role(Role::ListItem)
             .aria_label(spoken)
             .flex_wrap()
@@ -1240,6 +1361,7 @@ impl PeopleView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .gap(kit::SPACE_2)
                     .min_w_0()
@@ -1249,7 +1371,8 @@ impl PeopleView {
                     .child(
                         kit::stack()
                             .gap(kit::SPACE_HALF)
-                            .flex_1()
+                            .flex_grow(1.)
+                            .flex_basis(gpui::rems(12.))
                             .min_w_0()
                             .child(
                                 div()
@@ -1271,7 +1394,15 @@ impl PeopleView {
                                             i18n::t(Key::PeopleSectionDifferent, cx),
                                             cx,
                                         ))
-                                    }),
+                                    })
+                                    .children(doubt.map(|doubt| {
+                                        let (tone, words) = if is_open(doubt) {
+                                            (kit::BadgeTone::Attention, Key::PeopleSectionToCheck)
+                                        } else {
+                                            (kit::BadgeTone::Outline, Key::PeopleSectionUnchecked)
+                                        };
+                                        kit::badge(tone, i18n::t(words, cx), cx)
+                                    })),
                             )
                             .child(
                                 muted(("sample-facts", ix), facts.join(" · "), cx)
@@ -1281,6 +1412,12 @@ impl PeopleView {
                                 outlier_detail
                                     .map(|line| muted(("sample-outlier-detail", ix), line, cx)),
                             )
+                            .children(doubt.map(|doubt| {
+                                let why = doubt_reason(doubt, false, cx);
+                                muted(("sample-doubt", ix), why, cx)
+                                    .whitespace_normal()
+                                    .debug_selector(move || format!("person-sample-doubt-{ix}"))
+                            }))
                             .children(status.map(|words| {
                                 if pending {
                                     kit::status_line(
@@ -1292,7 +1429,7 @@ impl PeopleView {
                                     .w_full()
                                     .into_any_element()
                                 } else {
-                                    let clip = sample.clip.clone();
+                                    let clip = clip.clone();
                                     let key: SharedString = format!("sample-{}", sample.id).into();
                                     kit::retry_line_with_id(
                                         ("sample-status", ix),

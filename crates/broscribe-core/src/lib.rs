@@ -20,6 +20,7 @@ pub mod identity;
 pub mod ids;
 pub mod import_files;
 pub mod index;
+pub mod intervals;
 pub mod learning;
 pub mod ledger;
 pub mod library;

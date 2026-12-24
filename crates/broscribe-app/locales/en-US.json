@@ -1168,6 +1168,7 @@
   "panel.controls.note_draft": "Note: {note}",
   "panel.controls.notices": "Transcript notices",
   "panel.controls.observed": "seen in the call · not confirmed",
+  "panel.controls.old_note": "Unsent note from an earlier recording: {note}",
   "panel.controls.open_library": "Open library",
   "panel.controls.other": "Other recordings",
   "panel.controls.participants": "Recording participants",
@@ -1208,12 +1209,10 @@
   "panel.discard_title": "Discard unsaved recording edits?",
   "panel.discarded": "Recording discarded. Nothing was saved.",
   "panel.disk.low": "Disk · {free} free",
-  "panel.disk.low_detail": "Disk space is too low ({free} free). The recording is stopping and saving what it has.",
   "panel.disk.ok": "Disk · {free} free · {left} of recording",
   "panel.disk.stop": "The recording stops and saves itself below {free} free or {left} of recording left.",
   "panel.disk.thresholds": "Disk space is low: {free} free, about {left} of recording. The recording stops and saves itself below {size} or {time} of recording left.",
   "panel.disk.warning": "Disk · {free} free · {left} of recording left",
-  "panel.disk.warning_detail": "Disk space is low: {free} free, {left} of recording left. The recording stops and saves itself before the disk fills. Free some space to keep going.",
   "panel.dock.accept_at": "Accepts the suggestion on the turn at {time}",
   "panel.dock.accept_suggested": {
     "one": "Accept {n} suggested",
@@ -2648,6 +2647,7 @@
   "feedback.cause.reauth": "You need to sign in again.",
   "feedback.cause.recording_changed": "The recording file was replaced. Put the original back, or import the new one.",
   "feedback.cause.refusal": "BroScribe couldn't complete this request.",
+  "feedback.cause.sample_changed": "The voice sample or its evidence changed. Check it again.",
   "feedback.cause.search_changed": "Search approval changed. Review Search settings and try again.",
   "feedback.cause.settings": "BroScribe's settings file can't be read. Fix or remove it, then try again.",
   "feedback.cause.tool_failed": "BroScribe's command-line tool couldn't start.",
@@ -2702,7 +2702,6 @@
   "feedback.generation.choose_again": "The model list was refreshed. Choose a model again.",
   "feedback.generation.choose_model": "{provider} has no configured model. Choose one.",
   "feedback.generation.choose_provider": "Choose a provider to generate.",
-  "feedback.generation.consent": "Turn on this provider and agree to its terms before using it.",
   "feedback.generation.default": "provider default",
   "feedback.generation.deleted": "Its meeting was deleted.",
   "feedback.generation.elapsed": "Elapsed time",
@@ -5292,6 +5291,9 @@
   "people.list.title": "New person",
   "people.list.import": "Import contacts…",
   "people.list.import_hint": "Imports names and email addresses from a vCard (.vcf) or CSV file. Nothing else is read.",
+  "people.list.check_voices": "Check saved voices",
+  "people.list.check_voices_hint": "Compares saved voice samples with their meetings. Nothing changes until you decide.",
+  "people.list.stop_check": "Stop checking voices",
   "people.list.people": {
     "one": "{n} person",
     "other": "{n} people"
@@ -5312,6 +5314,14 @@
   "people.list.empty_body": "People appear when you name a speaker or import a meeting with participants.",
   "people.list.incomplete": "The index needs updating. Some contacts or details may be missing.",
   "people.list.no_voice": "No voice yet",
+  "people.list.voices_to_check": {
+    "one": "{n} sample to check",
+    "other": "{n} samples to check"
+  },
+  "people.list.voices_unchecked": {
+    "one": "{n} sample not checked",
+    "other": "{n} samples not checked"
+  },
   "people.list.you": "You",
   "people.list.me": "Me",
   "people.list.speech": "{time} of speech",
@@ -5468,6 +5478,12 @@
   "people.section.missing_audio": "Audio no longer available",
   "people.section.unconfirmed": "Unconfirmed",
   "people.section.different": "Sounds different",
+  "people.section.to_check": "To check",
+  "people.section.unchecked": "Not checked",
+  "people.section.unchecked_reason": "This sample couldn’t be checked. Its meeting, recording or speaker is no longer known.",
+  "people.section.other_voice": "Someone else may speak from {from} to {to}.",
+  "people.section.pause": "No clear speech from this person from {from} to {to}.",
+  "people.section.play_part": "Play part",
   "people.section.sample_action": "{action} sample: {description}",
   "people.section.keep_sample": "Keep sample",
   "people.section.remove_sample": "Remove sample",
@@ -5556,6 +5572,21 @@
   "people.state.sample_restored": "Voice sample restored.",
   "people.state.undo_remove_failed": "Couldn't undo removing the voice sample.",
   "people.state.removed": "Voice sample removed. Checking other speakers.",
+  "people.state.removed_meeting": "Voice sample removed. Nothing else in the meeting changes. While its recording is available, naming the speaker again saves a new sample.",
+  "people.state.checking_voices": "Checking saved voices…",
+  "people.state.check_voices_failed": "Couldn’t check saved voices.",
+  "people.state.voices_checked": {
+    "one": "Checked {n} saved voice sample.",
+    "other": "Checked {n} saved voice samples."
+  },
+  "people.state.voices_open": {
+    "one": "{n} may hold someone else’s speech or a long pause.",
+    "other": "{n} may hold someone else’s speech or a long pause."
+  },
+  "people.state.voices_unchecked": {
+    "one": "{n} couldn’t be checked.",
+    "other": "{n} couldn’t be checked."
+  },
   "people.state.reopen_failed": "Couldn't reopen the identification.",
   "people.state.already_open": "Check was already open.",
   "people.state.reopened": {

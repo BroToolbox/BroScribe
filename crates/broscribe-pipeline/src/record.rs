@@ -11,6 +11,7 @@ use broscribe_capture::{
     journal::{self, Cutoff, SessionState, Track as CaptureTrack},
     timeline::{Timeline, TimelineOptions},
 };
+use broscribe_core::intervals::IntervalIndex;
 use broscribe_core::queue::{JobState, LeaseHandle, Queue};
 use broscribe_core::schema::{
     self, Assignment, Bookmark, Handling, LanguageSpan, Meeting, Note, ProcessingStatus, Source,
@@ -106,8 +107,9 @@ impl MeEvidence {
 /// Me's confirmed voiceprints derived from a `held_out` meeting are ignored,
 /// so a benchmark never verifies Me with samples of the audio it evaluates;
 /// production passes `&[]`.
-#[allow(clippy::too_many_arguments)] // Explicit track inputs keep this public analysis boundary allocation-free.
-pub fn analyze_tracks(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks_with`.
+pub(crate) fn analyze_tracks(
     env: &Env<'_>,
     mic: &[f32],
     system: &[f32],
@@ -129,9 +131,10 @@ pub(crate) fn echo_report_json(echo: &EchoReport) -> Result<serde_json::Value> {
     serde_json::to_value(echo).map_err(|e| Error::Internal(format!("serialize echo report: {e}")))
 }
 
-/// [`analyze_tracks`] with Me evidence the caller snapshot before the
-/// analysis, so its publication can check it ([`MeEvidence::still_current`]).
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
+/// Analyzes already aligned common-rate tracks. No disk mutation or library lock.
+/// `me` is the evidence the caller snapshot before the analysis, so its
+/// publication can check it ([`MeEvidence::still_current`]).
+#[allow(clippy::too_many_arguments)] // Explicit track inputs keep the analysis boundary allocation-free.
 pub(crate) fn analyze_tracks_with(
     env: &Env<'_>,
     mic: &[f32],
@@ -168,7 +171,7 @@ pub(crate) fn analyze_tracks_with(
         // When resampling is needed, drop the high-rate AEC buffer immediately
         // before resampling the system track or running inference.
         let mic = resample_to_target(echo_mic, rate);
-        let system = resample_borrowed_to_target(system, rate);
+        let system = resample_to_target(std::borrow::Cow::Borrowed(system), rate);
         let mic_analysis =
             analyze::analyze_with_languages(&mic, models, options, languages, env.progress)?;
         let system_analysis =
@@ -179,7 +182,7 @@ pub(crate) fn analyze_tracks_with(
         // the system track needs diarization. System audio is read-only during
         // echo cancellation and mic/system ASR, so system diarization runs
         // concurrently with `process_echo` + mic ASR + system ASR.
-        let system_16k = resample_borrowed_to_target(system, rate);
+        let system_16k = resample_to_target(std::borrow::Cow::Borrowed(system), rate);
         let (front_res, diar_res) = std::thread::scope(|s| {
             let diarizer = models.diarizer.as_mut();
             let system_ref: &[f32] = &system_16k;
@@ -334,7 +337,7 @@ pub(crate) fn analyze_tracks_with(
         });
         let remote_score = embedding.map(|v| {
             let near: std::collections::BTreeSet<SpeakerId> = remote_spans
-                .overlapping(segment.start - 0.5, segment.end + 0.5)
+                .touching(segment.start - 0.5, segment.end + 0.5)
                 .map(|&(_, _, id)| id)
                 .collect();
             near.iter()
@@ -451,18 +454,6 @@ fn resample_to_target<'a>(
     }
 }
 
-fn resample_borrowed_to_target(samples: &[f32], rate: u32) -> std::borrow::Cow<'_, [f32]> {
-    if rate == TARGET_RATE {
-        std::borrow::Cow::Borrowed(samples)
-    } else {
-        std::borrow::Cow::Owned(broscribe_capture::resample::resample(
-            samples,
-            f64::from(rate),
-            f64::from(TARGET_RATE),
-        ))
-    }
-}
-
 type EmbeddedPart = (crate::ranges::Range, Vec<f32>);
 
 /// Centroid of the [`analyze::MAX_CLEAN_TURNS`] longest clean mic segments,
@@ -478,52 +469,7 @@ fn mic_centroid(
     });
     entries.truncate(analyze::MAX_CLEAN_TURNS);
     entries.sort_by(|(x, _), (y, _)| x.0.total_cmp(&y.0));
-    let (ranges, vectors): (Vec<_>, Vec<_>) =
-        entries.into_iter().flat_map(|(_, parts)| parts).unzip();
-    broscribe_core::identity::mean_normalized(&vectors).map(|c| {
-        let mut centroid = schema::Centroid::new(
-            model_id,
-            &c,
-            u32::try_from(vectors.len()).unwrap_or(u32::MAX),
-        );
-        centroid.ranges = ranges
-            .into_iter()
-            .map(|(a, b)| [a as f32, b as f32])
-            .collect();
-        centroid
-    })
-}
-
-/// Intervals `(start, end, value)` sorted by start, with the running
-/// maximum end, so the ones overlapping a range are found by binary search
-/// instead of a scan per query.
-struct IntervalIndex<T> {
-    items: Vec<(f64, f64, T)>,
-    max_end: Vec<f64>,
-}
-
-impl<T> IntervalIndex<T> {
-    fn new(mut items: Vec<(f64, f64, T)>) -> Self {
-        items.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut running = f64::NEG_INFINITY;
-        let max_end = items
-            .iter()
-            .map(|(_, end, _)| {
-                running = running.max(*end);
-                running
-            })
-            .collect();
-        Self { items, max_end }
-    }
-
-    /// Items with `start <= to` and `end >= from`.
-    fn overlapping(&self, from: f64, to: f64) -> impl Iterator<Item = &(f64, f64, T)> {
-        let lo = self.max_end.partition_point(|&end| end < from);
-        let hi = self.items.partition_point(|(start, _, _)| *start <= to);
-        self.items[lo..hi.max(lo)]
-            .iter()
-            .filter(move |(_, end, _)| *end >= from)
-    }
+    analyze::centroid_from(entries.into_iter().flat_map(|(_, parts)| parts), model_id)
 }
 
 /// Execute a claimed recording job, including publication and final cleanup.
@@ -1953,7 +1899,7 @@ pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerI
         let Some(id) = span.speaker else {
             continue;
         };
-        for &(start, end, prior) in earlier.overlapping(span.start, span.end) {
+        for &(start, end, prior) in earlier.touching(span.start, span.end) {
             *overlaps.entry((id, prior)).or_default() +=
                 (end.min(span.end) - start.max(span.start)).max(0.0);
         }
@@ -5113,6 +5059,30 @@ mod tests {
             manifest.meta.library_root = None;
             journal::write_manifest(&input.journal_dir, &manifest).unwrap();
         }
+    }
+
+    #[test]
+    fn a_final_pass_refuses_a_journal_that_is_still_recording() {
+        let fixture = Fixture::new();
+        let mut writer = writer(&fixture);
+        writer
+            .append(CaptureTrack::System, 0, &speech(2.0, -18.0, 3))
+            .unwrap();
+        let input = final_input(writer.dir());
+        let lease = claim(&fixture, &input, false);
+        let error = run(
+            &fixture.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("still active"), "{error}");
+        assert!(capture_chunks_present(&input.journal_dir).unwrap());
+        assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
     }
 
     #[test]

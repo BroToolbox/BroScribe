@@ -94,14 +94,12 @@ mod windows_only {
     pub use crate::visual::WinVisualTileReader;
     pub use broscribe_platform::ffmpeg_encoder::FfmpegEncoder;
     pub use broscribe_platform::ffmpeg_player::FfplayPlayer;
-    pub type WinAudioEncoder = FfmpegEncoder;
-    pub type WinAudioPlayer = FfplayPlayer;
 
-    pub fn audio_encoder() -> WinAudioEncoder {
+    pub fn audio_encoder() -> FfmpegEncoder {
         FfmpegEncoder::with_binary(crate::native::find_binary("ffmpeg.exe"))
     }
 
-    pub fn audio_player() -> WinAudioPlayer {
+    pub fn audio_player() -> FfplayPlayer {
         FfplayPlayer::with_binaries(
             crate::native::find_binary("ffplay.exe"),
             crate::native::find_binary("ffprobe.exe"),

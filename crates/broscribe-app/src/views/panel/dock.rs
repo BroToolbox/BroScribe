@@ -67,6 +67,8 @@ impl ChipSource {
 pub struct KnownPerson {
     pub id: String,
     pub name: String,
+    /// `name` as names are compared, folded once: every live line compares it.
+    pub folded: String,
     pub emails: Vec<String>,
     pub is_self: bool,
     /// Has stored voice samples for the active speaker model.
@@ -168,9 +170,10 @@ fn resolve<'a>(member: &RosterMember, known: &'a [KnownPerson]) -> Option<&'a Kn
     {
         return Some(person);
     }
-    let mut named = known
-        .iter()
-        .filter(|p| same_name(&p.name, &member.name) && (email.is_none() || p.emails.is_empty()));
+    let name = folded_name(&member.name);
+    let mut named = known.iter().filter(|p| {
+        !name.is_empty() && p.folded == name && (email.is_none() || p.emails.is_empty())
+    });
     match (named.next(), named.next()) {
         (Some(person), None) => Some(person),
         _ => None,
@@ -342,8 +345,9 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
     }
     // A name the chips can't resolve to one person.
     let namesakes = |p: &DockPerson| {
+        let name = folded_name(&p.name);
         out.iter().filter(|o| same_name(&o.name, &p.name)).count() > 1
-            || inputs.known.iter().any(|k| same_name(&k.name, &p.name))
+            || !name.is_empty() && inputs.known.iter().any(|k| k.folded == name)
     };
     let ambiguous: Vec<bool> = out
         .iter()
@@ -688,6 +692,7 @@ mod tests {
         KnownPerson {
             id: id.into(),
             name: name.into(),
+            folded: folded_name(name),
             emails: vec![email.into()],
             is_self: false,
             has_voice: voice,

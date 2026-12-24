@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::rules::ReaderRule;
 use crate::{ReaderEvent, RuleEngine};
 
-/// Parameters for one [`run_probe`] session.
+/// Parameters for one [`run_probe_cancellable`] session.
 #[derive(Clone, Debug)]
 pub struct ProbeOptions {
     pub pid: u32,
@@ -53,7 +53,7 @@ pub struct ProbeTransition {
     pub visual_active: bool,
 }
 
-/// Aggregate result of [`run_probe`].
+/// Aggregate result of [`run_probe_cancellable`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub rule_id: String,
@@ -124,18 +124,7 @@ impl Drop for SwitchGuard<'_> {
 
 /// Runs a live diagnostic probe over `reader` (and optional `visual`) for
 /// `options.duration`, calling `on_transition` whenever the observed view
-/// changes.
-pub fn run_probe(
-    reader: &dyn AppUiReader,
-    visual: &dyn VisualTileReader,
-    rule: ReaderRule,
-    options: &ProbeOptions,
-    on_transition: impl FnMut(&ProbeTransition),
-) -> Result<ProbeReport> {
-    run_probe_cancellable(reader, visual, rule, options, None, on_transition)
-}
-
-/// Like [`run_probe`], stopping cleanly when `cancel` becomes true so any
+/// changes. Stops cleanly when `cancel` becomes true so any
 /// enabled AX switches are restored before returning.
 pub fn run_probe_cancellable(
     reader: &dyn AppUiReader,
@@ -372,7 +361,10 @@ attribute = "value"
             enable_ax_switches: true,
         };
         let mut seen = Vec::new();
-        let report = run_probe(&reader, &visual, rule, &opts, |t| seen.push(t.clone())).unwrap();
+        let report = run_probe_cancellable(&reader, &visual, rule, &opts, None, |t| {
+            seen.push(t.clone())
+        })
+        .unwrap();
         assert!(report.samples >= 1);
         assert!(report.visual_permitted);
         assert!(report.visual_samples >= 1);

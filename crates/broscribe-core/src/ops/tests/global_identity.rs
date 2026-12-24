@@ -12,7 +12,9 @@ fn named(speaker: u32, person: &str) -> Speaker {
 }
 
 fn groups(lib: &Library) -> Vec<IdentityGroup> {
-    identity_groups(lib, &review_queue(lib, None).unwrap(), MODEL, None).unwrap()
+    let entries = review_queue(lib, None).unwrap();
+    let mut files = ReviewFiles::new(lib);
+    identity_review::identity_groups_using(lib, &entries, MODEL, None, &mut files).unwrap()
 }
 
 #[test]
@@ -1367,11 +1369,7 @@ fn grouping_waits_for_a_voice_request_the_queue_never_got() {
     for automatic in [false, true] {
         let (_tmp, lib) = named_then_crashed();
         let fence = SpeakerFence::of(&lib.load_meeting(&mid(MA)).unwrap());
-        let busy = with_index(&lib, |tx, index| {
-            if automatic {
-                let out = auto_group_meeting(tx, index, &mid(MA), MODEL, None)?;
-                return Ok(out.skipped.is_some());
-            }
+        let merge = |tx: &mut WriteTx<'_>, index: &mut Index| {
             let origin = GroupOrigin::User;
             let merged = group_speakers(
                 tx,
@@ -1385,8 +1383,13 @@ fn grouping_waits_for_a_voice_request_the_queue_never_got() {
                 None,
             );
             Ok(merged.is_err_and(|e| e.code() == "library_busy"))
-        });
-        assert!(busy.unwrap(), "automatic: {automatic}");
+        };
+        let busy = if automatic {
+            grouping::auto_group(&lib, None).skipped.is_some()
+        } else {
+            with_index(&lib, merge).unwrap()
+        };
+        assert!(busy, "automatic: {automatic}");
         let saved = lib.load_meeting(&mid(MA)).unwrap();
         assert!(saved.speaker_groups.is_empty());
         let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();

@@ -289,10 +289,12 @@ async fn socket_subscription_replays_pending_prompts() {
     #[cfg(not(unix))]
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let prompt = d.ask_to_record(RecordStartParams {
-        app: Some("synthetic-app".into()),
-        ..Default::default()
-    });
+    let prompt = d
+        .ask_to_record_if_asking(RecordStartParams {
+            app: Some("synthetic-app".into()),
+            ..Default::default()
+        })
+        .unwrap();
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let listener = broscribe_platform_native::ipc::Listener::bind(&data).unwrap();
@@ -405,184 +407,6 @@ async fn worker_messages_reach_subscribers_and_a_continuation_is_not_a_failure()
     let job = queue.get(&id).unwrap();
     assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
     d.trigger_shutdown();
-    d.finish().await;
-}
-
-/// Naming over IPC returns at once with the queued speaker recheck (no
-/// candidates computed in the request); the recheck the scheduler runs
-/// names the eligible sibling in the same meeting first, then the other
-/// meeting, while the naming's `confirm-samples` job is still queued, and
-/// its committed counts stay readable after it finished.
-#[tokio::test]
-async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
-    use broscribe_core::learning;
-    use broscribe_core::schema::{
-        Assignment, Centroid, Meeting, ProcessingStatus, Segment, Source, Speaker,
-    };
-    use broscribe_core::{MeetingId, SpeakerId};
-    let tmp = tempfile::tempdir().unwrap();
-    let d = daemon(tmp.path());
-    let data = tmp.path().join("data");
-    let mut config = broscribe_core::config::Config::default();
-    let model = config.profile.speaker_embedding.clone();
-    let naming =
-        broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(80.0), Some(10.0)).unwrap();
-    config.set_speaker_naming(&model, naming).unwrap();
-    config.save(&data).unwrap();
-    let lib = profile_library(tmp.path());
-    let meeting = |speakers: u32| {
-        let mut m = Meeting::new(
-            lib.new_meeting_id().unwrap(),
-            Source::Import,
-            broscribe_core::schema::now(),
-        );
-        m.processing.status = ProcessingStatus::Done;
-        m.recording = Some(broscribe_core::schema::Recording {
-            state: broscribe_core::schema::RecordingState::Available,
-            handling: broscribe_core::schema::Handling::Copy,
-            path: "audio.wav".into(),
-            original_path: None,
-            sha256: "ab".repeat(32),
-            source_sha256: None,
-            sources: Vec::new(),
-            bytes: 1,
-            retention_override: None,
-            delete_after: None,
-        });
-        for n in 1..=speakers {
-            let id = SpeakerId::new(n).unwrap();
-            let mut s = Speaker::new(id, "t0");
-            s.talk_s = 20.0;
-            s.centroid = Some(Centroid::new(&model, &[1.0, 0.0], 2));
-            m.speakers.push(s);
-            m.segments.push(Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id: n,
-                track: "t0".into(),
-                speaker: Some(id),
-                start: f64::from(n) * 5.0,
-                end: f64::from(n) * 5.0 + 3.0,
-                text: "synthetic words".into(),
-                words: Vec::new(),
-            });
-        }
-        m
-    };
-    let (a, b) = (meeting(2), meeting(1));
-    lib.write(|tx| {
-        for m in [&a, &b] {
-            tx.create_meeting_dir(m)?;
-            tx.save_meeting(m)?;
-        }
-        broscribe_core::index::Index::rebuild(tx).map(|_| ())
-    })
-    .unwrap();
-
-    let named = d
-        .handle(Request::new(Call::SpeakerName {
-            meeting_id: a.id.to_string(),
-            speaker_id: "S1".into(),
-            person: "Ana Example".into(),
-        }))
-        .await
-        .outcome
-        .unwrap();
-    let recheck = learning::profile_job_id(&lib, &model);
-    assert_eq!(named["learning"]["job_id"], serde_json::json!(recheck));
-    assert_eq!(named["learning"]["source_meeting"], serde_json::json!(a.id));
-    assert!(named.get("retro_candidates").is_none());
-    let person = named["person_id"].as_str().unwrap().to_owned();
-    let (s1, s2) = (SpeakerId::new(1).unwrap(), SpeakerId::new(2).unwrap());
-    let assignment = |id: &MeetingId, speaker: SpeakerId| {
-        let m = lib.load_meeting(id).unwrap();
-        let s = m.speaker(speaker).unwrap();
-        (s.assignment, s.person_id.as_ref().map(|p| p.to_string()))
-    };
-    // Saved at once; nobody else is named before the worker runs.
-    assert_eq!(
-        assignment(&a.id, s1),
-        (Assignment::Confirmed, Some(person.clone()))
-    );
-    assert_eq!(assignment(&a.id, s2), (Assignment::None, None));
-    assert_eq!(assignment(&b.id, s1), (Assignment::None, None));
-    let waiting = learning::status(&lib, &model).unwrap().unwrap();
-    assert!(waiting.requested > waiting.processed, "{waiting:?}");
-    assert_eq!(waiting.source_meetings, vec![a.id.clone()]);
-    let queue = Queue::open(lib.root()).unwrap();
-    let stored = queue.get(&recheck).unwrap().input.to_string();
-    assert!(!stored.contains("Ana Example"), "{stored}");
-
-    let chain = broscribe_platform::DecoderChain::new(vec![Box::new(
-        broscribe_platform::encoder::FakeEncodedDecoder,
-    )]);
-    let execution = broscribe_models::ExecutionContext::new(
-        Arc::new(broscribe_platform::fakes::FakeProcessTreeControl::default()),
-        Arc::new(broscribe_platform::fakes::FakeTrustStore::default()),
-    );
-    let env = broscribe_pipeline::Env {
-        lib: &lib,
-        config: &config,
-        decoders: &chain,
-        probe: &Probe,
-        progress: None,
-        execution: &execution,
-    };
-    let options = broscribe_pipeline::worker::WorkerOptions::new(
-        tmp.path().join("cache"),
-        Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-        data.clone(),
-        Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-        Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-    );
-    // Each run checks a bounded number of meetings; a continuation runs
-    // again in its next turn.
-    let mut messages = Vec::new();
-    for _ in 0..5 {
-        broscribe_pipeline::worker::work_job(
-            &env,
-            &broscribe_models::fakes::FakeModelProvider::default(),
-            &options,
-            &recheck,
-            &mut |e: &broscribe_pipeline::worker::WorkerEvent| messages.extend(e.message.clone()),
-        )
-        .unwrap();
-        if queue.get(&recheck).unwrap().state == JobState::Done {
-            break;
-        }
-    }
-    assert_eq!(queue.get(&recheck).unwrap().state, JobState::Done);
-    assert!(
-        messages.iter().all(|m| !m.contains("Ana Example")),
-        "{messages:?}"
-    );
-    assert_eq!(
-        assignment(&a.id, s2),
-        (Assignment::Auto, Some(person.clone()))
-    );
-    assert_eq!(assignment(&b.id, s1), (Assignment::Auto, Some(person)));
-    // The confirmation's sample job is not a competing job for the recheck.
-    let confirm = queue.list(broscribe_core::queue::CONFIRM_KIND).unwrap();
-    assert_eq!(confirm.len(), 1);
-    assert_eq!(confirm[0].state, JobState::Queued);
-
-    let finished = learning::status(&lib, &model).unwrap().unwrap();
-    assert_eq!(finished.processed, finished.requested);
-    let report = finished.report.expect("counts kept after completion");
-    assert_eq!(
-        (report.newly_named, report.replaced, report.demoted),
-        (2, 0, 0)
-    );
-    assert_eq!(report.meetings[0].meeting_id, a.id);
-    assert!(report.meetings[0].source);
-    assert_eq!(report.meetings[0].newly_named, 1);
-    let other = report
-        .meetings
-        .iter()
-        .find(|m| m.meeting_id == b.id)
-        .unwrap();
-    assert!(!other.source);
-    assert_eq!(other.newly_named, 1);
     d.finish().await;
 }
 
@@ -932,7 +756,7 @@ async fn record_helper_sample_is_private_scoped_and_refuses_active_tap() {
 async fn record_pending_prompts_clear_after_action_and_account_recovery() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let first = d.ask_to_record(Default::default());
+    let first = d.ask_to_record_if_asking(Default::default()).unwrap();
     assert_eq!(d.state().pending_notifications.len(), 1);
     d.handle(Request::new(Call::NotificationAction {
         notification_id: first,
@@ -1051,6 +875,8 @@ async fn record_reader_launches_accessory_restarts_after_exit_and_publishes_obse
     );
     let d = daemon_with_accessory(tmp.path(), Some(accessory));
     d.set_reader_monitor(Arc::new(MeetingMic));
+    // A client that only looks (`daemon watch`) never stands in for the app.
+    let _watcher = d.watch();
     let result = d
         .handle(Request::new(Call::RecordStart(RecordStartParams {
             app: Some("teams".into()),
@@ -1913,6 +1739,7 @@ async fn app_show_reaches_each_subscriber_once_per_call_and_counts_them() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
     let show = || d.handle(Request::new(Call::AppShow));
+    let _watcher = d.watch();
     assert_eq!(
         show().await.outcome.unwrap(),
         serde_json::json!({ "subscribers": 0 })

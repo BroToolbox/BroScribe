@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, FixedOffset, TimeDelta};
 
 use crate::process::ProcessProbe;
-use crate::queue::{self, JobId, Lease, Queue};
+use crate::queue::{self, Lease, Queue};
 use crate::schema::{Meeting, Source};
 use crate::{Error, MeetingId, Result};
 
@@ -198,18 +198,6 @@ pub const RECOVERY_UNWRITABLE: &str = "cleanup_recovery_unwritable";
 
 /// A removal could not persist its request after attempting the unlinks.
 pub const RECOVERY_PROGRESS_UNWRITABLE: &str = "cleanup_progress_unwritable";
-
-/// The [`CANNOT_INSPECT`] refusal for `what` (identifiers only), keeping
-/// the underlying error's text.
-pub fn cannot_inspect(what: impl Display, cause: impl Display) -> Error {
-    Error::Service {
-        code: CANNOT_INSPECT,
-        message: format!(
-            "{what} could not be read ({cause}); nothing was changed. Fix access to it and \
-             try again."
-        ),
-    }
-}
 
 /// What could not be shown to be the target's own: an error naming `path`,
 /// which a removal plan reads as an item whose owner is unknown
@@ -435,23 +423,13 @@ pub fn remove_file(path: &Path) -> Result<bool> {
     }
 }
 
-/// Removes folder `path` and everything in it; `false` when it was already
-/// gone.
-pub fn remove_tree(path: &Path) -> Result<bool> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(Error::io_at(path, e)),
-    }
-}
-
 /// Whose something is (a job record, a meeting file, a folder) as far as a
 /// cleanup can tell from what it could read of it: the one answer every
 /// ownership question in a deletion, discard or retention asks
 /// (design.md, "Deletion and cleanup invariants", 2).
 ///
 /// It is built only by [`Ownership::from_evidence`] and read only through
-/// [`Ownership::may_be_mine`] and [`Ownership::whose`]: only positive evidence
+/// [`Ownership::may_be_mine`]: only positive evidence
 /// naming something else lets a cleanup leave a thing out, and "could not
 /// tell" is handled like "mine" (refuse before the commit, or keep the
 /// marker or intent). Nothing outside this module names a variant
@@ -492,16 +470,6 @@ impl Ownership {
     /// lists, never to leave something out (use [`Self::may_be_mine`]).
     pub fn names_target(self) -> bool {
         self == Self::Mine
-    }
-
-    /// `it belongs to <what>` or `whether it belongs to <what> cannot be
-    /// told`, for a refusal's message.
-    pub fn whose(self, what: impl Display) -> String {
-        match self {
-            Self::Mine => format!("it belongs to {what}"),
-            Self::Another => format!("it belongs to something other than {what}"),
-            Self::Unknown => format!("whether it belongs to {what} cannot be told"),
-        }
     }
 }
 
@@ -544,42 +512,6 @@ impl CleanupTarget<'_> {
             }
             _ => None,
         }
-    }
-
-    /// The jobs whose folders hold work of the target whatever their
-    /// records say, derived from the target's own keys the way their jobs
-    /// are keyed ([`JobId::for_key`]): import and playback jobs, an
-    /// unambiguous manifest source ID, the meeting's reprocess, enrichment
-    /// and search jobs, and its session's final record job. A manifest hash
-    /// key could also be another entry's external ID. Sorted.
-    pub fn derived_job_ids(&self) -> Vec<JobId> {
-        let mut ids = Vec::new();
-        if let Self::Meeting(m) = self {
-            let id = m.id.as_str();
-            for kind in [
-                queue::REPROCESS_KIND,
-                queue::ENRICH_KIND,
-                queue::VECTORS_KIND,
-            ] {
-                ids.push(JobId::for_key(kind, id));
-            }
-            for sha in recording_hashes(m) {
-                ids.extend(queue::IMPORT_KINDS.map(|kind| JobId::for_key(kind, sha)));
-                ids.push(JobId::for_key(
-                    queue::PLAYBACK_KIND,
-                    &crate::ops::playback_cache_key(&m.id, sha),
-                ));
-            }
-            if let Some(source) = self.manifest_source().filter(|s| !is_sha256(s)) {
-                ids.push(JobId::for_key(queue::MANIFEST_KIND, source));
-            }
-        }
-        if let Some(session) = self.session() {
-            ids.push(JobId::for_key(queue::RECORD_FINAL_KIND, session));
-        }
-        ids.sort();
-        ids.dedup();
-        ids
     }
 }
 
@@ -682,7 +614,7 @@ impl JobArtifact {
 /// and cleanup invariants", 2).
 ///
 /// Its kind and key come first: they give back the job's folder ID
-/// ([`JobId::for_key`]), so they hold even when the rest of a record is lost
+/// ([`queue::JobId::for_key`]), so they hold even when the rest of a record is lost
 /// (a record job is keyed by its session, an import by its recording hash,
 /// a summary by its meeting). Its input's `session_id`, `meeting_id`,
 /// `sha256` and `source_id` add to them. The job is the target's (`Mine`)
@@ -1277,10 +1209,6 @@ mod tests {
         assert!(Ownership::Mine.may_be_mine() && Ownership::Unknown.may_be_mine());
         assert!(!Ownership::Another.may_be_mine());
         assert!(Ownership::Mine.names_target() && !Ownership::Unknown.names_target());
-        assert_eq!(
-            Ownership::Unknown.whose("recording s-1"),
-            "whether it belongs to recording s-1 cannot be told"
-        );
     }
 
     /// Part 4 (R15A-1, R15A-4): evidence of another owner counts only on an
@@ -1337,11 +1265,6 @@ mod tests {
         assert_eq!(final_job(&imported), another);
         assert_eq!(final_job(&recorded), mine);
         assert_eq!(CleanupTarget::Meeting(&imported).session(), None);
-        let derived = CleanupTarget::Meeting(&imported).derived_job_ids();
-        assert!(!derived.contains(&JobId::for_key(RECORD_FINAL_KIND, "s-1")));
-        assert!(derived.contains(&JobId::for_key(MANIFEST_KIND, "recording:s-1")));
-        let derived = CleanupTarget::Meeting(&recorded).derived_job_ids();
-        assert!(!derived.contains(&JobId::for_key(MANIFEST_KIND, "recording:s-1")));
         // A manifest job named like a recording's session, for other audio,
         // is not the recording's.
         let named_like =

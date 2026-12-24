@@ -204,7 +204,8 @@ impl LiveQueue {
     }
 
     /// Samples queued for `track` (bounded by the capacity).
-    pub fn queued_samples(&self, track: Track) -> usize {
+    #[cfg(test)]
+    pub(crate) fn queued_samples(&self, track: Track) -> usize {
         lock(&self.inner).samples[track.index()]
     }
 

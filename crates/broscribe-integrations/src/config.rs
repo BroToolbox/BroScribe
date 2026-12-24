@@ -153,7 +153,7 @@ pub enum GraphDirectory {
 }
 
 /// `[integration.<id>]` in `config.toml`. Secrets never live here: a Google
-/// client secret goes to the `SecretStore` ([`crate::Integrations::set_client_secret`]).
+/// client secret goes to the `SecretStore` ([`crate::Integrations::configure_google_client`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationSettings {

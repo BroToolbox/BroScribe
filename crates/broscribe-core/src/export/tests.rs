@@ -180,7 +180,7 @@ fn markdown_export_substitutes_names_per_result() {
 
 #[test]
 fn actions_render_as_a_table() {
-    let table = actions_table_markdown(&meeting(), &people());
+    let table = actions_table(&meeting(), &people(), true);
     let lines: Vec<&str> = table.lines().collect();
     assert_eq!(lines[0], "| Status | Action | Owner | Due | At |");
     assert_eq!(lines[1], "|---|---|---|---|---|");
@@ -194,7 +194,7 @@ fn actions_render_as_a_table() {
     );
     let mut bare = meeting();
     bare.enrichment = None;
-    assert_eq!(actions_table_markdown(&bare, &people()), "");
+    assert_eq!(actions_table(&bare, &people(), true), "");
 }
 
 #[test]
@@ -515,6 +515,7 @@ fn translate(m: &mut Meeting, lines: &[&str]) {
     let translation = TranscriptTranslation {
         target_lang: "pt-BR".into(),
         provider: "fake".into(),
+        destination: None,
         model: None,
         translated_at: crate::schema::now(),
         source_fingerprint: crate::translation::source_fingerprint(m),

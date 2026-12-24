@@ -311,7 +311,11 @@ fn fit(windows: &[WindowLag]) -> (f64, f64) {
 }
 
 /// Lazy, zero-allocation view of the system track re-timed onto the mic
-/// timeline (`len` samples), avoiding a full-track copy (~220 MiB/h @ 16 kHz).
+/// timeline (`len` samples) so that its echo appears `lead_s` after it:
+/// `out[n] = system[n - (lag(n) - lead)]`, without a full-track copy
+/// (~220 MiB/h @ 16 kHz). A small positive lead keeps the AEC reference
+/// causal. A constant shift is rounded to whole samples; a drifting one is
+/// interpolated (windowed sinc).
 pub(crate) struct AlignedReference<'a> {
     system: &'a [f32],
     len: usize,
@@ -510,45 +514,15 @@ impl<'a> AlignedReference<'a> {
     }
 }
 
-/// The system track re-timed onto the mic timeline (`len` samples) so that its
-/// echo appears `lead_s` after it: `out[n] = system[n - (lag(n) - lead)]`.
-///
-/// A small positive lead keeps the AEC reference causal. A constant shift is
-/// rounded to whole samples; a drifting one is interpolated (windowed sinc).
-pub fn align_reference(
-    system: &[f32],
-    len: usize,
-    rate: u32,
-    alignment: &Alignment,
-    lead_s: f64,
-) -> Vec<f32> {
-    let view = AlignedReference::new(system, len, rate, alignment, lead_s);
-    let mut out = vec![0.0f32; len];
-    let workers = if view.constant_shift.is_none() && len >= 500_000 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 8)
-    } else {
-        1
-    };
-    if workers <= 1 {
-        view.fill_range(0, &mut out);
-    } else {
-        let chunk_len = len.div_ceil(workers);
-        std::thread::scope(|s| {
-            for (idx, chunk) in out.chunks_mut(chunk_len).enumerate() {
-                let start = idx * chunk_len;
-                let view = &view;
-                s.spawn(move || view.fill_range(start, chunk));
-            }
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn whole_reference(system: &[f32], rate: u32, a: &Alignment, lead_s: f64) -> Vec<f32> {
+        let mut out = vec![0.0; system.len()];
+        AlignedReference::new(system, system.len(), rate, a, lead_s).fill_range(0, &mut out);
+        out
+    }
 
     #[test]
     fn reference_is_shifted_by_lag_minus_lead() {
@@ -559,7 +533,7 @@ mod tests {
             windows: Vec::new(),
         };
         // rate 1 kHz: lag 10 samples, lead 2 samples → shift 8.
-        let out = align_reference(&system, 100, 1000, &a, 0.002);
+        let out = whole_reference(&system, 1000, &a, 0.002);
         assert_eq!(out[8], 0.0);
         assert_eq!(out[9], 1.0);
         assert_eq!(out[50], 42.0);
@@ -634,7 +608,7 @@ mod tests {
             windows: Vec::new(),
         };
         // rate 1 kHz, lead 2 ms: shift(n) = 8 + 0.0002·n samples.
-        let out = align_reference(&system, system.len(), 1000, &a, 0.002);
+        let out = whole_reference(&system, 1000, &a, 0.002);
         assert_eq!(out.len(), system.len());
         for n in (100..9_900).step_by(97) {
             let src = n as f64 - (8.0 + 0.0002 * n as f64);
@@ -778,7 +752,7 @@ mod tests {
                 drift_ppm,
                 windows: Vec::new(),
             };
-            let materialized = align_reference(&system, system.len(), rate, &alignment, 0.005);
+            let materialized = whole_reference(&system, rate, &alignment, 0.005);
             let expected = crate::activity::frame_energies(&materialized, frame);
             let view = AlignedReference::new(&system, system.len(), rate, &alignment, 0.005);
             let actual = view.frame_energies(frame);

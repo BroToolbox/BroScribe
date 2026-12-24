@@ -1168,6 +1168,7 @@
   "panel.controls.note_draft": "Nota: {note}",
   "panel.controls.notices": "Avisos da transcrição",
   "panel.controls.observed": "na chamada · presença não confirmada",
+  "panel.controls.old_note": "Nota não enviada de uma gravação anterior: {note}",
   "panel.controls.open_library": "Abrir biblioteca",
   "panel.controls.other": "Outras gravações",
   "panel.controls.participants": "Participantes da gravação",
@@ -1208,12 +1209,10 @@
   "panel.discard_title": "Descartar as edições não salvas da gravação?",
   "panel.discarded": "Gravação descartada. Nada foi salvo.",
   "panel.disk.low": "Disco · {free} livres",
-  "panel.disk.low_detail": "O espaço em disco é insuficiente ({free} livres). A gravação está sendo encerrada e salva.",
   "panel.disk.ok": "Disco · {free} livres · {left} de gravação",
   "panel.disk.stop": "A gravação para e é salva automaticamente se restarem menos de {free} livres ou {left} de gravação.",
   "panel.disk.thresholds": "Pouco espaço em disco: {free} livres, cerca de {left} de gravação. A gravação para e é salva se restarem menos de {size} ou {time} de gravação.",
   "panel.disk.warning": "Disco · {free} livres · restam {left} de gravação",
-  "panel.disk.warning_detail": "Pouco espaço em disco: {free} livres, restam {left} de gravação. A gravação para e é salva antes que o disco fique cheio. Libere espaço para continuar.",
   "panel.dock.accept_at": "Aceita a sugestão para a fala em {time}",
   "panel.dock.accept_suggested": {
     "one": "Aceitar {n} sugestão",
@@ -2591,6 +2590,7 @@
   "feedback.cause.reauth": "Entre novamente na sua conta.",
   "feedback.cause.recording_changed": "O arquivo da gravação foi substituído. Coloque o original de volta ou importe o novo.",
   "feedback.cause.refusal": "O BroScribe não conseguiu concluir a solicitação.",
+  "feedback.cause.sample_changed": "A amostra de voz ou os dados da verificação mudaram. Verifique de novo.",
   "feedback.cause.search_changed": "A autorização da busca mudou. Revise as configurações de busca e tente novamente.",
   "feedback.cause.settings": "Não foi possível ler o arquivo de configurações do BroScribe. Corrija ou remova o arquivo e tente novamente.",
   "feedback.cause.tool_failed": "O BroScribe não conseguiu iniciar a ferramenta de linha de comando.",
@@ -2645,7 +2645,6 @@
   "feedback.generation.choose_again": "A lista de modelos foi atualizada. Escolha um modelo novamente.",
   "feedback.generation.choose_model": "Nenhum modelo foi configurado para {provider}. Escolha um modelo.",
   "feedback.generation.choose_provider": "Escolha um provedor para gerar o resultado.",
-  "feedback.generation.consent": "Ative o provedor e aceite os termos antes de usá-lo.",
   "feedback.generation.default": "padrão do provedor",
   "feedback.generation.deleted": "A reunião foi excluída.",
   "feedback.generation.elapsed": "Tempo decorrido",
@@ -5085,6 +5084,9 @@
   "people.list.title": "Nova pessoa",
   "people.list.import": "Importar contatos…",
   "people.list.import_hint": "Importa apenas nomes e e-mails de um arquivo vCard (.vcf) ou CSV.",
+  "people.list.check_voices": "Verificar vozes salvas",
+  "people.list.check_voices_hint": "Compara as amostras de voz salvas com suas reuniões. Nada muda até você decidir.",
+  "people.list.stop_check": "Parar verificação",
   "people.list.people": {
     "one": "{n} pessoa",
     "other": "{n} pessoas"
@@ -5105,6 +5107,14 @@
   "people.list.empty_body": "As pessoas aparecem aqui quando você identifica uma voz ou importa uma reunião com participantes.",
   "people.list.incomplete": "Atualize o índice. Podem faltar contatos ou dados de contato.",
   "people.list.no_voice": "Ainda sem voz",
+  "people.list.voices_to_check": {
+    "one": "{n} amostra para verificar",
+    "other": "{n} amostras para verificar"
+  },
+  "people.list.voices_unchecked": {
+    "one": "{n} amostra não verificada",
+    "other": "{n} amostras não verificadas"
+  },
   "people.list.you": "Você",
   "people.list.me": "Eu",
   "people.list.speech": "{time} de fala",
@@ -5261,6 +5271,12 @@
   "people.section.missing_audio": "Áudio indisponível",
   "people.section.unconfirmed": "Sem confirmação",
   "people.section.different": "Voz diferente",
+  "people.section.to_check": "Para verificar",
+  "people.section.unchecked": "Não verificada",
+  "people.section.unchecked_reason": "Não foi possível verificar esta amostra. A reunião, a gravação ou o falante não é mais conhecido.",
+  "people.section.other_voice": "Outra pessoa pode estar falando de {from} a {to}.",
+  "people.section.pause": "Sem fala clara desta pessoa de {from} a {to}.",
+  "people.section.play_part": "Reproduzir trecho",
   "people.section.sample_action": "{action} amostra — {description}",
   "people.section.keep_sample": "Manter amostra",
   "people.section.remove_sample": "Remover amostra",
@@ -5349,6 +5365,21 @@
   "people.state.sample_restored": "Amostra de voz restaurada.",
   "people.state.undo_remove_failed": "Não foi possível desfazer a remoção da amostra de voz.",
   "people.state.removed": "Amostra de voz removida. Verificando os outros falantes.",
+  "people.state.removed_meeting": "Amostra de voz removida. Nada mais muda na reunião. Enquanto a gravação estiver disponível, nomear o falante outra vez salva uma nova amostra.",
+  "people.state.checking_voices": "Verificando vozes salvas…",
+  "people.state.check_voices_failed": "Não foi possível verificar as vozes salvas.",
+  "people.state.voices_checked": {
+    "one": "{n} amostra de voz salva verificada.",
+    "other": "{n} amostras de voz salvas verificadas."
+  },
+  "people.state.voices_open": {
+    "one": "{n} pode conter a fala de outra pessoa ou uma pausa longa.",
+    "other": "{n} podem conter a fala de outra pessoa ou uma pausa longa."
+  },
+  "people.state.voices_unchecked": {
+    "one": "{n} não pôde ser verificada.",
+    "other": "{n} não puderam ser verificadas."
+  },
   "people.state.reopen_failed": "Não foi possível reabrir a identificação.",
   "people.state.already_open": "A verificação já estava aberta.",
   "people.state.reopened": {

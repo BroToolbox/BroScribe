@@ -116,7 +116,7 @@ impl DaemonActivitySnapshot {
     pub(crate) fn from_state(state: &broscribe_ipc::DaemonState) -> Self {
         let active = state.recording.as_ref().map(|r| ActiveRecordingSnapshot {
             session_id: r.session_id.clone(),
-            title: r.title.clone(),
+            title: r.shown_title().map(str::to_owned),
             paused: r.status == RecordingStatus::Paused,
             started_at: r.started_at,
         });

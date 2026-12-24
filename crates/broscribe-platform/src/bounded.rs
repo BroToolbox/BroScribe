@@ -167,20 +167,6 @@ fn end(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Stops `child` without blocking the caller: killed now, reaped here when
-/// it is already gone, otherwise by a short-lived background thread.
-pub fn kill_and_reap_in_background(mut child: Child) {
-    let _ = child.kill();
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("child-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

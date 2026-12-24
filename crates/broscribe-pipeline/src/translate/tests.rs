@@ -307,6 +307,111 @@ fn requests_are_bounded_and_oversized_segments_are_reassembled() {
 }
 
 #[test]
+fn translating_again_sends_only_the_lines_that_changed() {
+    /// Asked for the first of `models`. Its replies report them in turn, then
+    /// the last one; "" is none.
+    struct Reporting<'a>(Echo, &'a [&'a str]);
+    impl LlmProvider for Reporting<'_> {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> Option<&str> {
+            Some(self.1[0]).filter(|m| !m.is_empty())
+        }
+        fn complete_json(&self, prompt: &str, schema: &Value, t: Duration) -> Result<Completion> {
+            let mut out = self.0.complete_json(prompt, schema, t)?;
+            let reply = self.0.inner.calls().min(self.1.len()) - 1;
+            out.reported_model = Some(self.1[reply].into()).filter(|m: &String| !m.is_empty());
+            Ok(out)
+        }
+    }
+    let fx = Fixture::new();
+    let line =
+        |i: u32| format!("Synthetic line {i} about the plan, the budget and the next steps.");
+    let id = add_meeting(
+        &fx,
+        (0..500)
+            .map(|i| seg(i, Some(1), f64::from(i) * 5.0, &line(i)))
+            .collect(),
+    );
+    // Corrects `lines`, then translates at `server`. Every line is current
+    // afterwards. Returns what was sent and saved.
+    let correct = |lines: std::ops::Range<usize>, server: &str, models: &[&str]| {
+        let mut m = fx.lib.load_meeting(&id).unwrap();
+        for s in &mut m.segments[lines] {
+            s.text.push_str(" Corrected.");
+        }
+        fx.lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        let dest = Destination {
+            confirmation: server.into(),
+            ..dest()
+        };
+        let job = fx
+            .lib
+            .write(|tx| enqueue_translate_request(tx, &id, "es", &dest));
+        let llm = Reporting(Echo::new(), models);
+        let (out, lease) = run_job(&fx, &job.unwrap(), &llm);
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(out.unwrap().segments, 500);
+        let saved = fx.lib.load_meeting(&id).unwrap();
+        let view = broscribe_core::translation::View::new(&saved, "es").unwrap();
+        assert_eq!(view.stale_lines(), 0);
+        (llm.0.inner.prompts(), saved.translations["es"].clone())
+    };
+    let (sent, first) = correct(0..0, "server-a", &["m1"]);
+    assert_eq!(sent.len(), 13);
+
+    let (sent, second) = correct(250..251, "server-a", &["m1"]);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].matches("] S1: ").count(), 1);
+    assert!(sent[0].contains(&format!("[250] S1: {} Corrected.\n", line(250))));
+    assert!(second.segments[250].text.ends_with(" Corrected."));
+    assert_eq!(second.segments[..250], first.segments[..250]);
+    assert_eq!(second.segments[251..], first.segments[251..]);
+
+    // Nothing changed: the user wants a fresh translation of everything.
+    assert_eq!(correct(0..0, "server-a", &["m1"]).0.len(), 13);
+    // The same provider at another address: nothing is kept.
+    assert_eq!(correct(9..10, "server-b", &["m1"]).0.len(), 13);
+    // Another model answers: its credit must hold for every line.
+    let (sent, saved) = correct(9..10, "server-b", &["m2"]);
+    assert_eq!((sent.len(), saved.model.as_deref()), (1 + 13, Some("m2")));
+    // Only the second reply comes from another model: the rest is sent too,
+    // and lines from two models are not kept the next time.
+    let (sent, saved) = correct(0..41, "server-b", &["m2", "m3"]);
+    assert_eq!((sent.len(), saved.destination), (2 + 12, None));
+    assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 13);
+    assert_eq!(correct(9..10, "server-b", &["m3"]).0.len(), 1);
+    // A reply that names no model may come from another one than asked for.
+    let (sent, saved) = correct(0..41, "server-b", &["m3", ""]);
+    assert_eq!((sent.len(), saved.destination), (2 + 12, None));
+    // No reply ever names one, and none was asked for: nothing differs.
+    assert_eq!(correct(9..10, "server-b", &[""]).0.len(), 13);
+    assert_eq!(correct(9..10, "server-b", &[""]).0.len(), 1);
+}
+
+#[test]
+fn lines_with_one_id_are_refused_before_anything_is_sent() {
+    let fx = Fixture::new();
+    let id = basic(&fx);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let (out, lease) = run_job(&fx, &job, &Echo::new());
+    out.unwrap();
+    lease.release(&fx.lib).unwrap();
+    let mut meeting = fx.lib.load_meeting(&id).unwrap();
+    meeting.segments.push(seg(1, Some(2), 30.0, "No."));
+    fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = Echo::new();
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert_eq!(out.unwrap_err().code(), "invalid_input");
+    assert_eq!(llm.inner.calls(), 0);
+    let after = fx.lib.load_meeting(&id).unwrap();
+    assert_eq!(after.translations, meeting.translations);
+}
+
+#[test]
 fn split_translation_is_joined_in_the_target_language() {
     let fx = Fixture::new();
     let id = add_meeting(
@@ -858,12 +963,12 @@ fn consented_http() -> ProviderConfig {
 fn the_default_provider_is_resolved_once_and_pinned() {
     let registry = ProviderRegistry::builtin().unwrap();
     let mut config = Config::default();
-    assert!(resolve_destination(&config, &registry).is_err());
+    assert!(resolve_destination_for(&config, &registry, None).is_err());
     config
         .providers
         .insert("openai-http".into(), consented_http());
     config.auto_enrich = AutoEnrich::Off;
-    let dest = resolve_destination(&config, &registry).unwrap();
+    let dest = resolve_destination_for(&config, &registry, None).unwrap();
     assert_eq!(dest.provider, "openai-http");
     assert_eq!(dest.model.as_deref(), Some("synthetic-model"));
     assert!(dest.label.contains("127.0.0.1"), "{}", dest.label);
@@ -1051,7 +1156,7 @@ fn seed_two_chunk_http(fx: &Fixture) -> (MeetingId, JobId, LeaseHandle) {
         .collect();
     let id = add_meeting(fx, segments);
     let registry = ProviderRegistry::builtin().unwrap();
-    let dest = resolve_destination(&Config::load(&fx.input).unwrap(), &registry).unwrap();
+    let dest = resolve_destination_for(&Config::load(&fx.input).unwrap(), &registry, None).unwrap();
     let job = fx
         .lib
         .write(|tx| enqueue_translate_request(tx, &id, "es", &dest))

@@ -655,10 +655,7 @@ fn automatic_grouping_never_hides_a_pending_speaker() {
         auto_merge: Some(0.9),
         ..thresholds()
     };
-    let out = with_index(&lib, |tx, idx| {
-        auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto))
-    })
-    .unwrap();
+    let out = grouping::auto_group(&lib, Some(&auto));
     assert_eq!(out.groups_added, 1, "{out:?}");
     let m = lib.load_meeting(&mid(MA)).unwrap();
     let kept = effective_speaker(&m, sid(1));

@@ -3672,9 +3672,12 @@ pub(crate) mod tests {
         assert!(!args_log(dir.path()).contains("providers delete-key remote"));
         click(&mut visual, "provider-remove-key-confirm", Role::Button);
         assert!(args_log(dir.path()).contains("providers delete-key remote"));
-        assert!(key_store_note(Locale::EnUs).contains(
-            broscribe_platform_native::NativePlatform::host_platform().secret_store_name()
-        ));
+        assert!(
+            key_store_note(Locale::EnUs).contains(i18n::secret_store_name_in(
+                Locale::EnUs,
+                broscribe_platform_native::NativePlatform::host_platform()
+            ))
+        );
     }
 
     #[gpui::test]

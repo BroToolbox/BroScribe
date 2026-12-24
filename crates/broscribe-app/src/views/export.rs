@@ -176,7 +176,7 @@ pub fn section_choices(meeting: &Meeting) -> Vec<SectionChoice> {
 
 /// `export <meeting> --include a,b,… --format md|txt|json|srt [--no-timestamps]
 /// --spec-stdin` (the runner adds `--library <lib> --json`); the
-/// destination goes on stdin ([`export_spec`]), never in argv.
+/// destination goes on stdin ([`export_spec_with_notes`]), never in argv.
 pub fn export_args(
     meeting: &MeetingId,
     sections: &[ExportSection],
@@ -203,12 +203,6 @@ pub fn export_args(
     args
 }
 
-/// The stdin of [`export_args`]: `{"out": <path>, ...}`. A path that is not
-/// UTF-8 cannot travel in the JSON spec and is refused.
-pub fn export_spec(out: &Path) -> std::result::Result<Vec<u8>, String> {
-    export_spec_with_notes(out, ExportNotesOptions::default())
-}
-
 #[derive(serde::Serialize)]
 struct ExportSpecPayload<'a> {
     out: &'a str,
@@ -220,6 +214,8 @@ struct ExportSpecPayload<'a> {
     saved_notes_revision: Option<String>,
 }
 
+/// The stdin of [`export_args`]: `{"out": <path>, ...}`. A path that is not
+/// UTF-8 cannot travel in the JSON spec and is refused.
 pub(crate) fn export_spec_with_notes(
     out: &Path,
     notes: ExportNotesOptions,
@@ -1002,7 +998,10 @@ mod tests {
         .map(OsString::from)
         .collect();
         assert_eq!(got, want);
-        let spec: serde_json::Value = serde_json::from_slice(&export_spec(out).unwrap()).unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(
+            &export_spec_with_notes(out, ExportNotesOptions::default()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(spec, json!({ "out": "/tmp/Synthetic private title.txt" }));
     }
 
@@ -1022,7 +1021,7 @@ mod tests {
             wide.extend(".md".encode_utf16());
             std::ffi::OsString::from_wide(&wide)
         };
-        assert!(export_spec(Path::new(&out)).is_err());
+        assert!(export_spec_with_notes(Path::new(&out), ExportNotesOptions::default()).is_err());
     }
 
     /// The seeded meeting with an enrichment and one template result.
@@ -1177,6 +1176,7 @@ mod tests {
         let translation = TranscriptTranslation {
             target_lang: "pt-BR".into(),
             provider: "synthetic".into(),
+            destination: None,
             model: None,
             translated_at: now(),
             source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),

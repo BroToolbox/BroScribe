@@ -197,11 +197,6 @@ pub fn agent_error_text_in(locale: Locale, error: &IpcError) -> String {
     i18n::t_in(locale, key).to_owned()
 }
 
-/// English variant of [`agent_error_text_in`].
-pub fn agent_error_text(error: &IpcError) -> String {
-    agent_error_text_in(Locale::EnUs, error)
-}
-
 /// A connection failed before the request was sent. Log only the method and
 /// error kind, since the system message may name a private file.
 pub(crate) fn connect_failure(method: &str, error: &std::io::Error) -> Key {
@@ -921,7 +916,7 @@ impl DaemonClient {
 
     /// The stream ended (`error` is `None`) or failed. The panel says the
     /// agent is disconnected and claims nothing about the preview meanwhile;
-    /// a failure is shown in words ([`agent_error_text`]) and logged by its
+    /// a failure is shown in words ([`agent_error_text_in`]) and logged by its
     /// code.
     pub fn lost(&mut self, error: Option<IpcError>, cx: &mut Context<Self>) {
         let incompatible = error
@@ -1298,10 +1293,16 @@ mod tests {
     #[test]
     fn agent_failures_show_words_without_codes() {
         let busy = IpcError::new("busy", "capture device busy");
-        assert_eq!(agent_error_text(&busy), "Capture device busy.");
+        assert_eq!(
+            agent_error_text_in(Locale::EnUs, &busy),
+            "Capture device busy."
+        );
         assert_eq!(busy.to_string(), "capture device busy (busy)");
         assert_eq!(
-            agent_error_text(&IpcError::new("invalid_input", "invalid input: bad id")),
+            agent_error_text_in(
+                Locale::EnUs,
+                &IpcError::new("invalid_input", "invalid input: bad id")
+            ),
             "Bad id."
         );
         let remote = agent_call_error(CallError::Remote(IpcError::new("not_found", "gone")));
@@ -1355,7 +1356,7 @@ mod tests {
                 "notes.jsonl is not a note file.",
             ),
         ] {
-            let text = agent_error_text(&error);
+            let text = agent_error_text_in(Locale::EnUs, &error);
             assert_eq!(text, words, "{error}");
             for raw in [
                 "synthetic-private",
@@ -1477,12 +1478,12 @@ mod tests {
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
         let gone = agent_call_error(CallError::NotSent(refused));
         assert_eq!(gone.code, AGENT_UNREACHABLE);
-        assert_eq!(agent_error_text(&gone), UNREACHABLE);
+        assert_eq!(agent_error_text_in(Locale::EnUs, &gone), UNREACHABLE);
         let raw = IpcError::new(
             AGENT_UNREACHABLE,
             "Daemon not reached: Connection refused (os error 61)",
         );
-        assert_eq!(agent_error_text(&raw), UNREACHABLE);
+        assert_eq!(agent_error_text_in(Locale::EnUs, &raw), UNREACHABLE);
         for (code, words) in [
             (
                 AGENT_UNCERTAIN,
@@ -1511,14 +1512,14 @@ mod tests {
             ),
         ] {
             let error = IpcError::new(code, "connection reset by peer (os error 54)");
-            let text = agent_error_text(&error);
+            let text = agent_error_text_in(Locale::EnUs, &error);
             assert_eq!(text, words, "{code}");
             assert!(!text.contains("os error") && !text.contains(code), "{text}");
         }
         // A start whose capture stopped: the stop code stays out.
         let start = IpcError::new(CAPTURE_FAILED, "recording did not start: disk_low");
         assert_eq!(
-            agent_error_text(&start),
+            agent_error_text_in(Locale::EnUs, &start),
             "The recording didn't start. Try again."
         );
     }
@@ -1565,7 +1566,7 @@ mod tests {
                 let error = IpcError::new(code, "opaque /synthetic/private/filename.ext");
                 let text = agent_error_text_in(locale, &error);
                 assert!(!text.is_empty());
-                assert_ne!(text, agent_error_text(&error));
+                assert_ne!(text, agent_error_text_in(Locale::EnUs, &error));
                 assert!(
                     !text.contains("opaque")
                         && !text.contains("filename")

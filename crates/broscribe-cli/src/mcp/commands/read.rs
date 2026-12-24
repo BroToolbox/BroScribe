@@ -1231,7 +1231,7 @@ impl Server {
                         }
                     })?;
                     let mut subscription =
-                        client.subscribe().map_err(crate::cmd::daemon::call_error)?;
+                        client.watch().map_err(crate::cmd::daemon::call_error)?;
                     let deadline = Instant::now() + Duration::from_millis(wait);
                     let mut events = Vec::new();
                     while events.len() < limit {

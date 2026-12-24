@@ -358,7 +358,6 @@ const UNLINKS: &[&str] = &[
     "remove_file(",
     "remove_dir_all(",
     "remove_dir(",
-    "remove_tree(",
     "remove_entry(",
     "fs::rename(",
     "unlink(",

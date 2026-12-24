@@ -305,6 +305,7 @@ mod tests {
         let translation = TranscriptTranslation {
             target_lang: "es".into(),
             provider: "fake".into(),
+            destination: None,
             model: None,
             translated_at: crate::schema::now(),
             source_fingerprint: source_fingerprint(&m),
@@ -345,6 +346,7 @@ mod tests {
             TranscriptTranslation {
                 target_lang: "es".into(),
                 provider: "fake".into(),
+                destination: None,
                 model: None,
                 translated_at: crate::schema::now(),
                 source_fingerprint: source_fingerprint(&source),

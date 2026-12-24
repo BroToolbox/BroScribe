@@ -1,4 +1,4 @@
-//! FFT convolution, GCC-PHAT cross-correlation and fractional interpolation.
+//! GCC-PHAT cross-correlation and fractional interpolation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -6,177 +6,26 @@ use std::sync::{Arc, LazyLock, Mutex};
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
-/// Linear convolution of `a` and `b` (length `a.len() + b.len() - 1`) via
-/// cached FFT plans. Long inputs use L2-resident parallel overlap-save with
-/// two real blocks packed per complex FFT (`(x0 + i*x1) * h`), cutting memory
-/// and wall time by orders of magnitude while matching direct convolution.
+/// Linear convolution of `a` and `b` (length `a.len() + b.len() - 1`), for the
+/// synthetic echo of the test fixtures.
+#[cfg(any(test, feature = "fixtures"))]
 pub fn convolve(a: &[f32], b: &[f32]) -> Vec<f32> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    let (x, h) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let m = h.len();
-    let out_len = x.len() + m - 1;
-    if x.len() <= 8_192 {
-        let n = next_smooth_len(out_len);
-        let plans = cached_plans(n);
-        let mut x_buf = padded(x, n);
-        let mut h_buf = padded(h, n);
-        let scratch_len = plans
-            .forward
-            .get_inplace_scratch_len()
-            .max(plans.inverse.get_inplace_scratch_len());
-        let mut scratch = vec![Complex32::new(0.0, 0.0); scratch_len];
-        plans.forward.process_with_scratch(&mut x_buf, &mut scratch);
-        plans.forward.process_with_scratch(&mut h_buf, &mut scratch);
-        let scale = 1.0 / n as f32;
-        for (p, q) in x_buf.iter_mut().zip(&h_buf) {
-            *p = *p * *q * scale;
-        }
-        plans.inverse.process_with_scratch(&mut x_buf, &mut scratch);
-        return x_buf[..out_len].iter().map(|c| c.re).collect();
+    let out_len = a.len() + b.len() - 1;
+    let n = next_smooth_len(out_len);
+    let mut planner = FftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(n);
+    let (mut x, mut h) = (padded(a, n), padded(b, n));
+    forward.process(&mut x);
+    forward.process(&mut h);
+    let scale = 1.0 / n as f32;
+    for (p, q) in x.iter_mut().zip(&h) {
+        *p = *p * *q * scale;
     }
-
-    let overlap = m - 1;
-    let n = m
-        .saturating_mul(4)
-        .next_power_of_two()
-        .clamp(4_096, 65_536)
-        .max(m.saturating_mul(2).next_power_of_two());
-    let step = n - overlap;
-    let plans = cached_plans(n);
-    let mut h_freq = padded(h, n);
-    let scratch_len = plans
-        .forward
-        .get_inplace_scratch_len()
-        .max(plans.inverse.get_inplace_scratch_len());
-    {
-        let mut scratch = vec![Complex32::new(0.0, 0.0); scratch_len];
-        plans
-            .forward
-            .process_with_scratch(&mut h_freq, &mut scratch);
-    }
-    let inv_n = 1.0 / n as f32;
-    for bin in &mut h_freq {
-        *bin *= inv_n;
-    }
-
-    let mut out = vec![0.0f32; out_len];
-    let num_blocks = out_len.div_ceil(step);
-    let num_pairs = num_blocks.div_ceil(2);
-    let workers = if num_pairs >= 4 && x.len() >= 131_072 {
-        std::thread::available_parallelism()
-            .map_or(1, |w| w.get())
-            .clamp(1, 8)
-            .min(num_pairs)
-    } else {
-        1
-    };
-
-    let run_pairs = |pair_start: usize, out_chunk: &mut [f32]| {
-        let zero = Complex32::new(0.0, 0.0);
-        let mut buf = vec![zero; n];
-        let mut scratch = vec![zero; scratch_len];
-        let chunk_base = pair_start * 2 * step;
-        let mut local_off = 0usize;
-        let mut pair = pair_start;
-        while local_off < out_chunk.len() {
-            let b0 = pair * 2;
-            let b1 = b0 + 1;
-            let start0 = b0 * step;
-            let start1 = b1 * step;
-            let has_b1 = start1 < out_len;
-            // Pack two real overlap-save input blocks into `buf = x0 + i*x1`.
-            // Linearity of convolution over real `h` gives `(x0 + i*x1) * h =
-            // (x0 * h) + i*(x1 * h)` in one complex FFT pair.
-            fill_overlap_block(x, start0, overlap, &mut buf, true);
-            if has_b1 {
-                fill_overlap_block(x, start1, overlap, &mut buf, false);
-            } else {
-                for c in &mut buf {
-                    c.im = 0.0;
-                }
-            }
-            plans.forward.process_with_scratch(&mut buf, &mut scratch);
-            for (dst, &hf) in buf.iter_mut().zip(&h_freq) {
-                *dst *= hf;
-            }
-            plans.inverse.process_with_scratch(&mut buf, &mut scratch);
-
-            let valid0 = (out_len - start0).min(step);
-            let dst0 = &mut out_chunk[start0 - chunk_base..start0 - chunk_base + valid0];
-            for (dst, c) in dst0.iter_mut().zip(&buf[overlap..overlap + valid0]) {
-                *dst = c.re;
-            }
-            local_off += valid0;
-            if has_b1 {
-                let valid1 = (out_len - start1).min(step);
-                let dst1 = &mut out_chunk[start1 - chunk_base..start1 - chunk_base + valid1];
-                for (dst, c) in dst1.iter_mut().zip(&buf[overlap..overlap + valid1]) {
-                    *dst = c.im;
-                }
-                local_off += valid1;
-            }
-            pair += 1;
-        }
-    };
-
-    if workers <= 1 {
-        run_pairs(0, &mut out);
-    } else {
-        let pairs_per_worker = num_pairs.div_ceil(workers);
-        let samples_per_worker = pairs_per_worker * 2 * step;
-        std::thread::scope(|s| {
-            for (w, out_chunk) in out.chunks_mut(samples_per_worker).enumerate() {
-                let pair_start = w * pairs_per_worker;
-                let run_pairs = &run_pairs;
-                s.spawn(move || run_pairs(pair_start, out_chunk));
-            }
-        });
-    }
-    out
-}
-
-#[inline]
-fn fill_overlap_block(
-    x: &[f32],
-    out_start: usize,
-    overlap: usize,
-    buf: &mut [Complex32],
-    into_re: bool,
-) {
-    let n = buf.len();
-    let x_len = x.len();
-    let lead_zeros = overlap.saturating_sub(out_start).min(n);
-    let src_start = out_start.saturating_sub(overlap);
-    let avail = x_len.saturating_sub(src_start).min(n - lead_zeros);
-    if into_re {
-        for c in &mut buf[..lead_zeros] {
-            c.re = 0.0;
-        }
-        for (c, &s) in buf[lead_zeros..lead_zeros + avail]
-            .iter_mut()
-            .zip(&x[src_start..src_start + avail])
-        {
-            c.re = s;
-        }
-        for c in &mut buf[lead_zeros + avail..] {
-            c.re = 0.0;
-        }
-    } else {
-        for c in &mut buf[..lead_zeros] {
-            c.im = 0.0;
-        }
-        for (c, &s) in buf[lead_zeros..lead_zeros + avail]
-            .iter_mut()
-            .zip(&x[src_start..src_start + avail])
-        {
-            c.im = s;
-        }
-        for c in &mut buf[lead_zeros + avail..] {
-            c.im = 0.0;
-        }
-    }
+    planner.plan_fft_inverse(n).process(&mut x);
+    x[..out_len].iter().map(|c| c.re).collect()
 }
 
 /// Result of a cross-correlation search.
@@ -200,11 +49,10 @@ pub fn gcc_phat(reference: &[f32], signal: &[f32], max_lag: usize) -> Option<Cor
     Correlator::new().correlate(reference, signal, max_lag)
 }
 
-/// Forward and inverse plans of one FFT length.
+/// The plans of one FFT length.
 struct Plans {
     len: usize,
     forward: Arc<dyn Fft<f32>>,
-    inverse: Arc<dyn Fft<f32>>,
     inverse_half: Arc<dyn Fft<f32>>,
     /// Twiddle factors `exp(+i * 2*pi*k / len)` for `k = 0..len/2`, used to
     /// unpack the Hermitian cross-spectrum into a half-length real IFFT.
@@ -238,7 +86,6 @@ fn cached_plans(n: usize) -> Arc<Plans> {
     let half = n / 2;
     let mut planner = FftPlanner::<f32>::new();
     let forward = planner.plan_fft_forward(n);
-    let inverse = planner.plan_fft_inverse(n);
     let inverse_half = planner.plan_fft_inverse(half);
     let quarter = half / 2;
     let mut twiddles = Vec::with_capacity(quarter + 1);
@@ -250,7 +97,6 @@ fn cached_plans(n: usize) -> Arc<Plans> {
     let plans = Arc::new(Plans {
         len: n,
         forward,
-        inverse,
         inverse_half,
         twiddles,
     });
@@ -301,6 +147,7 @@ fn next_smooth_len(min_n: usize) -> usize {
 /// complex forward FFT of length `n` (`z = ref + i * sig`), then computes the
 /// real inverse FFT in-place in `cross[..n/2]` using a single complex IFFT of
 /// length `n / 2`.
+#[derive(Default)]
 pub(crate) struct Correlator {
     plans: Option<Arc<Plans>>,
     cross: Vec<Complex32>,
@@ -311,13 +158,7 @@ pub(crate) struct Correlator {
 
 impl Correlator {
     pub(crate) fn new() -> Self {
-        Self {
-            plans: None,
-            cross: Vec::new(),
-            accum: Vec::new(),
-            window: Vec::new(),
-            scratch: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Ensures a periodic Hann window of length `len` is cached for Welch blocks.
@@ -829,6 +670,7 @@ fn real_at(half_buf: &[Complex32], n: usize, lag: isize) -> f32 {
     if idx & 1 == 0 { c.re } else { c.im }
 }
 
+#[cfg(any(test, feature = "fixtures"))]
 fn padded(x: &[f32], n: usize) -> Vec<Complex32> {
     let mut v = vec![Complex32::new(0.0, 0.0); n];
     for (dst, &src) in v.iter_mut().zip(x) {
@@ -1372,51 +1214,6 @@ mod tests {
             welch_scene.peak > 0.05 && exact_scene.peak > 0.05,
             "speakerphone peak too low: welch={welch_scene:?} vs exact={exact_scene:?}"
         );
-    }
-
-    #[test]
-    fn overlap_save_convolve_matches_direct_for_long_and_odd_sizes() {
-        let mut rng = crate::synth::Rng::new(91);
-        // > 131,072 samples with a 513-tap kernel exercises multi-block,
-        // parallel overlap-save and odd block pairing.
-        let x: Vec<f32> = (0..150_003).map(|_| rng.gaussian() as f32 * 0.25).collect();
-        let h: Vec<f32> = (0..513).map(|_| rng.gaussian() as f32 * 0.1).collect();
-        let got = convolve(&x, &h);
-        assert_eq!(got.len(), x.len() + h.len() - 1);
-        // Spot-check start, block boundaries, interior, and convolution tail.
-        let probes = [
-            0usize,
-            1,
-            511,
-            512,
-            513,
-            3_583,
-            3_584,
-            3_585,
-            7_167,
-            7_168,
-            75_000,
-            149_999,
-            150_002,
-            got.len() - 2,
-            got.len() - 1,
-        ];
-        for idx in probes {
-            let mut sum = 0.0f64;
-            let j_lo = (idx + 1).saturating_sub(x.len());
-            let j_hi = (idx + 1).min(h.len());
-            for j in j_lo..j_hi {
-                sum += f64::from(x[idx - j]) * f64::from(h[j]);
-            }
-            assert!(
-                (f64::from(got[idx]) - sum).abs() < 1e-4,
-                "idx {idx}: got {} vs direct {sum}",
-                got[idx]
-            );
-        }
-        // Commutative when kernel is passed first.
-        let swapped = convolve(&h, &x);
-        assert_eq!(got, swapped);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //!   (`params` absent for methods without parameters).
 //! - Response: `{"v":9,"id":"r-…","ok":true,"result":…}` or
 //!   `{"v":9,"id":"r-…","ok":false,"error":{"code","message"}}`.
-//! - Event (only on a connection that called `subscribe`):
+//! - Event (only on a connection that called `subscribe` or `watch`):
 //!   `{"v":9,"event":"state",…}`. Live-preview events name the recording
 //!   whose worker produced them (`session_id`); consumers refuse another
 //!   session's before applying or relaying them.
@@ -292,9 +292,14 @@ pub enum Call {
     /// Result: [`RequestState`] of an earlier request.
     #[serde(rename = "request.status")]
     RequestStatus { request_id: RequestId },
-    /// Turns the connection into an event stream after the response.
+    /// Turns the connection into the desktop app's event stream after the
+    /// response: this client runs meeting readers and shows notices.
     #[serde(rename = "subscribe")]
     Subscribe,
+    /// The same stream for a client that only looks (CLI, MCP): the agent
+    /// still opens the app when a reader or a notice needs it.
+    #[serde(rename = "watch")]
+    Watch,
     /// Stops the daemon (an active recording is stopped and queued first).
     #[serde(rename = "daemon.stop")]
     Shutdown,
@@ -306,8 +311,8 @@ pub enum Call {
     #[serde(rename = "daemon.stop_acquire")]
     ShutdownAcquire,
     /// Asks the running app to show its main window (a second app launch
-    /// hands off here); result `{"subscribers": n}`, the number of
-    /// subscribers the request reached.
+    /// hands off here); result `{"subscribers": n}`, the number of open
+    /// apps the request reached.
     #[serde(rename = "app.show")]
     AppShow,
 
@@ -543,15 +548,6 @@ pub enum Call {
     /// client.
     #[serde(rename = "integrations.google_calendar_authority")]
     GoogleCalendarAuthority,
-    /// Retired raw job submission. Parsed for v8 compatibility and refused with `invalid_request`.
-    #[serde(rename = "queue.enqueue")]
-    QueueEnqueue {
-        kind: String,
-        key: String,
-        #[serde(default)]
-        input: Value,
-    },
-
     /// Install admission (signed updater): refused with
     /// `recording_active` while a recording is capturing, paused, in its
     /// stop grace or stopped and not saved yet, with `busy` during another
@@ -579,45 +575,6 @@ pub enum Call {
     #[serde(rename = "install.release")]
     InstallRelease { fence: u64 },
 
-    /// `tag <meeting> +a -b`.
-    #[serde(rename = "meeting.tag")]
-    MeetingTag {
-        meeting_id: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        add: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        remove: Vec<String>,
-    },
-    /// `speakers name`: centroid naming now, sample-based confirmation
-    /// queued; core also requests the library's speaker recheck
-    /// (`reidentify`), which the daemon's scheduler runs.
-    #[serde(rename = "speaker.name")]
-    SpeakerName {
-        meeting_id: String,
-        speaker_id: String,
-        person: String,
-    },
-    /// `speakers reject`.
-    #[serde(rename = "speaker.reject")]
-    SpeakerReject {
-        meeting_id: String,
-        speaker_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        person: Option<String>,
-    },
-    /// `people forget` / `people forget-voice`.
-    #[serde(rename = "person.forget")]
-    PersonForget {
-        person: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        voice_only: bool,
-    },
-    /// Runs retention now for these meetings (all when absent).
-    #[serde(rename = "retention.apply")]
-    RetentionApply {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        meetings: Option<Vec<String>>,
-    },
     /// The app forwards a notification action (Record / Ignore / Open).
     #[serde(rename = "notification.action")]
     NotificationAction {
@@ -644,6 +601,7 @@ impl Call {
             Call::Status => "status",
             Call::RequestStatus { .. } => "request.status",
             Call::Subscribe => "subscribe",
+            Call::Watch => "watch",
             Call::Shutdown => "daemon.stop",
             Call::ShutdownIfIdle => "daemon.stop_if_idle",
             Call::ShutdownAcquire => "daemon.stop_acquire",
@@ -688,16 +646,10 @@ impl Call {
             Call::SystemCalendarAuthority => "integrations.system_calendar_authority",
             Call::MicrosoftCalendarAuthority { .. } => "integrations.microsoft_calendar_authority",
             Call::GoogleCalendarAuthority => "integrations.google_calendar_authority",
-            Call::QueueEnqueue { .. } => "queue.enqueue",
             Call::InstallAcquire => "install.acquire",
             Call::LibrarySwitchAcquire => "library.switch_acquire",
             Call::InstallConfirm { .. } => "install.confirm",
             Call::InstallRelease { .. } => "install.release",
-            Call::MeetingTag { .. } => "meeting.tag",
-            Call::SpeakerName { .. } => "speaker.name",
-            Call::SpeakerReject { .. } => "speaker.reject",
-            Call::PersonForget { .. } => "person.forget",
-            Call::RetentionApply { .. } => "retention.apply",
             Call::NotificationAction { .. } => "notification.action",
         }
     }
@@ -728,6 +680,7 @@ impl Call {
                 | Call::DictationRecentsList { .. }
                 | Call::RequestStatus { .. }
                 | Call::Subscribe
+                | Call::Watch
                 | Call::AppShow
                 | Call::RecordStatus
                 | Call::RecordLive { .. }
@@ -989,7 +942,13 @@ pub struct RecordingState {
     pub elapsed_s: f64,
     pub language: Option<String>,
     pub app: Option<String>,
+    /// The recording's own title: the user's, the one it was started with,
+    /// or the call window's.
     pub title: Option<String>,
+    /// The matching calendar event's title, unless the user typed one: shown
+    /// in place of `title`, never stored, and told only to the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_title: Option<String>,
     /// Detected or chosen audio setup (design §5).
     pub setup: Option<String>,
     /// User-confirmed library person IDs, restored on subscription/reconnect.
@@ -1024,6 +983,13 @@ pub struct RecordingState {
     /// whenever a new incarnation is issued. Never call evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader_health: Option<broscribe_readers::ReaderHealth>,
+}
+
+impl RecordingState {
+    /// The title to show while it records.
+    pub fn shown_title(&self) -> Option<&str> {
+        self.calendar_title.as_deref().or(self.title.as_deref())
+    }
 }
 
 /// A note or bookmark accepted by the active capture journal.
@@ -1475,6 +1441,14 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// The state for everyone but the app's own subscription.
+    pub fn without_calendar_title(mut self) -> Self {
+        if let Some(recording) = &mut self.recording {
+            recording.calendar_title = None;
+        }
+        self
+    }
+
     /// Projects this daemon state into per-session lookups for
     /// [`broscribe_core::activity::snapshot_with_recording_sessions`].
     ///
@@ -1917,16 +1891,6 @@ mod tests {
             refusal: broscribe_readers::ReaderStartRefusal::Untrusted,
         });
         round_trip(Call::GoogleCalendarAuthority);
-        round_trip(Call::QueueEnqueue {
-            kind: "playback-cache".into(),
-            key: "k".into(),
-            input: json!({"meeting_id": "m-000001"}),
-        });
-        round_trip(Call::SpeakerName {
-            meeting_id: "m-000001".into(),
-            speaker_id: "S1".into(),
-            person: "Ana Example".into(),
-        });
         round_trip(Call::CaptureSample {
             session: "sample-1".into(),
             seconds: 2.0,
@@ -1982,8 +1946,22 @@ mod tests {
             assert_eq!(e.id, Some(RequestId::parse("x").unwrap()));
             assert_eq!(e.error.code, IpcError::UNSUPPORTED_VERSION);
         }
-        let e = Request::parse(r#"{"v":9,"id":"x","method":"format.disk"}"#).unwrap_err();
-        assert_eq!(e.error.code, IpcError::INVALID_REQUEST);
+        // The last six existed up to v0.6.0, which also speaks version 9; no client sent them.
+        for method in [
+            "format.disk",
+            "queue.enqueue",
+            "meeting.tag",
+            "speaker.name",
+            "speaker.reject",
+            "person.forget",
+            "retention.apply",
+        ] {
+            let line = format!(r#"{{"v":9,"id":"x","method":"{method}","params":{{}}}}"#);
+            let e = Request::parse(&line).unwrap_err();
+            assert_eq!(e.id, Some(RequestId::parse("x").unwrap()));
+            assert_eq!(e.error.code, IpcError::INVALID_REQUEST, "{method}");
+            assert!(e.error.message.contains("unknown variant"), "{method}");
+        }
         let e = Request::parse(r#"{"v":9,"id":"has space","method":"ping"}"#).unwrap_err();
         assert_eq!(e.id, None);
     }

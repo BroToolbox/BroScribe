@@ -795,7 +795,7 @@ pub(crate) fn subscribe(
 ) -> Result<broscribe_platform_native::ipc::Subscription> {
     let client = connect(data_dir, ANSWER_TIMEOUT)?
         .ok_or_else(|| Error::DaemonUnavailable("BroScribe Agent is not running".into()))?;
-    client.subscribe().map_err(call_error)
+    client.watch().map_err(call_error)
 }
 
 /// Keep desktop translation operands out of the public CLI and MCP schemas.

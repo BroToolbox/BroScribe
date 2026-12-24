@@ -62,10 +62,6 @@ pub fn interrupted_stop(reason: Option<&str>) -> Option<&str> {
     (!matches!(code, "" | "user" | "auto_stop")).then_some(code)
 }
 
-pub fn stop_reason_text(reason: &str) -> &'static str {
-    stop_notice(reason).1
-}
-
 /// The public stop code and its fallback wording. Drop diagnostic suffixes
 /// and use an empty code for an unrecognized reason.
 pub fn stop_notice(reason: &str) -> (&str, &'static str) {

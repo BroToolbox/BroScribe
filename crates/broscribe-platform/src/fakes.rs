@@ -1396,6 +1396,9 @@ pub struct FakeStatusItem {
     pub badge_count: usize,
     pub taskbar_states: Arc<Mutex<Vec<crate::TaskbarState>>>,
     pub taskbar_descriptions: Arc<Mutex<Vec<&'static str>>>,
+    /// The next title or taskbar update fails, as with a tray host that
+    /// stopped answering.
+    pub refuse_next: bool,
     clicks: StatusClickSender,
 }
 
@@ -1408,8 +1411,16 @@ impl FakeStatusItem {
             badge_count: 0,
             taskbar_states: Arc::default(),
             taskbar_descriptions: Arc::default(),
+            refuse_next: false,
             clicks,
         }
+    }
+
+    fn refused(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.refuse_next) {
+            return Err(Error::Internal("synthetic tray refusal".into()));
+        }
+        Ok(())
     }
 
     /// The text the menu bar exposes for tooltips and assistive technology.
@@ -1444,6 +1455,7 @@ impl FakeStatusItem {
 
 impl StatusItem for FakeStatusItem {
     fn set_title(&mut self, title: &str) -> Result<()> {
+        self.refused()?;
         self.title = title.into();
         Ok(())
     }
@@ -1468,7 +1480,7 @@ impl StatusItem for FakeStatusItem {
     ) -> Result<()> {
         lock(&self.taskbar_states).push(state);
         lock(&self.taskbar_descriptions).push(description);
-        Ok(())
+        self.refused()
     }
 }
 

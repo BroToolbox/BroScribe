@@ -327,6 +327,7 @@ impl<'a> Updater<'a> {
     }
 
     /// Replaces the default [`Limits`] (tighter bounds only make sense).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.config.limits = limits;
         self
@@ -870,25 +871,6 @@ impl<'a> Updater<'a> {
             payload,
             signer,
         }))
-    }
-
-    /// [`Self::staged`] for a confirmation: the staged update must be
-    /// exactly `expected` ([`codes::EXPECTATION_CHANGED`] otherwise), and
-    /// it is fully re-verified. Call it before obtaining an install
-    /// admission and keep this updater (and so its locks) until
-    /// [`Self::install`]. Changes nothing.
-    pub fn staged_expected(&mut self, expected: &UpdateExpectation) -> Result<StagedUpdate> {
-        let journal = self.journal_in(Phase::Staged)?;
-        self.lock_installation(&journal.install_root)?;
-        self.check_stage(&journal)?;
-        check_expected(expected, &journal)?;
-        let (payload, signer) = self.verify_stage(&journal)?;
-        Ok(StagedUpdate {
-            from: journal.from,
-            to: journal.to,
-            payload,
-            signer,
-        })
     }
 
     /// Preflight for an install command before it asks for agent admission.

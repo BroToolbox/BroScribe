@@ -1,6 +1,5 @@
 //! One process per job; sensitive material never travels in arguments.
 use broscribe_core::config::{Config, Profile};
-use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, Queue, TRANSLATE_KIND};
 use broscribe_core::{Error, Library, Result};
 use broscribe_ipc::live::SpeakersEvent;
@@ -37,15 +36,7 @@ enum Command {
     LiveSpeakers {
         session_id: String,
     },
-    Retention {
-        #[arg(long = "meeting")]
-        meetings: Vec<String>,
-    },
-    #[command(hide = true)]
-    RetentionPublications {
-        #[arg(required = true)]
-        publications: Vec<String>,
-    },
+    Retention,
 }
 pub fn main() -> ExitCode {
     match run(Args::parse()) {
@@ -256,41 +247,15 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             }
             Ok(())
         }
-        Command::Retention { meetings } => {
-            let meetings = if meetings.is_empty() {
-                None
-            } else {
-                Some(
-                    meetings
-                        .iter()
-                        .map(|id| broscribe_core::MeetingId::parse(id))
-                        .collect::<broscribe_core::Result<Vec<_>>>()?,
-                )
-            };
+        Command::Retention => {
             broscribe_pipeline::retention::apply_current(
                 &lib,
                 &paths.data_dir,
                 probe.as_ref(),
                 &broscribe_pipeline::retention::RetentionOptions {
-                    meetings,
                     cache_dir: Some(paths.cache_dir),
                     ..Default::default()
                 },
-            )?;
-            Ok(())
-        }
-        Command::RetentionPublications { publications } => {
-            let publications = publications
-                .iter()
-                .map(|value| serde_json::from_str::<TranscriptRevision>(value))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|error| Error::InvalidInput(format!("transcript revision: {error}")))?;
-            broscribe_pipeline::retention::apply_publications(
-                &lib,
-                &paths.data_dir,
-                probe.as_ref(),
-                &publications,
-                &paths.cache_dir,
             )?;
             Ok(())
         }
@@ -554,10 +519,7 @@ mod tests {
             })
         );
         let mut out = Vec::new();
-        let retention = Command::Retention {
-            meetings: Vec::new(),
-        };
-        load_config(&retention, tmp.path(), &mut out).unwrap_err();
+        load_config(&Command::Retention, tmp.path(), &mut out).unwrap_err();
         assert!(out.is_empty());
 
         let tmp = tempfile::tempdir().unwrap();

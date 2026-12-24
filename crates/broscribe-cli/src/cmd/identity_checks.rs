@@ -1,14 +1,19 @@
-use broscribe_core::{Error, Library, PersonId, Result, config::Config, ops};
-use serde::Deserialize;
+use broscribe_core::{
+    Error, Library, PersonId, Result, config::Config, ops, render, schema::VoiceprintKind,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{Ctx, to_value};
 
-pub(crate) fn snapshot(
-    lib: &Library,
-    config: &Config,
-    person: Option<&str>,
-) -> Result<ops::IdentityChecks> {
+#[derive(Serialize)]
+pub(crate) struct Recheck {
+    #[serde(flatten)]
+    checks: ops::IdentityChecks,
+    saved_voices: ops::SavedVoices,
+}
+
+pub(crate) fn snapshot(lib: &Library, config: &Config, person: Option<&str>) -> Result<Recheck> {
     snapshot_with_clips(lib, config, person, true)
 }
 
@@ -17,7 +22,7 @@ fn snapshot_with_clips(
     config: &Config,
     person: Option<&str>,
     include_clips: bool,
-) -> Result<ops::IdentityChecks> {
+) -> Result<Recheck> {
     let id = person
         .map(|name| {
             ops::find_person(lib, name)?
@@ -25,7 +30,11 @@ fn snapshot_with_clips(
                 .ok_or_else(|| Error::NotFound(format!("person {name}")))
         })
         .transpose()?;
-    ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)
+    let model = &config.profile.speaker_embedding;
+    Ok(Recheck {
+        checks: ops::identity_checks_indexed_with_clips(lib, id.as_ref(), config, include_clips)?,
+        saved_voices: ops::check_saved_voices(lib, id.as_ref(), model)?,
+    })
 }
 
 fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
@@ -34,13 +43,23 @@ fn find_person_id(lib: &Library, reference: &str) -> Result<PersonId> {
         .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
 }
 
+/// Both ends of a stretch, with tenths when they fall in the same second.
+fn clock(stretch: [f64; 2]) -> [String; 2] {
+    let [from, to] = stretch.map(render::format_hms);
+    if from != to {
+        return [from, to];
+    }
+    stretch.map(|s| format!("{from}.{}", (s * 10.0) as u64 % 10))
+}
+
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let checks = snapshot_with_clips(&lib, &config, person, ctx.json)?;
+    let found = snapshot_with_clips(&lib, &config, person, ctx.json)?;
     ctx.emit_lazy(
-        || json!(checks),
+        || json!(found),
         |out| {
+        let checks = &found.checks;
         let people = checks.groups.len();
         writeln!(
             out,
@@ -149,6 +168,28 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 )?;
             }
         }
+        writeln!(
+            out,
+            "Checked {} saved voice samples against their meetings.",
+            found.saved_voices.checked
+        )?;
+        for sample in &found.saved_voices.samples {
+            let when = sample.stretch.map(clock);
+            let when = when.map_or(String::new(), |[from, to]| format!(" from {from} to {to}"));
+            let why = match sample.doubt {
+                ops::SavedVoiceDoubt::OtherVoice => "someone else speaks",
+                ops::SavedVoiceDoubt::Pause => "no clear speech of theirs",
+                ops::SavedVoiceDoubt::Unchecked => "could not be checked, its origin is unknown",
+            };
+            writeln!(
+                out,
+                "  {} · sample {} · {} · {why}{when}{}",
+                sample.person_name,
+                sample.sample_id,
+                sample.meeting_id.as_ref().map_or("no meeting", |id| id.as_str()),
+                if sample.kept { " · kept" } else { "" }
+            )?;
+        }
         if checks.unreadable_meetings > 0 {
             writeln!(
                 out,
@@ -156,12 +197,15 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 checks.unreadable_meetings
             )?;
         }
-        if checks.unreadable_profiles > 0 {
-            writeln!(
-                out,
-                "{} profiles could not be read.",
-                checks.unreadable_profiles
-            )?;
+        let saved = &found.saved_voices;
+        for (n, what, check) in [
+            (checks.unreadable_profiles, "profiles", "names"),
+            (saved.unreadable_profiles, "profiles", "saved samples"),
+            (saved.unreadable_meetings, "meetings", "saved samples"),
+        ] {
+            if n > 0 {
+                writeln!(out, "{n} {what} could not be read to check {check}.")?;
+            }
         }
         Ok(())
     })
@@ -307,9 +351,13 @@ pub(super) fn remove_sample(
     if dry_run {
         let preview = remove_sample_preview(&lib, person, sample_id)?;
         return ctx.emit(preview.clone(), |out| {
+            let copies = match preview["copies"].as_u64() {
+                Some(n) if n > 0 => format!(" and its copies for {n} other voice models"),
+                _ => String::new(),
+            };
             writeln!(
                 out,
-                "Would remove voice sample {} from {}. Pass --yes to confirm.",
+                "Would remove voice sample {} from {}{copies}. Pass --yes to confirm.",
                 preview["sample_id"].as_str().unwrap_or(sample_id),
                 preview["person_id"].as_str().unwrap_or(person),
             )
@@ -327,6 +375,13 @@ pub(super) fn remove_sample(
             out,
             "Removed voice sample {} from {}.",
             outcome.sample_id, outcome.person_id
-        )
+        )?;
+        if outcome.kind != VoiceprintKind::Enrollment {
+            writeln!(
+                out,
+                "To learn from that recording again, name the speaker again in the meeting."
+            )?;
+        }
+        Ok(())
     })
 }

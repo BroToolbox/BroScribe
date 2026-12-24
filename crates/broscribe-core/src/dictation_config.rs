@@ -652,10 +652,10 @@ mod tests {
     #[test]
     fn recognition_hints_trim_and_deduplicate_new_words() {
         let mut config = Config::default();
-        assert!(config.add_hotword("  Synthetic Phrase  ").unwrap());
-        assert!(!config.add_hotword("synthetic phrase").unwrap());
-        assert!(config.add_hotword("   ").is_err());
-        assert!(config.add_hotword("Synthetic\nPhrase").is_err());
+        let words = ["  Synthetic Phrase  ", "Synthetic Phrase", "   "].map(String::from);
+        config.hotwords = Config::normalize_hotwords(&words).unwrap();
+        assert_eq!(config.hotwords, ["Synthetic Phrase"]);
+        assert!(Config::normalize_hotwords(&["Synthetic\nPhrase".into()]).is_err());
         assert!(config.remove_hotword("Synthetic Phrase"));
     }
 }

@@ -4,8 +4,8 @@
 
 use broscribe_dsp::synth::{EchoSceneSpec, echo_scene};
 use broscribe_dsp::{
-    AEC_MIN_ERLE_DB, AlignConfig, EchoConfig, EchoHandling, align_reference, erle_db,
-    estimate_alignment, frame_energies, frame_len, process_echo, run_aec,
+    AEC_MIN_ERLE_DB, AlignConfig, EchoConfig, EchoHandling, erle_db, estimate_alignment,
+    frame_energies, frame_len, process_echo,
 };
 
 fn db(e: f32) -> f32 {
@@ -92,21 +92,21 @@ fn aec_erle_meets_bar_or_falls_back_degraded() {
         // under-reports ERLE and falsely falls back cannot pass silently.
         assert_eq!(result.report.applied, EchoHandling::ResidueGating);
         assert!(result.report.degraded);
-        let reference = align_reference(
-            &scene.system,
-            scene.mic.len(),
-            rate,
-            &result.report.alignment,
-            cfg.render_lead_ms / 1000.0,
-        );
-        let aec_out = run_aec(
+        // Without a bar the chain keeps the canceller's output.
+        let no_bar = EchoConfig {
+            min_erle_db: f32::NEG_INFINITY,
+            ..cfg
+        };
+        let aec = process_echo(
             &scene.mic,
-            &reference,
+            &scene.system,
             rate,
-            cfg.render_lead_ms.round() as i32,
+            EchoHandling::FullAec,
+            &no_bar,
         )
         .unwrap();
-        let gt_erle = erle_db(&scene.mic, &aec_out, rate, &mask).expect("far-end-only frames");
+        assert_eq!(aec.report.applied, EchoHandling::FullAec);
+        let gt_erle = erle_db(&scene.mic, &aec.mic, rate, &mask).expect("far-end-only frames");
         assert!(
             gt_erle < AEC_MIN_ERLE_DB,
             "reported ERLE {erle:.1} dB triggered fallback, but ground-truth ERLE was {gt_erle:.1} dB"

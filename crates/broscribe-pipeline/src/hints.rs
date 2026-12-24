@@ -68,6 +68,9 @@ pub struct HintPerson {
 pub struct HintSample {
     pub start: f64,
     pub end: f64,
+    /// Track of a recording made of several files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
     pub dim: usize,
     pub vector_b64: String,
 }
@@ -308,6 +311,7 @@ pub fn embed_hints(
             .map(|((start, end), v)| HintSample {
                 start,
                 end,
+                track: None,
                 dim: v.len(),
                 vector_b64: encode_vector(&v),
             })

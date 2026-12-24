@@ -101,10 +101,6 @@ impl TrustAnchors {
             .find_map(|(known, key)| (known == id).then_some(key))
     }
 
-    pub fn key_ids(&self) -> impl Iterator<Item = KeyId> + '_ {
-        self.keys.iter().map(|(id, _)| *id)
-    }
-
     /// The identity of a feed's verification policy, independent of key order.
     pub(crate) fn feed_scope(&self, url: &str, channel: &str) -> String {
         let mut keys: Vec<_> = self.keys.iter().map(|(_, key)| key).collect();
@@ -239,7 +235,7 @@ mod tests {
         let mut settings = UpdateSettings::default();
         let built_in = UpdateConfig::from_settings(&settings).unwrap();
         assert_eq!(built_in.feed_url, broscribe_core::config::RELEASE_FEED);
-        assert!(built_in.anchors.key_ids().next().is_some());
+        assert!(!built_in.anchors.keys.is_empty());
         settings.enabled = false;
         assert_eq!(
             UpdateConfig::from_settings(&settings).unwrap_err().code(),

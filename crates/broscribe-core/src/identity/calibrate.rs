@@ -203,7 +203,6 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
     by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     let mut zero_wrong: Option<Candidate> = None;
-    let mut tolerated: Option<Candidate> = None;
 
     // For margins strictly above the largest lead of any positive-duration
     // wrong trial, `wrong_s` is identically zero for every score. Rather than
@@ -266,11 +265,22 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
             zero_wrong = Some(c);
         } else if total_correct_s > 0.0 {
             // Extreme floating-point dynamic range: fall back to exact sweep.
-            return fit_auto_exact(&margins, &by_score);
+            return sweep(&margins, &by_score, None);
         }
     }
 
-    for &margin in &margins[..zero_wrong_start] {
+    sweep(&margins[..zero_wrong_start], &by_score, zero_wrong)
+}
+
+/// The best setting over `margins` × the observed scores (`by_score`, highest
+/// first), starting from a setting without wrong names found elsewhere.
+fn sweep(
+    margins: &[f32],
+    by_score: &[&Top],
+    mut zero_wrong: Option<Candidate>,
+) -> Option<Candidate> {
+    let mut tolerated: Option<Candidate> = None;
+    for &margin in margins {
         let (mut correct_s, mut wrong_s) = (0.0, 0.0);
         let mut i = 0;
         // Sweep auto_name down through the observed scores.
@@ -289,52 +299,6 @@ fn fit_auto(tops: &[Top]) -> Option<Candidate> {
             }
             // `wrong_s` is monotonically non-decreasing as `auto_name` drops,
             // and any `zero_wrong` candidate always beats `tolerated`.
-            if wrong_s > 0.0 && zero_wrong.is_some() {
-                break;
-            }
-            if correct_s <= 0.0 {
-                continue;
-            }
-            let c = Candidate {
-                auto_name,
-                margin,
-                correct_s,
-                wrong_s,
-            };
-            let slot = if wrong_s <= 0.0 {
-                &mut zero_wrong
-            } else if wrong_s <= WRONG_TOLERANCE * (correct_s + wrong_s) {
-                &mut tolerated
-            } else {
-                continue;
-            };
-            if slot.as_ref().is_none_or(|b| c.better_than(b)) {
-                *slot = Some(c);
-            }
-        }
-    }
-    zero_wrong.or(tolerated)
-}
-
-fn fit_auto_exact(margins: &[f32], by_score: &[&Top]) -> Option<Candidate> {
-    let mut zero_wrong: Option<Candidate> = None;
-    let mut tolerated: Option<Candidate> = None;
-    for &margin in margins {
-        let (mut correct_s, mut wrong_s) = (0.0, 0.0);
-        let mut i = 0;
-        while i < by_score.len() {
-            let auto_name = by_score[i].score;
-            while i < by_score.len() && by_score[i].score >= auto_name {
-                let t = by_score[i];
-                if t.lead >= margin {
-                    if t.correct {
-                        correct_s += t.talk_s;
-                    } else {
-                        wrong_s += t.talk_s;
-                    }
-                }
-                i += 1;
-            }
             if wrong_s > 0.0 && zero_wrong.is_some() {
                 break;
             }
@@ -902,8 +866,46 @@ mod tests {
         );
     }
 
+    /// The best setting with every pair of an observed score and an observed
+    /// lead (or 0) counted on its own, apart from [`sweep`].
+    fn every_setting(tops: &[Top]) -> Option<Candidate> {
+        // The same order of additions, so sums can be compared bit for bit.
+        let mut by_score: Vec<&Top> = tops.iter().collect();
+        by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let (mut clean, mut tolerated): (Option<Candidate>, Option<Candidate>) = (None, None);
+        let leads = tops.iter().map(|t| t.lead).filter(|l| l.is_finite());
+        for margin in leads.filter(|l| *l > 0.0).chain([0.0]) {
+            for auto_name in tops.iter().map(|t| t.score) {
+                let talk = |correct: bool| {
+                    by_score
+                        .iter()
+                        .filter(|t| t.score >= auto_name && t.lead >= margin)
+                        .filter(|t| t.correct == correct)
+                        .fold(0.0, |sum, t| sum + t.talk_s)
+                };
+                let c = Candidate {
+                    auto_name,
+                    margin,
+                    correct_s: talk(true),
+                    wrong_s: talk(false),
+                };
+                let best = if c.wrong_s == 0.0 {
+                    &mut clean
+                } else if c.wrong_s <= WRONG_TOLERANCE * (c.correct_s + c.wrong_s) {
+                    &mut tolerated
+                } else {
+                    continue;
+                };
+                if c.correct_s > 0.0 && best.is_none_or(|b| c.better_than(&b)) {
+                    *best = Some(c);
+                }
+            }
+        }
+        clean.or(tolerated)
+    }
+
     #[test]
-    fn fit_auto_matches_exact_across_clean_mixed_ties_and_infinite_leads() {
+    fn fit_auto_matches_every_setting_across_clean_mixed_ties_and_extremes() {
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut next_u64 = || {
             seed ^= seed << 13;
@@ -928,6 +930,9 @@ mod tests {
                 let correct = all_clean || (next_u64() % 5 != 0);
                 let talk_s = if case % 4 == 0 && i % 6 == 0 {
                     0.0
+                } else if case % 11 == 0 && i % 5 == 0 {
+                    // So long that shorter talk no longer changes the sum.
+                    1e18
                 } else {
                     1.0 + (next_u64() % 30) as f64
                 };
@@ -939,19 +944,8 @@ mod tests {
                     talk_s,
                 });
             }
-            let mut margins: Vec<f32> = tops
-                .iter()
-                .map(|t| t.lead)
-                .filter(|l| l.is_finite() && *l > 0.0)
-                .collect();
-            margins.push(0.0);
-            margins.sort_by(f32::total_cmp);
-            margins.dedup();
-            let mut by_score: Vec<&Top> = tops.iter().collect();
-            by_score.sort_by(|a, b| b.score.total_cmp(&a.score));
-
             let got = fit_auto(&tops);
-            let want = fit_auto_exact(&margins, &by_score);
+            let want = every_setting(&tops);
             assert_eq!(
                 got.map(|c| (
                     c.auto_name.to_bits(),

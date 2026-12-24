@@ -197,7 +197,8 @@ mod error_copy_tests {
     #[test]
     fn people_download_rename_and_generation() {
         // "Cannot read people: {e}"
-        let people = super::people::people_load_failure(&stopped().user_text());
+        let people =
+            super::people::load_failure_in(&stopped().user_text(), crate::i18n::Locale::EnUs);
         assert_eq!(
             people,
             format!("Couldn't load people. {STOPPED} Try again.")
@@ -258,7 +259,8 @@ mod error_copy_tests {
             "Couldn't rename the meeting. The title is empty. Your title is still in the field."
         );
         // "Generation failed: {e}" (3.4: "generate", not "write")
-        let summary = super::generate::generation_failure(
+        let summary = super::generate::generation_failure_in(
+            crate::i18n::Locale::EnUs,
             &GenerationTarget::Summary,
             "synthetic provider refused the request",
         );
@@ -266,7 +268,8 @@ mod error_copy_tests {
             summary,
             "Couldn't generate the summary. Synthetic provider refused the request."
         );
-        let template = super::generate::generation_failure(
+        let template = super::generate::generation_failure_in(
+            crate::i18n::Locale::EnUs,
             &GenerationTarget::Template {
                 id: "notes".into(),
                 name: "Meeting notes".into(),

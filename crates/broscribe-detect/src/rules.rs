@@ -310,19 +310,14 @@ impl DetectRules {
             .find(|h| starts_with_ci(bundle_id, &h.prefix))
     }
 
-    /// Borrowed equivalent of [`Self::map_helper`]: avoids allocating a
-    /// `String` for every unrelated desktop window inspected at 1 Hz.
+    /// `bundle_id` with helper prefixes mapped to their named parent app.
+    /// Helpers without a named parent (resolved through the responsible
+    /// process) and other bundles come back unchanged. Borrowed: every
+    /// unrelated desktop window is inspected at 1 Hz.
     pub fn map_helper_ref<'a>(&'a self, bundle_id: &'a str) -> &'a str {
         self.helper_for(bundle_id)
             .and_then(|h| h.parent.as_deref())
             .unwrap_or(bundle_id)
-    }
-
-    /// `bundle_id` with helper prefixes mapped to their named parent app.
-    /// Helpers without a named parent (resolved through the responsible
-    /// process) and other bundles come back unchanged.
-    pub fn map_helper(&self, bundle_id: &str) -> String {
-        self.map_helper_ref(bundle_id).to_owned()
     }
 
     /// The app bundle id a mic-using process stands for:

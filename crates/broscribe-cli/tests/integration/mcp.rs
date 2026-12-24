@@ -303,7 +303,10 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     let checks = ok(&client, "recheck_identifications", json!({})).await;
     assert_eq!(
         checks,
-        json!({"alerts": [], "groups": [], "compared": 0, "unreadable_meetings": 0})
+        json!({
+            "alerts": [], "groups": [], "compared": 0, "unreadable_meetings": 0,
+            "saved_voices": {"samples": [], "checked": 0, "unreadable_meetings": 0, "unreadable_profiles": 0}
+        })
     );
 
     // Templates: definitions, this meeting's result, keyword search, export.

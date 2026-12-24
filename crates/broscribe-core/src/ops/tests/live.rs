@@ -1468,7 +1468,9 @@ fn non_finite_samples_never_rank_and_are_repaired_explicitly() {
     let json = serde_json::to_string(&check).unwrap();
     assert!(!json.contains(ANA_NAME) && !json.contains(BIA_NAME));
     let before = fs::read(lib.person_dir(&pid(ANA)).join(paths::VOICEPRINTS_JSON)).unwrap();
-    let repaired = lib.write(repair_identity).unwrap();
+    let repaired = lib
+        .write(|tx| repair_identity_with_search(tx, None, None))
+        .unwrap();
     assert_eq!(repaired.samples_removed, 2);
     assert_eq!(repaired.people, vec![pid(ANA), pid(BIA)]);
     assert!(!repaired.learning.is_empty());
@@ -1478,7 +1480,9 @@ fn non_finite_samples_never_rank_and_are_repaired_explicitly() {
     );
     assert!(identity_check(&lib).unwrap().is_clean());
     assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 1);
-    let again = lib.write(repair_identity).unwrap();
+    let again = lib
+        .write(|tx| repair_identity_with_search(tx, None, None))
+        .unwrap();
     assert_eq!(again.samples_removed, 0);
 }
 

@@ -402,10 +402,6 @@ impl TrackStream {
         self.rate
     }
 
-    pub fn total_frames(&self) -> u64 {
-        self.total
-    }
-
     fn zeros(&mut self, out: &mut [f32], until: u64) -> usize {
         let n = (until - self.pos).min(out.len() as u64) as usize;
         out[..n].fill(0.0);

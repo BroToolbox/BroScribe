@@ -10,9 +10,7 @@
 //! track is an echo canceller's output, silence is judged on the captured
 //! mic too, so sound the canceller generated is never taken for echo.
 
-use crate::activity::{
-    SILENCE_ENERGY, VadConfig, db, energy_vad, frame_energies, frame_len, quantile,
-};
+use crate::activity::{SILENCE_ENERGY, VadConfig, db, energy_vad, frame_len, quantile};
 
 /// Gating settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,75 +42,33 @@ impl Default for GateConfig {
     }
 }
 
-/// Gated mic track and per-frame decisions.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GateOutput {
-    /// Mic track with gated frames attenuated (same length as the input).
-    pub output: Vec<f32>,
-    /// Per 10 ms frame: whether it was gated.
-    pub gated: Vec<bool>,
-    /// Per 10 ms frame: whether the system track was active.
-    pub system_active: Vec<bool>,
+/// Per 10 ms frame decisions, before any sample is touched, so the echo chain
+/// can gate a track it owns in place.
+pub(crate) struct GateDecisions {
+    /// Whether each frame is gated.
+    pub(crate) gated: Vec<bool>,
+    /// Whether the system track was active in each frame.
+    pub(crate) system_active: Vec<bool>,
     /// Estimated echo return loss (mic/system energy, dB); `None` when no
     /// frame has both system activity and mic sound, in which case nothing is
-    /// gated and `output` equals the input.
-    pub erl_db: Option<f32>,
-}
-
-impl GateOutput {
-    /// Fraction of system-active frames that were gated.
-    pub fn gated_fraction(&self) -> f32 {
-        gated_fraction(&self.gated, &self.system_active)
-    }
-}
-
-/// Fraction of system-active frames that were gated.
-fn gated_fraction(gated: &[bool], system_active: &[bool]) -> f32 {
-    let active = system_active.iter().filter(|a| **a).count();
-    if active == 0 {
-        return 0.0;
-    }
-    let gated = gated
-        .iter()
-        .zip(system_active)
-        .filter(|(g, a)| **g && **a)
-        .count();
-    gated as f32 / active as f32
-}
-
-/// Gates `mic` against `aligned_system` (same rate and timeline, see
-/// [`crate::align_reference`]).
-pub fn residue_gate(
-    mic: &[f32],
-    aligned_system: &[f32],
-    rate: u32,
-    vad: &VadConfig,
-    cfg: &GateConfig,
-) -> GateOutput {
-    let frame = frame_len(rate);
-    let mic_e = frame_energies(mic, frame);
-    let sys_e = frame_energies(aligned_system, frame);
-    let decisions = gate_decisions_with_energies(&mic_e, None, sys_e, None, vad, cfg);
-    let output = apply_gate_copy(mic, &decisions.gated, rate, cfg);
-    GateOutput {
-        output,
-        gated: decisions.gated,
-        system_active: decisions.system_active,
-        erl_db: decisions.erl_db,
-    }
-}
-
-/// [`residue_gate`]'s per-frame decisions, before any sample is touched, so
-/// the echo chain can gate a track it owns in place.
-pub(crate) struct GateDecisions {
-    pub(crate) gated: Vec<bool>,
-    pub(crate) system_active: Vec<bool>,
+    /// gated.
     pub(crate) erl_db: Option<f32>,
 }
 
 impl GateDecisions {
+    /// Fraction of system-active frames that were gated.
     pub(crate) fn gated_fraction(&self) -> f32 {
-        gated_fraction(&self.gated, &self.system_active)
+        let active = self.system_active.iter().filter(|a| **a).count();
+        if active == 0 {
+            return 0.0;
+        }
+        let gated = self
+            .gated
+            .iter()
+            .zip(&self.system_active)
+            .filter(|(g, a)| **g && **a)
+            .count();
+        gated as f32 / active as f32
     }
 }
 
@@ -174,83 +130,9 @@ pub(crate) fn gate_decisions_with_energies(
     }
 }
 
-/// Applies the gate gains from `src` into a fresh output buffer in a single
-/// read+write pass (halving memory traffic compared to `to_vec` + `apply_gate`
-/// and parallelizing across whole-frame slices on long tracks, bit-for-bit
-/// identical to [`apply_gate`]).
-pub(crate) fn apply_gate_copy(
-    src: &[f32],
-    gated: &[bool],
-    rate: u32,
-    cfg: &GateConfig,
-) -> Vec<f32> {
-    let frame = frame_len(rate);
-    let floor = 10f32.powf(-cfg.attenuation_db / 20.0);
-    let n_frames = src.len().div_ceil(frame);
-    let apply_slice = |src_slice: &[f32], dst_slice: &mut [f32], start_frame: usize| {
-        let mut prev = if start_frame > 0 && gated[start_frame - 1] {
-            floor
-        } else {
-            1.0f32
-        };
-        for (offset, (s_chunk, d_chunk)) in src_slice
-            .chunks(frame)
-            .zip(dst_slice.chunks_mut(frame))
-            .enumerate()
-        {
-            let target = if gated[start_frame + offset] {
-                floor
-            } else {
-                1.0
-            };
-            if prev == target {
-                if target == 1.0 {
-                    d_chunk.copy_from_slice(s_chunk);
-                } else {
-                    for (d, &s) in d_chunk.iter_mut().zip(s_chunk) {
-                        *d = s * target;
-                    }
-                }
-            } else {
-                let step = (target - prev) / s_chunk.len() as f32;
-                for (i, (d, &s)) in d_chunk.iter_mut().zip(s_chunk).enumerate() {
-                    *d = s * (prev + step * (i + 1) as f32);
-                }
-                prev = target;
-            }
-        }
-    };
-    let mut out = vec![0.0f32; src.len()];
-    let workers = if src.len() >= 1_000_000 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 8)
-            .min(n_frames.max(1))
-    } else {
-        1
-    };
-    if workers <= 1 {
-        apply_slice(src, &mut out, 0);
-        return out;
-    }
-    let frames_per_worker = n_frames.div_ceil(workers);
-    let samples_per_worker = frames_per_worker * frame;
-    std::thread::scope(|s| {
-        for (idx, (s_chunk, d_chunk)) in src
-            .chunks(samples_per_worker)
-            .zip(out.chunks_mut(samples_per_worker))
-            .enumerate()
-        {
-            let start_frame = idx * frames_per_worker;
-            s.spawn(move || apply_slice(s_chunk, d_chunk, start_frame));
-        }
-    });
-    out
-}
-
 /// Applies the gate gains to `samples` in place: per-frame gain with a linear
 /// ramp across each frame (no clicks), parallelized across whole-frame slices
-/// on long tracks identically to [`apply_gate_copy`].
+/// on long tracks.
 pub(crate) fn apply_gate(samples: &mut [f32], gated: &[bool], rate: u32, cfg: &GateConfig) {
     let frame = frame_len(rate);
     let floor = 10f32.powf(-cfg.attenuation_db / 20.0);
@@ -307,18 +189,25 @@ pub(crate) fn apply_gate(samples: &mut [f32], gated: &[bool], rate: u32, cfg: &G
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::frame_energies;
 
     const RATE: u32 = 16_000;
     const HALF: usize = 4 * RATE as usize;
 
-    fn gate(mic: &[f32], system: &[f32]) -> GateOutput {
-        residue_gate(
-            mic,
-            system,
-            RATE,
+    /// The gated mic with the decisions it was gated by.
+    fn gate(mic: &[f32], system: &[f32]) -> (Vec<f32>, GateDecisions) {
+        let (frame, cfg) = (frame_len(RATE), GateConfig::default());
+        let decisions = gate_decisions_with_energies(
+            &frame_energies(mic, frame),
+            None,
+            frame_energies(system, frame),
+            None,
             &VadConfig::default(),
-            &GateConfig::default(),
-        )
+            &cfg,
+        );
+        let mut output = mic.to_vec();
+        apply_gate(&mut output, &decisions.gated, RATE, &cfg);
+        (output, decisions)
     }
 
     #[test]
@@ -334,13 +223,13 @@ mod tests {
         for (m, n) in mic[5 * RATE as usize..].iter_mut().zip(&near) {
             *m += n;
         }
-        let out = gate(&mic, &system);
+        let (output, out) = gate(&mic, &system);
         let erl = out.erl_db.expect("echo frames measure the echo path");
         assert!((-14.0..-10.0).contains(&erl), "ERL {erl} dB");
-        assert_eq!(out.output.len(), mic.len());
+        assert_eq!(output.len(), mic.len());
         // Muted frames are neither evidence nor gated, and stay zero.
         assert!(out.gated[..400].iter().all(|g| !*g));
-        assert!(out.output[..HALF].iter().all(|x| *x == 0.0));
+        assert!(output[..HALF].iter().all(|x| *x == 0.0));
         // Echo-only frames are gated; double-talk frames pass.
         let echo_only = out.gated[400..500]
             .iter()
@@ -358,12 +247,12 @@ mod tests {
     fn an_all_zero_mic_has_no_echo_path_and_passes_unchanged() {
         let system = crate::synth::noise(HALF, -20.0, 23);
         let mic = vec![0.0f32; HALF];
-        let out = gate(&mic, &system);
+        let (output, out) = gate(&mic, &system);
         assert_eq!(out.erl_db, None);
         assert!(out.gated.iter().all(|g| !*g));
         assert!(out.system_active.iter().all(|a| *a));
         assert_eq!(out.gated_fraction(), 0.0);
-        assert_eq!(out.output, mic);
+        assert_eq!(output, mic);
     }
 
     #[test]
@@ -371,13 +260,13 @@ mod tests {
         // Without an echo-path estimate every gain is exactly 1.
         let system = vec![0.0f32; HALF];
         let mic = crate::synth::noise(HALF, -30.0, 24);
-        let out = gate(&mic, &system);
+        let (output, out) = gate(&mic, &system);
         assert_eq!(out.erl_db, None);
-        assert_eq!(out.output, mic);
+        assert_eq!(output, mic);
     }
 
     #[test]
-    fn parallel_apply_gate_copy_is_bit_identical_to_in_place_apply_gate() {
+    fn parallel_apply_gate_is_bit_identical_to_serial() {
         let len = 1_120_000usize; // > 1M threshold to exercise parallel slices
         let frame = frame_len(RATE);
         let n_frames = len.div_ceil(frame);
@@ -387,7 +276,6 @@ mod tests {
         let gated: Vec<bool> = (0..n_frames).map(|k| (k / 7) % 3 == 1).collect();
         let cfg = GateConfig::default();
 
-        let copied = apply_gate_copy(&src, &gated, RATE, &cfg);
         let mut in_place = src.clone();
         apply_gate(&mut in_place, &gated, RATE, &cfg);
         let mut serial = src;
@@ -409,14 +297,6 @@ mod tests {
                 prev = target;
             }
         }
-        assert_eq!(copied.len(), in_place.len());
-        assert!(
-            copied
-                .iter()
-                .zip(&serial)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "parallel apply_gate_copy must be bit-for-bit identical to serial"
-        );
         assert!(
             in_place
                 .iter()

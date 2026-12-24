@@ -12,7 +12,7 @@
 //! `s.session` or `s.stopped`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,9 +27,6 @@ use broscribe_core::lifecycle::{
     self, DeleteOptions, DiscardStatusBatch, PublicationCheck, SessionTitleOutcome,
 };
 use broscribe_core::process::ProcessProbe;
-use broscribe_core::publication::RetentionTarget;
-#[cfg(test)]
-use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
     Job, JobId, JobState, MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND, REVOKED,
 };
@@ -58,9 +55,9 @@ use crate::admission::{Admission, ConnectionId};
 use crate::bus::{self, EventBus, Subscriber};
 use crate::live::{self, LiveQueue, LiveRun, LiveSettings};
 use crate::requests::{Begin, RequestLog};
+use crate::scheduler;
 use crate::shutdown::Shutdown;
 use crate::worker_cmd::WorkerCommand;
-use crate::{scheduler, writes};
 
 /// Folder of capture journals inside the data folder.
 pub use broscribe_core::lifecycle::JOURNAL_DIR;
@@ -201,6 +198,10 @@ pub(crate) struct Active {
     pub handle: Box<dyn SessionHandle>,
     pub(crate) started_at: DateTime<FixedOffset>,
     title: Option<String>,
+    /// `title` is the user's own, not the call window's.
+    title_typed: bool,
+    /// The matching calendar event's title: shown while recording, never stored.
+    pub calendar_title: Option<String>,
     marks: VecDeque<RecordingMark>,
     pub app: Option<String>,
     pub reader: Option<(String, u32)>,
@@ -616,6 +617,7 @@ impl Shared {
                 language: st.language,
                 app: a.app.clone(),
                 title: a.title.clone(),
+                calendar_title: a.calendar_title.clone().filter(|_| !a.title_typed),
                 setup: st.setup,
                 participants: st.participants,
                 observed_roster: a.observed_roster.clone(),
@@ -868,7 +870,7 @@ impl Shared {
     }
 
     fn launch_accessory_with_reason(&self, at_login: bool) {
-        if self.bus.subscriber_count() != 0 {
+        if self.bus.app_open() {
             return;
         }
         let mut attempted = lock(&self.accessory_attempt);
@@ -1106,7 +1108,7 @@ impl Shared {
     }
 
     /// Publishes a notification. Only actionable ones (meeting opens,
-    /// integration re-auth; asks are kept by `ask_to_record`) stay in
+    /// integration re-auth; asks are kept by `insert_ask_prompt`) stay in
     /// `pending_notifications`; action-less notices with no meeting
     /// ("Recording stopped", failures) are fire-and-forget, and the app
     /// keeps them until the user dismisses them.
@@ -1415,6 +1417,10 @@ impl Daemon {
         self.shared.bus.subscribe()
     }
 
+    pub fn watch(&self) -> Subscriber {
+        self.shared.bus.watch()
+    }
+
     pub fn trigger_shutdown(&self) {
         self.shared.shutdown.trigger();
     }
@@ -1584,20 +1590,13 @@ impl Daemon {
 
     /// Asks the user whether to record (detection policy `ask`); the answer
     /// arrives as `notification.action` (`record` / `ignore`).
-    pub fn ask_to_record(&self, params: RecordStartParams) -> String {
-        let (id, notification, untitled) = self.build_ask_prompt(&params);
-        if self.insert_ask_prompt(&id, params, notification, untitled) {
-            self.shared.launch_accessory();
-        }
-        id
-    }
-
+    ///
     /// Revalidates that `params.app` is still in `DetectState::Asking` (and no
     /// recording started) under `s.detector → s.pending` before inserting the
     /// prompt. Serializes delayed `spawn_blocking` prompt publication with
     /// concurrent `reload` / `poll` / `ignore` transitions so an `AskExpired`
     /// can never be overtaken by a stale prompt.
-    pub(crate) fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
+    pub fn ask_to_record_if_asking(&self, params: RecordStartParams) -> Option<String> {
         let (id, notification, untitled) = self.build_ask_prompt(&params);
         let inserted = {
             let detector = lock(&self.shared.detector);
@@ -1703,7 +1702,7 @@ impl Daemon {
                 )),
             };
         }
-        if matches!(call, Call::Subscribe)
+        if matches!(call, Call::Subscribe | Call::Watch)
             && connection
                 .is_some_and(|client| self.shared.dictation.has_dictation_for(client.lifetime.id))
         {
@@ -1792,9 +1791,9 @@ impl Daemon {
                 s.cfg.build.as_ref(),
                 s.startup_pending.load(Ordering::Acquire),
             )),
-            Call::Status => blocking(move || to_value(&s.state())).await,
+            Call::Status => blocking(move || to_value(&s.state().without_calendar_title())).await,
             Call::RequestStatus { request_id } => to_value(&lock(&s.requests).state(&request_id)),
-            Call::Subscribe => Ok(json!({ "subscribed": true })),
+            Call::Subscribe | Call::Watch => Ok(json!({ "subscribed": true })),
             Call::AppShow => Ok(json!({
                 "subscribers": s.bus.publish(Event::ShowMainWindow),
             })),
@@ -1837,7 +1836,7 @@ impl Daemon {
             Call::RecordStop { session_id } => stop_recording(s, Some(session_id)).await,
             Call::RecordStatus => {
                 blocking(move || {
-                    let state = s.state();
+                    let state = s.state().without_calendar_title();
                     let mut reply = json!({ "recording": state.recording });
                     if !state.discard_left_in_place.is_empty() {
                         reply["discard_left_in_place"] = json!(state.discard_left_in_place);
@@ -2115,69 +2114,6 @@ impl Daemon {
                 })
                 .await
             }
-            Call::QueueEnqueue { .. } => Err(IpcError::new(
-                IpcError::INVALID_REQUEST,
-                "queue.enqueue is retired. Use the command for the specific job.",
-            )),
-            Call::MeetingTag {
-                meeting_id,
-                add,
-                remove,
-            } => {
-                write(s, move |lib, _| {
-                    writes::meeting_tag(lib, &meeting_id, &add, &remove)
-                })
-                .await
-            }
-            Call::SpeakerName {
-                meeting_id,
-                speaker_id,
-                person,
-            } => {
-                write(s, move |lib, config| {
-                    writes::speaker_name(lib, config, &meeting_id, &speaker_id, &person)
-                })
-                .await
-            }
-            Call::SpeakerReject {
-                meeting_id,
-                speaker_id,
-                person,
-            } => {
-                write(s, move |lib, config| {
-                    writes::speaker_reject(lib, config, &meeting_id, &speaker_id, person.as_deref())
-                })
-                .await
-            }
-            Call::PersonForget { person, voice_only } => {
-                let data_dir = s.cfg.data_dir.clone();
-                write(s, move |lib, _| {
-                    writes::person_forget(lib, &data_dir, &person, voice_only)
-                })
-                .await
-            }
-            Call::RetentionApply { meetings } => {
-                let meetings = meetings
-                    .map(|ids| {
-                        if ids.is_empty() {
-                            return Err(Error::InvalidInput(
-                                "retention meeting list is empty".into(),
-                            ));
-                        }
-                        ids.into_iter().map(|id| MeetingId::parse(&id)).collect()
-                    })
-                    .transpose()
-                    .map_err(IpcError::from)?;
-                blocking(move || {
-                    drop(start_retention(
-                        &s,
-                        RetentionScope::Current(meetings),
-                        None,
-                    )?);
-                    Ok(json!({ "started": true }))
-                })
-                .await
-            }
             Call::NotificationAction {
                 notification_id,
                 action,
@@ -2364,30 +2300,6 @@ where
         .unwrap_or_else(|e| Err(IpcError::new("internal", format!("task failed: {e}"))))
 }
 
-/// A library write on a blocking thread, then retention for the revisions it
-/// touched (a child process, not awaited) and a queue re-scan.
-async fn write<F>(s: Arc<Shared>, f: F) -> Result<Value, IpcError>
-where
-    F: FnOnce(&Library, &Config) -> broscribe_core::Result<writes::WriteOutcome> + Send + 'static,
-{
-    let s2 = Arc::clone(&s);
-    let out = tokio::task::spawn_blocking(move || {
-        let config = Config::load_effective(&s2.cfg.data_dir)?.0;
-        f(&s2.lib, &config)
-    })
-    .await
-    .map_err(|e| IpcError::new("internal", format!("task failed: {e}")))?
-    .map_err(IpcError::from)?;
-    if !out.publications.is_empty() {
-        let s3 = Arc::clone(&s);
-        tokio::spawn(async move {
-            run_retention(Arc::clone(&s3), RetentionScope::Published(out.publications)).await
-        });
-    }
-    kick_queue(&s);
-    Ok(out.value)
-}
-
 /// Runs `f` on the session handle only while `session_id` is the active
 /// recording, checked under the session mutex that `f` then runs under:
 /// another session, or none running, is `stale_session` and nothing runs.
@@ -2428,6 +2340,25 @@ fn with_active_session(
     out
 }
 
+/// Tag changes as `tag` takes them: `+a` or `a` adds, `-b` removes. Tags
+/// are trimmed; an empty one is refused.
+fn tag_changes(changes: &[String]) -> broscribe_core::Result<(Vec<String>, Vec<String>)> {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    for change in changes {
+        let (list, tag) = match change.trim() {
+            c if c.starts_with('-') => (&mut remove, &c[1..]),
+            c => (&mut add, c.strip_prefix('+').unwrap_or(c)),
+        };
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(Error::InvalidInput(format!("empty tag in {change:?}")));
+        }
+        list.push(tag.to_owned());
+    }
+    Ok((add, remove))
+}
+
 /// `record.tag` of `session_id`: its journal, then its "Process now"
 /// meeting, as one serialized mutation, so concurrent changes reach both in
 /// the order the journal accepted them (a removal is never overtaken by an
@@ -2435,7 +2366,7 @@ fn with_active_session(
 /// the next) → library lock. Nothing holding the session or library lock
 /// waits for the tag lock, and capture never takes it.
 fn record_tag(s: &Arc<Shared>, session_id: &str, tags: &[String]) -> Result<Value, IpcError> {
-    let (add, remove) = writes::tag_changes(tags).map_err(IpcError::from)?;
+    let (add, remove) = tag_changes(tags).map_err(IpcError::from)?;
     let _serial = lock(&s.tag_mutations);
     let out = with_session_id(s, session_id, |h| {
         h.add_tags(&add)?;
@@ -2624,7 +2555,7 @@ fn record_auto_stop(s: &Arc<Shared>, params: RecordAutoStopParams) -> Result<Val
             // The linked call's reader replaces any earlier one; without one
             // the status reports the microphone fallback only.
             let app = active.auto_stop.app().map(|a| a.app_id.clone());
-            active.reader = crate::readers::resolve_for(s, app.as_deref());
+            active.reader = crate::readers::resolve_for(s, app.as_deref(), false);
             crate::readers::new_incarnation(s, active);
             if active.reader.is_none() {
                 s.bus.publish(Event::StopReader {
@@ -2768,6 +2699,8 @@ fn refresh_session_title(s: &Shared, session_id: &str) -> Result<Value, IpcError
             .filter(|a| a.handle.session_id() == session_id)
         {
             active.title.clone_from(&latest);
+            // Only an edit of the title is ever followed by a refresh.
+            active.title_typed = true;
             known = true;
         }
         if let Some(stopped) = lock(&s.stopped)
@@ -4810,9 +4743,11 @@ fn start_recording(
     *session = Some(Active {
         handle,
         started_at,
+        title_typed: params.title.is_some() && !params.title_detected,
         title: params.title,
+        calendar_title: None,
         marks: VecDeque::new(),
-        reader: crate::readers::resolve_for(s, params.app.as_deref()),
+        reader: crate::readers::resolve_for(s, params.app.as_deref(), false),
         app: params.app,
         observed_roster: Vec::new(),
         expected_roster: Vec::new(),
@@ -6608,7 +6543,7 @@ fn install_locked<'a>(
 /// left to the next pass rather than repaired at every poll.
 async fn retention_loop(s: Arc<Shared>) {
     loop {
-        run_retention(Arc::clone(&s), RetentionScope::Current(None)).await;
+        run_retention(Arc::clone(&s)).await;
         if s.shutdown.is_triggered() {
             return;
         }
@@ -6661,20 +6596,14 @@ async fn retention_loop(s: Arc<Shared>) {
     }
 }
 
-enum RetentionScope {
-    Current(Option<Vec<MeetingId>>),
-    Published(Vec<RetentionTarget>),
-}
-
-/// Background work waits its turn; an explicit request gets a busy response.
-async fn run_retention(s: Arc<Shared>, scope: RetentionScope) {
+/// One worker over the current library; it waits for its turn.
+async fn run_retention(s: Arc<Shared>) {
     let reservation = tokio::select! {
         () = s.shutdown.wait() => return,
         reservation = Arc::clone(&s.retention).lock_owned() => reservation,
     };
     let s2 = Arc::clone(&s);
-    match tokio::task::spawn_blocking(move || start_retention(&s2, scope, Some(reservation))).await
-    {
+    match tokio::task::spawn_blocking(move || start_retention(&s2, reservation)).await {
         Ok(Ok(task)) => {
             let _ = task.await;
         }
@@ -6685,29 +6614,8 @@ async fn run_retention(s: Arc<Shared>, scope: RetentionScope) {
 
 fn start_retention(
     s: &Shared,
-    scope: RetentionScope,
-    reservation: Option<OwnedMutexGuard<()>>,
+    reservation: OwnedMutexGuard<()>,
 ) -> Result<tokio::task::JoinHandle<()>, IpcError> {
-    let args: Vec<OsString> = match scope {
-        RetentionScope::Current(meetings) => {
-            let mut args = vec!["retention".into()];
-            for meeting in meetings.into_iter().flatten() {
-                args.extend(["--meeting".into(), meeting.as_str().into()]);
-            }
-            args
-        }
-        RetentionScope::Published(publications) => {
-            let mut args = vec!["retention-publications".into()];
-            for publication in publications {
-                args.push(
-                    serde_json::to_string(&publication)
-                        .map_err(|error| IpcError::new("internal", error.to_string()))?
-                        .into(),
-                );
-            }
-            args
-        }
-    };
     let _session = lock(&s.session);
     if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
         return Err(IpcError::new(
@@ -6716,14 +6624,10 @@ fn start_retention(
         ));
     }
     lock(&s.install).refuse_capture()?;
-    let reservation = match reservation {
-        Some(reservation) => reservation,
-        None => Arc::clone(&s.retention)
-            .try_lock_owned()
-            .map_err(|_| IpcError::new(IpcError::BUSY, "retention is in progress"))?,
-    };
-    let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-    let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), &refs);
+    let mut cmd = s
+        .cfg
+        .worker
+        .tokio_command(s.lib.root(), &[OsStr::new("retention")]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -6785,35 +6689,9 @@ fn ask_notification(
 pub(crate) mod tests {
     use super::*;
     use broscribe_core::queue::JobState;
-    use broscribe_ipc::recording_words::stop_reason_text;
+    use broscribe_ipc::recording_words::stop_notice;
     use broscribe_ipc::{ChunkCutoff, RecordingStatus, SessionStatus, StoppedSession};
     use broscribe_platform::{DeviceDetails, DeviceInfo};
-
-    #[tokio::test]
-    async fn afipc_legacy_queue_enqueue_refuses_raw_jobs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let meeting = d.shared.lib.new_meeting_id().unwrap();
-        let response = d
-            .handle(call(Call::QueueEnqueue {
-                kind: "playback-cache".into(),
-                key: meeting.to_string(),
-                input: json!({ "meeting_id": meeting }),
-            }))
-            .await;
-        assert_eq!(
-            response.outcome.unwrap_err().code,
-            IpcError::INVALID_REQUEST
-        );
-        assert!(
-            Queue::open(d.shared.lib.root())
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .jobs
-                .is_empty()
-        );
-    }
 
     #[tokio::test]
     async fn afipc_meeting_notification_replay_is_bounded() {
@@ -6877,8 +6755,7 @@ pub(crate) mod tests {
         ]);
         let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
         let client = d.connect();
-        let apply = || call(Call::RetentionApply { meetings: None });
-        client.handle(apply()).await.outcome.unwrap();
+        tokio::spawn(run_retention(Arc::clone(&d.shared)));
         until("retention worker", || marker.is_file()).await;
         let switched = client
             .handle(call(Call::LibrarySwitchAcquire))
@@ -6889,7 +6766,6 @@ pub(crate) mod tests {
             call(Call::ShutdownIfIdle),
             call(Call::ShutdownAcquire),
             call(Call::InstallAcquire),
-            apply(),
         ] {
             assert_eq!(
                 client.handle(request).await.outcome.unwrap_err().code,
@@ -6910,27 +6786,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn afipc_retention_refuses_empty_scope_and_respects_a_switch_hold() {
+    async fn afipc_retention_respects_a_switch_hold() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         let client = d.connect();
-        for meetings in [Vec::new(), vec![String::new()]] {
-            let response = client
-                .handle(call(Call::RetentionApply {
-                    meetings: Some(meetings),
-                }))
-                .await;
-            assert_eq!(response.outcome.unwrap_err().code, "invalid_input");
-        }
         client
             .handle(call(Call::LibrarySwitchAcquire))
             .await
             .outcome
             .unwrap();
-        let response = client
-            .handle(call(Call::RetentionApply { meetings: None }))
-            .await;
-        assert_eq!(response.outcome.unwrap_err().code, IpcError::INSTALLING);
+        let reservation = Arc::clone(&d.shared.retention).lock_owned().await;
+        let refused = start_retention(&d.shared, reservation).unwrap_err();
+        assert_eq!(refused.code, IpcError::INSTALLING);
     }
 
     #[test]
@@ -6993,25 +6860,24 @@ pub(crate) mod tests {
     async fn pending_asks_replay_oldest_first_with_their_caption() {
         let tmp = tempfile::tempdir().unwrap();
         let daemon = daemon(tmp.path(), Arc::new(Engine::default()));
-        daemon.set_detector(zoom_in_meeting());
-        let first = daemon.ask_to_record(RecordStartParams {
+        let first = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("zoom".into()),
             title: Some("Synthetic orbit review".into()),
             ..Default::default()
         });
-        let duplicate = daemon.ask_to_record(RecordStartParams {
+        let duplicate = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("zoom".into()),
             title: Some("Synthetic duplicate".into()),
             ..Default::default()
         });
-        let second = daemon.ask_to_record(RecordStartParams {
+        let second = daemon.ask_to_record_if_asking(RecordStartParams {
             app: Some("teams".into()),
             title: Some("Synthetic sprint review".into()),
             ..Default::default()
         });
-        assert_eq!(first, "ask-zoom");
+        assert_eq!(first.as_deref(), Some("ask-zoom"));
         assert_eq!(duplicate, first);
-        assert_eq!(second, "ask-teams");
+        assert_eq!(second.as_deref(), Some("ask-teams"));
         let events = daemon.subscription_snapshot();
         let Event::State(state) = &events[0] else {
             panic!("snapshot begins with state")
@@ -7025,7 +6891,7 @@ pub(crate) mod tests {
             asks.iter()
                 .map(|notice| notice.id.as_str())
                 .collect::<Vec<_>>(),
-            [first, second]
+            ["ask-zoom", "ask-teams"]
         );
         assert_eq!(
             asks[0].body,
@@ -7470,119 +7336,31 @@ pub(crate) mod tests {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    #[tokio::test]
-    async fn speaker_ipc_retention_keeps_audio_after_a_later_transcript_edit() {
-        use broscribe_core::SpeakerId;
-        use broscribe_core::ops;
-        use broscribe_core::schema::{
-            Assignment, Handling, Meeting, Person, ProcessingStatus, Recording, RecordingState,
-            RetentionOverride, Segment, Source, Speaker,
-        };
-        use broscribe_pipeline::retention::{self, RetentionOptions};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let args = tmp.path().join("worker-args");
-        let worker = crate::live::test_support::TimingWorker::new()
-            .command(&["dump-args", args.to_str().unwrap()]);
-        let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
-        let s = &d.shared;
-        let lib = &s.lib;
-        let mut meeting =
-            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
-        meeting.processing.status = ProcessingStatus::Done;
-        let person = Person::new(lib.new_person_id(), "Synthetic Alex");
-        let speaker = SpeakerId::new(1).unwrap();
-        let mut voice = Speaker::new(speaker, "t0");
-        voice.assignment = Assignment::Auto;
-        voice.person_id = Some(person.id.clone());
-        meeting.speakers.push(voice);
-        meeting.segments.push(Segment {
-            original_text: None,
-            id: 1,
-            track: "t0".into(),
-            speaker: Some(speaker),
-            start: 0.0,
-            end: 3.0,
-            text: "Synthetic original transcript.".into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
-        meeting.recording = Some(Recording {
-            state: RecordingState::Available,
-            handling: Handling::Copy,
-            path: "audio.m4a".into(),
-            original_path: None,
-            sha256: schema::sha256_hex(b"synthetic audio"),
-            source_sha256: None,
-            sources: Vec::new(),
-            bytes: 15,
-            retention_override: Some(RetentionOverride::DeleteNow),
-            delete_after: None,
-        });
-        ops::with_index(lib, |tx, index| {
-            tx.save_person(&person)?;
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            index.upsert_meeting(tx, &meeting)
-        })
-        .unwrap();
-        let audio = lib.meeting_dir(&meeting.id).unwrap().join("audio.m4a");
-        std::fs::write(&audio, b"synthetic audio").unwrap();
-
-        d.handle(Request::new(Call::SpeakerReject {
-            meeting_id: meeting.id.to_string(),
-            speaker_id: speaker.to_string(),
-            person: Some(person.id.to_string()),
-        }))
-        .await
-        .outcome
-        .unwrap();
-        until("retention worker request", || args.is_file()).await;
-        let published = lib.load_meeting(&meeting.id).unwrap();
-        assert!(
-            published.speakers[0]
-                .rejected_person_ids
-                .contains(&person.id)
+    #[test]
+    fn record_tag_changes_take_plus_minus_and_refuse_empty_tags() {
+        let changes =
+            |c: &[&str]| tag_changes(&c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let (add, remove) = changes(&["+a", "b ", "-c", " - d"]).unwrap();
+        assert_eq!(
+            (add, remove),
+            (vec!["a".into(), "b".into()], vec!["c".into(), "d".into()])
         );
-        ops::with_index(lib, |tx, index| {
-            let mut newer = tx.load_meeting(&meeting.id)?;
-            newer.segments[0].text.push_str(" A later transcript edit.");
-            tx.save_meeting(&newer)?;
-            index.upsert_meeting(tx, &newer)
-        })
-        .unwrap();
-
-        // Replay the actual handoff after the newer write, as the worker does.
-        let args = std::fs::read_to_string(args).unwrap();
-        let args: Vec<_> = args.lines().collect();
-        match args.as_slice() {
-            ["retention", "--meeting", id] => retention::apply_current(
-                lib,
-                &s.cfg.data_dir,
-                s.probe.as_ref(),
-                &RetentionOptions {
-                    meetings: Some(vec![id.parse().unwrap()]),
-                    ..Default::default()
-                },
-            ),
-            ["retention-publications", revision] => {
-                let revision = serde_json::from_str::<TranscriptRevision>(revision).unwrap();
-                assert_eq!(revision, TranscriptRevision::capture(&published).unwrap());
-                retention::apply_publications(
-                    lib,
-                    &s.cfg.data_dir,
-                    s.probe.as_ref(),
-                    &[revision],
-                    &s.cfg.cache_dir,
-                )
-            }
-            _ => panic!("unexpected worker command: {args:?}"),
+        for bad in ["", "  ", "+", "-", "- "] {
+            assert_eq!(
+                changes(&[bad]).unwrap_err().code(),
+                "invalid_input",
+                "{bad:?}"
+            );
         }
-        .unwrap();
-        assert!(
-            audio.is_file(),
-            "the superseded IPC edit deleted the recording"
-        );
+    }
+
+    fn enqueue(
+        lib: &Library,
+        kind: &str,
+        key: &str,
+        input: Value,
+    ) -> broscribe_core::Result<JobId> {
+        lib.write(|tx| Queue::open(tx.root())?.enqueue(tx, kind, key, input))
     }
 
     fn detected() -> RecordStartParams {
@@ -7806,7 +7584,7 @@ pub(crate) mod tests {
         })
         .await;
         let mut events = d.subscribe();
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         let outcome = d
             .handle(Request::new(Call::NotificationAction {
                 notification_id: ask,
@@ -8395,31 +8173,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// "Synthetic sync", under way, with one invitee.
+    fn current_event(invitee: &str) -> broscribe_integrations::CalendarEvent {
+        let now = chrono::Utc::now();
+        serde_json::from_value(json!({
+            "id": invitee,
+            "integration": "google",
+            "title": "Synthetic sync",
+            "start": now - chrono::TimeDelta::minutes(5),
+            "end": now + chrono::TimeDelta::hours(1),
+            "app": null,
+            "attendees": [{ "name": invitee, "email": null, "is_self": false }],
+            "google": { "generation": 1, "selection_generation": 1 },
+        }))
+        .unwrap()
+    }
+
+    /// The matching event's title is shown while it records, also with
+    /// invitee suggestions off, in place of the call window's but never of
+    /// the user's own, and only while the calendar still has it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_shows_its_calendar_title_until_the_user_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        std::fs::write(
+            d.shared.cfg.data_dir.join("config.toml"),
+            "[calendar]\nuse_invitees_for_suggestions = false\n",
+        )
+        .unwrap();
+        let calendar = Arc::new(CachedCalendar(
+            Mutex::new(vec![current_event("Ana Example")]),
+            Mutex::default(),
+        ));
+        *lock(&d.shared.integrations) = Some(calendar.clone());
+        let params = RecordStartParams {
+            title: Some("Synthetic call window".into()),
+            title_detected: true,
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let shown = || {
+            crate::integrations::snapshot_calendar(&d.shared).unwrap();
+            let recording = d.state().recording.unwrap();
+            recording.shown_title().unwrap().to_owned()
+        };
+        assert_eq!(shown(), "Synthetic sync");
+        let recording = d.state().recording.unwrap();
+        assert!(recording.expected_roster.is_empty());
+        assert_eq!(recording.title.as_deref(), Some("Synthetic call window"));
+
+        let events = std::mem::take(&mut *lock(&calendar.0));
+        assert_eq!(shown(), "Synthetic call window");
+        *lock(&calendar.0) = events;
+        assert_eq!(shown(), "Synthetic sync");
+
+        d.handle(title(&recording.session_id, "Synthetic own name"))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(shown(), "Synthetic own name");
+        d.finish().await;
+    }
+
     async fn late_calendar_read(next_recording: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let event = |invitee: &str| -> broscribe_integrations::CalendarEvent {
-            let now = chrono::Utc::now();
-            serde_json::from_value(json!({
-                "id": invitee,
-                "integration": "google",
-                "title": "Synthetic sync",
-                "start": now - chrono::TimeDelta::minutes(5),
-                "end": now + chrono::TimeDelta::hours(1),
-                "app": null,
-                "attendees": [{ "name": invitee, "email": null, "is_self": false }],
-                "google": { "generation": 1, "selection_generation": 1 },
-            }))
-            .unwrap()
-        };
         let calendar = Arc::new(CachedCalendar(
-            Mutex::new(vec![event("Ana Example")]),
+            Mutex::new(vec![current_event("Ana Example")]),
             Mutex::default(),
         ));
         *lock(&d.shared.integrations) = Some(calendar.clone());
         let first = start(&d).await;
         // While the read is under way the calendar changes and is read again.
-        let (daemon, changed, next) = (d.clone(), calendar.clone(), event("Bruno Example"));
+        let (daemon, changed, next) = (d.clone(), calendar.clone(), current_event("Bruno Example"));
         let runtime = tokio::runtime::Handle::current();
         *lock(&calendar.1) = Some(Box::new(move || {
             runtime.block_on(async {
@@ -8533,7 +8362,7 @@ pub(crate) mod tests {
 
         d.shared
             .remind_calendar(notice("calendar-reminder-c"), None, reminder(valid));
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         assert_eq!(pending(), std::slice::from_ref(&ask));
         d.shared
             .remind_calendar(notice("calendar-reminder-d"), None, reminder(valid));
@@ -8715,7 +8544,7 @@ pub(crate) mod tests {
             d.shared.checking_audio.load(Ordering::Acquire)
         })
         .await;
-        let ask = d.ask_to_record(detected());
+        let ask = d.ask_to_record_if_asking(detected()).unwrap();
         let outcome = d
             .handle(Request::new(Call::NotificationAction {
                 notification_id: ask,
@@ -8885,7 +8714,7 @@ pub(crate) mod tests {
         let lib = Library::open(&library).unwrap();
         let probe = broscribe_platform::fakes::FakeProcessProbe::new(std::process::id());
         let session = "s-20260101-000000-abcd";
-        let id = writes::enqueue(&lib, RECORD_FINAL_KIND, session, json!({})).unwrap();
+        let id = enqueue(&lib, RECORD_FINAL_KIND, session, json!({})).unwrap();
         let queue = Queue::open(&library).unwrap();
         let lease = queue.claim(&lib, &id, &probe).unwrap().unwrap();
         lease.fail(&lib, "synthetic failure").unwrap();
@@ -12100,6 +11929,130 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    /// The reader's state after the check of `now`, 11 s later each time,
+    /// with only `users` (process, app) on the microphone.
+    fn looked_again(
+        d: &Daemon,
+        now: &mut Instant,
+        users: &[(u32, &str)],
+    ) -> Option<broscribe_ipc::ReaderStatus> {
+        let users = users.iter().map(|(pid, app)| broscribe_platform::MicUser {
+            pid: *pid,
+            bundle_id: Some((*app).into()),
+            ..Default::default()
+        });
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(users.collect()),
+        ));
+        *now += Duration::from_secs(11);
+        crate::readers::tick_at(&d.shared, *now);
+        d.state().recording.unwrap().reader
+    }
+
+    /// A linked call whose reader was not found at the start (the
+    /// microphone list failed) gets it once the list shows its process:
+    /// never a guess between two, and never while paused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_call_gets_the_reader_its_start_could_not_find() {
+        use broscribe_ipc::ReaderStatus;
+        const ZOOM: &str = "us.zoom.xos";
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let mut now = Instant::now();
+        assert_eq!(
+            looked_again(&d, &mut now, &[]),
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (8, ZOOM)]),
+            Some(ReaderStatus::Unavailable)
+        );
+        let pause = Call::RecordPause {
+            session_id: session_id.clone(),
+        };
+        d.handle(Request::new(pause)).await.outcome.unwrap();
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM)]),
+            Some(ReaderStatus::Paused)
+        );
+        let resume = Call::RecordResume { session_id };
+        d.handle(Request::new(resume)).await.outcome.unwrap();
+        assert_eq!(
+            d.state().recording.unwrap().reader,
+            Some(ReaderStatus::Unavailable)
+        );
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, ZOOM), (7, ZOOM)]),
+            Some(ReaderStatus::Starting)
+        );
+        assert_eq!(current_reader(&d).0.1, 7);
+        d.finish().await;
+    }
+
+    /// A later call of the app a reminder named is not this recording's
+    /// until it is linked, and a browser on the microphone may be on any
+    /// site: neither gets a reader by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlinked_or_browser_call_never_gets_a_reader_later() {
+        use broscribe_ipc::{AutoStopApp, ReaderStatus};
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _sub = d.subscribe();
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        let params = RecordStartParams {
+            app: Some("zoom".into()),
+            ..Default::default()
+        };
+        d.handle(Request::new(Call::RecordStart(params)))
+            .await
+            .outcome
+            .unwrap();
+        let mut now = Instant::now();
+        assert_eq!(
+            looked_again(&d, &mut now, &[(7, "us.zoom.xos")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        if let Some(active) = lock(&d.shared.session).as_mut() {
+            let meet = AutoStopApp {
+                app_id: "meet".into(),
+                app_name: "Google Meet".into(),
+            };
+            active.auto_stop =
+                crate::autostop::AutoStop::new(Some(meet), active.auto_stop.reader_generation());
+        }
+        assert_eq!(
+            looked_again(&d, &mut now, &[(8, "com.microsoft.edgemac")]),
+            Some(ReaderStatus::Unavailable)
+        );
+        d.finish().await;
+    }
+
+    /// A poll holds the detector while it reads the microphone and the
+    /// windows. A start looks for its reader under the session lock: without
+    /// an app it has nothing to wait for there.
+    #[tokio::test]
+    async fn a_reader_lookup_without_an_app_never_waits_for_a_detector_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _calls = Calls::install(&d);
+        let (send, answered) = std::sync::mpsc::channel();
+        let poll = lock(&d.shared.detector);
+        let s = Arc::clone(&d.shared);
+        std::thread::spawn(move || send.send(crate::readers::resolve_for(&s, None, false)));
+        let answer = answered.recv_timeout(Duration::from_secs(5));
+        drop(poll);
+        assert_eq!(answer, Ok(None));
+        d.finish().await;
+    }
+
     /// NA33/F3: an incarnation nothing was heard from (its host failed to
     /// start it or lost the attach answer and forgot it) is announced again
     /// once per silent period, naming the incarnation current now; one that
@@ -12646,7 +12599,7 @@ pub(crate) mod tests {
     async fn restarted_agent_holds_stop_admission_with_queued_work() {
         let tmp = tempfile::tempdir().unwrap();
         let first = daemon(tmp.path(), Arc::new(Engine::default()));
-        let id = writes::enqueue(&first.shared.lib, "transcribe", "synthetic", json!({})).unwrap();
+        let id = enqueue(&first.shared.lib, "transcribe", "synthetic", json!({})).unwrap();
         first
             .handle(call(Call::ShutdownIfIdle))
             .await
@@ -12718,7 +12671,7 @@ pub(crate) mod tests {
         let s = &d.shared;
         let client = d.connect();
         let queue = Queue::open(s.lib.root()).unwrap();
-        let id = writes::enqueue(&s.lib, "transcribe", "synthetic", json!({})).unwrap();
+        let id = enqueue(&s.lib, "transcribe", "synthetic", json!({})).unwrap();
         assert_eq!(d.state().jobs.waiting, 0);
         let refusal = client
             .handle(call(Call::LibrarySwitchAcquire))
@@ -13115,16 +13068,16 @@ pub(crate) mod tests {
     #[test]
     fn every_stop_reason_is_said_in_words() {
         for (reason, sentence) in STOP_SENTENCES {
-            assert_eq!(stop_reason_text(reason), sentence, "{reason}");
+            assert_eq!(stop_notice(reason).1, sentence, "{reason}");
         }
         // A journal error reads the same whatever its cause, or without one.
-        let journal = stop_reason_text("journal_error: synthetic");
+        let journal = stop_notice("journal_error: synthetic").1;
         for reason in ["journal_error", "journal_error:", "journal_error:no space"] {
-            assert_eq!(stop_reason_text(reason), journal, "{reason}");
+            assert_eq!(stop_notice(reason).1, journal, "{reason}");
         }
         // Anything else, a manual stop's own code included, is the general
         // sentence: there is no fallback to the code.
-        let unknown = stop_reason_text("owner_gone");
+        let unknown = stop_notice("owner_gone").1;
         let unknowns = [
             "",
             "user",
@@ -13136,12 +13089,12 @@ pub(crate) mod tests {
             "error: synthetic",
         ];
         for reason in unknowns {
-            assert_eq!(stop_reason_text(reason), unknown, "{reason:?}");
+            assert_eq!(stop_notice(reason).1, unknown, "{reason:?}");
             assert_eq!(stop_notice(reason).0, "");
         }
         let reasons = STOP_SENTENCES.iter().map(|(reason, _)| *reason);
         for reason in reasons.chain(unknowns) {
-            let text = stop_reason_text(reason);
+            let text = stop_notice(reason).1;
             assert!(text.ends_with('.'), "{text}");
             // No code, cause or other machine text.
             for raw in ["_", "error:", "os error", "/synthetic", "No space left"] {
@@ -13427,15 +13380,23 @@ pub(crate) mod tests {
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         assert_eq!(d.state().stopped[0].state, failed);
         assert!(d.state().saved.is_empty());
-        let activity = broscribe_core::activity::snapshot_with_recording_retries(
+        use broscribe_core::activity::{RecordingSessionLookup, RecordingSessionState};
+        let activity = broscribe_core::activity::snapshot_with_recording_sessions(
             &d.shared.lib,
             d.shared.probe.as_ref(),
             schema::now(),
             |id| {
-                d.state().stopped.iter().any(|entry| {
-                    entry.session_id == id
-                        && matches!(entry.state, StoppedRecordingState::Failed { .. })
-                })
+                let state = d.state();
+                let mut stopped = state.stopped.iter().filter(|entry| entry.session_id == id);
+                if stopped.any(|entry| matches!(entry.state, StoppedRecordingState::Failed { .. }))
+                {
+                    RecordingSessionLookup::Stopped(RecordingSessionState {
+                        retryable: true,
+                        ..Default::default()
+                    })
+                } else {
+                    RecordingSessionLookup::Unavailable
+                }
             },
         )
         .unwrap();
@@ -13798,7 +13759,7 @@ pub(crate) mod tests {
         let discarded = "s-20260101-000002-abcd";
         let discarded_dir = make_journal(discarded, None);
         // A queued job in the current library is not proof it owns this journal.
-        let job = writes::enqueue(
+        let job = enqueue(
             &d.shared.lib,
             RECORD_FINAL_KIND,
             discarded,
@@ -14888,7 +14849,7 @@ pub(crate) mod tests {
         d.expire_prompt("zoom");
         assert!(d.state().pending_notifications.is_empty());
 
-        // Before a delayed `ask_to_record` task runs, policy reloads to `off`.
+        // Before a delayed `ask_to_record_if_asking` task runs, policy reloads to `off`.
         write_config(tmp.path(), "[detect.policies]\nzoom = \"off\"\n");
         d.reload_detection().await.unwrap();
         assert_eq!(

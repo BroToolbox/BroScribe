@@ -957,7 +957,9 @@ impl AppCopy<'_> {
             {
                 if let Ok(args) = macro_args(&expr.mac) {
                     args.iter().for_each(|arg| match arg {
-                        Expr::Assign(named) => self.shown(&named.right),
+                        Expr::Assign(named) if expr.mac.path.is_ident("format") => {
+                            self.shown(&named.right);
+                        }
                         arg => self.shown(arg),
                     });
                 }
@@ -974,7 +976,7 @@ impl AppCopy<'_> {
                 }
             }
             Expr::Match(expr) => expr.arms.iter().for_each(|arm| self.shown(&arm.body)),
-            Expr::Binary(expr) if matches!(expr.op, BinOp::Add(_)) => {
+            Expr::Binary(expr) if matches!(expr.op, BinOp::Add(_) | BinOp::AddAssign(_)) => {
                 self.shown(&expr.left);
                 self.shown(&expr.right);
             }
@@ -1060,12 +1062,15 @@ impl AppCopy<'_> {
 impl<'ast> Visit<'ast> for AppCopy<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
-    /// The constants come first: one can stand below its use.
+    /// The constants come first, twice: one can stand below its use, or name a
+    /// later one.
     fn visit_file(&mut self, file: &'ast syn::File) {
         let constant = |item: &&syn::Item| matches!(item, syn::Item::Const(_));
         let (constants, rest): (Vec<_>, Vec<_>) = file.items.iter().partition(constant);
         constants
+            .clone()
             .into_iter()
+            .chain(constants)
             .chain(rest)
             .for_each(|item| self.visit_item(item));
     }
@@ -1327,9 +1332,11 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             kit::tabs("pages", ["Overview".into(), "Notes".into()]);
             div().child(format!("{}: {a}", "Speaker", a = "Named"));
             div().child({ let label = "Block"; label });
+            div().child({ let mut text = name.to_string(); if live { text += " Live" } text });
             div().child(BELOW);
         }
-        const BELOW: &str = "Below";
+        const BELOW: &str = LATER;
+        const LATER: &str = "Below";
         fn failure() -> String { "The file changed.".to_owned() }
         fn retry(name: &str) -> String { format!("Couldn't read {name}") }
     "#;
@@ -1358,6 +1365,7 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             "Named",
             "Speaker",
             "Block",
+            "Live",
             "Below",
         ]
     );
@@ -1386,6 +1394,9 @@ fn the_copy_gate_finds_shown_text_and_spares_what_only_the_code_reads() {
             Switch::new("save").accessibility_label(label);
             kit::wrapping_action("discard", i18n::t(Key::CommonDiscard, cx));
             div().child((mode == "live").then_some(name.clone()));
+            div().child((mode == "live").to_string());
+            div().child(Some("live").map_or(false, |m| m == mode).then_some(name.clone()));
+            div().child(format!("{:?}", vec![tag = "alpha"]));
             button.label((mode != "busy").then(|| i18n::t(Key::CommonStop, cx)).unwrap_or(close));
             div().child({ match kind { Kind::A => tag = "alpha", _ => {} } name.clone() });
             self.settings_link("settings", i18n::t(Key::CommonSettings, cx));

@@ -3106,28 +3106,33 @@ mod tests {
             wait_until_named: true,
         };
         let fence = ops::SpeakerFence::of(&fx.lib.load_meeting(&id).unwrap());
-        let (automatic, merged) = ops::with_index(&fx.lib, |tx, index| {
+        let entries = [(None, id.clone())];
+        let automatic = fx
+            .lib
+            .write(|tx| ops::auto_group_meetings_batch(tx, &entries, &model, None, false))
+            .unwrap();
+        let merged = ops::with_index(&fx.lib, |tx, index| {
             let origin = schema::GroupOrigin::User;
-            Ok((
-                ops::auto_group_meeting(tx, index, &id, &model, None)?.skipped,
-                ops::group_speakers(
-                    tx,
-                    index,
-                    &id,
-                    named,
-                    &[other],
-                    origin,
-                    &fence,
-                    &model,
-                    None,
-                ),
+            Ok(ops::group_speakers(
+                tx,
+                index,
+                &id,
+                named,
+                &[other],
+                origin,
+                &fence,
+                &model,
+                None,
             ))
         })
         .unwrap();
         run(&fx, None, false);
         assert_eq!(state(&fx, &id), RecordingState::Available);
         assert_eq!(merged.unwrap_err().code(), "library_busy");
-        assert!(automatic.is_some());
+        assert!(matches!(
+            &automatic.items[..],
+            [ops::AutoGroupBatchItem::Ok(outcome, None)] if outcome.skipped.is_some()
+        ));
     }
 
     #[test]
@@ -5409,11 +5414,7 @@ mod tests {
             (
                 "worker.rs",
                 include_str!("worker.rs"),
-                &[
-                    "pub fn confirm_stale_reason(",
-                    "fn confirmation_meeting(",
-                    "fn line_confirmation_meeting(",
-                ][..],
+                &["fn confirmation_meeting(", "fn line_confirmation_meeting("][..],
             ),
         ] {
             found.extend(broscribe_core::cleanup::unchecked_inspections(

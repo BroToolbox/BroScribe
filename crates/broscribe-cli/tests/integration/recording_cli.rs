@@ -5600,7 +5600,7 @@ fn follow_agent(
     spawn_agent(deps, move |mut listener| async move {
         // The subscription stays open while the snapshot is answered.
         let (_events_reader, mut events, subscribe) = next_request(&mut listener).await;
-        assert_eq!(subscribe.call, Call::Subscribe);
+        assert_eq!(subscribe.call, Call::Watch);
         let answer = Response::ok(subscribe.id, serde_json::json!({"subscribed": true}));
         events.write_line(answer.to_line().unwrap()).await.unwrap();
         for event in before {
@@ -5825,7 +5825,7 @@ fn snapshot_failures_end_follow_with_one_compact_terminal_line() {
                     )
                 };
                 let (_events_reader, mut events, request) = next_request(&mut listener).await;
-                assert_eq!(request.call, Call::Subscribe);
+                assert_eq!(request.call, Call::Watch);
                 events
                     .write_line(
                         Response::ok(request.id, serde_json::json!({"subscribed": true}))
@@ -5968,7 +5968,7 @@ fn parity_watch_streams_state_meters_and_job_progress() {
     });
     let server = spawn_agent(&deps, |mut listener| async move {
         let (_, mut writer, request) = next_request(&mut listener).await;
-        assert_eq!(request.call, Call::Subscribe);
+        assert_eq!(request.call, Call::Watch);
         writer
             .write_line(
                 Response::ok(request.id, json!({"subscribed":true}))

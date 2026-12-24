@@ -18,9 +18,7 @@
 //!    confirmed (from, to, signer) and an [`InstallLease`]: the recording
 //!    agent's fenced admission that nothing records and nothing may start
 //!    recording. Under the state and installation locks it refuses another
-//!    pending update before the admission is confirmed
-//!    ([`Updater::staged_expected`] runs the same check before an admission
-//!    is obtained), then under a persisted journal re-verifies the staged
+//!    pending update before the admission is confirmed, then under a persisted journal re-verifies the staged
 //!    payload, replaces the installation (atomic exchange where the volume
 //!    has one), verifies the result natively and keeps the previous copy.
 //! 4. [`Updater::confirm`] removes the previous copy once the new version

@@ -75,11 +75,12 @@ pub fn decode_source(decoders: &DecoderChain, source: &ManifestSource) -> Result
 /// speaker-1 turn per region.
 fn one_voice_turns(
     samples: &[f32],
-    models: &mut ModelSet,
+    vad: &mut dyn broscribe_models::Vad,
+    asr: &dyn broscribe_models::Asr,
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<(Vec<analyze::AsrRegion>, Vec<Turn>)> {
-    let regions = analyze::transcribe_speech(samples, models, languages, progress)?;
+    let regions = analyze::transcribe_regions(samples, vad, asr, languages, progress)?;
     let id = SpeakerId::new(1)?;
     let turns = regions
         .iter()
@@ -95,7 +96,7 @@ fn one_voice_turns(
 /// The transcript of a track known to hold one voice, every segment speaker
 /// 1, with no speaker record and no embedding: for a caller that builds the
 /// track's speakers itself from its own embeddings (the non-room mic of
-/// [`crate::record::analyze_tracks`]). Takes only `vad` and `asr` so callers
+/// [`crate::record::analyze_tracks_with`]). Takes only `vad` and `asr` so callers
 /// can run `models.diarizer` concurrently on another track.
 pub(crate) fn one_voice_transcript_with(
     samples: &[f32],
@@ -104,16 +105,7 @@ pub(crate) fn one_voice_transcript_with(
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
-    let regions = analyze::transcribe_regions(samples, vad, asr, languages, progress)?;
-    let id = SpeakerId::new(1)?;
-    let turns: Vec<Turn> = regions
-        .iter()
-        .map(|((a, b), _, _)| Turn {
-            start: *a,
-            end: *b,
-            speaker: id,
-        })
-        .collect();
+    let (regions, turns) = one_voice_turns(samples, vad, asr, languages, progress)?;
     Ok(Analysis {
         segments: analyze::segments_from(regions, &turns),
         speakers: Vec::new(),
@@ -137,7 +129,8 @@ pub(crate) fn single_person(
     languages: &[LanguageSpan],
     progress: Option<&dyn ProgressSink>,
 ) -> Result<Analysis> {
-    let (regions, turns) = one_voice_turns(samples, models, languages, progress)?;
+    let (vad, asr) = (models.vad.as_mut(), models.asr.as_ref());
+    let (regions, turns) = one_voice_turns(samples, vad, asr, languages, progress)?;
     let mut ranges: Vec<_> = turns
         .iter()
         .filter(|t| t.end - t.start >= analyze::MIN_CLEAN_S)
@@ -180,19 +173,7 @@ pub(crate) fn single_person(
     let mut speaker = broscribe_core::schema::Speaker::new(SpeakerId::new(1)?, "t0");
     speaker.talk_s = turns.iter().map(|t| t.end - t.start).sum();
     // VAD regions alone cannot establish single-speaker coverage.
-    let values: Vec<_> = vectors.iter().map(|(_, v)| v).collect();
-    speaker.centroid = broscribe_core::identity::mean_normalized(&values).map(|v| {
-        let mut centroid = broscribe_core::schema::Centroid::new(
-            models.embedder.model_id(),
-            &v,
-            vectors.len() as u32,
-        );
-        centroid.ranges = vectors
-            .iter()
-            .map(|((a, b), _)| [*a as f32, *b as f32])
-            .collect();
-        centroid
-    });
+    speaker.centroid = analyze::centroid_from(vectors, models.embedder.model_id());
     let speakers = if turns.is_empty() {
         Vec::new()
     } else {
@@ -395,11 +376,11 @@ pub(crate) fn analyze_sources_with_setup(
 
 /// The role-aware analysis of [`analyze_sources_streaming`] on already
 /// decoded 16 kHz audio: `audio[i]` is `sources[i]`, whose path is not read.
-/// A mic + system pair goes through [`crate::record::analyze_tracks`]
+/// A mic + system pair goes through [`crate::record::analyze_tracks_with`]
 /// (ignoring Me samples derived from a `held_out` meeting), participant
 /// tracks through the single-person path, others through plain analysis.
 /// Track labels are `t<i>`.
-#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks`' explicit inputs.
+#[allow(clippy::too_many_arguments)] // Mirrors `analyze_tracks_with`' explicit inputs.
 pub(crate) fn analyze_decoded(
     env: &crate::Env<'_>,
     sources: &[ManifestSource],

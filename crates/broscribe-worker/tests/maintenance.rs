@@ -27,7 +27,6 @@ fn every_worker_command_refuses_before_config_library_or_models() {
         vec!["live", "synthetic-session"],
         vec!["live-speakers", "synthetic-session"],
         vec!["retention"],
-        vec!["retention-publications", "{}"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_broscribe-worker"))
             .arg("--library")
@@ -95,6 +94,7 @@ fn published_translation_worker_repairs_with_unreadable_provider_settings() {
                 TranscriptTranslation {
                     target_lang: "es".into(),
                     provider: "synthetic".into(),
+                    destination: None,
                     model: None,
                     translated_at: now(),
                     source_fingerprint: fingerprint,

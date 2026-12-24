@@ -32,6 +32,8 @@ struct Subs {
 }
 
 struct SubQueue {
+    /// The desktop app, which runs readers and shows notices; else a watcher.
+    app: bool,
     state: Mutex<QueueState>,
     notify: Notify,
 }
@@ -97,8 +99,19 @@ impl EventBus {
         }
     }
 
+    /// The desktop app's subscription.
     pub fn subscribe(&self) -> Subscriber {
+        self.add(true)
+    }
+
+    /// A subscription that only looks (CLI, MCP): never counted as the app.
+    pub fn watch(&self) -> Subscriber {
+        self.add(false)
+    }
+
+    fn add(&self, app: bool) -> Subscriber {
         let queue = Arc::new(SubQueue {
+            app,
             state: Mutex::new(QueueState::default()),
             notify: Notify::new(),
         });
@@ -114,14 +127,14 @@ impl EventBus {
     }
 
     /// Queues `event` for every subscriber; never blocks on a subscriber.
-    /// Returns how many subscribers it was queued for.
+    /// Returns how many open apps it was queued for.
     pub fn publish(&self, event: Event) -> usize {
         let subscribers = lock(&self.shared.subs);
         if subscribers.queues.is_empty() {
             return 0;
         }
         let shared = Arc::new(SharedEvent::new(event));
-        let mut queued = 0;
+        let mut apps = 0;
         for q in subscribers.queues.values() {
             {
                 let mut st = lock(&q.state);
@@ -135,13 +148,18 @@ impl EventBus {
                 st.events.push_back(Arc::clone(&shared));
             }
             q.notify.notify_one();
-            queued += 1;
+            apps += usize::from(q.app);
         }
-        queued
+        apps
     }
 
     pub fn subscriber_count(&self) -> usize {
         lock(&self.shared.subs).queues.len()
+    }
+
+    /// Whether the desktop app is subscribed.
+    pub fn app_open(&self) -> bool {
+        lock(&self.shared.subs).queues.values().any(|q| q.app)
     }
 
     /// Ends every subscription (daemon shutdown).

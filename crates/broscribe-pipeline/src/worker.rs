@@ -2026,18 +2026,10 @@ impl ConfirmInput {
     }
 }
 
-/// Why the confirmation no longer applies, if it does not: another active
+/// The meeting, or why the confirmation no longer applies, if it does not: another active
 /// model, the person forgotten, the meeting or speaker gone, the speaker no
 /// longer confirmed as this person, or the person's voice forgotten
 /// (forget-voice clears the centroids of their speakers).
-pub fn confirm_stale_reason(
-    lib: &Library,
-    inp: &ConfirmInput,
-    active_model: &str,
-) -> Result<Option<&'static str>> {
-    Ok(confirmation_meeting(lib, inp, active_model, false)?.break_value())
-}
-
 fn confirmation_meeting(
     lib: &Library,
     inp: &ConfirmInput,
@@ -4098,15 +4090,16 @@ endpoint = "embeddings"
             person_id: named.person_id.clone(),
             model: model.clone(),
         };
-        assert_eq!(
-            confirm_stale_reason(&fx.lib, &confirm, &model).unwrap(),
-            None
+        assert!(
+            confirmation_meeting(&fx.lib, &confirm, &model, false)
+                .unwrap()
+                .is_continue()
         );
         let dir = fx.lib.person_dir(&named.person_id);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unknown = confirm_stale_reason(&fx.lib, &confirm, &model);
+        let unknown = confirmation_meeting(&fx.lib, &confirm, &model, false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
+        assert_eq!(unknown.unwrap_err().code(), "io");
     }
 
     /// The first analysis averages every clean stretch, also music on hold or
@@ -4154,6 +4147,15 @@ endpoint = "embeddings"
             confirmed: [true, true],
             ..music
         };
+        let early_words = Case {
+            name: "an early first word after each of two turns",
+            lines: &[(1, 0.0, 2.6), (1, 6.0, 8.6), (2, 2.7, 4.0), (2, 8.7, 11.0)],
+            clean: &[[0.0, 3.0], [6.0, 9.0]],
+            learned: &[[0.0, 3.0], [6.0, 9.0]],
+            foreign: [9.0, 14.0],
+            confirmed: [true, true],
+            ..music
+        };
         let switched = Case {
             name: "a new voice model after an automatic name",
             lines: &[(1, 0.0, 3.0), (1, 5.0, 8.0)],
@@ -4170,6 +4172,8 @@ endpoint = "embeddings"
             (&someone_else, true),
             (&early_word, false),
             (&early_word, true),
+            (&early_words, false),
+            (&early_words, true),
             (&switched, true),
         ] {
             let mut fx = Fixture::new();
@@ -4256,6 +4260,10 @@ endpoint = "embeddings"
                 let speaker = meeting.speaker(s1).unwrap();
                 assert_eq!(speaker.assignment, Assignment::Confirmed, "{name}");
                 assert_eq!(speaker.person_id.as_ref(), Some(&person.id), "{name}");
+                // What naming just learned is never offered for removal.
+                let model = &fx.config.profile.speaker_embedding;
+                let saved = ops::check_saved_voices(&fx.lib, Some(&person.id), model).unwrap();
+                assert_eq!(saved.samples, [], "{name}");
             };
             check("at once", case.confirmed[0]);
             let confirm = ConfirmInput {
@@ -8382,7 +8390,7 @@ mod follow_up_tests {
             person_id: ana.person_id.clone(),
             model: model.clone(),
         };
-        // Temporarily restore a dummy centroid so confirm_stale_reason doesn't short-circuit first,
+        // Temporarily restore a dummy centroid so confirmation_meeting doesn't short-circuit first,
         // exercising the range-ownership filter directly.
         fx.lib
             .write(|tx| {

@@ -159,7 +159,8 @@ impl PreviewBoard {
     }
 
     /// Stored spans, both tracks (bounded by `retain_s`).
-    pub fn span_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn span_count(&self) -> usize {
         self.spans.iter().map(Vec::len).sum()
     }
 
