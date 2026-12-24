@@ -18,6 +18,7 @@ use crate::audio_ring::{
 };
 use crate::default_nodes::DefaultNodes;
 use crate::mic_watch::MicWatch;
+use crate::pipewire_error::{MicErrorKind, ProxyRetirements, mic_error_is_fatal, note_core_error};
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
     AudioDevice, CaptureSession, DeviceDetails, DeviceInfo, DeviceTransport, Error, MicCapture,
@@ -27,6 +28,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use pipewire as pw;
 use pw::client::ClientChangeMask;
 use pw::properties::properties;
+use pw::proxy::ProxyT as _;
 use pw::spa;
 
 const TICK: Duration = Duration::from_millis(10);
@@ -251,6 +253,13 @@ impl MicCapture for LinuxMicCapture {
         }
     }
 }
+fn mic_error_kind(kind: cpal::ErrorKind) -> MicErrorKind {
+    match kind {
+        cpal::ErrorKind::Xrun => MicErrorKind::Xrun,
+        cpal::ErrorKind::DeviceChanged => MicErrorKind::DeviceChanged,
+        _ => MicErrorKind::Other,
+    }
+}
 fn mic_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -279,8 +288,10 @@ where
                         / channels as f32
                 });
             },
-            move |_| {
-                failed.store(true, Ordering::Release);
+            move |error| {
+                if mic_error_is_fatal(mic_error_kind(error.kind())) {
+                    failed.store(true, Ordering::Release);
+                }
             },
             None,
         )
@@ -379,61 +390,91 @@ struct Node {
     /// `None` until PipeWire reports the node's state.
     running: Option<bool>,
 }
+type BoundProxies = Rc<RefCell<HashSet<u32>>>;
+type HeldBinding = (u64, Box<dyn std::any::Any>);
+type RetiringProxies = Rc<RefCell<ProxyRetirements<Box<dyn std::any::Any>>>>;
+
 #[derive(Clone)]
 struct NodeBinding {
+    token: u64,
+    // Drop listeners before the proxy so hooks unregister before pw_proxy_destroy.
+    _proxy_listener: Rc<pw::proxy::ProxyListener>,
     _listener: Rc<pw::node::NodeListener>,
     _node: Rc<pw::node::Node>,
     mute_writable: Rc<Cell<bool>>,
 }
-struct ClientBinding {
-    _listener: pw::client::ClientListener,
-    _client: pw::client::Client,
-}
-struct MetadataBinding {
-    _listener: pw::metadata::MetadataListener,
-    _metadata: pw::metadata::Metadata,
+fn retire_bindings(retiring: &RetiringProxies, old: impl IntoIterator<Item = HeldBinding>) {
+    let to_drop = {
+        let mut retiring = retiring.borrow_mut();
+        let mut ready = retiring.take_ready();
+        for (token, binding) in old {
+            if let Some(drop_now) = retiring.retire(token, binding) {
+                ready.push(drop_now);
+            }
+        }
+        ready
+    };
+    drop(to_drop);
 }
 struct Graph {
+    _listener: pw::registry::Listener,
     revision: Rc<Cell<u64>>,
     nodes: Rc<RefCell<HashMap<u32, Node>>>,
     clients: Rc<RefCell<HashMap<u32, HashMap<String, String>>>>,
-    _client_bindings: Rc<RefCell<HashMap<u32, ClientBinding>>>,
     links: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
     defaults: Rc<RefCell<DefaultNodes>>,
     _bindings: Rc<RefCell<HashMap<u32, NodeBinding>>>,
-    _metadata: Rc<RefCell<HashMap<u32, MetadataBinding>>>,
-    _listener: pw::registry::Listener,
+    _proxies: Rc<RefCell<HashMap<u32, HeldBinding>>>,
+    retiring: RetiringProxies,
 }
 impl Graph {
-    fn new(registry: &pw::registry::RegistryRc) -> Self {
+    fn new(registry: &pw::registry::RegistryRc, bound: BoundProxies) -> Self {
         let nodes = Rc::new(RefCell::new(HashMap::<u32, Node>::new()));
         let revision = Rc::new(Cell::new(0u64));
         let changed = revision.clone();
         let removed = revision.clone();
         let clients = Rc::new(RefCell::new(HashMap::<u32, HashMap<String, String>>::new()));
-        let client_bindings = Rc::new(RefCell::new(HashMap::new()));
-        let c = clients.clone();
-        let cb = client_bindings.clone();
-        let cr = clients.clone();
-        let cbr = client_bindings.clone();
+        let proxies = Rc::new(RefCell::new(HashMap::<u32, HeldBinding>::new()));
+        let default_meta = Rc::new(Cell::new(None::<u32>));
         let links = Rc::new(RefCell::new(HashMap::new()));
         let defaults = Rc::new(RefCell::new(DefaultNodes::default()));
         let bindings = Rc::new(RefCell::new(HashMap::new()));
-        let metadata = Rc::new(RefCell::new(HashMap::new()));
-        let n = nodes.clone();
-        let l = links.clone();
-        let d = defaults.clone();
-        let removed_defaults = defaults.clone();
-        let b = bindings.clone();
-        let m = metadata.clone();
+        let retiring: RetiringProxies = Rc::new(RefCell::new(ProxyRetirements::default()));
+        let (c, cr, p, pr) = (
+            clients.clone(),
+            clients.clone(),
+            proxies.clone(),
+            proxies.clone(),
+        );
+        let (n, nr, l, lr) = (nodes.clone(), nodes.clone(), links.clone(), links.clone());
+        let (d, removed_defaults) = (defaults.clone(), defaults.clone());
+        let (b, br) = (bindings.clone(), bindings.clone());
+        let (rg_retiring, rr_retiring) = (retiring.clone(), retiring.clone());
+        let removed_meta = default_meta.clone();
         let r = registry.clone();
-        let nr = nodes.clone();
-        let lr = links.clone();
-        let br = bindings.clone();
-        let mr = metadata.clone();
         let listener = registry
             .add_listener_local()
             .global(move |global| {
+                let watch_proxy = |proxy: &pw::proxy::Proxy| {
+                    let proxy_id = proxy.id();
+                    let token = rg_retiring.borrow_mut().allocate();
+                    let bound_on_bind = bound.clone();
+                    let bound_on_remove = bound.clone();
+                    let retiring_on_remove = Rc::downgrade(&rg_retiring);
+                    let listener = proxy
+                        .add_listener_local()
+                        .bound(move |_| {
+                            bound_on_bind.borrow_mut().insert(proxy_id);
+                        })
+                        .removed(move || {
+                            bound_on_remove.borrow_mut().remove(&proxy_id);
+                            if let Some(retiring) = retiring_on_remove.upgrade() {
+                                retiring.borrow_mut().on_removed(token);
+                            }
+                        })
+                        .register();
+                    (proxy_id, token, listener)
+                };
                 let empty;
                 let properties = match global.props {
                     Some(properties) => properties,
@@ -443,6 +484,7 @@ impl Graph {
                     }
                 };
                 let id = global.id;
+                let mut replaced: Option<HeldBinding> = None;
                 match global.type_ {
                     pw::types::ObjectType::Client => {
                         c.borrow_mut().insert(
@@ -453,11 +495,15 @@ impl Graph {
                                 .collect(),
                         );
                         if let Ok(client) = r.bind::<pw::client::Client, _>(global) {
+                            let (proxy_id, token, proxy_listener) =
+                                watch_proxy(client.upcast_ref());
                             let clients = c.clone();
                             let changed = changed.clone();
+                            let bound = bound.clone();
                             let listener = client
                                 .add_listener_local()
                                 .info(move |info| {
+                                    bound.borrow_mut().insert(proxy_id);
                                     // The crate's `change_mask()` panics on an unknown bit.
                                     let mask = info.as_raw().change_mask;
                                     let mask = ClientChangeMask::from_bits_retain(mask);
@@ -469,13 +515,10 @@ impl Graph {
                                     changed.set(changed.get().wrapping_add(1));
                                 })
                                 .register();
-                            cb.borrow_mut().insert(
-                                id,
-                                ClientBinding {
-                                    _listener: listener,
-                                    _client: client,
-                                },
-                            );
+                            // Tuple fields drop in order: listeners before proxy.
+                            replaced = p
+                                .borrow_mut()
+                                .insert(id, (token, Box::new((proxy_listener, listener, client))));
                         }
                     }
                     pw::types::ObjectType::Node => {
@@ -491,13 +534,16 @@ impl Graph {
                             },
                         );
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
+                            let (proxy_id, token, proxy_listener) = watch_proxy(node.upcast_ref());
                             let nodes = n.clone();
                             let changed = changed.clone();
+                            let bound = bound.clone();
                             let mute_writable = Rc::new(Cell::new(false));
                             let writable = mute_writable.clone();
                             let listener = node
                                 .add_listener_local()
                                 .info(move |info| {
+                                    bound.borrow_mut().insert(proxy_id);
                                     let mask = info.change_mask();
                                     if mask.contains(pw::node::NodeChangeMask::PARAMS) {
                                         writable.set(info.params().iter().any(|param| {
@@ -520,14 +566,19 @@ impl Graph {
                                     }
                                 })
                                 .register();
-                            b.borrow_mut().insert(
-                                id,
-                                NodeBinding {
-                                    _listener: Rc::new(listener),
-                                    _node: Rc::new(node),
-                                    mute_writable,
-                                },
-                            );
+                            replaced = b
+                                .borrow_mut()
+                                .insert(
+                                    id,
+                                    NodeBinding {
+                                        token,
+                                        _proxy_listener: Rc::new(proxy_listener),
+                                        _listener: Rc::new(listener),
+                                        _node: Rc::new(node),
+                                        mute_writable,
+                                    },
+                                )
+                                .map(|old| (old.token, Box::new(old) as _));
                         }
                     }
                     pw::types::ObjectType::Link => {
@@ -546,50 +597,62 @@ impl Graph {
                         if properties.get("metadata.name") == Some("default") =>
                     {
                         if let Ok(metadata) = r.bind::<pw::metadata::Metadata, _>(global) {
+                            let (proxy_id, token, proxy_listener) =
+                                watch_proxy(metadata.upcast_ref());
                             let defaults = d.clone();
+                            let bound = bound.clone();
                             let listener = metadata
                                 .add_listener_local()
                                 .property(move |subject, key, _, value| {
+                                    bound.borrow_mut().insert(proxy_id);
                                     defaults.borrow_mut().set(subject, key, value);
                                     0
                                 })
                                 .register();
-                            m.borrow_mut().insert(
+                            default_meta.set(Some(id));
+                            replaced = p.borrow_mut().insert(
                                 id,
-                                MetadataBinding {
-                                    _listener: listener,
-                                    _metadata: metadata,
-                                },
+                                (token, Box::new((proxy_listener, listener, metadata))),
                             );
                         }
                     }
                     _ => {}
                 }
+                retire_bindings(&rg_retiring, replaced);
                 changed.set(changed.get().wrapping_add(1));
             })
             .global_remove(move |id| {
                 nr.borrow_mut().remove(&id);
                 lr.borrow_mut().remove(&id);
-                br.borrow_mut().remove(&id);
-                if mr.borrow_mut().remove(&id).is_some() {
+                cr.borrow_mut().remove(&id);
+                if removed_meta.get() == Some(id) {
+                    removed_meta.set(None);
                     removed_defaults.borrow_mut().clear();
                 }
-                cr.borrow_mut().remove(&id);
-                cbr.borrow_mut().remove(&id);
+                let old_node = br
+                    .borrow_mut()
+                    .remove(&id)
+                    .map(|old| (old.token, Box::new(old) as _));
+                let old_proxy = pr.borrow_mut().remove(&id);
+                retire_bindings(&rr_retiring, old_node.into_iter().chain(old_proxy));
                 removed.set(removed.get().wrapping_add(1));
             })
             .register();
         Self {
+            _listener: listener,
             revision,
             nodes,
             clients,
-            _client_bindings: client_bindings,
             links,
             defaults,
             _bindings: bindings,
-            _metadata: metadata,
-            _listener: listener,
+            _proxies: proxies,
+            retiring,
         }
+    }
+
+    fn reap_retired(&self) {
+        retire_bindings(&self.retiring, None);
     }
 }
 /// Takes the properties an info event sent. An event that changes them sends
@@ -619,20 +682,40 @@ fn process_property<'a>(
 }
 const _: () = assert!(crate::pipewire_error::CORE_ID == pw::core::PW_ID_CORE);
 
-fn note_error(error: &RefCell<Option<String>>, id: u32, code: i32, message: &str) {
-    crate::pipewire_error::note_core_error(error, id, code, message, libc::ENOENT, libc::ESTALE);
+fn note_error(
+    error: &RefCell<Option<String>>,
+    bound: &HashSet<u32>,
+    id: u32,
+    code: i32,
+    message: &str,
+) {
+    note_core_error(
+        &mut error.borrow_mut(),
+        bound,
+        id,
+        code,
+        message,
+        [-libc::ENOENT, -libc::ESTALE],
+    );
 }
-/// Ignores `-ENOENT`/`-ESTALE` on non-core proxies (a short-lived global that
-/// vanished before `Graph`'s bind reached PipeWire); core errors, other codes,
-/// and stream or output failures still end the connection or segment.
-fn watch_core_errors(core: &pw::core::Core) -> (Rc<RefCell<Option<String>>>, pw::core::Listener) {
+fn watch_core_errors(
+    core: &pw::core::Core,
+) -> (
+    Rc<RefCell<Option<String>>>,
+    BoundProxies,
+    pw::core::Listener,
+) {
     let error = Rc::new(RefCell::new(None));
+    let bound = Rc::new(RefCell::new(HashSet::new()));
     let slot = error.clone();
+    let bound_for_errors = bound.clone();
     let listener = core
         .add_listener_local()
-        .error(move |id, _, code, message| note_error(&slot, id, code, message))
+        .error(move |id, _, code, message| {
+            note_error(&slot, &bound_for_errors.borrow(), id, code, message);
+        })
         .register();
-    (error, listener)
+    (error, bound, listener)
 }
 /// How a round trip ended, if it did: an error that came with the server's
 /// answer, or before it, wins.
@@ -696,12 +779,12 @@ impl LiveGraph {
         let core = context
             .connect_rc(None)
             .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
-        let (error, errors) = watch_core_errors(&core);
+        let (error, bound, errors) = watch_core_errors(&core);
         let registry = core
             .get_registry_rc()
             .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
         Ok(Self {
-            graph: Graph::new(&registry),
+            graph: Graph::new(&registry, bound),
             _registry: registry,
             _errors: errors,
             error,
@@ -716,7 +799,9 @@ impl LiveGraph {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let revision = self.graph.revision.get();
-            roundtrip(self.loop_.loop_(), &self.core, &self.error)?;
+            let result = roundtrip(self.loop_.loop_(), &self.core, &self.error);
+            self.graph.reap_retired();
+            result?;
             if self.graph.revision.get() == revision {
                 return Ok(());
             }
@@ -827,6 +912,7 @@ impl MicUsageMonitor for LinuxMicUsageMonitor {
             let wake = move || sender.send(()).unwrap_or_default();
             let wait = |limit| {
                 loop_.iterate(pw::loop_::Timeout::Finite(limit));
+                live.graph.reap_retired();
             };
             watch.follow(wake, wait, || live.mic_users())
         })?;
@@ -1203,17 +1289,11 @@ impl Monitor {
         })
     }
 }
-enum SegmentHealth {
-    Continue(Vec<u32>),
-    StreamLost,
-}
-
 fn check_segment_health(
     error: &RefCell<Option<String>>,
     sink_revision: u64,
     initial_sink_revision: u64,
-    decision: std::result::Result<Vec<u32>, u32>,
-) -> Result<SegmentHealth> {
+) -> Result<()> {
     if let Some(error) = error.borrow().as_ref() {
         return Err(crate::platform_error("capturing PipeWire graph", error));
     }
@@ -1223,10 +1303,7 @@ fn check_segment_health(
             "default output route changed; start a fresh capture segment",
         ));
     }
-    Ok(match decision {
-        Ok(ended) => SegmentHealth::Continue(ended),
-        Err(_) => SegmentHealth::StreamLost,
-    })
+    Ok(())
 }
 
 fn system_worker(
@@ -1246,13 +1323,15 @@ fn system_worker(
     let core = context
         .connect_rc(None)
         .map_err(|e| crate::platform_error("connecting PipeWire capture", e))?;
-    let (error, _error_listener) = watch_core_errors(&core);
+    let (error, bound, _error_listener) = watch_core_errors(&core);
     let registry = core
         .get_registry_rc()
         .map_err(|e| crate::platform_error("opening capture graph", e))?;
-    let graph = Graph::new(&registry);
+    let graph = Graph::new(&registry, bound);
     roundtrip(loop_.loop_(), &core, &error)?;
+    graph.reap_retired();
     roundtrip(loop_.loop_(), &core, &error)?;
+    graph.reap_retired();
     let initial = graph.defaults.borrow().clone();
     let mut monitors = HashMap::<u32, Monitor>::new();
     // A stream may disconnect normally when its target exits or we stop it.
@@ -1321,6 +1400,7 @@ fn system_worker(
                 graph_revision = graph.revision.get();
             }
             loop_.loop_().iterate(pw::loop_::Timeout::Finite(TICK));
+            graph.reap_retired();
             let failed = |monitors: &HashMap<u32, Monitor>| -> Vec<u32> {
                 monitors
                     .iter()
@@ -1335,26 +1415,27 @@ fn system_worker(
                 // The target's removal may still be queued behind its monitor's
                 // failure: settle the graph once before deciding.
                 roundtrip(loop_.loop_(), &core, &error)?;
+                graph.reap_retired();
                 decision = reaped_monitors(&failed(&monitors), |id| {
                     graph.nodes.borrow().contains_key(&id)
                 });
             }
             // Stop can arrive inside iterate or the settling roundtrip.
             // Check the last graph events before leaving this iteration.
-            match check_segment_health(
+            check_segment_health(
                 &error,
                 graph.defaults.borrow().sink_revision,
                 initial.sink_revision,
-                decision,
-            )? {
-                SegmentHealth::Continue(ended) => {
+            )?;
+            match decision {
+                Ok(ended) => {
                     for id in ended {
                         if let Some(monitor) = monitors.remove(&id) {
                             overrun |= reap(monitor, &mut ended_rings);
                         }
                     }
                 }
-                SegmentHealth::StreamLost => stream_lost = true,
+                Err(_) => stream_lost = true,
             }
             overrun |= monitors.values().any(|m| m.ring.dropped() != 0);
             if stream_lost
@@ -1556,12 +1637,19 @@ mod tests {
     #[test]
     fn a_registry_error_wins_over_the_answer_that_follows_it() {
         let error = RefCell::new(None);
+        let bound = HashSet::new();
         assert!(outcome(&error, false).is_none());
         // An object that ended before it was bound concerns itself only.
-        note_error(&error, 9, -libc::ENOENT, "no global 40");
-        note_error(&error, 9, -libc::ESTALE, "no global 40 any more");
+        note_error(&error, &bound, 9, -libc::ENOENT, "no global 40");
+        note_error(&error, &bound, 9, -libc::ESTALE, "no global 40 any more");
         assert!(outcome(&error, true).unwrap().is_ok());
-        note_error(&error, 2, -libc::ENOSPC, "can't create registry resource");
+        note_error(
+            &error,
+            &bound,
+            2,
+            -libc::ENOSPC,
+            "can't create registry resource",
+        );
         assert!(outcome(&error, true).unwrap().is_err());
     }
 
@@ -1667,80 +1755,53 @@ mod tests {
         );
     }
 
-    /// A vanished non-core PipeWire object (`-ENOENT`/`-ESTALE`) in the middle
-    /// of a recording leaves the segment and its frames intact, while an error
-    /// on the own stream, the recorded output, the core, or any other code
-    /// still ends the segment.
+    /// Unbound `-ENOENT`/`-ESTALE` (vanished bind or dying-target monitor)
+    /// leaves the segment running; bound-proxy, core, other-code, own-stream,
+    /// and output-route failures still end it. Mic `Xrun` stays non-fatal.
     #[test]
     fn vanished_object_error_mid_recording_keeps_segment_while_own_stream_or_core_ends_it() {
         let error = RefCell::new(None);
-        let clock = TimedRing::new(0);
-        let app = TimedRing::new(CAPACITY);
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let sink_out = out.clone();
-        let mut sink: MicSink = Box::new(move |chunk| sink_out.lock().unwrap().push(chunk));
-        let mut mixer = Mixer::new(ClockAnchor::new(4_000_000_000, Instant::now()));
-        let mut ended = Vec::new();
+        let mut bound = HashSet::new();
         let present = |id| id == 12;
 
-        let push_cycles = |cycles: std::ops::Range<u64>, value: f32| {
-            for c in cycles {
-                let ticks = c * 480;
-                let ns = 4_000_000_000 + c * 10_000_000;
-                clock.push(ticks, ns, 480, |_| 0.0);
-                app.push(ticks, ns, 480, |_| value);
-            }
-        };
-        push_cycles(0..120, 0.25);
-        assert!(matches!(
-            check_segment_health(&error, 1, 1, reaped_monitors(&[], present)),
-            Ok(SegmentHealth::Continue(ref reaped)) if reaped.is_empty()
-        ));
-        mixer
-            .drain_system(&clock, std::iter::once(&app), &mut ended, &mut sink, false)
-            .unwrap();
-        assert!(!out.lock().unwrap().is_empty());
-
-        // Mid-recording bind race on short-lived objects changes nothing.
-        note_error(&error, 9, -libc::ENOENT, "no global 40");
-        note_error(&error, 10, -libc::ESTALE, "stale global 41");
-        push_cycles(120..240, 0.5);
-        assert!(matches!(
-            check_segment_health(&error, 1, 1, reaped_monitors(&[], present)),
-            Ok(SegmentHealth::Continue(ref reaped)) if reaped.is_empty()
-        ));
-        mixer
-            .drain_system(&clock, std::iter::once(&app), &mut ended, &mut sink, true)
-            .unwrap();
-        assert_eq!((clock.dropped(), app.dropped()), (0, 0));
-        let samples: Vec<f32> = out
-            .lock()
-            .unwrap()
-            .iter()
-            .flat_map(|c| c.samples_mono_f32.iter().copied())
-            .collect();
-        assert_eq!(samples.len(), 240 * 480);
-        assert!(samples[..120 * 480].iter().all(|&s| s == 0.25));
-        assert!(samples[120 * 480..].iter().all(|&s| s == 0.5));
+        // Pending bind race and WirePlumber's `-ENOENT` on a dying app's monitor.
+        note_error(&error, &bound, 9, -libc::ENOENT, "no global 40");
+        note_error(&error, &bound, 10, -libc::ESTALE, "stale global 41");
+        note_error(&error, &bound, 15, -libc::ENOENT, "target not found");
+        assert!(check_segment_health(&error, 1, 1).is_ok());
+        assert_eq!(reaped_monitors(&[11], present), Ok(vec![11]));
 
         // Own stream errors and output-route changes still end the segment.
-        assert!(matches!(
-            check_segment_health(&error, 1, 1, reaped_monitors(&[CLOCK_MONITOR], present)),
-            Ok(SegmentHealth::StreamLost)
-        ));
-        assert!(matches!(
-            check_segment_health(&error, 1, 1, reaped_monitors(&[12], present)),
-            Ok(SegmentHealth::StreamLost)
-        ));
-        assert!(check_segment_health(&error, 2, 1, reaped_monitors(&[], present)).is_err());
+        assert_eq!(
+            reaped_monitors(&[CLOCK_MONITOR], present),
+            Err(CLOCK_MONITOR)
+        );
+        assert_eq!(reaped_monitors(&[12], present), Err(12));
+        assert!(check_segment_health(&error, 2, 1).is_err());
 
-        // Core errors (even ENOENT) and non-gone codes still end the segment.
-        let core_err = RefCell::new(None);
-        note_error(&core_err, pw::core::PW_ID_CORE, -libc::ENOENT, "core gone");
-        assert!(check_segment_health(&core_err, 1, 1, Ok(vec![])).is_err());
-        let other_err = RefCell::new(None);
-        note_error(&other_err, 9, -libc::EPERM, "permission denied");
-        assert!(check_segment_health(&other_err, 1, 1, Ok(vec![])).is_err());
+        // Already-bound graph proxy (e.g. default sink), core, and other codes fail.
+        bound.insert(9);
+        for (id, code, msg) in [
+            (9, -libc::ENOENT, "bound sink vanished"),
+            (9, -libc::ESTALE, "bound sink stale"),
+            (pw::core::PW_ID_CORE, -libc::ENOENT, "core gone"),
+            (10, -libc::EPERM, "permission denied"),
+        ] {
+            let err = RefCell::new(None);
+            note_error(&err, &bound, id, code, msg);
+            assert!(check_segment_health(&err, 1, 1).is_err(), "{msg}");
+        }
+
+        assert!(!mic_error_is_fatal(mic_error_kind(cpal::ErrorKind::Xrun)));
+        assert!(mic_error_is_fatal(mic_error_kind(
+            cpal::ErrorKind::DeviceChanged
+        )));
+        assert!(mic_error_is_fatal(mic_error_kind(
+            cpal::ErrorKind::DeviceNotAvailable
+        )));
+        assert!(mic_error_is_fatal(mic_error_kind(
+            cpal::ErrorKind::StreamInvalidated
+        )));
     }
 
     #[test]

@@ -42,9 +42,9 @@ impl SinkGraph {
         let loop_ = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
         let context = pw::context::ContextRc::new(&loop_, None).map_err(error)?;
         let core = context.connect_rc(None).map_err(error)?;
-        let (failure, error_listener) = watch_core_errors(&core);
+        let (failure, bound, error_listener) = watch_core_errors(&core);
         let registry = core.get_registry_rc().map_err(error)?;
-        let graph = Graph::new(&registry);
+        let graph = Graph::new(&registry, bound);
         let value = Self {
             loop_,
             _context: context,
@@ -61,6 +61,7 @@ impl SinkGraph {
 
     fn sync(&self) -> Result<()> {
         let result = roundtrip(self.loop_.loop_(), &self.core, &self.error);
+        self.graph.reap_retired();
         let reported = self.error.borrow_mut().take();
         result?;
         if let Some(error) = reported {
