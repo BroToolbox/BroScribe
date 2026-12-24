@@ -863,8 +863,8 @@ impl VectorCache {
         );
         let dst_path = Self::path(lib_root);
         fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
-        fs::copy(&src_path, &dst_path).unwrap();
-        fs::copy(&src_journal, journal_path_for(&dst_path)).unwrap();
+        fs::write(&dst_path, fs::read(&src_path).unwrap()).unwrap();
+        fs::write(journal_path_for(&dst_path), fs::read(&src_journal).unwrap()).unwrap();
         conn.execute_batch("ROLLBACK;").unwrap();
     }
 
