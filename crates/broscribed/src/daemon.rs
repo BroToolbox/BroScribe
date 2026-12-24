@@ -6088,7 +6088,18 @@ fn reconcile_recovered_stopped(s: &Shared, ready: &[RecoveredSession]) -> Reconc
 /// for that) under the library lock, and only then reports it current; files
 /// it could not read stay listed and are reported, never as current.
 fn repair_index(s: &Shared) {
-    let state = match s.lib.write(broscribe_core::index::Index::repair_pending) {
+    let state = repaired_index(&s.lib);
+    *lock(&s.index) = state;
+}
+
+fn repaired_index(lib: &Library) -> IndexState {
+    use broscribe_core::index::Index;
+    let repair = || {
+        // After an update every meeting is indexed again, in small steps.
+        Index::backfill_in_turns(lib, 25)?;
+        lib.write_batch_turn(Index::repair_pending)
+    };
+    match repair() {
         Ok(report) => {
             let skipped =
                 report.skipped.len() + report.rebuilt.as_ref().map_or(0, |r| r.skipped.len());
@@ -6099,14 +6110,20 @@ fn repair_index(s: &Shared) {
                 IndexState::Pending { skipped }
             }
         }
+        // Every search is current, only steps of an update wait: the next
+        // check goes on with them.
+        Err(Error::LibraryBusy(_))
+            if Index::health(lib.root()).is_ok_and(|health| health.is_current()) =>
+        {
+            IndexState::Current
+        }
         Err(error) => {
             tracing::warn!(code = error.code(), "repairing the index");
             IndexState::Failed {
                 code: error.code().to_owned(),
             }
         }
-    };
-    *lock(&s.index) = state;
+    }
 }
 
 fn retire_absent_discards(s: &Arc<Shared>) {
@@ -13905,6 +13922,30 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(d.state().index, IndexState::Current);
+    }
+
+    #[test]
+    fn a_busy_library_fails_the_index_only_when_searches_wait_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let hasty = lib.clone().with_lock_wait(Duration::ZERO);
+        assert_eq!(repaired_index(&hasty), IndexState::Current);
+        lib.write(|_| {
+            assert_eq!(repaired_index(&hasty), IndexState::Current);
+            Ok(())
+        })
+        .unwrap();
+        lib.write(|tx| {
+            let id = MeetingId::random();
+            let meeting = schema::Meeting::new(id, schema::Source::Import, schema::now());
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            let failed = repaired_index(&hasty);
+            assert!(matches!(failed, IndexState::Failed { .. }), "{failed:?}");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(repaired_index(&hasty), IndexState::Current);
     }
 
     #[test]

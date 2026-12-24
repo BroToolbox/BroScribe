@@ -327,6 +327,9 @@ pub fn set_meeting_notes(
     if meeting.notes_body != body {
         meeting.notes_body = body;
         save_and_index(tx, index, &mut meeting)?;
+    } else if Index::pending_review_meetings(tx.root())?.contains(id) {
+        // An interrupted save left the files right and the index behind.
+        Index::repair_meeting(tx, &meeting, &tx.meeting_dir(id)?)?;
     } else if !tx.meeting_markdown_is_current(&meeting)? {
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;

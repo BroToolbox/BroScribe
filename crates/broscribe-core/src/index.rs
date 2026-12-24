@@ -82,6 +82,7 @@ pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::manual_actions::{self, ManualAction};
+use crate::render::VoiceWords;
 use crate::schema::{
     ActionStatus, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Source,
     StatusSource,
@@ -126,12 +127,16 @@ pub struct Index {
     conn: Connection,
     lib_root: PathBuf,
     review_config: crate::config::Config,
-    enrichment_name_style: crate::render::NameStyle,
+    /// Words for voices without a name; `None`: the stable machine labels.
+    voice_words: Option<VoiceWords>,
     /// Opened by [`Index::open_readonly`]: writes are refused.
     read_only: bool,
     /// The vector cache is attached as schema `vec` (read-only); `None`
     /// means lazy-unattached on a read-only connection until first vector use.
     vectors: Cell<Option<bool>>,
+    /// A search on this connection could miss a text
+    /// ([`Index::generated_incomplete`]).
+    missed: Cell<bool>,
     /// The layout's version: [`INDEX_SCHEMA_VERSION`], or a migratable
     /// older one when a read-only open could not upgrade it.
     /// Queries that need a newer layout check it and return nothing below.
@@ -245,9 +250,9 @@ pub enum IndexDatabase {
     Incomplete,
     /// A layout this version cannot read.
     Incompatible,
-    /// An older layout (4 to 7) still to upgrade, or one upgraded in place
+    /// An older layout (9 to 12) still to upgrade, or one upgraded in place
     /// and not rebuilt since: its older rows lack what this layout holds
-    /// (e.g. unnamed speaker labels, person relations).
+    /// (e.g. Review evidence).
     Outdated,
 }
 
@@ -311,8 +316,10 @@ impl IndexHealth {
         self.backfill.people_crm
     }
 
-    pub fn needs_import_kind_backfill(&self) -> bool {
-        self.backfill.import_kind
+    /// Whether meetings an older layout wrote wait for
+    /// [`Index::backfill_meetings`].
+    pub fn needs_meeting_backfill(&self) -> bool {
+        self.backfill.meetings
     }
 
     pub fn needs_manual_actions(&self) -> bool {
@@ -370,10 +377,10 @@ impl IndexRepairScope {
             return Err(changed("The search index now needs an upgrade backfill."));
         }
         if !self.health.rebuild
-            && !self.health.needs_import_kind_backfill()
-            && current.health.needs_import_kind_backfill()
+            && !self.health.needs_meeting_backfill()
+            && current.health.needs_meeting_backfill()
         {
-            return Err(changed("Imported recordings now need index repair."));
+            return Err(changed("Saved meetings now need index repair."));
         }
         if !self.health.rebuild
             && !self.health.needs_manual_actions()
@@ -462,6 +469,20 @@ pub struct RepairReport {
     pub skipped: Vec<SkippedFile>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside the next step of an upgrade, with the library held,
+    /// or inside the next search of notes, with its snapshot open.
+    static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn meanwhile() {
+    if let Some(run) = MEANWHILE.take() {
+        run();
+    }
+}
+
 impl Index {
     /// Path of the index database inside the library at `lib_root`.
     pub fn path(lib_root: &Path) -> PathBuf {
@@ -504,9 +525,10 @@ impl Index {
             conn,
             lib_root: lib_root.to_owned(),
             review_config: crate::config::Config::default(),
-            enrichment_name_style: crate::render::NameStyle::Raw,
+            voice_words: Some(VoiceWords::default()),
             read_only: false,
             vectors: Cell::new(Some(false)),
+            missed: Cell::new(false),
             version: INDEX_SCHEMA_VERSION,
         })
     }
@@ -514,12 +536,10 @@ impl Index {
     /// Opens an existing index for reading only (`query_only`). Meant to be
     /// short-lived: one per request. The vector cache, when present and
     /// readable, is attached read-only for semantic search; without it
-    /// keyword search works the same. An older migratable layout (4 to 7) is
-    /// upgraded in place first; when the database cannot be written it is
-    /// read as it is, and the queries that need a newer layout return
-    /// nothing (e.g. [`Index::resolved_models`] below 5, template results
-    /// and [`Index::search_generated`] below 6) or less (unnamed speakers
-    /// show as `Voice N` below 7).
+    /// keyword search works the same. An older migratable layout is upgraded
+    /// in place first; when the database cannot be written it is read as it
+    /// is, without what a newer layout added (e.g. notes and bookmarks in
+    /// [`Index::search_generated`] below 20).
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
         Self::open_read(lib_root, true)
     }
@@ -560,9 +580,10 @@ impl Index {
             conn,
             lib_root: lib_root.to_owned(),
             review_config: crate::config::Config::default(),
-            enrichment_name_style: crate::render::NameStyle::Raw,
+            voice_words: Some(VoiceWords::default()),
             read_only: true,
             vectors: Cell::new(None),
+            missed: Cell::new(false),
             version,
         })
     }
@@ -798,8 +819,14 @@ impl Index {
     /// Use stable speaker labels when reading structured action and decision output.
     pub fn with_json_enrichment_labels(mut self, json: bool) -> Self {
         if json {
-            self.enrichment_name_style = crate::render::NameStyle::Json;
+            self.voice_words = None;
         }
+        self
+    }
+
+    /// Write voices without a name in the reader's language.
+    pub fn with_voice_words(mut self, words: VoiceWords) -> Self {
+        self.voice_words = Some(words);
         self
     }
 
@@ -1209,12 +1236,12 @@ impl Index {
 
     pub fn repair_scope(lib: &Library) -> Result<IndexRepairScope> {
         let mut health = Self::health_for(lib)?;
-        if health.needs_import_kind_backfill() {
-            // Include the imported files in the same digest and narrowing
-            // checks as pending meeting repairs, without double-counting.
-            health
-                .meetings
-                .extend(Self::open_unmigrated(lib.root())?.imported_ids()?);
+        if health.needs_meeting_backfill() {
+            // Include their files in the same digest and narrowing checks as
+            // pending meeting repairs, without double-counting.
+            for (id, _) in Self::open_unmigrated(lib.root())?.backfill_rows(usize::MAX)? {
+                health.meetings.insert(MeetingId::parse(&id)?);
+            }
         }
         let lookup = (!health.rebuild && !health.meetings.is_empty())
             .then(|| lib.meeting_lookup_for_repair(&mut Vec::new()))
@@ -1281,15 +1308,80 @@ impl Index {
         })
     }
 
-    fn imported_ids(&self) -> Result<BTreeSet<MeetingId>> {
+    /// The next meetings (ID and folder) of a [`Self::backfill_meetings`].
+    fn backfill_rows(&self, limit: usize) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM meetings WHERE source='import'")
+            .prepare(
+                "SELECT id, dir FROM meetings
+                 WHERE id > coalesce((SELECT value FROM meta WHERE key = ?1), '')
+                 ORDER BY id LIMIT ?2",
+            )
             .map_err(db)?;
-        stmt.query_map([], |row| row.get::<_, String>(0))
-            .map_err(db)?
-            .map(|row| MeetingId::parse(&row.map_err(db)?))
-            .collect()
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        stmt.query_map(params![schema::MEETINGS_BACKFILL, limit], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)
+    }
+
+    /// Indexes again, from their files, the next `limit` meetings that an
+    /// older layout wrote, and returns how many it could. Each call is one
+    /// commit that also remembers how far it got, so the caller can let the
+    /// library go in between and an interruption costs one call. A meeting it
+    /// cannot read keeps its rows and is listed for [`Self::repair_pending`],
+    /// which also takes the ones listed before.
+    pub fn backfill_meetings(tx: &WriteTx<'_>, limit: usize) -> Result<usize> {
+        let lib = tx.library();
+        if limit == 0 || !Self::health(lib.root())?.needs_meeting_backfill() {
+            return Ok(0);
+        }
+        #[cfg(test)]
+        meanwhile();
+        let mut index = Self::open(lib.root())?;
+        let next = index.backfill_rows(limit)?;
+        let listed = read_pending(lib.root())?.meetings;
+        let mut unread = PendingRepair::default();
+        let mut indexed = 0;
+        let t = index.write_tx()?;
+        for (id, dir) in &next {
+            if listed.contains(id.as_str()) {
+                continue;
+            }
+            match lib.load_meeting_without_words_at(&lib.root().join(dir)) {
+                Ok(meeting) if meeting.id.as_str() == id => {
+                    write_meeting(&t, &meeting, dir)?;
+                    indexed += 1;
+                }
+                _ => unread.insert(&IndexItem::Meeting(MeetingId::parse(id)?)),
+            }
+        }
+        match next.last() {
+            Some((last, _)) if next.len() == limit => {
+                t.execute(
+                    "UPDATE meta SET value = ?2 WHERE key = ?1",
+                    [schema::MEETINGS_BACKFILL, last],
+                )
+                .map_err(db)?;
+            }
+            _ => schema::clear_backfill(&t, schema::MEETINGS_BACKFILL)?,
+        }
+        schema::bump_revision(&t)?;
+        // Readers need the unread IDs before SQLite moves the mark past them.
+        unread.record_skipped(lib.root())?;
+        t.commit().map_err(db)?;
+        Ok(indexed)
+    }
+
+    /// Every step of [`Self::backfill_meetings`], `limit` meetings each. A
+    /// recording or an edit that waits for the library goes before the next.
+    pub fn backfill_in_turns(lib: &Library, limit: usize) -> Result<()> {
+        while limit > 0 && Self::health(lib.root())?.needs_meeting_backfill() {
+            lib.write_batch_turn(|tx| Self::backfill_meetings(tx, limit))?;
+        }
+        Ok(())
     }
 
     /// Known meetings whose canonical writes still need index repair.
@@ -1321,7 +1413,7 @@ impl Index {
     pub fn repair_pending(tx: &mut WriteTx<'_>) -> Result<RepairReport> {
         let lib = tx.library().clone();
         let root = lib.root();
-        let health = Self::health_for(&lib)?;
+        let mut health = Self::health_for(&lib)?;
         let mut report = RepairReport::default();
         if !health.needs_maintenance() {
             return Ok(report);
@@ -1333,9 +1425,14 @@ impl Index {
             )?);
             return Ok(report);
         }
+        if health.needs_meeting_backfill() {
+            report.meetings = Self::backfill_meetings(tx, usize::MAX)?;
+            // What it could not read is listed now.
+            health = Self::health_for(&lib)?;
+        }
         let mut unfinished = tx.finish_listed_saves(&health.meetings);
         let mut branch_errors = Vec::new();
-        let lookup = (!health.meetings.is_empty() || health.needs_import_kind_backfill())
+        let lookup = (!health.meetings.is_empty())
             .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
             .transpose()?;
         let complete_scan = branch_errors.is_empty();
@@ -1376,43 +1473,6 @@ impl Index {
             for person in &loaded_people {
                 repaired.insert(IndexItem::Person(person.id.clone()));
             }
-        }
-        if health.backfill.import_kind {
-            // Only a new column needs filling. Ordinary pending entries go
-            // through the complete repair below (including missing folders).
-            let ids = index.imported_ids()?;
-            let lookup = lookup
-                .as_ref()
-                .expect("import backfill needs meeting lookup");
-            let mut skipped = PendingRepair::default();
-            let mut updates = Vec::new();
-            for id in ids.difference(&health.meetings) {
-                match lookup.find_without_segments(id) {
-                    Ok((_, m)) => updates.push((id, m.import_kind)),
-                    Err(error) => {
-                        skipped.meetings.insert(id.clone());
-                        report.skipped.push(SkippedFile {
-                            path: root.join(id.as_str()),
-                            error: error.to_string(),
-                        });
-                    }
-                }
-            }
-            let t = index.write_tx()?;
-            for (id, kind) in &updates {
-                t.execute(
-                    "UPDATE meetings SET import_kind=?1 WHERE id=?2",
-                    params![kind.as_str(), id.as_str()],
-                )
-                .map_err(db)?;
-            }
-            if !updates.is_empty() {
-                schema::bump_revision(&t)?;
-            }
-            schema::clear_backfill(&t, schema::IMPORT_KIND_BACKFILL)?;
-            skipped.record_skipped(root)?;
-            t.commit().map_err(db)?;
-            report.meetings += updates.len();
         }
         if health.backfill.people_crm {
             backfill_people_crm_rows(&lib, &mut index, &health.people, &mut report)?;
@@ -1958,19 +2018,17 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
                     IndexDatabase::Incomplete,
                     schema::PendingBackfill::default(),
                 )
-            } else if schema::rebuild_required(&conn)? {
+            } else if schema::review_rebuild_required(&conn)? {
                 (IndexDatabase::Outdated, schema::PendingBackfill::default())
             } else {
                 let backfill = schema::PendingBackfill {
-                    import_kind: if v < schema::IMPORT_KIND_VERSION {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM meetings WHERE source='import')",
-                            [],
-                            |row| row.get(0),
-                        )
+                    meetings: if v < schema::NOTES_VERSION {
+                        conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
+                            row.get(0)
+                        })
                         .map_err(db)?
                     } else {
-                        schema::has_mark(&conn, schema::IMPORT_KIND_BACKFILL)?
+                        schema::has_mark(&conn, schema::MEETINGS_BACKFILL)?
                     },
                     manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
                         || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
@@ -2607,7 +2665,13 @@ fn prepare_meeting_data(
     rel_dir: String,
     with_attr_rev: bool,
 ) -> Result<PreparedMeetingData> {
-    let attribution = crate::ops::effective_attribution(m);
+    let mut attribution = crate::ops::effective_attribution(m);
+    for (who, seg) in attribution.iter_mut().zip(&m.segments) {
+        // As the transcript shows it. The windows stay the same ones.
+        if crate::transcript::is_unattributed(!seg.speech_overlap.is_empty(), who.line_person()) {
+            who.person_id = None;
+        }
+    }
     let windows = windows::attributed_windows(m, &attribution);
     let window_rev = window_revision(&windows);
     let attr_rev = (with_attr_rev && (!m.template_results.is_empty() || m.enrichment.is_some()))
@@ -3064,7 +3128,7 @@ fn write_meeting_rows(
             .map_err(db)?;
         }
         // This meeting's relations were written above.
-        WriteMode::Incremental => refresh_meeting_fts(conn, id, false, true)?,
+        WriteMode::Incremental => refresh_meeting_fts(conn, id, false)?,
     }
 
     enrichment::write_rows(conn, m, &data.window_rev, data.attr_rev.as_deref())?;
@@ -3077,13 +3141,7 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 
 /// Rewrites the meeting's `meetings_fts` row from the other tables: title,
 /// tags, participants (names, e-mails, linked people) and named speakers.
-/// `relations`: `person_meetings` holds this meeting's people.
-fn refresh_meeting_fts(
-    conn: &Connection,
-    id: &str,
-    delete_existing: bool,
-    relations: bool,
-) -> Result<()> {
+fn refresh_meeting_fts(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
         delete_meeting_fts_rows(conn, id)?;
     }
@@ -3103,7 +3161,7 @@ fn refresh_meeting_fts(
     )?;
     // Fixed order (participants as listed, then people by name), so the
     // text is the same however the rows were written.
-    let participants: Vec<String> = search::people_texts(conn, id, relations)?
+    let participants: Vec<String> = search::people_texts(conn, id)?
         .into_iter()
         .map(|(.., text)| text)
         .collect();
@@ -3153,19 +3211,14 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     if people.is_empty() {
         return Ok(());
     }
-    let relations = !schema::relations_rebuild_required(conn)?;
-    // A line's person is its correction's, else its named speaker's.
-    let lines = if relations {
-        "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'"
-    } else {
-        "SELECT meeting_id FROM utterances WHERE person_id = ?1"
-    };
     let mut unique = BTreeSet::new();
     for &person in people {
-        unique.extend(collect_strings(conn, lines, person)?);
         for id in collect_strings(
             conn,
-            "SELECT meeting_id FROM speakers WHERE person_id = ?1
+            // A line's person is its correction's, else its named speaker's.
+            "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'
+             UNION
+             SELECT meeting_id FROM speakers WHERE person_id = ?1
              UNION
              SELECT meeting_id FROM participants WHERE person_id = ?1
              UNION
@@ -3188,7 +3241,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     }
     let ids: Vec<String> = unique.into_iter().collect();
     if ids.len() == 1 {
-        refresh_meeting_fts(conn, &ids[0], true, relations)?;
+        refresh_meeting_fts(conn, &ids[0], true)?;
         enrichment::refresh_fts(conn, &ids[0])?;
         return Ok(());
     }
@@ -3220,7 +3273,7 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     )
     .map_err(db)?;
     for id in &ids {
-        refresh_meeting_fts(conn, id, false, relations)?;
+        refresh_meeting_fts(conn, id, false)?;
         enrichment::refresh_fts_inner(conn, id, false)?;
     }
     Ok(())

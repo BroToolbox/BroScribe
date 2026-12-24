@@ -942,70 +942,6 @@ fn schema_version_mismatch_requires_rebuild() {
     Index::open(lib.root()).unwrap();
 }
 
-/// Turns the index back into the version-4 layout (before the reported
-/// model columns and template results), keeping its rows.
-fn downgrade_to_v4(lib: &Library) {
-    downgrade_to_v5(lib);
-    let conn = Connection::open(Index::path(lib.root())).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE enrichments DROP COLUMN requested_model;
-         ALTER TABLE enrichments DROP COLUMN model_reported;
-         UPDATE meta SET value = '4' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-}
-
-/// Turns the index back into the version-5 layout (before template
-/// results), keeping its other rows.
-fn downgrade_to_v5(lib: &Library) {
-    downgrade_to_v6(lib);
-    let conn = Connection::open(Index::path(lib.root())).unwrap();
-    conn.execute_batch(
-        "DELETE FROM enrichment_fts WHERE kind = 'template';
-         DROP TABLE template_results;
-         UPDATE meta SET value = '5' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-}
-
-/// Turns the index back into the version-6 layout (before speaker tracks,
-/// unnamed labels and meeting setups), keeping its other rows.
-fn downgrade_to_v6(lib: &Library) {
-    downgrade_to_v7(lib);
-    let conn = Connection::open(Index::path(lib.root())).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE speakers DROP COLUMN track;
-         ALTER TABLE speakers DROP COLUMN label;
-         ALTER TABLE meetings DROP COLUMN setup;
-         UPDATE meta SET value = '6' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-}
-
-/// Turns the index back into the version-7 layout (before person
-/// relations), keeping its other rows.
-fn downgrade_to_v7(lib: &Library) {
-    downgrade_to_v8(lib);
-    let conn = Connection::open(Index::path(lib.root())).unwrap();
-    conn.execute_batch(
-        "DROP TABLE person_meetings;
-         UPDATE meta SET value = '7' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-}
-
-/// Turns the index back into the version-8 layout (before people's hues),
-/// keeping its other rows.
-fn downgrade_to_v8(lib: &Library) {
-    downgrade_to_v9(lib);
-    let conn = Connection::open(Index::path(lib.root())).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE people DROP COLUMN hue;
-         UPDATE meta SET value = '8' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-}
-
 fn downgrade_to_v9(lib: &Library) {
     downgrade_to_v11(lib);
     let conn = Connection::open(Index::path(lib.root())).unwrap();
@@ -1070,54 +1006,6 @@ fn hues_come_from_the_files_and_survive_a_rebuild() {
     assert_eq!(hues(&idx), stored);
 }
 
-/// Layout 8 had no hues: the upgrade adds the column in place and derives
-/// the legacy hue from the ID. Only the later Review projection needs a rebuild.
-#[test]
-fn version_8_index_gains_hues_in_place() {
-    let (_tmp, lib) = setup();
-    let mut idx = index_incrementally(&lib);
-    let before = idx.list_people().unwrap();
-    downgrade_to_v8(&lib);
-    drop(idx);
-    idx = Index::open(lib.root()).unwrap();
-    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    assert!(!schema::relations_rebuild_required(&idx.conn).unwrap());
-    let after = idx.list_people().unwrap();
-    for person in &after {
-        assert_eq!(person.hue, crate::schema::derived_hue(&person.id));
-    }
-    assert_eq!(
-        after.iter().map(|p| &p.id).collect::<Vec<_>>(),
-        before.iter().map(|p| &p.id).collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn read_only_version_8_index_lists_people_with_derived_hues() {
-    let (_tmp, lib) = setup();
-    rebuild(&lib);
-    downgrade_to_v8(&lib);
-    let mut conn =
-        Connection::open_with_flags(Index::path(lib.root()), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let version = migrate_if_writable(&mut conn, 8).unwrap();
-    assert_eq!(version, 8);
-    let index = Index {
-        conn,
-        lib_root: lib.root().to_owned(),
-        review_config: crate::config::Config::default(),
-        enrichment_name_style: crate::render::NameStyle::Raw,
-        read_only: true,
-        vectors: Cell::new(Some(false)),
-        version,
-    };
-    let people = index.list_people().unwrap();
-    assert!(!people.is_empty());
-    for person in people {
-        assert_eq!(person.hue, crate::schema::derived_hue(&person.id));
-    }
-}
-
 fn meta_value(lib: &Library, key: &str) -> String {
     Connection::open(Index::path(lib.root()))
         .unwrap()
@@ -1148,49 +1036,10 @@ fn with_enrichment(
 }
 
 #[test]
-fn version_4_index_is_upgraded_in_place() {
+fn writer_upgrades_version_9_keeping_the_completeness_mark() {
     let (_tmp, lib) = setup();
     rebuild(&lib);
-    downgrade_to_v4(&lib);
-    // A reader upgrades it; search keeps working, no rebuild in between.
-    let idx = reader(&lib);
-    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
-    assert!(idx.resolved_models("claude-cli").unwrap().is_empty());
-    drop(idx);
-    assert_eq!(
-        meta_value(&lib, "schema_version"),
-        INDEX_SCHEMA_VERSION.to_string()
-    );
-
-    // A writer publishes an enrichment with requested and reported models.
-    let mut writer = Index::open(lib.root()).unwrap();
-    let m = with_enrichment(
-        meetings().remove(0),
-        "claude-cli",
-        Some("opus"),
-        Some("opus-q-5"),
-        true,
-        "2026-11-15T10:00:00-03:00",
-    );
-    lib.write(|tx| {
-        tx.save_meeting(&m)?;
-        writer.upsert_meeting(tx, &m)
-    })
-    .unwrap();
-    let idx = reader(&lib);
-    assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
-    assert_eq!(
-        idx.resolved_models("claude-cli").unwrap(),
-        BTreeMap::from([(Some("opus".to_owned()), "opus-q-5".to_owned())])
-    );
-}
-
-#[test]
-fn writer_upgrades_version_4_keeping_the_completeness_mark() {
-    let (_tmp, lib) = setup();
-    rebuild(&lib);
-    downgrade_to_v4(&lib);
+    downgrade_to_v9(&lib);
     Connection::open(Index::path(lib.root()))
         .unwrap()
         .execute("UPDATE meta SET value = '0' WHERE key = 'complete'", [])
@@ -1211,7 +1060,7 @@ fn writer_upgrades_version_4_keeping_the_completeness_mark() {
     Connection::open(Index::path(lib.root()))
         .unwrap()
         .execute(
-            "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+            "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
             [],
         )
         .unwrap();
@@ -1224,42 +1073,44 @@ fn writer_upgrades_version_4_keeping_the_completeness_mark() {
 }
 
 #[test]
-fn read_only_version_4_index_is_read_without_hints() {
-    let (_tmp, lib) = setup();
-    rebuild(&lib);
-    downgrade_to_v4(&lib);
-    let db = Index::path(lib.root());
-    let set_ro = |path: &Path, ro: bool| {
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_readonly(ro);
-        fs::set_permissions(path, perms).unwrap();
-    };
-    set_ro(&db, true);
-    if fs::OpenOptions::new().write(true).open(&db).is_ok() {
-        // Running as root: file modes do not stop writes.
-        set_ro(&db, false);
-        return;
-    }
-    let idx = reader(&lib);
-    assert_eq!(idx.version, 4);
-    // Read as it is, and reported as needing a rebuild.
-    let health = Index::health(lib.root()).unwrap();
-    assert!(health.rebuild);
-    assert_eq!(health.database, IndexDatabase::Outdated);
-    assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
-    assert!(idx.resolved_models("claude-cli").unwrap().is_empty());
-    drop(idx);
-    // SQLite gives the `-wal`/`-shm` files it created the database's mode.
-    set_ro(&db, false);
-    for suffix in ["-wal", "-shm"] {
-        let side = PathBuf::from(format!("{}{suffix}", db.display()));
-        if side.exists() {
-            set_ro(&side, false);
+fn read_only_version_9_and_12_indexes_are_read_as_they_are() {
+    for (version, downgrade) in [(9, downgrade_to_v9 as fn(&Library)), (12, downgrade_to_v12)] {
+        let (_tmp, lib) = setup();
+        rebuild(&lib);
+        downgrade(&lib);
+        let db = Index::path(lib.root());
+        let set_ro = |path: &Path, ro: bool| {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(ro);
+            fs::set_permissions(path, perms).unwrap();
+        };
+        set_ro(&db, true);
+        if fs::OpenOptions::new().write(true).open(&db).is_ok() {
+            // Running as root: file modes do not stop writes.
+            set_ro(&db, false);
+            return;
         }
+        let idx = reader(&lib);
+        assert_eq!(idx.version, version);
+        // Read as it is, and reported as needing a rebuild.
+        let health = Index::health(lib.root()).unwrap();
+        assert!(health.rebuild);
+        assert_eq!(health.database, IndexDatabase::Outdated);
+        assert_eq!(idx.search(&text("budget")).unwrap().len(), 3);
+        assert_eq!(idx.search_meetings(&text("roadmap")).unwrap().len(), 1);
+        assert_eq!(idx.pending_windows("none", None).unwrap().len(), 6);
+        assert!(idx.generated_incomplete().unwrap());
+        drop(idx);
+        // SQLite gives the `-wal`/`-shm` files it created the database's mode.
+        set_ro(&db, false);
+        for suffix in ["-wal", "-shm"] {
+            let side = PathBuf::from(format!("{}{suffix}", db.display()));
+            if side.exists() {
+                set_ro(&side, false);
+            }
+        }
+        assert_eq!(meta_value(&lib, "schema_version"), version.to_string());
     }
-    assert_eq!(meta_value(&lib, "schema_version"), "4");
-    // The next open that can write upgrades it.
-    assert_eq!(reader(&lib).version, INDEX_SCHEMA_VERSION);
 }
 
 #[test]
@@ -2322,49 +2173,37 @@ fn unnamed_mic_speakers_show_their_label_in_search_and_actions() {
     }
 }
 
-#[test]
-fn layout_6_upgrade_is_marked_for_rebuild_until_one_runs() {
-    let (_tmp, lib) = setup();
-    // An existing library indexed by a layout-6 build, with a mic speaker.
-    let mut m2 = meetings().remove(1);
-    let mut mic = speaker(4, None, Assignment::None, 20.0, None);
-    mic.track = "mic".into();
-    m2.speakers.push(mic);
-    m2.segments
-        .push(seg(2, Some(4), 6.0, "Microphone check from the room."));
-    lib.write(|tx| tx.save_meeting(&m2)).unwrap();
-    rebuild(&lib);
-    downgrade_to_v6(&lib);
-    assert!(pending(&lib).rebuild, "an older layout needs a rebuild");
-
-    // A reader upgrades it in place. The old rows lack the mic label,
-    // and the index says they are not current.
-    let idx = reader(&lib);
-    assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    let old = idx.search(&text("microphone")).unwrap();
-    assert_eq!(old[0].speaker_name, "Speaker 4");
-    assert_eq!(old[0].display_speaker_name(), "Voice 4");
-    drop(idx);
-    assert!(pending(&lib).rebuild, "upgraded rows are not current");
-    // Indexing another meeting does not make the old rows current.
-    lib.write(|tx| Index::open(tx.root())?.upsert_meeting(tx, &meetings()[0]))
-        .unwrap();
-    assert!(pending(&lib).rebuild);
-
-    let report = lib.write(Index::repair_pending).unwrap();
-    assert!(report.rebuilt.is_some());
-    assert!(pending(&lib).is_current());
-    assert_eq!(
-        reader(&lib).search(&text("microphone")).unwrap()[0].speaker_name,
-        "Unknown (mic)"
-    );
+/// As 0.4.0 wrote it: the rows of 13, before its Review evidence.
+fn downgrade_to_v12(lib: &Library) {
+    downgrade_to_v13(lib);
+    set_version(lib, 12);
 }
 
+fn set_version(lib: &Library, version: u32) {
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            [version.to_string()],
+        )
+        .unwrap();
+}
+
+/// As 0.5.0 to 0.6.0 wrote it: no notes, and unnamed voices in English.
 fn downgrade_to_v13(lib: &Library) {
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
         "ALTER TABLE people DROP COLUMN company;
          ALTER TABLE people DROP COLUMN role;
+         CREATE INDEX IF NOT EXISTS utterances_window ON utterances(window_id);
+         CREATE INDEX IF NOT EXISTS topics_topic ON topics(topic_fold);
+         CREATE TABLE IF NOT EXISTS keywords(
+             meeting_id TEXT NOT NULL, keyword TEXT NOT NULL, keyword_fold TEXT NOT NULL,
+             UNIQUE(meeting_id, keyword_fold));
+         CREATE INDEX IF NOT EXISTS keywords_keyword ON keywords(keyword_fold);
+         DELETE FROM enrichment_fts WHERE kind IN ('note', 'bookmark', 'saved_note');
+         DELETE FROM meeting_fts_rowids WHERE kind = 'note';
+         UPDATE enrichment_fts SET text = replace(text, char(57344) || '2' || char(57344), 'Voice 2');
          UPDATE meta SET value = '13' WHERE key = 'schema_version';",
     )
     .unwrap();
@@ -2519,7 +2358,7 @@ fn future_schema_version_ignores_review_upgrade_marker() {
 fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
     let (_tmp, lib) = setup();
     rebuild(&lib);
-    downgrade_to_v6(&lib);
+    downgrade_to_v9(&lib);
     let rebuild_scope = Index::repair_scope(&lib).unwrap();
     assert!(rebuild_scope.health.rebuild);
 
@@ -2595,9 +2434,10 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
         conn,
         lib_root: lib.root().to_owned(),
         review_config: crate::config::Config::default(),
-        enrichment_name_style: crate::render::NameStyle::Raw,
+        voice_words: Some(VoiceWords::default()),
         read_only: true,
         vectors: Cell::new(Some(false)),
+        missed: Cell::new(false),
         version,
     };
     let people = index.list_people().unwrap();
@@ -2638,6 +2478,7 @@ fn search_people_page_matches_company_and_role_folded() {
     assert_eq!(cross_field.items[0].id, pid(ANA));
 }
 
+mod layout_20;
 mod paging;
 mod relations;
 mod templates;
@@ -2709,7 +2550,7 @@ fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
         .unwrap();
     crate::library::reset_read_counters();
     let preview = Index::repair_scope(&lib).unwrap();
-    assert!(preview.health.needs_import_kind_backfill());
+    assert!(preview.health.needs_meeting_backfill());
     assert!(preview.health.meetings.contains(&m.id));
     {
         let legacy = Index::open_unmigrated(lib.root()).unwrap();
@@ -3203,7 +3044,7 @@ fn upsert_people_skips_fts_on_metadata_edit_and_refreshes_name_and_self_changes(
 }
 
 #[test]
-fn numbered_mic_fts_matches_literal_and_legacy_alias_and_excludes_named() {
+fn numbered_mic_labels_find_their_voice_and_no_other() {
     let (_tmp, lib) = setup();
     let mut m_unnamed = lib.load_meeting(&mid(M1)).unwrap();
     // Leave S1 unnamed on mic so enrichment renders `Voice 1 (mic)`.

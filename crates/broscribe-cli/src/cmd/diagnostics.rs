@@ -528,7 +528,7 @@ pub(crate) struct IndexCounts {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual_actions: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub import_kind_backfill: bool,
+    pub meetings_backfill: bool,
 }
 
 fn index(lib: &Library) -> Result<IndexCounts> {
@@ -540,7 +540,7 @@ fn index(lib: &Library) -> Result<IndexCounts> {
         pending_people: health.people.len(),
         backfill_pending: health.needs_profile_backfill(),
         manual_actions: health.needs_manual_actions(),
-        import_kind_backfill: health.needs_import_kind_backfill(),
+        meetings_backfill: health.needs_meeting_backfill(),
     })
 }
 
@@ -1559,8 +1559,7 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
                     let pending = [
                         i.manual_actions.then_some("manual actions need indexing"),
                         i.backfill_pending.then_some("profile backfill pending"),
-                        i.import_kind_backfill
-                            .then_some("import kind backfill pending"),
+                        i.meetings_backfill.then_some("meetings backfill pending"),
                     ]
                     .into_iter()
                     .flatten()

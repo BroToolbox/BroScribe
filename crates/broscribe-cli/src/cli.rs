@@ -1638,6 +1638,10 @@ pub(crate) enum SearchInArg {
     Summary,
     /// Template results (keyword only).
     Template,
+    /// Recording notes and bookmarks (keyword only).
+    Note,
+    /// Your private Saved Notes (keyword only).
+    SavedNote,
 }
 
 #[derive(
@@ -2207,8 +2211,9 @@ pub(crate) struct SearchArgs {
     /// text vectors are available and keyword otherwise (the default).
     #[arg(long, value_enum)]
     pub mode: Option<SearchModeArg>,
-    /// transcript (default), summary or template. Summaries and template
-    /// results are searched by keyword and by words alone (no other filter).
+    /// transcript (default), summary, template, note (recording notes and
+    /// bookmarks) or saved-note. All but the transcript are searched by
+    /// keyword and by words alone (no other filter).
     #[arg(long = "in", value_enum, default_value = "transcript")]
     pub scope: SearchInArg,
     /// Only utterances by this person (ID, name, alias or e-mail).
@@ -4454,6 +4459,7 @@ mod recording_args_tests {
             ],
             vec!["templates", "result", "m-0000a1", "bant"],
             vec!["search", "budget", "--in", "template"],
+            vec!["search", "budget", "--in", "saved-note"],
             vec!["export", "m-0000a1"],
             vec![
                 "export",

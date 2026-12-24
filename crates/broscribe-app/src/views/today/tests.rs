@@ -111,7 +111,7 @@ mod cases {
         let review = broscribe_core::ops::review_work(&lib, &config).unwrap();
         assert_eq!(review.queue.groups.unwrap().len(), 1);
         assert!(review.queue.entries.iter().all(|entry| entry.too_short));
-        let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        let rows = LibraryRows::read(&lib, &config, true, Locale::EnUs).unwrap();
         assert!(rows.review.is_empty());
         // Only today's meeting is displayed. The review count below spans both days.
         assert!(rows.recorded_today);
@@ -126,7 +126,7 @@ mod cases {
         }
 
         config.set_review_min_speech_s(2.0).unwrap();
-        let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        let rows = LibraryRows::read(&lib, &config, true, Locale::EnUs).unwrap();
         assert_eq!(rows.review.len(), 1);
         assert_eq!(rows.speakers_to_check, 2);
         assert_eq!(
@@ -172,7 +172,7 @@ mod cases {
         })
         .unwrap();
         let mine = || {
-            let rows = LibraryRows::read(&lib, &Config::default(), false).unwrap();
+            let rows = LibraryRows::read(&lib, &Config::default(), false, Locale::EnUs).unwrap();
             rows.actions.total
         };
         assert_eq!(mine(), 1);
@@ -828,7 +828,7 @@ mod cases {
             state.attach_daemon(daemon, cx);
             state.refresh_review_count(cx);
         });
-        let rows = LibraryRows::read(&library, &saved, true).unwrap();
+        let rows = LibraryRows::read(&library, &saved, true, Locale::EnUs).unwrap();
         assert_eq!(
             rows.review
                 .iter()
@@ -949,7 +949,8 @@ mod cases {
             cx.new(|cx| TodayView::new(state, cx))
         });
         view.update(visual, |view, cx| {
-            view.rows = Some(LibraryRows::read(&library, &Config::default(), true).unwrap());
+            view.rows =
+                Some(LibraryRows::read(&library, &Config::default(), true, Locale::EnUs).unwrap());
             cx.notify();
         });
         let required = [0, 1, 2].map(|i| format!("Open Fictional Tab meeting {i}"));
@@ -1686,6 +1687,38 @@ mod cases {
     }
 
     #[gpui::test]
+    fn actions_name_a_voice_in_the_language_of_the_app(cx: &mut TestAppContext) {
+        let casey = person("Casey Example", &["casey@example.invalid"]);
+        let mut me = person("Alex Example", &["alex@example.invalid"]);
+        me.is_self = true;
+        let mut last = finished_meeting(&[&casey]);
+        let voice = broscribe_core::SpeakerId::new(2).unwrap();
+        last.speakers
+            .push(broscribe_core::schema::Speaker::new(voice, "system"));
+        let action = &mut last.enrichment.as_mut().unwrap().actions[0];
+        action.text = "{{S2}} sends the plan".into();
+        action.owner_name = Some("Alex Example".into());
+        let mut today = Noon::new(cx, &[&casey, &me], &[&last]);
+        let guests = json!([guest("casey@example.invalid")]);
+        let event = today.event("Planning", 60, "https://zoom.us/j/1", guests);
+        for (locale, voice) in [
+            (Locale::EnUs, "Voice 2"),
+            (Locale::PtBr, "Voz 2"),
+            (Locale::FrFr, "Voix 2"),
+        ] {
+            today.visual.update(|_, cx| i18n::apply_locale(locale, cx));
+            today.visual.run_until_parked();
+            let tree = today.show(0, &[&event]);
+            let (_, last) = tree.read(tree.find("today-last-action-0"));
+            assert!(last.starts_with(&format!("{voice} sends")), "{last}");
+            let mine = today.view.read_with(today.visual, |view, _| {
+                view.rows.as_ref().unwrap().actions.items[0].text.clone()
+            });
+            assert_eq!(mine, format!("{voice} sends the plan"));
+        }
+    }
+
+    #[gpui::test]
     fn last_time_stays_put_while_the_library_is_read_again(cx: &mut TestAppContext) {
         use crate::views::actions::data::Edit;
         let casey = person("Casey Example", &["casey@example.invalid"]);
@@ -1825,7 +1858,8 @@ mod cases {
             cx.new(|cx| TodayView::new(state.clone(), cx))
         });
         view.update(visual, |view, cx| {
-            view.rows = Some(LibraryRows::read(&library, &Config::default(), true).unwrap());
+            view.rows =
+                Some(LibraryRows::read(&library, &Config::default(), true, Locale::EnUs).unwrap());
             view.calendar = Calendar::Current(UpcomingCalendar {
                 read_at: now,
                 sources: vec![],
@@ -3334,7 +3368,7 @@ mod cases {
         })
         .unwrap();
 
-        let rows = LibraryRows::read(&lib, &config, true).unwrap();
+        let rows = LibraryRows::read(&lib, &config, true, Locale::EnUs).unwrap();
         let review_titles: Vec<_> = rows
             .review
             .iter()

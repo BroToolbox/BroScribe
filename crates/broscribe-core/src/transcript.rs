@@ -151,9 +151,14 @@ pub enum Who {
     LegacyUnnamedVoice(SpeakerId),
 }
 
+/// Whether the transcript shows a segment with this text.
+pub(crate) fn has_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
 /// Overlapping speech that nobody corrected: nobody can tell whose words these
 /// are, so they are no speaker's and no person's.
-fn is_unattributed(overlapping_speech: bool, line_person: Option<&PersonId>) -> bool {
+pub(crate) fn is_unattributed(overlapping_speech: bool, line_person: Option<&PersonId>) -> bool {
     overlapping_speech && line_person.is_none()
 }
 
@@ -560,7 +565,7 @@ pub fn line_fingerprints(
 fn order(meeting: &Meeting) -> Vec<usize> {
     let segs: &[Segment] = &meeting.segments;
     let mut order: Vec<usize> = (0..segs.len())
-        .filter(|&i| !segs[i].text.trim().is_empty())
+        .filter(|&i| has_text(&segs[i].text))
         .collect();
     order.sort_by(|&a, &b| {
         segs[a]

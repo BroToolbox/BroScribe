@@ -25,6 +25,7 @@ use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
 use crate::schema::{Assignment, ImportKind, ProcessingStatus, Source, sha256_hex};
+use crate::transcript::OVERLAP_LABEL;
 use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 
 /// Marks around matched terms in snippets.
@@ -433,36 +434,26 @@ fn person_ids_sql(n: usize) -> String {
     )
 }
 
-/// Index layout from which `speakers` rows hold their unnamed label.
-const LABELS_VERSION: u32 = 7;
-
-/// Index layout from which `person_meetings` exists.
-const RELATIONS_VERSION: u32 = 8;
-
-/// Index layout from which `people` rows hold their stored hue.
-const PERSON_HUES_VERSION: u32 = 9;
-
 const ROW_PARTICIPANT_LIMIT: u32 = 4;
 const REVIEW_CANDIDATE: &str = "s.assignment NOT IN ('confirmed', 'auto')
     OR pp.needs_review = 1 OR (s.assignment = 'auto' AND pp.id IS NULL)";
 const HAS_SUMMARY: &str = "EXISTS (SELECT 1 FROM enrichments e WHERE e.meeting_id = m.id AND length(trim(e.summary)) > 0)";
 
 /// The utterance columns every hit query selects first (`u`, `m`, `p`
-/// aliases, plus `s` for the utterance's shown speaker when `labels`; see
-/// [`hit_joins`]), followed by the snippet or text column. An unnamed
-/// mic speaker can retain its indexed `Unknown (mic)` label. Numbered
-/// fallbacks come from the speaker ID so cached labels from earlier
-/// versions and layouts without labels use the current display format.
-fn hit_columns(labels: bool) -> String {
-    let name = display_name_sql("p");
-    let microphone = if labels {
-        "coalesce(s.label = 'Unknown (mic)', 0)"
-    } else {
-        "0"
-    };
+/// aliases, plus `s` for the utterance's shown speaker; see [`hit_joins`]),
+/// followed by the snippet or text column. An unnamed mic speaker can retain
+/// its indexed `Unknown (mic)` label. Numbered fallbacks come from the speaker
+/// ID so cached labels from earlier versions use the current display format.
+fn hit_columns() -> String {
+    // A named speaker's line without a person is uncorrected overlapping speech.
+    let name = format!(
+        "coalesce({}, CASE WHEN u.person_id IS NULL AND s.person_id IS NOT NULL
+             AND s.assignment IN ('confirmed', 'auto') THEN '{OVERLAP_LABEL}' END)",
+        display_name_sql("p")
+    );
     format!(
         "SELECT m.id, m.title, m.started_at, u.segment_id, u.speaker_id,
-                {name}, {microphone}, u.start_s, u.end_s, u.window_id, "
+                {name}, coalesce(s.label = 'Unknown (mic)', 0), u.start_s, u.end_s, u.window_id, "
     )
 }
 
@@ -470,35 +461,29 @@ fn hit_columns(labels: bool) -> String {
 /// When `force_utterance_first` is true, uses `CROSS JOIN` into `meetings` so
 /// SQLite drives from a selective `utterances` index (such as `utterances_person`)
 /// rather than scanning `meetings_started` across the whole library.
-fn hit_joins_ordered(labels: bool, meetings: &str, force_utterance_first: bool) -> String {
+fn hit_joins_ordered(meetings: &str, force_utterance_first: bool) -> String {
     let join = if force_utterance_first {
         "CROSS JOIN"
     } else {
         "JOIN"
     };
-    let labels = if labels {
-        " LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id"
-    } else {
-        ""
-    };
-    format!(
-        " {join} {meetings} m ON m.id = u.meeting_id LEFT JOIN people p ON p.id = u.person_id{labels}"
-    )
+    format!(" {join} {meetings} m ON m.id = u.meeting_id{HIT_NAMES}")
 }
 
 /// The joins [`hit_columns`] needs after `utterances u`.
-fn hit_joins(labels: bool, meetings: &str) -> String {
-    hit_joins_ordered(labels, meetings, false)
+fn hit_joins(meetings: &str) -> String {
+    hit_joins_ordered(meetings, false)
 }
 
-/// The joins [`hit_columns`] needs after `meetings m CROSS JOIN utterances u`.
-fn hit_joins_from_meetings(labels: bool) -> &'static str {
-    if labels {
-        " LEFT JOIN people p ON p.id = u.person_id LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id"
-    } else {
-        " LEFT JOIN people p ON p.id = u.person_id"
-    }
-}
+/// The names [`hit_columns`] needs, also after `meetings m CROSS JOIN utterances u`.
+const HIT_NAMES: &str = " LEFT JOIN people p ON p.id = u.person_id
+    LEFT JOIN speakers s ON s.meeting_id = u.meeting_id AND s.speaker_id = u.speaker_id";
+
+/// Joins window `w` to its utterances `u` through the time index. The ID
+/// decides: windows of two tracks overlap. A window an older layout wrote
+/// can end before it starts.
+pub(super) const WINDOW_LINES: &str = "u.meeting_id = w.meeting_id
+    AND u.start_s BETWEEN w.start_s AND max(w.start_s, w.end_s) AND u.window_id = w.id";
 
 /// One row of [`hit_columns`] plus the snippet.
 type RawHit = (
@@ -675,29 +660,21 @@ struct MeetingDetails {
 
 /// The people part of a meeting's `meetings_fts` row, in its order: each
 /// participant as listed, then the linked people by name. Yields the person's
-/// ID, if linked, the name to show and the indexed text. `relations`:
-/// [`Index::relations_ready`].
+/// ID, if linked, the name to show and the indexed text.
 pub(super) fn people_texts(
     conn: &Connection,
     meeting: &str,
-    relations: bool,
 ) -> Result<Vec<(Option<String>, String, String)>> {
-    let linked = if relations {
-        "SELECT person_id FROM person_meetings
-         WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')"
-    } else {
-        "SELECT person_id FROM participants WHERE meeting_id = ?1
-         UNION SELECT person_id FROM speakers
-         WHERE meeting_id = ?1 AND assignment IN ('confirmed', 'auto')
-         UNION SELECT person_id FROM utterances WHERE meeting_id = ?1"
-    };
     let mut out = Vec::new();
     for sql in [
         "SELECT t.person_id, coalesce(nullif(p.name, ''), nullif(t.name, ''), t.email, ''),
                 coalesce(t.name, '') || ' ' || coalesce(t.email, '')
          FROM participants t LEFT JOIN people p ON p.id = t.person_id
          WHERE t.meeting_id = ?1 ORDER BY t.rowid",
-        &format!("SELECT id, name, name FROM people WHERE id IN ({linked}) ORDER BY name_fold, id"),
+        "SELECT id, name, name FROM people WHERE id IN (
+             SELECT person_id FROM person_meetings
+             WHERE meeting_id = ?1 AND relation IN ('participant', 'speaker', 'line')
+         ) ORDER BY name_fold, id",
     ] {
         let mut statement = conn.prepare_cached(sql).map_err(db)?;
         let mut rows = statement.query([meeting]).map_err(db)?;
@@ -867,26 +844,15 @@ impl Sql {
 
     /// Filters meeting alias `m` on the person: named speakers,
     /// participants (linked person, name or e-mail) and people a line is
-    /// attributed to. `relations`: [`Index::relations_ready`].
-    fn meeting_person_filter(&mut self, q: &SearchQuery, relations: bool) {
+    /// attributed to.
+    fn meeting_person_filter(&mut self, q: &SearchQuery) {
         if let Some(person) = &q.person {
             let n = self.bind(fold(person));
             let ids = person_ids_sql(n);
-            let linked = if relations {
-                format!(
-                    "SELECT meeting_id FROM person_meetings
-                     WHERE relation IN ('participant', 'speaker', 'line') AND person_id IN ({ids})"
-                )
-            } else {
-                format!(
-                    "SELECT meeting_id FROM speakers
-                     WHERE assignment IN ('confirmed', 'auto') AND person_id IN ({ids})
-                     UNION SELECT meeting_id FROM participants WHERE person_id IN ({ids})
-                     UNION SELECT meeting_id FROM utterances WHERE person_id IN ({ids})"
-                )
-            };
             self.push(&format!(
-                " AND (m.id IN ({linked})
+                " AND (m.id IN (SELECT meeting_id FROM person_meetings
+                                WHERE relation IN ('participant', 'speaker', 'line')
+                                  AND person_id IN ({ids}))
                        OR m.id IN (SELECT meeting_id FROM participants
                                    WHERE email_fold = ?{n} OR name_fold = ?{n}))"
             ));
@@ -1065,7 +1031,7 @@ impl Index {
     /// audio indexed as a meeting. Resolve just those imports from disk.
     fn import_kind_fallback(&self) -> Result<Option<crate::Library>> {
         if self.version < super::schema::IMPORT_KIND_VERSION
-            || super::schema::has_mark(&self.conn, super::schema::IMPORT_KIND_BACKFILL)?
+            || super::schema::has_mark(&self.conn, super::schema::MEETINGS_BACKFILL)?
         {
             return crate::Library::open_existing(&self.lib_root).map(Some);
         }
@@ -1295,7 +1261,6 @@ impl Index {
         let Ok(text) = text_match(q) else {
             return Ok(Vec::new());
         };
-        let labels = self.version >= LABELS_VERSION;
         let Some(text) = text else {
             // Drive transcript listings from `meetings_started`
             // (`started_unix DESC, id`) so SQLite stops after the requested
@@ -1312,7 +1277,7 @@ impl Index {
             } else {
                 self.person_utterances_at_least(q, take.clamp(256, MAX_PAGE_SIZE) + 1)?
             };
-            let mut sql = Sql::new(hit_columns(labels));
+            let mut sql = Sql::new(hit_columns());
             if drive_from_meetings {
                 // Else a source or app filter picks its own index, and every
                 // line it leaves is sorted before the first is returned.
@@ -1324,12 +1289,11 @@ impl Index {
                 sql.push(&format!(
                     "u.text, m.started_unix, u.id FROM {} m {by_date} CROSS JOIN utterances u ON u.meeting_id = m.id{}",
                     self.dated_meetings(),
-                    hit_joins_from_meetings(labels),
+                    HIT_NAMES,
                 ));
             } else {
                 sql.push("u.text, m.started_unix, u.id FROM utterances u");
                 sql.push(&hit_joins_ordered(
-                    labels,
                     self.dated_meetings(),
                     q.meeting.is_none(),
                 ));
@@ -1338,7 +1302,6 @@ impl Index {
             sql.person_filter(q, "u");
             if let Some(person) = &q.person
                 && drive_from_meetings
-                && self.relations_ready()?
             {
                 // Skips the meetings they never spoke in, however old theirs
                 // are. `= 1` keeps SQLite on the date-ordered scan.
@@ -1748,7 +1711,6 @@ impl Index {
         let (Some(first), Some(last)) = (uids.iter().min(), uids.iter().max()) else {
             return Ok(HashMap::new());
         };
-        let labels = self.version >= LABELS_VERSION;
         let mut stmt = self
             .conn
             .prepare_cached(&format!(
@@ -1756,8 +1718,8 @@ impl Index {
                  FROM utterances_fts CROSS JOIN utterances u ON u.id = utterances_fts.rowid{}
                  WHERE utterances_fts MATCH ?1 AND utterances_fts.rowid BETWEEN ?2 AND ?3
                    AND +utterances_fts.rowid IN (SELECT value FROM json_each(?4))",
-                hit_columns(labels),
-                hit_joins(labels, "meetings"),
+                hit_columns(),
+                hit_joins("meetings"),
             ))
             .map_err(db)?;
         let ids = serde_json::to_string(uids).map_err(|e| Error::Internal(e.to_string()))?;
@@ -1784,7 +1746,6 @@ impl Index {
             let rows = self.keyword_page_rows(q, None, limit, voices)?;
             return Ok(rows.into_iter().map(|(hit, _)| hit).collect());
         }
-        let labels = self.version >= LABELS_VERSION;
         // Defer snippet() and display-name joins until after bm25 ranking + LIMIT
         // when searching with text and a limit, matching `keyword_page_rows`.
         if let (Some(text), Some(limit)) = (text, limit) {
@@ -1800,23 +1761,22 @@ impl Index {
             return Ok(ids.iter().filter_map(|uid| hits.remove(uid)).collect());
         }
 
-        let mut sql = Sql::new(hit_columns(labels));
+        let mut sql = Sql::new(hit_columns());
         if text.is_some() {
             sql.push(&format!(
                 "snippet(utterances_fts, 0, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
                  FROM utterances_fts JOIN utterances u ON u.id = utterances_fts.rowid"
             ));
-            sql.push(&hit_joins(labels, self.dated_meetings()));
+            sql.push(&hit_joins(self.dated_meetings()));
         } else if q.person.is_none() {
             sql.push(&format!(
                 "u.text FROM {} m CROSS JOIN utterances u ON u.meeting_id = m.id{}",
                 self.dated_meetings(),
-                hit_joins_from_meetings(labels),
+                HIT_NAMES,
             ));
         } else {
             sql.push("u.text FROM utterances u");
             sql.push(&hit_joins_ordered(
-                labels,
                 self.dated_meetings(),
                 q.meeting.is_none(),
             ));
@@ -2091,16 +2051,17 @@ impl Index {
         Ok(out)
     }
 
-    /// The window's longest segment (its whole text as the snippet).
-    fn longest_segment(&self, window: &str) -> Result<Option<SearchHit>> {
-        let labels = self.version >= LABELS_VERSION;
+    /// The window's longest segment (its whole text as the snippet), one of
+    /// its person's when it has one.
+    pub(super) fn longest_segment(&self, window: &str) -> Result<Option<SearchHit>> {
         let sql = format!(
-            "{}u.text FROM utterances u{}
-             WHERE u.window_id = ?1
-             ORDER BY (u.end_s - u.start_s) DESC, u.start_s, u.segment_id
+            "{}u.text FROM windows w CROSS JOIN utterances u{}
+             WHERE w.id = ?1 AND {WINDOW_LINES}
+             ORDER BY u.person_id IS NOT w.person_id, (u.end_s - u.start_s) DESC,
+                      u.start_s, u.segment_id
              LIMIT 1",
-            hit_columns(labels),
-            hit_joins(labels, "meetings"),
+            hit_columns(),
+            hit_joins("meetings"),
         );
         let mut stmt = self.conn.prepare_cached(&sql).map_err(db)?;
         let raw = stmt.query_row([window], raw_hit).optional().map_err(db)?;
@@ -2187,15 +2148,15 @@ impl Index {
                  SELECT w.meeting_id, w.id, w.text_sha256, u.text
                  FROM missing x
                  CROSS JOIN windows w ON w.text_sha256 = x.text_sha256
-                 CROSS JOIN utterances u ON u.window_id = w.id
+                 CROSS JOIN utterances u ON {WINDOW_LINES}
                  ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id"
             ));
             sql
         } else {
-            let mut sql = Sql::new(
+            let mut sql = Sql::new(format!(
                 "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-                 CROSS JOIN utterances u ON u.window_id = w.id",
-            );
+                 CROSS JOIN utterances u ON {WINDOW_LINES}"
+            ));
             let empty = sql.bind(sha256_hex(b""));
             sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
             if let Some(id) = meeting {
@@ -2310,11 +2271,6 @@ impl Index {
                 Some(_) => return Err(invalid_key()),
                 None => ("", ""),
             };
-            let hue = if self.version >= PERSON_HUES_VERSION {
-                "p.hue"
-            } else {
-                "0"
-            };
             let crm_match = if self.version >= PERSON_CRM_VERSION {
                 "AND (p.company IS NULL OR NOT search_has_word(p.company, term.value))
                  AND (p.role IS NULL OR NOT search_has_word(p.role, term.value))"
@@ -2324,7 +2280,7 @@ impl Index {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
-                    "SELECT p.name_fold, p.id, p.name, p.is_self, {hue}
+                    "SELECT p.name_fold, p.id, p.name, p.is_self, p.hue
                  FROM people p
                  WHERE p.name_fold >= ?2 AND (p.name_fold, p.id) > (?2, ?3)
                    AND NOT EXISTS (
@@ -2545,7 +2501,7 @@ impl Index {
                 " AND m.id IN (SELECT value FROM json_each(?{param}))"
             ));
         }
-        sql.meeting_person_filter(q, self.relations_ready()?);
+        sql.meeting_person_filter(q);
         sql.meeting_filters(q, voices)?;
         if text.is_some() {
             sql.push(" ORDER BY bm25(meetings_fts), m.started_unix DESC, m.id, meetings_fts.rowid");
@@ -2627,7 +2583,7 @@ impl Index {
             let mut sql = Sql::new(format!(
                 "SELECT {MEETING_COLUMNS}, NULL, NULL, NULL, m.started_unix FROM {meetings} m WHERE 1 = 1",
             ));
-            sql.meeting_person_filter(q, self.relations_ready()?);
+            sql.meeting_person_filter(q);
             sql.meeting_filters(q, voices)?;
             match after {
                 None => {}
@@ -2686,7 +2642,7 @@ impl Index {
         ));
         let n = sql.bind(text.clone());
         sql.push(&format!(" AND meetings_fts MATCH ?{n}"));
-        sql.meeting_person_filter(q, self.relations_ready()?);
+        sql.meeting_person_filter(q);
         sql.meeting_filters(q, voices)?;
         sql.push(") SELECT fts_row, score, started, mid FROM hits WHERE 1 = 1");
         match after {
@@ -2752,14 +2708,6 @@ impl Index {
         Ok(hits.into_iter().zip(page_keys).collect())
     }
 
-    /// Whether `person_meetings` holds every indexed meeting's people. It
-    /// does not before layout 8, nor after an upgrade from there until the
-    /// next rebuild: read the source tables then.
-    fn relations_ready(&self) -> Result<bool> {
-        Ok(self.version >= RELATIONS_VERSION
-            && !super::schema::relations_rebuild_required(&self.conn)?)
-    }
-
     /// Batch-loads summary/status/import-kind facts and top-N participants for
     /// all distinct meeting IDs in `ids_json` using 2 SQL queries instead of
     /// 2*N per-meeting queries. Shared by [`Self::hydrate_meeting_hits`] and
@@ -2808,28 +2756,7 @@ impl Index {
             }
         }
 
-        let hue = if self.version >= PERSON_HUES_VERSION {
-            "p.hue"
-        } else {
-            "0"
-        };
         let name = display_name_sql("p");
-        let attendees = if self.relations_ready()? {
-            "SELECT DISTINCT pm.meeting_id, pm.person_id
-             FROM person_meetings pm
-             JOIN target_ids t ON t.meeting_id = pm.meeting_id
-             WHERE pm.relation IN ('participant', 'speaker', 'line')"
-        } else {
-            "SELECT pt.meeting_id, pt.person_id FROM participants pt
-             JOIN target_ids t ON t.meeting_id = pt.meeting_id
-             UNION
-             SELECT sp.meeting_id, sp.person_id FROM speakers sp
-             JOIN target_ids t ON t.meeting_id = sp.meeting_id
-             WHERE sp.assignment IN ('confirmed', 'auto')
-             UNION
-             SELECT u.meeting_id, u.person_id FROM utterances u
-             JOIN target_ids t ON t.meeting_id = u.meeting_id"
-        };
         let mut people_by_meeting: HashMap<String, (Vec<MeetingParticipant>, u32)> =
             HashMap::with_capacity(facts_by_meeting.len());
         {
@@ -2837,9 +2764,14 @@ impl Index {
                 .conn
                 .prepare_cached(&format!(
                     "WITH target_ids AS (SELECT DISTINCT value AS meeting_id FROM json_each(?1)),
-                     attendees AS ({attendees}),
+                     attendees AS (
+                         SELECT DISTINCT pm.meeting_id, pm.person_id
+                         FROM person_meetings pm
+                         JOIN target_ids t ON t.meeting_id = pm.meeting_id
+                         WHERE pm.relation IN ('participant', 'speaker', 'line')
+                     ),
                      ranked AS (
-                         SELECT a.meeting_id, p.id, {name} AS display_name, p.is_self, {hue} AS hue,
+                         SELECT a.meeting_id, p.id, {name} AS display_name, p.is_self, p.hue,
                                 count(*) OVER (PARTITION BY a.meeting_id) AS total_people,
                                 row_number() OVER (
                                     PARTITION BY a.meeting_id
@@ -2955,7 +2887,6 @@ impl Index {
         // 2 & 3. Batch facts and top-N participants via shared helper.
         let mut details_by_meeting = self.batch_meeting_details(&ids_json, voices, true)?;
 
-        let relations = self.relations_ready()?;
         let mut out = Vec::with_capacity(rows.len());
         for raw in rows {
             let (
@@ -2992,7 +2923,7 @@ impl Index {
                 matched_person: people
                     .and_then(|people| people.contains('\u{1f}').then_some(people))
                     .map(|people| {
-                        let texts = people_texts(&self.conn, &id, relations)?;
+                        let texts = people_texts(&self.conn, &id)?;
                         let query = q.text.as_deref().unwrap_or_default();
                         Ok::<_, Error>(matched_person(query, &people, texts))
                     })
@@ -3279,11 +3210,6 @@ impl Index {
 
     fn list_people_in_snapshot(&self) -> Result<Vec<PersonSummary>> {
         type Raw = (String, String, bool, i64, Option<String>, Option<String>);
-        let hue = if self.version >= PERSON_HUES_VERSION {
-            "p.hue"
-        } else {
-            "0"
-        };
         let (company, role) = if self.version >= PERSON_CRM_VERSION {
             ("p.company", "p.role")
         } else {
@@ -3293,7 +3219,7 @@ impl Index {
             let mut stmt = self
                 .conn
                 .prepare(&format!(
-                    "SELECT p.id, p.name, p.is_self, {hue}, {company}, {role}
+                    "SELECT p.id, p.name, p.is_self, p.hue, {company}, {role}
                      FROM people p ORDER BY p.name_fold, p.id",
                 ))
                 .map_err(db)?;
@@ -3477,13 +3403,6 @@ impl Index {
     /// which decide (an index row never names anyone by itself).
     /// [`PersonRelation::LiveReview`] only says a live decision awaiting
     /// review targets the person, never that a line or speaker is theirs.
-    ///
-    /// Refused (`schema`, "run `broscribe index rebuild`") while the index
-    /// holds rows written before it recorded relations: a layout older than
-    /// 8 that a read-only open could not upgrade, or one upgraded in place
-    /// and not rebuilt since ([`Index::health`] reports it
-    /// [`super::IndexDatabase::Outdated`] and asks for the rebuild). An empty
-    /// answer is then never passed off as current.
     pub fn person_meeting_candidates(&self, id: &PersonId) -> Result<Vec<PersonMeetingCandidate>> {
         Ok(self
             .person_meeting_candidates_with_dirs(id)?
@@ -3492,22 +3411,12 @@ impl Index {
             .collect())
     }
 
-    fn require_relations(&self) -> Result<()> {
-        if !self.relations_ready()? {
-            return Err(Error::Schema(
-                "the index predates its person relations; run `broscribe index rebuild`".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// The newest finished meeting before `now` that fits an event with `guests` guests, of
     /// whom `known` are in the library: the known ones who were there are more than half of
     /// the event's guests and more than half of the people that meeting identifies. Neither
     /// count has the user. Voices and guests without a person are left out: naming one later
     /// must not count it twice.
     /// Returns its first three open actions, without those an outdated or older summary had.
-    /// Refused like [`Self::person_meeting_candidates`] while the index lacks relations.
     pub fn last_shared_meeting(
         &self,
         known: &BTreeSet<PersonId>,
@@ -3515,7 +3424,6 @@ impl Index {
         now: &DateTime<FixedOffset>,
     ) -> Result<Option<SharedMeeting>> {
         self.read_snapshot_without_vectors(|| {
-            self.require_relations()?;
             let kind = match self.version >= super::schema::IMPORT_KIND_VERSION {
                 true => "m.import_kind = 'meeting'",
                 false => "true",
@@ -3574,7 +3482,6 @@ impl Index {
         id: &PersonId,
     ) -> Result<Vec<(PersonMeetingCandidate, String)>> {
         self.read_snapshot_without_vectors(|| {
-            self.require_relations()?;
             let meetings = self.dated_meetings();
             let rows: Vec<(String, String, String, String)> = {
                 let mut stmt = self

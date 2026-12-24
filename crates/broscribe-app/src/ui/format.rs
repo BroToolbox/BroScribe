@@ -21,6 +21,15 @@ pub(crate) fn voice_label_in(locale: Locale, id: broscribe_core::SpeakerId) -> S
     voice_number_in(locale, id.number())
 }
 
+/// The words the index writes a voice without a name with, as the meeting page does.
+pub(crate) fn voice_words_in(locale: Locale) -> broscribe_core::render::VoiceWords {
+    let unknown = i18n::t_in(locale, Key::MeetingVoiceUnknown);
+    broscribe_core::render::VoiceWords {
+        voice: i18n::t_in(locale, Key::ReviewVoice).to_owned(),
+        microphone: i18n::fmt_in(locale, Key::MeetingVoiceMic, &[("voice", unknown)]),
+    }
+}
+
 /// Numeric part only. Callers supply the localized voice similarity label.
 pub(crate) fn voice_score_number_in(locale: Locale, score: impl Into<f64>) -> String {
     let score = score.into();
