@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use broscribe_core::config::Config;
@@ -52,8 +52,8 @@ use broscribe_core::translation::{Lookup, normalize_lang, source_fingerprint};
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
-    Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
-    check_translation, complete_with_fallback, translation_schema,
+    Attempt, ChainOutput, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, TranslationExpectation,
+    TranslationReply, check_translation, complete_with_fallback, translation_schema,
 };
 use broscribe_models::outbound::{
     AutoApproval, JobApproval, RequestScope, llm_confirmation, llm_provider_ids,
@@ -64,8 +64,9 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    check_llm_confirmation, check_request, claim_and_run, interrupted, neutralise_tags,
-    open_llm_providers_at, publish, record_generation_publication, require_job_confirmation,
+    check_cancelled, check_llm_confirmation, check_request, check_run, claim_and_run,
+    complete_parts, neutralise_tags, open_llm_providers_at, publish, record_generation_publication,
+    require_job_confirmation, rest_of,
 };
 
 /// Queue kind for transcript translations.
@@ -181,7 +182,8 @@ pub struct TranslateOutcome {
     pub model: Option<String>,
     /// Provider requests sent (one per chunk).
     pub chunks: usize,
-    /// Segments of the saved translation, with those kept from before.
+    /// Segments of the saved translation, kept ones included (blank ones are
+    /// not sent).
     pub segments: usize,
     /// Problems of kept but flawed replies (never reply text).
     pub issues: Vec<String>,
@@ -511,19 +513,19 @@ fn units(meeting: &Meeting, wanted: impl Fn(&schema::Segment) -> bool) -> Vec<Un
 
 /// Groups `units` into requests: up to [`CHUNK_SOURCE_CHARS`] characters and
 /// [`CHUNK_MAX_SEGMENTS`] lines, in order; a piece of an oversized segment is
-/// alone in its request. Returns indices into `units`.
-fn plan(units: &[Unit]) -> Vec<Vec<usize>> {
+/// alone in its request.
+fn plan(units: &[Unit]) -> Vec<Vec<&Unit>> {
     let mut chunks = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
+    let mut current: Vec<&Unit> = Vec::new();
     let mut chars = 0;
-    for (i, unit) in units.iter().enumerate() {
+    for unit in units {
         let len = unit.text.chars().count();
         if unit.pieces > 1 {
             if !current.is_empty() {
                 chunks.push(std::mem::take(&mut current));
                 chars = 0;
             }
-            chunks.push(vec![i]);
+            chunks.push(vec![unit]);
             continue;
         }
         if !current.is_empty()
@@ -532,7 +534,7 @@ fn plan(units: &[Unit]) -> Vec<Vec<usize>> {
             chunks.push(std::mem::take(&mut current));
             chars = 0;
         }
-        current.push(i);
+        current.push(unit);
         chars += len;
     }
     if !current.is_empty() {
@@ -605,10 +607,7 @@ fn translate_published(
     }
     let meeting_id = &input.meeting_id;
     let what = format!("translation of {meeting_id} into {}", input.lang);
-    let go_on = || match cancelled {
-        Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
-        _ => Ok(()),
-    };
+    let go_on = || check_run(cancelled, lease, &what);
     go_on()?;
     let meeting = env.lib.load_meeting_without_words(meeting_id)?;
     // The transcript this job was requested for, before anything is sent.
@@ -622,7 +621,10 @@ fn translate_published(
             "{meeting_id} has several lines with the same ID, so it cannot be translated"
         )));
     }
-    let saved = (meeting.translations.get(&input.lang))
+    // Lines are kept only from the very same provider, address and model.
+    let saved = meeting
+        .translations
+        .get(&input.lang)
         .filter(|t| t.destination.is_some() && t.destination == input.provider_confirmation);
     let lookup = saved.map(Lookup::new);
     // The saved translation of a line that did not change since.
@@ -641,63 +643,72 @@ fn translate_published(
         cancelled,
     };
     let schema = translation_schema();
-    let mut by_id: BTreeMap<u32, String> = BTreeMap::new();
-    let mut attempts = Vec::new();
-    let mut issues = Vec::new();
-    // The model every reply reported, if it did.
-    let mut models = Vec::new();
-    // The lines that changed, then the others: these only when no line changed
-    // (the user wants a fresh translation) or another model answered, since
-    // the stored credit names one model for every line.
-    for unchanged in [false, true] {
-        let units = units(&meeting, |s| kept(s).is_some() == unchanged);
-        if units.is_empty() {
-            continue;
-        }
-        let chunks = plan(&units);
-        env.say(format_args!(
-            "{meeting_id}: translating into {} ({} request(s))",
-            input.lang,
-            chunks.len()
-        ));
-        for chunk in &chunks {
-            let lines: Vec<&Unit> = chunk.iter().map(|&i| &units[i]).collect();
-            let expected: Vec<TranslationExpectation> = lines
-                .iter()
-                .map(|u| TranslationExpectation {
-                    id: u.id,
-                    source_nonempty: !u.text.is_empty(),
-                })
-                .collect();
-            let text = prompt(&input.lang, &lines);
-            go_on()?;
-            let out = complete_with_fallback(providers, &text, &schema, timeout, &scope, |v| {
-                check_translation(v, &expected)
+    let send = |lines: &[&Unit]| {
+        let expected: Vec<TranslationExpectation> = lines
+            .iter()
+            .map(|u| TranslationExpectation {
+                id: u.id,
+                source_nonempty: !u.text.is_empty(),
             })
-            .map_err(|e| go_on().err().unwrap_or(e))?;
-            models.push(out.reported_model);
-            attempts.extend(out.attempts);
-            issues.extend(out.issues);
-            for piece in out.value.segments {
-                // The pieces of an oversized segment come in order.
-                let whole = by_id.entry(piece.id).or_default();
-                if !whole.is_empty() {
-                    whole.push_str(piece_separator(&input.lang));
-                }
-                whole.push_str(&piece.text);
-            }
+            .collect();
+        let text = prompt(&input.lang, lines);
+        go_on()?;
+        complete_with_fallback(providers, &text, &schema, timeout, &scope, |v| {
+            check_translation(v, &expected)
+        })
+        .map_err(|e| check_cancelled(cancelled, &what).err().unwrap_or(e))
+    };
+    let mut rest = rest_of(providers);
+    let mut translate = |units: Vec<Unit>| -> Result<Vec<ChainOutput<TranslationReply>>> {
+        let chunks = plan(&units);
+        if !chunks.is_empty() {
+            env.say(format_args!(
+                "{meeting_id}: translating into {} ({} request(s))",
+                input.lang,
+                chunks.len()
+            ));
         }
-        if saved.is_some_and(|t| models.iter().all(|m| *m == t.model)) {
-            break;
-        }
+        complete_parts(chunks.len(), &mut rest, go_on, |i| send(&chunks[i]))
+    };
+    let mut replies = translate(units(&meeting, |s| kept(s).is_none()))?;
+    // Unchanged lines keep their saved translation. They are sent when no line
+    // changed (the user wants a fresh translation) and when another model
+    // answered (or a reply named none when one was saved): the stored credit
+    // names one model for every line.
+    let reuse = !replies.is_empty()
+        && saved.is_some_and(|t| replies.iter().all(|out| out.reported_model == t.model));
+    if !reuse {
+        replies.extend(translate(units(&meeting, |s| kept(s).is_some()))?);
     }
     go_on()?;
-    let Some(reported) = models.first().cloned() else {
+
+    let Some(first) = replies.first() else {
         return Err(Error::InvalidInput(format!(
             "{meeting_id} has no transcript text to translate"
         )));
     };
-    let model = reported.or_else(|| providers[0].model().map(str::to_owned));
+    let model = first
+        .reported_model
+        .clone()
+        .or_else(|| providers[0].model().map(str::to_owned));
+    let one_model = replies.iter().all(|out| out.reported_model == model);
+    let requests = replies.len();
+    let mut attempts = Vec::new();
+    let mut issues = Vec::new();
+    // Put the pieces of oversized segments back together, in order.
+    let mut by_id: BTreeMap<u32, String> = BTreeMap::new();
+    let separator = piece_separator(&input.lang);
+    for out in replies {
+        attempts.extend(out.attempts);
+        issues.extend(out.issues);
+        for piece in out.value.segments {
+            let whole = by_id.entry(piece.id).or_default();
+            if !whole.is_empty() {
+                whole.push_str(separator);
+            }
+            whole.push_str(&piece.text);
+        }
+    }
 
     let segments: Vec<TranslatedSegment> = meeting
         .segments
@@ -709,7 +720,10 @@ fn translate_published(
                 start: s.start,
                 end: s.end,
                 source_text_sha256: sha256_hex(s.text.as_bytes()),
-                text: (by_id.remove(&s.id)).or_else(|| kept(s).map(str::to_owned))?,
+                text: match kept(s) {
+                    Some(text) if reuse => text.to_owned(),
+                    _ => by_id.remove(&s.id)?,
+                },
             })
         })
         .collect();
@@ -717,8 +731,7 @@ fn translate_published(
     let translation = TranscriptTranslation {
         target_lang: input.lang.clone(),
         provider: providers[0].id().to_owned(),
-        destination: (input.provider_confirmation.clone())
-            .filter(|_| models.iter().all(|m| *m == model)),
+        destination: input.provider_confirmation.clone().filter(|_| one_model),
         model: model.clone(),
         translated_at: schema::now(),
         source_fingerprint: input.source_fingerprint.clone(),
@@ -746,7 +759,7 @@ fn translate_published(
         lang: input.lang.clone(),
         provider: providers[0].id().to_owned(),
         model,
-        chunks: models.len(),
+        chunks: requests,
         segments: count,
         issues,
         attempts,

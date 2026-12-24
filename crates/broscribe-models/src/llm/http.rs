@@ -415,6 +415,10 @@ impl LlmProvider for OpenAiHttpProvider {
         Some(&self.http.model)
     }
 
+    fn is_remote_server(&self) -> bool {
+        http_endpoint_is_local(&self.http.url).is_ok_and(|local| !local)
+    }
+
     fn word_list(&self) -> bool {
         (self.http.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
     }
@@ -602,11 +606,9 @@ pub(crate) mod tests {
             OpenAiHttpProvider::new(e, &cfg("https://127.0.0.1:1/v1"), None, None, &unavailable)
                 .unwrap_err();
         assert_eq!(err.code(), crate::TRUST_STORE_UNAVAILABLE, "{err}");
-        assert!(
-            OpenAiHttpProvider::new(e, &cfg("http://127.0.0.1:1/v1"), None, None, &unavailable)
-                .is_ok(),
-            "a local server needs no trust store"
-        );
+        let local =
+            OpenAiHttpProvider::new(e, &cfg("http://127.0.0.1:1/v1"), None, None, &unavailable);
+        assert!(!local.unwrap().is_remote_server(), "needs no trust store");
         let trust = std::sync::Arc::new(FakeTrustStore::default());
         *trust.policy.lock().unwrap() = Some(broscribe_platform::TlsTrust::Certificates(vec![
             vec![0x30, 0x03, 0x02, 0x01, 0x01],
@@ -615,10 +617,30 @@ pub(crate) mod tests {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             trust,
         );
-        assert!(
-            OpenAiHttpProvider::new(e, &cfg("https://api.example.org/v1"), None, None, &system)
-                .is_ok()
-        );
+        let local_https =
+            OpenAiHttpProvider::new(e, &cfg("https://127.0.0.1:1/v1"), None, None, &system);
+        assert!(!local_https.unwrap().is_remote_server());
+        let remote =
+            OpenAiHttpProvider::new(e, &cfg("https://api.example.org/v1"), None, None, &system);
+        assert!(remote.unwrap().is_remote_server());
+        let mut custom_reg = ProviderRegistry::builtin().unwrap();
+        let custom_id = "openai-http-0123456789ab";
+        let mut custom_cfg = cfg("https://api.example.org/v1");
+        custom_cfg.custom = true;
+        custom_reg
+            .insert_custom_http(custom_id, &custom_cfg)
+            .unwrap();
+        let custom_entry = custom_reg.require(custom_id).unwrap();
+        let custom_remote =
+            OpenAiHttpProvider::new(custom_entry, &custom_cfg, None, None, &system).unwrap();
+        assert!(custom_remote.is_remote_server());
+        let mut custom_local_cfg = cfg("http://127.0.0.1:1/v1");
+        custom_local_cfg.custom = true;
+        let custom_local =
+            OpenAiHttpProvider::new(custom_entry, &custom_local_cfg, None, None, &unavailable)
+                .unwrap();
+        assert!(!custom_local.is_remote_server());
+        assert!(!crate::llm::FakeLlm::new("default").is_remote_server());
     }
 
     #[test]

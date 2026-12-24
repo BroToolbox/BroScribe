@@ -1631,12 +1631,96 @@ pub(crate) fn check_cancelled(cancelled: Option<&AtomicBool>, what: &str) -> Res
     }
 }
 
+pub(crate) fn check_run(
+    cancelled: Option<&AtomicBool>,
+    lease: Option<&LeaseHandle>,
+    what: &str,
+) -> Result<()> {
+    check_cancelled(cancelled, what)?;
+    if let Some(lease) = lease
+        && lease.is_lost()
+    {
+        return Err(Error::LeaseLost(format!("job {}", lease.claimed_job().id)));
+    }
+    Ok(())
+}
+
+/// The seconds to rest before the parts of a run go one at a time; `None`
+/// sends groups of four. Only a single server on the network gets groups: with
+/// a fallback list, our own speed would send parts to the next provider.
+pub(crate) fn rest_of(providers: &[&dyn LlmProvider]) -> Option<u8> {
+    let groups = matches!(providers, [only] if only.is_remote_server());
+    (!groups).then_some(0)
+}
+
+/// Sends the parts `0..count` and returns the replies in order. A failure ends
+/// the run with its group. When the server refuses one as too many requests,
+/// the refused parts, with one more chance, and all others go one at a time
+/// after a minute's rest, which asks `go_on` every second.
+pub(crate) fn complete_parts<T: Send>(
+    count: usize,
+    rest: &mut Option<u8>,
+    go_on: impl Fn() -> Result<()>,
+    send: impl Fn(usize) -> Result<ChainOutput<T>> + Sync,
+) -> Result<Vec<ChainOutput<T>>> {
+    let is_limit = |text: &str| {
+        ["HTTP 429", "HTTP 503", "HTTP 529"]
+            .iter()
+            .any(|code| text.contains(code))
+    };
+    let limited = |reply: &Result<ChainOutput<T>>| match reply {
+        Ok(out) => out.attempts.iter().any(|a| is_limit(&a.outcome)),
+        Err(Error::Inference(msg)) => is_limit(msg),
+        Err(_) => false,
+    };
+    let send = &send;
+    let mut replies: Vec<Option<Result<ChainOutput<T>>>> = (0..count).map(|_| None).collect();
+    for (n, group) in replies.chunks_mut(4).enumerate() {
+        if rest.is_some() {
+            break;
+        }
+        std::thread::scope(|scope| {
+            for (i, reply) in group.iter_mut().enumerate() {
+                scope.spawn(move || *reply = Some(send(4 * n + i)));
+            }
+        });
+        // Consent, transcript, lease and cancel errors must not be retried:
+        // they are reported before a provider's failure.
+        let failed = (group.iter_mut())
+            .filter_map(|r| r.take_if(|r| r.is_err() && !limited(r))?.err())
+            .min_by_key(|e| matches!(e, Error::Inference(_)));
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if group.iter().flatten().any(limited) {
+            *rest = Some(60);
+        }
+    }
+    let alone = replies.into_iter().enumerate().map(|(part, reply)| {
+        let refused = match reply {
+            Some(Ok(out)) => return Ok(out),
+            Some(Err(e)) => Some(e.to_string()),
+            None => None,
+        };
+        for _ in 0..rest.replace(0).unwrap_or(0) {
+            go_on()?;
+            std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 1 }));
+        }
+        let mut out = send(part)?;
+        let provider = out.provider.clone();
+        let earlier = refused.map(|outcome| Attempt { provider, outcome });
+        out.attempts.splice(0..0, earlier);
+        Ok(out)
+    });
+    alone.collect()
+}
+
 /// Runs a transcript generation over `chunks`: one call for a single chunk,
 /// else chunk notes reduced level by level ([`reduce_levels`]) with the
 /// Word-list fallback loop. Returns the final [`ChainOutput`] with all
 /// intermediate attempts and issues folded in, in order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_in_parts<T>(
+pub(crate) fn generate_in_parts<T: Send>(
     env: &Env<'_>,
     meeting: &Meeting,
     providers: &[&dyn LlmProvider],
@@ -1647,16 +1731,18 @@ pub(crate) fn generate_in_parts<T>(
     cancelled: Option<&AtomicBool>,
     what: &str,
     auto: AutoApproval<'_>,
-    check: impl Fn(&Value) -> broscribe_models::llm::Verdict<T>,
-    map_prompt: impl Fn(&Chunk, Option<Part>) -> String,
+    check: impl Fn(&Value) -> broscribe_models::llm::Verdict<T> + Sync,
+    map_prompt: impl Fn(&Chunk, Option<Part>) -> String + Sync,
     size: impl Fn(&T) -> usize,
     reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
 ) -> Result<ChainOutput<T>> {
+    let lib = env.lib;
+    let go_on = || check_run(cancelled, lease, what);
     // A failure after an interruption is the interruption.
     let complete = |writers: &[&dyn LlmProvider], prompt: &str, from_word_list, failed: &mut _| {
-        check_cancelled(cancelled, what)?;
+        go_on()?;
         let scope = RequestScope::Transcript {
-            library: env.lib,
+            library: lib,
             snapshot: meeting,
             job: lease.map(|lease| JobApproval {
                 lease,
@@ -1681,6 +1767,7 @@ pub(crate) fn generate_in_parts<T>(
         )?
     } else {
         let mut writers = providers.to_vec();
+        let mut rest = rest_of(&writers);
         // Why the earlier round failed, for an error that ends the next one.
         let mut before = String::new();
         loop {
@@ -1688,17 +1775,27 @@ pub(crate) fn generate_in_parts<T>(
             let mut kept = false;
             let mut failed = Vec::new();
             let mut pass = || {
-                let mut listed = false;
-                let mut parts = Vec::with_capacity(chunks.len());
-                for (i, chunk) in chunks.iter().enumerate() {
+                let parallel = rest.is_none();
+                let had_word_list = parallel && writers.iter().any(|p| p.word_list());
+                let replies = complete_parts(chunks.len(), &mut rest, go_on, |i| {
+                    let chunk = &chunks[i];
                     let part = Part {
                         index: i + 1,
                         count: chunks.len(),
                         from_s: chunk.from_s,
                         to_s: chunk.to_s,
                     };
-                    let out =
-                        complete(&writers, &map_prompt(chunk, Some(part)), false, &mut failed)?;
+                    let mut discarded = Vec::new();
+                    complete(
+                        &writers,
+                        &map_prompt(chunk, Some(part)),
+                        false,
+                        &mut discarded,
+                    )
+                })?;
+                let mut listed = had_word_list && writers.iter().any(|p| !p.word_list());
+                let mut parts = Vec::with_capacity(chunks.len());
+                for (chunk, out) in chunks.iter().zip(replies) {
                     listed |= out.word_list;
                     attempts.extend(out.attempts);
                     issues.extend(out.issues);
@@ -2631,8 +2728,9 @@ pub(crate) mod tests {
     use broscribe_core::ops;
     use broscribe_core::schema::{Segment, Source, Speaker};
     use broscribe_models::llm::FakeLlm;
-    use broscribe_models::llm::{Completion, ProviderPurpose};
+    use broscribe_models::llm::{Completion, ProviderPurpose, Verdict, complete_with_fallback};
     use serde_json::json;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::testutil::Fixture;
@@ -5837,6 +5935,244 @@ endpoint = "chat/completions"
                 assert!(g.len() <= REDUCE_FAN_IN);
                 assert!(g.len() <= 2 || sizes[g.clone()].iter().sum::<usize>() <= 400);
             }
+        }
+    }
+
+    /// A server on the network that admits ten requests a minute. The clock is
+    /// simulated: a request sent alone (on the test's thread) takes seven
+    /// seconds, a second of rest takes one, and a group takes none.
+    struct Limited {
+        test: std::thread::ThreadId,
+        status: u16,
+        clock: Mutex<(u32, Vec<u32>)>,
+    }
+
+    impl LlmProvider for Limited {
+        fn id(&self) -> &str {
+            "limited"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn is_remote_server(&self) -> bool {
+            true
+        }
+        fn complete_json(&self, _: &str, _: &Value, _: Duration) -> Result<Completion> {
+            let mut clock = self.clock.lock().unwrap();
+            let now = clock.0;
+            if clock.1.iter().filter(|&&at| at + 60 > now).count() >= 10 {
+                return Err(Error::Inference(format!("limited: HTTP {}", self.status)));
+            }
+            clock.1.push(now);
+            if std::thread::current().id() == self.test {
+                clock.0 += 7;
+            }
+            Ok(Completion {
+                value: json!({}),
+                reported_model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_limit_per_minute_does_not_fail_a_run_that_works_one_at_a_time() {
+        for status in [429, 503, 529] {
+            for lone in [true, false] {
+                let server = Limited {
+                    test: std::thread::current().id(),
+                    status,
+                    clock: Mutex::default(),
+                };
+                let mut rest = rest_of(&[&server]);
+                assert_eq!(rest, None, "a remote server gets groups");
+                if lone {
+                    rest = Some(0);
+                }
+                let tick = || {
+                    server.clock.lock().unwrap().0 += 1;
+                    Ok(())
+                };
+                let out = complete_parts(45, &mut rest, tick, |part| {
+                    let (schema, scope) = (json!({}), RequestScope::Direct);
+                    let check = |_: &Value| Verdict::Accept(part);
+                    complete_with_fallback(&[&server], "", &schema, DEFAULT_TIMEOUT, &scope, check)
+                })
+                .unwrap();
+                assert!(out.iter().map(|o| o.value).eq(0..45), "in order");
+                assert_eq!(rest, Some(0), "one at a time for the rest of the run");
+                assert_eq!(server.clock.lock().unwrap().1.len(), 45);
+                // The refused parts say so in the report.
+                let refused = out.iter().filter(|o| o.attempts.len() > 1).count();
+                assert_eq!(refused, if lone { 0 } else { 2 }, "status {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_in_a_group_ends_the_run_and_comes_before_a_provider_failure() {
+        for refusal in [
+            Error::ConsentRequired("withdrawn".into()),
+            // A non-provider refusal mentioning a limit code is never retried.
+            Error::ConsentRequired("withdrawn after HTTP 429".into()),
+        ] {
+            let sent = Mutex::new(Vec::new());
+            let out = complete_parts::<()>(
+                10,
+                &mut None,
+                || Ok(()),
+                |part| {
+                    sent.lock().unwrap().push(part);
+                    Err(match part {
+                        2 => Error::ConsentRequired(refusal.to_string()),
+                        1 => Error::Inference("fake: HTTP 429".into()),
+                        _ => Error::Inference("fake: HTTP 500".into()),
+                    })
+                },
+            );
+            assert_eq!(out.unwrap_err().code(), "consent_required");
+            let mut sent = sent.into_inner().unwrap();
+            sent.sort_unstable();
+            assert_eq!(sent, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_rate_limit_rest_stops_before_retrying() {
+        for code in ["interrupted", "lease_lost"] {
+            let ticks = std::sync::atomic::AtomicUsize::new(0);
+            let sent = Mutex::new(Vec::new());
+            let mut rest = None;
+            let out = complete_parts::<usize>(
+                10,
+                &mut rest,
+                || {
+                    if ticks.fetch_add(1, Ordering::SeqCst) >= 4 {
+                        return Err(if code == "interrupted" {
+                            interrupted("test")
+                        } else {
+                            Error::LeaseLost("job test".into())
+                        });
+                    }
+                    Ok(())
+                },
+                |part| {
+                    sent.lock().unwrap().push(part);
+                    if part == 2 {
+                        return Err(Error::Inference("fake: HTTP 429".into()));
+                    }
+                    Ok(ChainOutput {
+                        value: part,
+                        provider: "fake".into(),
+                        requested_model: None,
+                        reported_model: None,
+                        attempts: Vec::new(),
+                        issues: Vec::new(),
+                        word_list: false,
+                    })
+                },
+            );
+            assert_eq!(out.unwrap_err().code(), code);
+            assert_eq!(ticks.load(Ordering::SeqCst), 5);
+            let mut sent = sent.into_inner().unwrap();
+            sent.sort_unstable();
+            assert_eq!(sent, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn long_summaries_and_templates_send_four_parts_at_a_time_in_order() {
+        /// Holds map replies until four ran together, tagging each part with
+        /// its part number so the reduce prompt proves original part order.
+        struct Remote {
+            template: bool,
+            deadline: std::time::Instant,
+            running: Mutex<(usize, usize)>,
+            reduce_prompts: Mutex<Vec<String>>,
+        }
+        impl LlmProvider for Remote {
+            fn id(&self) -> &str {
+                "remote"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                let marker = prompt.split("This is part ").nth(1).and_then(|rest| {
+                    rest.split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                });
+                let text = if let Some(part) = marker {
+                    {
+                        let mut running = self.running.lock().unwrap();
+                        running.0 += 1;
+                        running.1 = running.1.max(running.0);
+                    }
+                    while self.running.lock().unwrap().1 < 4
+                        && std::time::Instant::now() < self.deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.running.lock().unwrap().0 -= 1;
+                    format!("PART_MARKER_{part}")
+                } else {
+                    self.reduce_prompts.lock().unwrap().push(prompt.to_owned());
+                    "Final merged output.".to_owned()
+                };
+                let value = if self.template {
+                    json!({"markdown": text})
+                } else {
+                    json!({
+                        "summary": text,
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    })
+                };
+                Ok(Completion {
+                    value,
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 6);
+        let template = templates::get(&fx.input, "meddic").unwrap();
+        for is_template in [false, true] {
+            let llm = Remote {
+                template: is_template,
+                deadline: std::time::Instant::now() + Duration::from_secs(10),
+                running: Mutex::default(),
+                reduce_prompts: Mutex::default(),
+            };
+            if is_template {
+                let out = crate::template::tests::run(&fx.env(), &[&llm], &id, &template);
+                assert_eq!(out.chunks, 6);
+            } else {
+                let out = enrich(&fx.env(), &[&llm], &id).unwrap();
+                assert_eq!(out.chunks, 6);
+            }
+            assert_eq!(
+                *llm.running.lock().unwrap(),
+                (0, 4),
+                "template={is_template}: single remote server gets groups of four"
+            );
+            assert_eq!(rest_of(&[&llm, &llm]), Some(0));
+            let reduces = llm.reduce_prompts.into_inner().unwrap();
+            assert_eq!(reduces.len(), 1);
+            let positions: Vec<usize> = (1..=6)
+                .map(|part| {
+                    reduces[0]
+                        .find(&format!("PART_MARKER_{part}"))
+                        .unwrap_or_else(|| panic!("missing PART_MARKER_{part}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "template={is_template}: reduce must see parts in exact order: {positions:?}"
+            );
         }
     }
 

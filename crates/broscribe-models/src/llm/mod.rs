@@ -64,6 +64,11 @@ pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     /// Model requested for this provider's calls, if any (`None`: the CLI's default).
     fn model(&self) -> Option<&str>;
+    /// Whether it is a server on the network, which can answer several
+    /// requests at once.
+    fn is_remote_server(&self) -> bool {
+        false
+    }
     /// Whether its last request may have carried the Word list, so that the
     /// reply can hold what only that list says.
     fn word_list(&self) -> bool {
