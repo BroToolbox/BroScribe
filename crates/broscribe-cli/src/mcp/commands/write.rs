@@ -695,7 +695,7 @@ impl Server {
                 "Export meeting sections to a new .md/.txt/.json/.srt file outside library/data dir.",
                 |p: ExportFileInput| {
                     Command::Export(ExportArgs {
-                        meeting: p.meeting_id,
+                        meeting: Some(p.meeting_id),
                         format: p.format,
                         include: p.include,
                         no_timestamps: p.no_timestamps,
@@ -705,6 +705,7 @@ impl Server {
                         include_saved_notes: p.include_saved_notes.unwrap_or(false),
                         include_timed_notes: p.include_timed_notes,
                         saved_notes_revision: None,
+                        ..ExportArgs::default()
                     })
                 },
             ),

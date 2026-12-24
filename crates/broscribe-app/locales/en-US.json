@@ -508,12 +508,16 @@
   "maintenance.apply_stays": "Transcripts, summaries, names, learned voices and the saved retention rule.",
   "maintenance.apply_title": "Apply the retention rule now?",
   "maintenance.auto_named": "Automatically named",
-  "maintenance.bulk": "Summarize meetings without a summary",
+  "maintenance.bulk": "Summarize meetings in bulk",
   "maintenance.bulk_button": "Summarize meetings",
-  "maintenance.bulk_changes": "The preview found {meetings} without a summary. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
+  "maintenance.bulk_changes": "The preview found {meetings} across the whole library without a summary. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
+  "maintenance.bulk_changes_outdated_only": "The preview found {replacing} across the whole library with an outdated summary that will be replaced. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
+  "maintenance.bulk_changes_with_outdated": "The preview found {meetings} across the whole library: {missing} without a summary and {replacing} with an outdated summary that will be replaced. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
+  "maintenance.bulk_refresh_result": "Summarized {done} · Queued {queued} · Failed {failed}.",
   "maintenance.bulk_result": "Summarized {done} · Queued {queued} · Summaries already saved {skipped} · Failed {failed}.",
   "maintenance.bulk_sharing": "BroScribe can send meeting dates, transcript text, your word list and related text context to {destinations}. Audio and voice data stay on this computer.",
   "maintenance.bulk_stays": "Transcripts and existing summaries.",
+  "maintenance.bulk_stays_outdated": "Transcripts, up-to-date summaries, and your manual edits to action items.",
   "maintenance.bulk_title": "Summarize meetings in bulk?",
   "maintenance.changed": "Meetings changed since preview",
   "maintenance.check": "Check the library",
@@ -604,6 +608,7 @@
   "maintenance.needs_rebuild": "The search index needs a rebuild.",
   "maintenance.newly_due": "When the rule waits for names, naming the last unresolved speaker can make a recording due during this recheck.",
   "maintenance.no_summary": "No meetings currently need a first summary.",
+  "maintenance.no_summary_or_outdated": "No meetings currently need a summary or have an outdated summary.",
   "maintenance.not_indexed": {
     "one": "{n} library file could not be indexed.",
     "other": "{n} library files could not be indexed."
@@ -3236,6 +3241,8 @@
   "library.has_summary": "Has a summary",
   "library.no_summary": "No summary",
   "library.remove_filter": "Remove filter {value}",
+  "library.summarize_missing": "Summarize missing (whole library)…",
+  "library.summarize_missing_tooltip": "Opens Settings to preview and summarize eligible meetings across the whole library, not only the current filter.",
   "actions.new": "New action",
   "actions.short": "Action",
   "actions.new_here": "Add an action to this meeting",
@@ -3362,6 +3369,15 @@
   "actions.source_summaries": {
     "one": "{n} meeting summary",
     "other": "{n} meeting summaries"
+  },
+  "actions.copy_list": "Copy list",
+  "actions.copied_actions": {
+    "one": "Copied {n} action item.",
+    "other": "Copied {n} action items."
+  },
+  "actions.copied_decisions": {
+    "one": "Copied {n} decision.",
+    "other": "Copied {n} decisions."
   },
   "delete.meeting.title": "Delete meeting permanently?",
   "delete.meeting.named": "Delete “{title}” permanently?",
@@ -5220,8 +5236,9 @@
   "settings.summaries.draft_dialog_title": "Save the summary instructions?",
   "settings.summaries.draft_dont_save": "Don't save",
   "settings.summaries.draft_save": "Save",
-  "settings.summaries.bulk_heading": "Meetings without a summary",
-  "settings.summaries.bulk_help": "Preview eligible meetings that have no summary, then summarize them in one batch.",
+  "settings.summaries.bulk_heading": "Batch summaries",
+  "settings.summaries.bulk_help": "Preview eligible meetings across the whole library, then summarize them in one batch. Only meetings without a summary are included unless you include outdated summaries.",
+  "settings.summaries.bulk_include_outdated": "Include outdated summaries",
   "settings.summaries.bulk_button": "Preview summaries",
   "settings.summaries.bulk_busy": "Summaries are being generated.",
   "settings.summaries.bulk_no_provider": "Turn on an AI provider first.",

@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use broscribe_core::config::{AutoEnrich, ProviderConfig};
 use broscribe_core::index::Index;
@@ -409,6 +410,66 @@ fn lines_with_one_id_are_refused_before_anything_is_sent() {
     assert_eq!(llm.inner.calls(), 0);
     let after = fx.lib.load_meeting(&id).unwrap();
     assert_eq!(after.translations, meeting.translations);
+}
+
+#[test]
+fn a_single_server_on_the_network_gets_four_requests_at_a_time() {
+    /// Holds each reply until four requests ran together, or the deadline.
+    struct Remote {
+        deadline: std::time::Instant,
+        running: Mutex<(usize, usize)>,
+    }
+    impl LlmProvider for Remote {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn is_remote_server(&self) -> bool {
+            true
+        }
+        fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+            {
+                let mut running = self.running.lock().unwrap();
+                running.0 += 1;
+                running.1 = running.1.max(running.0);
+            }
+            while self.running.lock().unwrap().1 < 4 && std::time::Instant::now() < self.deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.running.lock().unwrap().0 -= 1;
+            Ok(Completion {
+                value: reply_for(prompt),
+                reported_model: None,
+            })
+        }
+    }
+    // The worker runs the app's translations with an empty config in `env`.
+    let fx = Fixture::new();
+    assert!(fx.config.providers.is_empty());
+    // One line cut into pieces, then ordinary ones.
+    let long = "word ".repeat(CHUNK_SOURCE_CHARS / 2);
+    let mut segments = vec![seg(0, Some(1), 0.0, long.trim())];
+    segments.extend((1..200).map(|i| seg(i, Some(1), f64::from(i) * 5.0, &format!("Line {i}."))));
+    let id = add_meeting(&fx, segments);
+    let job = enqueue(&fx, &id, "es").unwrap();
+    let llm = Remote {
+        deadline: std::time::Instant::now() + Duration::from_secs(10),
+        running: Mutex::default(),
+    };
+    let (out, _lease) = run_job(&fx, &job, &llm);
+    assert_eq!(out.unwrap().chunks, 8);
+    assert_eq!(*llm.running.lock().unwrap(), (0, 4));
+    // A list with a fallback, a local server and an agent CLI: one at a time.
+    assert_eq!(rest_of(&[&llm, &llm]), Some(0));
+    assert_eq!(rest_of(&[&Echo::new()]), Some(0));
+    let saved = &fx.lib.load_meeting(&id).unwrap().translations["es"].segments;
+    assert_eq!(saved.len(), 200);
+    assert_eq!(saved[0].text.replace("es:", ""), long.trim());
+    for line in &saved[1..] {
+        assert_eq!(line.text, format!("es:Line {}.", line.segment_id));
+    }
 }
 
 #[test]

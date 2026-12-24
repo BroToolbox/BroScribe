@@ -2505,3 +2505,261 @@ fn actions_opened_from_a_meeting_never_show_the_rows_of_the_one_before(cx: &mut 
         assert!(words.read(cx).focus_handle(cx).contains_focused(window, cx));
     });
 }
+
+#[gpui::test]
+fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_status_notice(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, _) = seed(&lib, 0);
+    // Attach private Saved Notes to verify Copy list never leaks notes_body,
+    // and mark the second meeting's action Done to verify status formatting.
+    ops::with_index(&lib, |tx, index| {
+        let mut m1 = tx.load_meeting(&first)?;
+        m1.notes_body = Some("PRIVATE_SAVED_NOTE_DO_NOT_COPY".into());
+        tx.save_meeting(&m1)?;
+        index.upsert_meeting(tx, &m1)?;
+        ops::set_action_status(tx, index, &second, "action-1", ActionStatus::Done)
+    })
+    .unwrap();
+
+    let lib_root = lib.root().to_path_buf();
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.run_until_parked();
+
+    // Filter Actions to the first meeting only, then click "Copy list".
+    view.update(visual, |view, cx| {
+        view.filters.meeting = Some(first.clone());
+        view.filter_changed(false, cx);
+    });
+    visual.run_until_parked();
+    let copy_bounds = visual
+        .debug_bounds("actions-copy-list")
+        .expect("Copy list button");
+    visual.simulate_click(copy_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+
+    let copied_actions = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("actions copied to clipboard");
+    assert!(
+        copied_actions.contains("- [ ] Calibrate compass"),
+        "{copied_actions}"
+    );
+    assert!(
+        copied_actions.contains("Synthetic trial"),
+        "{copied_actions}"
+    );
+    assert!(
+        !copied_actions.contains("Synthetic rehearsal"),
+        "must only copy currently visible filtered rows: {copied_actions}"
+    );
+    assert!(
+        !copied_actions.contains("PRIVATE_SAVED_NOTE_DO_NOT_COPY"),
+        "must never copy private Saved Notes: {copied_actions}"
+    );
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        let status = tree.find("actions-copy-status");
+        assert_eq!(tree.nodes[status].role, "Status");
+        assert_eq!(tree.read(status).1, "Copied 1 action item.");
+    });
+
+    // While a debounced filter read is still pending, Copy list is disabled and
+    // refuses to overwrite a distinct clipboard sentinel with stale rows.
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "SENTINEL_PRIOR_CLIPBOARD".into(),
+    ));
+    view.update(visual, |view, cx| {
+        view.filters.words = "unmatched-pending-token".into();
+        view.filter_changed(true, cx);
+    });
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let copy_snap = gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|n| {
+                n.path()
+                    .last()
+                    .is_some_and(|part| part.to_string() == "actions-copy-list")
+            })
+            .expect("Copy list button snapshot");
+        assert_eq!(
+            copy_snap.disabled(),
+            Some(true),
+            "Copy list must be disabled while a filter read is pending"
+        );
+    });
+    view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        Some("SENTINEL_PRIOR_CLIPBOARD".into()),
+        "copy_list must not overwrite clipboard with stale rows while a filter read is pending"
+    );
+
+    // Clear filter so both Open and Done actions are visible, and copy again.
+    view.update_in(visual, |view, window, cx| view.clear(window, cx));
+    visual.run_until_parked();
+    let copy_bounds = visual.debug_bounds("actions-copy-list").unwrap();
+    visual.simulate_click(copy_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    let both_actions = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(
+        both_actions.contains("- [ ] Calibrate compass"),
+        "{both_actions}"
+    );
+    assert!(
+        both_actions.contains("- [x] Calibrate compass"),
+        "{both_actions}"
+    );
+    assert!(both_actions.contains("Synthetic trial"), "{both_actions}");
+    assert!(
+        both_actions.contains("Synthetic rehearsal"),
+        "{both_actions}"
+    );
+
+    // Click the real Decisions tab: previous Actions copy notice clears via the
+    // real tab-click handler; clicking Copy list copies visible decisions grouped
+    // by meeting title with accessible notice.
+    let decisions_tab = visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| node.role() == Some(gpui::Role::Tab) && node.label() == Some("Decisions"))
+            .expect("Decisions tab")
+            .bounds()
+    });
+    visual.simulate_click(decisions_tab.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
+            "clicking Decisions tab must clear previous Actions copy notice"
+        );
+    });
+    let copy_bounds = visual.debug_bounds("actions-copy-list").unwrap();
+    visual.simulate_click(copy_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    let copied_decisions = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(
+        copied_decisions.contains("Synthetic trial"),
+        "{copied_decisions}"
+    );
+    assert!(
+        copied_decisions.contains("- Use compass"),
+        "{copied_decisions}"
+    );
+    assert!(
+        !copied_decisions.contains("PRIVATE_SAVED_NOTE_DO_NOT_COPY"),
+        "{copied_decisions}"
+    );
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        let status = tree.find("actions-copy-status");
+        assert_eq!(tree.nodes[status].role, "Status");
+        assert_eq!(tree.read(status).1, "Copied 2 decisions.");
+    });
+
+    // Opening the new-action editor from Decisions switches back to Actions via
+    // set_pane and clears the Decisions copy notice.
+    view.update_in(visual, |view, window, cx| {
+        view.begin(None, None, None, window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
+            "switching back to Actions via + New action must clear Decisions copy notice"
+        );
+    });
+    view.update_in(visual, |view, window, cx| {
+        view.cancel_editor(window, cx);
+    });
+    visual.run_until_parked();
+
+    // Filter so nothing matches: Copy list is disabled and leaves clipboard unchanged.
+    view.update(visual, |view, cx| {
+        view.filters.words = "unmatched-synthetic-token-xyz".into();
+        view.filter_changed(false, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
+            "filter change clears stale copy notice"
+        );
+    });
+    let before = visual.read_from_clipboard().and_then(|item| item.text());
+    let copy_bounds = visual.debug_bounds("actions-copy-list").unwrap();
+    visual.simulate_click(copy_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        before
+    );
+
+    // On a failed filter read while stale results remain loaded, Copy list is
+    // disabled and refuses to overwrite the clipboard.
+    view.update_in(visual, |view, window, cx| view.clear(window, cx));
+    visual.run_until_parked();
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "SENTINEL_FAILED_READ_CLIPBOARD".into(),
+    ));
+    std::fs::remove_dir_all(lib_root.join(".index")).unwrap();
+    view.update(visual, |view, cx| {
+        view.filters.words = "triggers-failed-read".into();
+        view.filter_changed(false, cx);
+    });
+    visual.run_until_parked();
+    assert!(
+        view.read_with(visual, |view, _| {
+            view.results.is_some() && view.read_error.is_some()
+        }),
+        "failed filter read should retain stale results while setting read_error"
+    );
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("actions-read-error");
+        let copy_snap = gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|n| {
+                n.path()
+                    .last()
+                    .is_some_and(|part| part.to_string() == "actions-copy-list")
+            })
+            .expect("Copy list button snapshot on failed read");
+        assert_eq!(
+            copy_snap.disabled(),
+            Some(true),
+            "Copy list must be disabled after a failed filter read"
+        );
+    });
+    view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
+    assert_eq!(
+        visual.read_from_clipboard().and_then(|item| item.text()),
+        Some("SENTINEL_FAILED_READ_CLIPBOARD".into()),
+        "copy_list must not overwrite clipboard after a failed filter read"
+    );
+}

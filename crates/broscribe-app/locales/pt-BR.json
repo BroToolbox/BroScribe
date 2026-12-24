@@ -508,12 +508,16 @@
   "maintenance.apply_stays": "Transcrições, resumos, nomes, vozes aprendidas e a regra de retenção salva.",
   "maintenance.apply_title": "Aplicar a regra de retenção agora?",
   "maintenance.auto_named": "Nomes atribuídos automaticamente",
-  "maintenance.bulk": "Resumir reuniões sem resumo",
+  "maintenance.bulk": "Resumir reuniões em lote",
   "maintenance.bulk_button": "Resumir reuniões",
-  "maintenance.bulk_changes": "A prévia encontrou {meetings} sem resumo. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
+  "maintenance.bulk_changes": "A prévia encontrou {meetings} sem resumo em toda a biblioteca. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
+  "maintenance.bulk_changes_outdated_only": "A prévia encontrou {replacing} em toda a biblioteca com resumo desatualizado que será substituído. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
+  "maintenance.bulk_changes_with_outdated": "A prévia encontrou {meetings} em toda a biblioteca: {missing} sem resumo e {replacing} com resumo desatualizado que será substituído. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
+  "maintenance.bulk_refresh_result": "Resumos gerados {done} · Na fila {queued} · Falhas {failed}.",
   "maintenance.bulk_result": "Resumos gerados {done} · Na fila {queued} · Resumos já salvos {skipped} · Falhas {failed}.",
   "maintenance.bulk_sharing": "O BroScribe pode enviar as datas das reuniões, o texto das transcrições, sua lista de palavras e o contexto em texto relacionado para {destinations}. O áudio e os dados de voz ficam neste computador.",
   "maintenance.bulk_stays": "Transcrições e resumos existentes.",
+  "maintenance.bulk_stays_outdated": "Transcrições, resumos atualizados e suas edições manuais em itens de ação.",
   "maintenance.bulk_title": "Resumir reuniões em lote?",
   "maintenance.changed": "Reuniões alteradas desde a prévia",
   "maintenance.check": "Verificar a biblioteca",
@@ -604,6 +608,7 @@
   "maintenance.needs_rebuild": "É preciso reconstruir o índice de busca.",
   "maintenance.newly_due": "Se a regra aguarda os nomes, identificar o último falante sem nome pode permitir a exclusão de uma gravação durante esta verificação.",
   "maintenance.no_summary": "Nenhuma reunião precisa de um primeiro resumo no momento.",
+  "maintenance.no_summary_or_outdated": "Nenhuma reunião precisa de resumo ou tem um resumo desatualizado no momento.",
   "maintenance.not_indexed": {
     "one": "Não foi possível indexar {n} arquivo da biblioteca.",
     "other": "Não foi possível indexar {n} arquivos da biblioteca."
@@ -3173,6 +3178,8 @@
   "library.has_summary": "Com resumo",
   "library.no_summary": "Sem resumo",
   "library.remove_filter": "Remover filtro {value}",
+  "library.summarize_missing": "Resumir reuniões sem resumo (toda a biblioteca)…",
+  "library.summarize_missing_tooltip": "Abre as Configurações para pré-visualizar e resumir reuniões elegíveis em toda a biblioteca, não apenas o filtro atual.",
   "actions.new": "Nova ação",
   "actions.short": "Ação",
   "actions.new_here": "Adicionar uma ação a esta reunião",
@@ -3299,6 +3306,15 @@
   "actions.source_summaries": {
     "one": "{n} resumo de reunião",
     "other": "{n} resumos de reuniões"
+  },
+  "actions.copy_list": "Copiar lista",
+  "actions.copied_actions": {
+    "one": "{n} ação copiada.",
+    "other": "{n} ações copiadas."
+  },
+  "actions.copied_decisions": {
+    "one": "{n} decisão copiada.",
+    "other": "{n} decisões copiadas."
   },
   "delete.meeting.title": "Excluir reunião permanentemente?",
   "delete.meeting.named": "Excluir “{title}” permanentemente?",
@@ -5013,8 +5029,9 @@
   "settings.summaries.draft_dialog_title": "Salvar as instruções de resumo?",
   "settings.summaries.draft_dont_save": "Não salvar",
   "settings.summaries.draft_save": "Salvar",
-  "settings.summaries.bulk_heading": "Reuniões sem resumo",
-  "settings.summaries.bulk_help": "Pré-visualize reuniões elegíveis que não têm resumo e resuma-as em um só lote.",
+  "settings.summaries.bulk_heading": "Resumos em lote",
+  "settings.summaries.bulk_help": "Pré-visualize reuniões elegíveis em toda a biblioteca e resuma-as em um só lote. Apenas reuniões sem resumo são incluídas, a menos que você inclua resumos desatualizados.",
+  "settings.summaries.bulk_include_outdated": "Incluir resumos desatualizados",
   "settings.summaries.bulk_button": "Pré-visualizar resumos",
   "settings.summaries.bulk_busy": "Os resumos estão sendo gerados.",
   "settings.summaries.bulk_no_provider": "Ative um provedor de IA primeiro.",

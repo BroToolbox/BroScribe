@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::config::{Config, validate_model_name};
 use broscribe_core::confirmation::{self, Preview};
-use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::{ImportKind, Meeting, Source};
 use broscribe_core::templates;
@@ -36,9 +35,9 @@ use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
-    ApprovalAtSave, EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS,
-    automatic_confirmation, enqueue_enrich, enqueue_enrich_request, enqueue_requested_enrich,
-    has_input, run_enrich_interactive,
+    ApprovalAtSave, EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, TEMPLATE_CHANGED,
+    TemplateSnapshot, automatic_confirmation, enqueue_enrich, enqueue_enrich_request,
+    enqueue_requested_enrich, has_input, resolve_template_snapshot, run_enrich_interactive,
 };
 use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
@@ -119,79 +118,59 @@ fn eligible_for_enrichment(meeting: &Meeting, missing_only: bool) -> bool {
         && has_input(meeting)
 }
 
+/// One eligible meeting bound to both its transcript revision and the digest
+/// of any existing summary that would be replaced.
+#[derive(Clone, Debug, serde::Serialize)]
+struct EnrichTarget {
+    revision: TranscriptRevision,
+    existing_enrichment: Option<String>,
+}
+
+impl EnrichTarget {
+    fn capture(meeting: &Meeting) -> Result<Self> {
+        Ok(Self {
+            revision: TranscriptRevision::capture(meeting)?,
+            existing_enrichment: meeting
+                .enrichment
+                .as_ref()
+                .map(confirmation::digest)
+                .transpose()?,
+        })
+    }
+
+    fn meeting(&self) -> &MeetingId {
+        self.revision.meeting()
+    }
+}
+
+fn replacing_count(targets: &[EnrichTarget]) -> usize {
+    targets
+        .iter()
+        .filter(|target| target.existing_enrichment.is_some())
+        .count()
+}
+
 /// Meetings with transcript or user context and no current enrichment.
-fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<TranscriptRevision>> {
-    let mut revisions = Vec::new();
-    let mut capture_verified =
-        |dir: &std::path::Path, expected_id: &broscribe_core::MeetingId| -> Result<()> {
-            let meeting = lib.load_meeting_at(dir)?;
-            if meeting.id == *expected_id && eligible_for_enrichment(&meeting, missing_only) {
-                revisions.push(TranscriptRevision::capture(&meeting)?);
-            }
-            Ok(())
-        };
-    if missing_only {
-        // Scan the authoritative files for both preview and execution. A
-        // preview must not use Index::open_readonly, which can migrate.
-        for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
-            let (dir, probe) = home?;
-            if eligible_for_enrichment(&probe, true) {
-                capture_verified(&dir, &probe.id)?;
-            }
+/// Always scans the authoritative files for both preview and execution so a
+/// preview never opens or migrates the index and both scopes discover targets
+/// through the same path.
+fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<EnrichTarget>> {
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
+        let (dir, probe) = home?;
+        if !eligible_for_enrichment(&probe, missing_only) {
+            continue;
         }
-        revisions.dedup_by(|a, b| a.meeting() == b.meeting());
-    } else {
-        let index = Index::open_readonly(lib.root())?;
-        let pending = Index::pending_review_state(lib.root())?;
-        if !pending.rebuild {
-            let mut seen = std::collections::HashSet::new();
-            let mut lookup = None;
-            let mut find = |id: &MeetingId| -> Result<Option<(std::path::PathBuf, Meeting)>> {
-                if lookup.is_none() {
-                    lookup = Some(lib.meeting_lookup_tolerant()?);
-                }
-                match lookup.as_ref().expect("initialized").find_without_words(id) {
-                    Ok(found) => Ok(Some(found)),
-                    Err(Error::NotFound(_)) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            };
-            for (id, rel_dir) in index.unenriched_meeting_dirs()? {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let dir = lib.root().join(&rel_dir);
-                let probe = match lib.load_meeting_without_words_at(&dir) {
-                    Ok(m) if m.id == id => Some((dir, m)),
-                    _ => find(&id)?,
-                };
-                if let Some((dir, probe)) = probe
-                    && eligible_for_enrichment(&probe, false)
-                {
-                    capture_verified(&dir, &id)?;
-                }
-            }
-            for id in pending.meetings {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if let Some((dir, probe)) = find(&id)?
-                    && eligible_for_enrichment(&probe, false)
-                {
-                    capture_verified(&dir, &id)?;
-                }
-            }
-        } else {
-            let lookup = lib.meeting_lookup_tolerant()?;
-            for id in index.meeting_ids()? {
-                let (dir, probe) = lookup.find_without_words(&id)?;
-                if eligible_for_enrichment(&probe, false) {
-                    capture_verified(&dir, &id)?;
-                }
-            }
+        let meeting = lib.load_meeting_at(&dir)?;
+        if meeting.id == probe.id
+            && eligible_for_enrichment(&meeting, missing_only)
+            && seen.insert(meeting.id.clone())
+        {
+            targets.push(EnrichTarget::capture(&meeting)?);
         }
     }
-    Ok(revisions)
+    Ok(targets)
 }
 
 fn manifest_entry_matches(
@@ -443,13 +422,13 @@ fn enrich_each(
             }
             Err(e)
                 if !all
-                    || (e.code() == confirmation::CHANGED_CODE
+                    || (matches!(e.code(), confirmation::CHANGED_CODE | TEMPLATE_CHANGED)
                         && batch.done.is_empty()
                         && batch.queued.is_empty()) =>
             {
                 return Err(e);
             }
-            Err(e) if e.code() == confirmation::CHANGED_CODE => {
+            Err(e) if matches!(e.code(), confirmation::CHANGED_CODE | TEMPLATE_CHANGED) => {
                 batch
                     .failed
                     .push(json!({ "meeting_id": id, "code": e.code(), "message": e.to_string() }));
@@ -496,25 +475,27 @@ fn bulk_preview(
     lib: &Library,
     config: &Config,
     a: &EnrichArgs,
-    revisions: &[TranscriptRevision],
-) -> Result<Preview<Value>> {
-    let count = revisions.len();
-    let template_id = match a.template_choice() {
-        Some("") => None,
-        Some(id) => Some(id),
-        None => config
-            .enrichment
-            .default_template
-            .as_deref()
-            .filter(|id| !id.is_empty()),
+    targets: &[EnrichTarget],
+) -> Result<(Preview<Value>, TemplateSnapshot)> {
+    let count = targets.len();
+    let replacing = replacing_count(targets);
+    let missing = count - replacing;
+    let scope = if a.missing_only_scope() {
+        "missing_only"
+    } else {
+        "missing_and_outdated"
     };
+    let tpl = resolve_template_snapshot(a.template_choice(), config, ctx.data_dir())?;
     let mut report = json!({
         "dry_run": true,
+        "scope": scope,
         "meetings": count,
-        "template": template_id.map(|id| {
-            let name = templates::get(ctx.data_dir(), id).ok().map(|t| t.name);
-            json!({ "id": id, "name": name })
-        }),
+        "missing": missing,
+        "replacing": replacing,
+        "template": tpl
+            .id
+            .as_deref()
+            .map(|id| json!({ "id": id, "name": tpl.name })),
     });
     if count > 0 {
         match summary_destinations(ctx, config, a, None) {
@@ -524,21 +505,42 @@ fn bulk_preview(
             }
             Err(error) => report["summary_provider_issue"] = json!(error.to_string()),
         }
-        let ids: Vec<_> = revisions
+        let ids: Vec<_> = targets
             .iter()
-            .map(|revision| revision.meeting().clone())
+            .map(|target| target.meeting().clone())
             .collect();
         report["after_save"] = super::after_identity_preview(ctx, lib, config, &ids)?;
     }
-    super::maintenance_preview(
+    let preview = super::maintenance_preview(
         lib,
         "bulk-summary",
         report,
-        &(revisions, &a.provider, &a.model, template_id),
-    )
+        &(
+            scope,
+            targets,
+            &a.provider,
+            &a.model,
+            tpl.id.as_deref(),
+            &tpl.digest,
+        ),
+    )?;
+    Ok((preview, tpl))
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
+    run_with_confirm(ctx, a, |ctx, question| {
+        if ctx.json || !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        confirm_on_terminal(ctx, question).map(Some)
+    })
+}
+
+fn run_with_confirm(
+    ctx: &mut Ctx<'_>,
+    a: EnrichArgs,
+    confirm: impl FnOnce(&mut Ctx<'_>, &str) -> Result<Option<bool>>,
+) -> Result<()> {
     if let Some(m) = &a.model {
         validate_model_name(m)?;
     }
@@ -560,31 +562,46 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     if a.queue {
         return queue(ctx, &lib, &a, instructions.as_deref());
     }
-    let select_revisions = || match (&a.meeting, a.all) {
-        (Some(m), false) => Ok(vec![TranscriptRevision::capture(
+    let missing_only = a.missing_only_scope();
+    let select_targets = || match (&a.meeting, a.all) {
+        (Some(m), false) => Ok(vec![EnrichTarget::capture(
             &lib.load_meeting(&meeting_id(m)?)?,
         )?]),
-        (None, true) => meetings_to_enrich(&lib, a.missing_only),
+        (None, true) => meetings_to_enrich(&lib, missing_only),
         _ => Err(Error::InvalidInput("give one meeting ID or --all".into())),
     };
     if a.dry_run {
-        let revisions = select_revisions()?;
-        let count = revisions.len();
-        let value = super::preview_value(bulk_preview(ctx, &lib, &config, &a, &revisions)?);
+        let targets = select_targets()?;
+        let count = targets.len();
+        let replacing = replacing_count(&targets);
+        let missing = count - replacing;
+        let (preview, _) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+        let value = super::preview_value(preview);
         return ctx.emit(value, |out| {
-            writeln!(out, "{count} meeting(s) would be summarised.")
+            if replacing > 0 {
+                writeln!(
+                    out,
+                    "{count} meeting(s) would be summarised ({missing} without a summary, {replacing} replacing outdated summaries)."
+                )
+            } else {
+                writeln!(out, "{count} meeting(s) would be summarised.")
+            }
         });
     }
-    let (config, revisions, destinations, search) = if let Some(expected) = &a.expect_preview {
+    let (config, targets, destinations, search, tpl) = if let Some(expected) = &a.expect_preview {
         lib.admit(|| {
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
-            let revisions = select_revisions()?;
+            let targets = select_targets()?;
+            let mut admitted_tpl = None;
             let shown = confirmation::admit(Some(expected.as_str()), || {
-                bulk_preview(ctx, &lib, &config, &a, &revisions)
+                let (preview, tpl) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+                admitted_tpl = Some(tpl);
+                Ok(preview)
             })?
             .label;
-            let number = revisions.len();
+            let tpl = admitted_tpl.ok_or_else(confirmation::changed)?;
+            let number = targets.len();
             let destinations = if number == 0 {
                 None
             } else {
@@ -610,13 +627,13 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             {
                 return Err(confirmation::changed());
             }
-            Ok((config, revisions, destinations, search.clone()))
+            Ok((config, targets, destinations, search.clone(), tpl))
         })?
     } else if a.expect_search.is_some() || a.expect_providers.is_some() {
         lib.admit(|| {
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
-            let revisions = select_revisions()?;
+            let targets = select_targets()?;
             let destinations =
                 summary_destinations(ctx, &config, &a, a.expect_providers.as_deref())?;
             let search = confirmation::admit(a.expect_search.as_deref(), || {
@@ -626,18 +643,21 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
                 "remote_search_provider": search.label,
                 "search_confirmation": search.token,
             });
-            Ok((config, revisions, Some(destinations), search))
+            let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
+            Ok((config, targets, Some(destinations), search, tpl))
         })?
     } else {
-        let revisions = select_revisions()?;
+        let targets = select_targets()?;
         let destinations = summary_destinations(ctx, &config, &a, None)?;
         let search = super::search_preview(ctx, &config)?;
-        (config, revisions, Some(destinations), search)
+        let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
+        (config, targets, Some(destinations), search, tpl)
     };
-    let ids: Vec<_> = revisions
+    let ids: Vec<_> = targets
         .iter()
-        .map(|revision| revision.meeting().clone())
+        .map(|target| target.meeting().clone())
         .collect();
+    let replacing = replacing_count(&targets);
     if a.all && !ids.is_empty() && !a.yes {
         let search = search["remote_search_provider"]
             .as_str()
@@ -647,19 +667,26 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
         let names = destinations
             .as_ref()
             .map_or_else(String::new, |shown| shown.label.join(", "));
+        let replace_note = if replacing > 0 {
+            format!(" ({replacing} replacing outdated summaries)")
+        } else {
+            String::new()
+        };
         let question = format!(
-            "Send the dates and transcripts of {} meeting(s), with your word list, to {names}?{search} [y/N]",
+            "Send the dates and transcripts of {} meeting(s){replace_note}, with your word list, to {names}?{search} [y/N]",
             ids.len(),
         );
-        let interactive = !ctx.json && std::io::stdin().is_terminal();
-        if !interactive {
-            return Err(Error::InvalidInput(format!(
-                "enrich --all would send the dates and transcripts of {} meeting(s), with your word list, to {names}; add --yes to confirm",
-                ids.len(),
-            )));
-        }
-        if !confirm_on_terminal(ctx, &question)? {
-            return Err(Error::InvalidInput("nothing was enriched".into()));
+        match confirm(ctx, &question)? {
+            None => {
+                return Err(Error::InvalidInput(format!(
+                    "enrich --all would send the dates and transcripts of {} meeting(s){replace_note}, with your word list, to {names}; add --yes to confirm",
+                    ids.len(),
+                )));
+            }
+            Some(false) => {
+                return Err(Error::InvalidInput("nothing was enriched".into()));
+            }
+            Some(true) => {}
         }
     }
     let expected_search = a.expect_search.as_deref().or_else(|| {
@@ -681,36 +708,34 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             ctx.background_notes(),
         );
     }
-    let revisions_by_meeting: std::collections::HashMap<_, _> =
-        revisions.iter().map(|rev| (rev.meeting(), rev)).collect();
-    let batch_template = a.template_choice().map(str::to_owned).or_else(|| {
-        a.expect_preview.as_ref().map(|_| {
-            config
-                .enrichment
-                .default_template
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .unwrap_or("")
-                .to_owned()
-        })
-    });
+    let targets_by_meeting: std::collections::HashMap<_, _> = targets
+        .iter()
+        .map(|target| (target.meeting(), target))
+        .collect();
     let batch = enrich_each(&ids, a.all, &cancelled, |id| {
+        let target = targets_by_meeting[id];
         let provider_token = a
             .expect_providers
             .as_deref()
             .or_else(|| destinations.as_ref().map(|shown| shown.token.as_str()));
+        // Every `--all` batch binds each planned meeting's prior summary digest
+        // (even without `--expect-preview`) so a worker completion or user edit
+        // after selection cannot be silently overwritten.
+        let expected_enrichment = a.all.then_some(target.existing_enrichment.as_deref());
         run_enrich_interactive(
             &env(ctx, &lib, &config),
             ctx.data_dir(),
             ctx.deps.secrets.as_ref(),
-            revisions_by_meeting[id],
+            &target.revision,
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
-            batch_template.as_deref(),
+            Some(tpl.pinned_choice()),
             &cancelled,
-            a.missing_only,
+            missing_only,
+            expected_enrichment,
             provider_token,
+            Some(tpl.digest.as_str()),
             retention.as_ref(),
             || check_summary_admission(ctx, &a, expected_search, provider_token).map(drop),
         )
@@ -747,7 +772,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     if let Some(result) = retention_result {
         value["retention"] = result;
     }
-    if a.missing_only {
+    if missing_only || batch.skipped_existing > 0 {
         value["skipped_existing"] = json!(batch.skipped_existing);
     }
     if a.all {
@@ -843,27 +868,34 @@ fn queue(
     )?;
     let (job, baseline, run) = lib.write_admitted(
         || {
-            check_summary_admission(
+            let config = ctx.config()?;
+            let confirmation = check_summary_admission(
                 ctx,
                 a,
                 a.expect_search.as_deref(),
                 a.expect_providers.as_deref(),
-            )
+            )?;
+            let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
+            Ok((confirmation, tpl))
         },
-        |tx, confirmation| {
+        |tx, (confirmation, tpl)| {
             let baseline = tx
                 .library()
                 .load_meeting(&id)?
                 .enrichment
                 .map(|result| result.created_at);
+            // Pin the resolved template choice (including Standard `""`) so
+            // config edits before worker claim keep what was queued while a
+            // deleted template still falls back to Standard.
             let job = enqueue_enrich_request(
                 tx,
                 &id,
                 a.provider.as_deref(),
                 a.model.as_deref(),
                 instructions,
-                a.template_choice(),
+                Some(tpl.pinned_choice()),
                 Some(&confirmation),
+                Some(tpl.digest.as_str()),
             )?;
             let run = broscribe_core::queue::Queue::open(tx.root())?
                 .get(&job)?
@@ -1094,6 +1126,7 @@ pub(super) fn queue_after_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_core::index::Index;
 
     fn outcome(id: &str, needs_review: Vec<String>) -> EnrichOutcome {
         EnrichOutcome {
@@ -1184,6 +1217,86 @@ mod tests {
             &expected
         );
         assert!(!index.exists(), "the preview must not create an index");
+    }
+
+    #[test]
+    fn f33_include_outdated_scans_authoritative_files_for_missing_and_stale_only() {
+        use broscribe_core::schema::{ImportKind, Note, Source, now};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mk = |id: &str, kind: ImportKind, state: &str| {
+            let mut meeting = Meeting::new(MeetingId::parse(id).unwrap(), Source::Import, now());
+            meeting.import_kind = kind;
+            meeting.notes.push(Note {
+                at_s: 0.,
+                text: "Synthetic notes".into(),
+            });
+            match state {
+                "missing" => {}
+                "stale" => {
+                    meeting.enrichment = Some(
+                        serde_json::from_value(json!({
+                            "provider": "synthetic",
+                            "created_at": now(),
+                            "summary": "Outdated synthetic summary",
+                            "stale": true
+                        }))
+                        .unwrap(),
+                    );
+                }
+                "current" => {
+                    let rev = broscribe_core::index::meeting_window_revision(&meeting);
+                    meeting.enrichment = Some(
+                        serde_json::from_value(json!({
+                            "provider": "synthetic",
+                            "created_at": now(),
+                            "summary": "Current synthetic summary",
+                            "stale": false,
+                            "revision": rev
+                        }))
+                        .unwrap(),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            library
+                .write(|tx| {
+                    tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap();
+            meeting.id
+        };
+        let missing = mk("m-0000b1", ImportKind::Meeting, "missing");
+        let stale = mk("m-0000b2", ImportKind::Meeting, "stale");
+        let _current = mk("m-0000b3", ImportKind::Meeting, "current");
+        let _other = mk("m-0000b4", ImportKind::OtherAudio, "missing");
+
+        // Remove the index completely: authoritative scan works for BOTH scopes
+        // without creating or migrating the SQLite index.
+        let index_dir = library.root().join(broscribe_core::paths::INDEX_DIR);
+        let _ = std::fs::remove_dir_all(&index_dir);
+        let index = Index::path(library.root());
+        assert!(!index.exists());
+
+        let only_missing = meetings_to_enrich(&library, true).unwrap();
+        assert_eq!(only_missing.len(), 1);
+        assert_eq!(only_missing[0].meeting(), &missing);
+        assert!(only_missing[0].existing_enrichment.is_none());
+
+        let with_outdated = meetings_to_enrich(&library, false).unwrap();
+        let found: std::collections::HashMap<_, _> = with_outdated
+            .iter()
+            .map(|t| (t.meeting().clone(), t.existing_enrichment.is_some()))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.get(&missing), Some(&false));
+        assert_eq!(found.get(&stale), Some(&true));
+        assert!(
+            !index.exists(),
+            "include-outdated discovery must not create an index"
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -1290,5 +1403,291 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
+    }
+
+    #[test]
+    fn f33_batch_continues_after_per_meeting_summary_changed_and_skips_worker_wins() {
+        use broscribe_pipeline::enrich::SUMMARY_CHANGED;
+
+        let all = ids(&["m-0000a1", "m-0000a2", "m-0000a3"]);
+        let cancelled = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let batch = enrich_each(&all, true, &cancelled, |id| {
+            seen.push(id.clone());
+            match id.as_str() {
+                "m-0000a2" => Err(Error::Service {
+                    code: SUMMARY_CHANGED,
+                    message: "This meeting's summary changed after the preview.".into(),
+                }),
+                other => Ok(InteractiveEnrich::Ran(Box::new(outcome(other, Vec::new())))),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, all, "remaining meetings must still run");
+        assert!(!batch.stopped(), "per-meeting drift must not exit 130");
+        assert!(batch.not_started.is_empty());
+        assert_eq!(batch.done.len(), 2);
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0]["meeting_id"], "m-0000a2");
+        assert_eq!(batch.failed[0]["code"], SUMMARY_CHANGED);
+
+        let skipped = enrich_each(&all, true, &cancelled, |id| match id.as_str() {
+            "m-0000a2" => Err(Error::Service {
+                code: SUMMARY_ALREADY_EXISTS,
+                message: "This meeting already has an up-to-date summary.".into(),
+            }),
+            other => Ok(InteractiveEnrich::Ran(Box::new(outcome(other, Vec::new())))),
+        })
+        .unwrap();
+        assert!(!skipped.stopped());
+        assert_eq!(skipped.done.len(), 2);
+        assert_eq!(skipped.skipped_existing, 1);
+        assert!(skipped.failed.is_empty());
+    }
+
+    #[test]
+    fn f33_body_edit_during_confirmation_is_refused_without_sending() {
+        use std::sync::atomic::AtomicUsize;
+
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::schema::{Note, Source, now};
+        use broscribe_platform::fakes::{
+            FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
+            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps {
+            clock: crate::system_clock(),
+            paths: Box::new(FakePaths::new(root)),
+            updates: crate::UpdateDeps::with_transport(
+                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
+                    root.join("install"),
+                    "synthetic-test-target",
+                )),
+                Arc::new(broscribe_updates::FakeTransport::default()),
+            ),
+            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
+            decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
+                broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
+            )]),
+            process: Box::new(FakeProcessProbe::new(std::process::id())),
+            mic: Box::new(FakeMicCapture::new(16_000)),
+            secrets: Arc::new(FakeSecretStore::default()),
+            browser: Arc::new(FakeBrowserLauncher::default()),
+            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
+            autostart: Box::new(FakeAutostart::default()),
+            agents: crate::AgentEnv::isolated(root),
+            execution: broscribe_models::ExecutionContext::new(
+                Arc::new(FakeProcessTreeControl::default()),
+                Arc::new(FakeTrustStore::default()),
+            ),
+            daemon_stop_wait: None,
+        };
+        let mut paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        paths.data_dir = root.join("data");
+        paths.cache_dir = root.join("cache");
+        paths.library_from_env = None;
+        paths.default_library_dir = root.join("library");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        let mut meeting =
+            Meeting::new(MeetingId::parse("m-0000c1").unwrap(), Source::Import, now());
+        meeting.import_kind = ImportKind::Meeting;
+        meeting.notes.push(Note {
+            at_s: 0.0,
+            text: "Synthetic transcript line.".into(),
+        });
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = hits.clone();
+        let stop_bg = stop.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let reply_json = json!({
+                "choices": [{
+                    "message": {
+                        "content": json!({
+                            "title": null,
+                            "summary": "Unexpected provider call.",
+                            "decisions": [],
+                            "actions": [],
+                            "topics": [],
+                            "keywords": [],
+                            "tags": []
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = stream.unwrap();
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).unwrap();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                    reply_json.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.enrichment.default_template = Some("weekly-confirm".into());
+        config.save(&paths.data_dir).unwrap();
+
+        // Case 1: `--all --expect-preview` followed by a body-only template edit
+        // during the interactive `[y/N]` prompt (after `lib.admit` succeeded).
+        templates::save_user(
+            &paths.data_dir,
+            "weekly-confirm",
+            "Weekly confirm",
+            "",
+            "Original approved body.",
+        )
+        .unwrap();
+        let mut dry_out = Vec::new();
+        let mut dry_err = Vec::new();
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut dry_out,
+            &mut dry_err,
+            |ctx| {
+                run(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .unwrap();
+        let preview: Value = serde_json::from_slice(&dry_out).unwrap();
+        let preview_token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+
+        let data_dir = paths.data_dir.clone();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = Ctx::scoped(
+            &deps,
+            false,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run_with_confirm(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        expect_preview: Some(preview_token),
+                        ..Default::default()
+                    },
+                    |_, _| {
+                        templates::save_user(
+                            &data_dir,
+                            "weekly-confirm",
+                            "Weekly confirm",
+                            "",
+                            "Mutated during preview confirmation.",
+                        )?;
+                        Ok(Some(true))
+                    },
+                )
+            },
+        );
+        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Case 2: plain `--all` (no `--expect-preview`) followed by a body-only
+        // edit during the interactive `[y/N]` prompt.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = Ctx::scoped(
+            &deps,
+            false,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run_with_confirm(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        ..Default::default()
+                    },
+                    |_, _| {
+                        templates::save_user(
+                            &data_dir,
+                            "weekly-confirm",
+                            "Weekly confirm",
+                            "",
+                            "Mutated during plain terminal confirmation.",
+                        )?;
+                        Ok(Some(true))
+                    },
+                )
+            },
+        );
+        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(
+            library
+                .load_meeting(&meeting.id)
+                .unwrap()
+                .enrichment
+                .is_none()
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
     }
 }

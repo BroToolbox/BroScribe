@@ -135,6 +135,8 @@ pub struct EnrichJobInput {
     pub auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_confirmation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_confirmation: Option<String>,
 }
 
 impl EnrichJobInput {
@@ -177,32 +179,105 @@ pub fn effective_instructions(job: Option<&str>, config: &Config) -> Result<Opti
     Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
-/// The template a summary follows: the job's own (`""`: the Standard
-/// summary), else the saved default `[enrichment] default_template`, read
-/// when the job starts. A template that cannot be loaded (deleted since it
-/// was chosen) yields `None` and a note saying the Standard summary was
-/// used instead; a run never fails for it.
-pub fn effective_template(
+/// Resolved summary template snapshot captured at preview/admission/queue time
+/// so execution enforces the exact template definition the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSnapshot {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub digest: String,
+}
+
+impl TemplateSnapshot {
+    /// Explicit template choice to pass downstream (`""` pins the Standard
+    /// summary even if `[enrichment] default_template` changes later).
+    pub fn pinned_choice(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+}
+
+enum ResolvedTemplate<'a> {
+    Standard,
+    Loaded(Template),
+    Unavailable(&'a str, Error),
+}
+
+impl<'a> ResolvedTemplate<'a> {
+    fn load(job: Option<&'a str>, config: &'a Config, data_dir: &Path) -> Self {
+        let Some(id) = job
+            .or(config.enrichment.default_template.as_deref())
+            .filter(|id| !id.is_empty())
+        else {
+            return Self::Standard;
+        };
+        match templates::get(data_dir, id) {
+            Ok(template) => Self::Loaded(template),
+            Err(error) => Self::Unavailable(id, error),
+        }
+    }
+
+    fn digest(&self) -> Result<String> {
+        let state = match self {
+            Self::Standard => serde_json::json!({ "kind": "standard" }),
+            Self::Loaded(template) => serde_json::json!({
+                "kind": "template",
+                "id": template.id,
+                "name": template.name,
+                "description": template.description,
+                "body": template.body,
+            }),
+            Self::Unavailable(id, error) => serde_json::json!({
+                "kind": "unavailable",
+                "id": id,
+                "code": error.code(),
+            }),
+        };
+        broscribe_core::confirmation::digest(&state)
+    }
+
+    fn snapshot(&self) -> Result<TemplateSnapshot> {
+        let (id, name) = match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template.id.clone()), Some(template.name.clone())),
+            // A hand-edited invalid `[enrichment] default_template` in config.toml
+            // cannot be stored in `EnrichJobInput::template` and can never load a
+            // template file, so pin the run cleanly to the Standard summary.
+            Self::Unavailable(id, _) if templates::validate_id(id).is_err() => {
+                return Self::Standard.snapshot();
+            }
+            Self::Unavailable(id, _) => (Some((*id).to_owned()), None),
+        };
+        Ok(TemplateSnapshot {
+            id,
+            name,
+            digest: self.digest()?,
+        })
+    }
+
+    fn into_effective(self) -> (Option<Template>, Option<String>) {
+        match self {
+            Self::Standard => (None, None),
+            Self::Loaded(template) => (Some(template), None),
+            Self::Unavailable(id, error) => (
+                None,
+                Some(format!(
+                    "template {id} is unavailable ({}): the standard summary was used",
+                    error.code()
+                )),
+            ),
+        }
+    }
+}
+
+/// Resolves the active summary template once, returning its ID, display name,
+/// and stable content digest (binding ID, name, description, and body without
+/// exposing instructions).
+pub fn resolve_template_snapshot(
     job: Option<&str>,
     config: &Config,
     data_dir: &Path,
-) -> (Option<Template>, Option<String>) {
-    let Some(id) = job
-        .or(config.enrichment.default_template.as_deref())
-        .filter(|id| !id.is_empty())
-    else {
-        return (None, None);
-    };
-    match templates::get(data_dir, id) {
-        Ok(template) => (Some(template), None),
-        Err(error) => (
-            None,
-            Some(format!(
-                "template {id} is unavailable ({}): the standard summary was used",
-                error.code()
-            )),
-        ),
-    }
+) -> Result<TemplateSnapshot> {
+    ResolvedTemplate::load(job, config, data_dir).snapshot()
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
@@ -306,6 +381,7 @@ fn import_pass(meeting_id: &MeetingId, auto: bool, confirmation: Option<&str>) -
         interactive: false,
         auto,
         provider_confirmation: confirmation.map(str::to_owned),
+        template_confirmation: None,
     }
 }
 
@@ -314,6 +390,7 @@ fn import_pass(meeting_id: &MeetingId, auto: bool, confirmation: Option<&str>) -
 /// [`EnrichJobInput`]): a finished (`done`/`failed`) job of the meeting
 /// restarts with this input; a queued or running one is `library_busy`.
 /// The caller kicks the queue.
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_enrich_request(
     tx: &mut WriteTx<'_>,
     meeting_id: &MeetingId,
@@ -322,6 +399,7 @@ pub fn enqueue_enrich_request(
     instructions: Option<&str>,
     template: Option<&str>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let input = EnrichJobInput {
         meeting_id: meeting_id.clone(),
@@ -332,6 +410,7 @@ pub fn enqueue_enrich_request(
         interactive: false,
         auto: false,
         provider_confirmation: provider_confirmation.map(str::to_owned),
+        template_confirmation: template_confirmation.map(str::to_owned),
     };
     input.check()?;
     let value = bind_generation_input(tx, meeting_id, job_input(&input)?)?;
@@ -475,6 +554,7 @@ pub fn run_enrich_job(
         lease,
         None,
         input.provider_confirmation.as_deref(),
+        input.template_confirmation.as_deref(),
         auto,
     )
     .map(QueuedRun::Ran)
@@ -490,7 +570,7 @@ pub fn parse_job_input(input: &Value) -> Result<EnrichJobInput> {
 
 /// Opens the providers `config` and `registry` (read when the job started)
 /// allow and runs [`enrich_published`] with the [`effective_instructions`]
-/// and [`effective_template`].
+/// and [`ResolvedTemplate`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
     env: &Env<'_>,
@@ -506,11 +586,29 @@ fn run_with_providers(
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
     expected: Option<&str>,
+    expected_template: Option<&str>,
     auto: AutoApproval<'_>,
 ) -> Result<EnrichOutcome> {
     check_llm_confirmation(config, registry, provider, expected, auto)?;
     let instructions = effective_instructions(instructions, config)?;
-    let (template, fallback) = effective_template(template, config, data_dir);
+    let resolved = ResolvedTemplate::load(template, config, data_dir);
+    // A template deleted after confirmation/queuing falls back safely to the
+    // built-in Standard summary with a notice (zero unapproved instructions
+    // sent); any loaded template whose definition changed (including body-only
+    // edits or recreation after deletion) is refused before contacting a
+    // provider.
+    if let Some(expected_tpl) = expected_template
+        && !matches!(resolved, ResolvedTemplate::Unavailable(_, _))
+        && resolved.digest()? != expected_tpl
+    {
+        return Err(Error::Service {
+            code: TEMPLATE_CHANGED,
+            message:
+                "The summary template changed after confirmation. Preview again before summarizing."
+                    .into(),
+        });
+    }
+    let (template, fallback) = resolved.into_effective();
     if let Some(note) = &fallback {
         env.say(format_args!("{meeting_id}: {note}"));
     }
@@ -555,6 +653,12 @@ pub enum InteractiveEnrich {
 /// A missing-summary run found a summary before reserving its job.
 pub const SUMMARY_ALREADY_EXISTS: &str = "summary_already_exists";
 
+/// A batch run found that this meeting's existing summary changed after preview.
+pub const SUMMARY_CHANGED: &str = "summary_changed";
+
+/// The resolved summary template definition changed after confirmation.
+pub const TEMPLATE_CHANGED: &str = "template_changed";
+
 /// Runs a synchronous enrichment (`enrich <meeting>`) through the meeting's
 /// queue job, so it and queued requests exclude each other: enqueues (or
 /// restarts a finished job) with `interactive: true`, claims it with a
@@ -579,7 +683,9 @@ pub fn run_enrich_interactive(
     template: Option<&str>,
     cancelled: &AtomicBool,
     missing_only: bool,
+    expected_enrichment: Option<Option<&str>>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
     retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<InteractiveEnrich> {
@@ -591,7 +697,9 @@ pub fn run_enrich_interactive(
         instructions,
         template,
         missing_only,
+        expected_enrichment,
         provider_confirmation,
+        template_confirmation,
         retention_confirmation,
         check,
     )?;
@@ -614,6 +722,7 @@ pub fn run_enrich_interactive(
             Some(lease),
             Some(cancelled),
             provider_confirmation,
+            template_confirmation,
             AutoApproval::Manual,
         )
     })?;
@@ -633,7 +742,9 @@ fn reserve_interactive(
     instructions: Option<&str>,
     template: Option<&str>,
     missing_only: bool,
+    expected_enrichment: Option<Option<&str>>,
     provider_confirmation: Option<&str>,
+    template_confirmation: Option<&str>,
     retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<JobId> {
@@ -647,6 +758,7 @@ fn reserve_interactive(
         interactive: true,
         auto: false,
         provider_confirmation: provider_confirmation.map(str::to_owned),
+        template_confirmation: template_confirmation.map(str::to_owned),
     };
     input.check()?;
     let value = job_input(&input)?;
@@ -657,6 +769,27 @@ fn reserve_interactive(
                 code: SUMMARY_ALREADY_EXISTS,
                 message: "This meeting already has a summary.".into(),
             });
+        }
+        if let Some(expected) = expected_enrichment {
+            let current_digest = current
+                .enrichment
+                .as_ref()
+                .map(broscribe_core::confirmation::digest)
+                .transpose()?;
+            if current_digest.as_deref() != expected {
+                if current.enrichment.is_some()
+                    && !broscribe_core::ops::enrichment_is_stale(&current)
+                {
+                    return Err(Error::Service {
+                        code: SUMMARY_ALREADY_EXISTS,
+                        message: "This meeting already has an up-to-date summary.".into(),
+                    });
+                }
+                return Err(Error::Service {
+                    code: SUMMARY_CHANGED,
+                    message: "This meeting's summary changed after the preview.".into(),
+                });
+            }
         }
         let mut value = with_revision(revision, value)?;
         if let Some(retention) = retention_confirmation {
@@ -686,7 +819,9 @@ fn reserve_current(
         instructions,
         None,
         missing_only,
+        None,
         provider_confirmation,
+        None,
         None,
         || Ok(()),
     )
@@ -1006,7 +1141,7 @@ pub fn open_llm_providers_at(
 
 /// Enriches one meeting with `providers` (in fallback order) and the user's
 /// `instructions` and `template` (already resolved, see
-/// [`effective_instructions`] and [`effective_template`]).
+/// [`effective_instructions`] and [`ResolvedTemplate`]).
 /// Inference runs outside the lock; the result is committed through
 /// [`publish`] in one short write that re-reads the meeting and preserves
 /// what the user set meanwhile. Stops with `interrupted` once `cancelled`
@@ -1631,12 +1766,149 @@ pub(crate) fn check_cancelled(cancelled: Option<&AtomicBool>, what: &str) -> Res
     }
 }
 
+pub(crate) fn check_run(
+    cancelled: Option<&AtomicBool>,
+    lease: Option<&LeaseHandle>,
+    what: &str,
+) -> Result<()> {
+    check_cancelled(cancelled, what)?;
+    if let Some(lease) = lease
+        && lease.is_lost()
+    {
+        return Err(Error::LeaseLost(format!("job {}", lease.claimed_job().id)));
+    }
+    Ok(())
+}
+
+/// The seconds to rest before the parts of a run go one at a time; `None`
+/// sends groups of four. Only a single server on the network gets groups: with
+/// a fallback list, our own speed would send parts to the next provider.
+pub(crate) fn rest_of(providers: &[&dyn LlmProvider]) -> Option<u8> {
+    let groups = matches!(providers, [only] if only.is_remote_server());
+    (!groups).then_some(0)
+}
+
+/// Sends the parts `0..count` and returns the replies in order. A failure ends
+/// the run with its group, appending any recorded provider attempts to
+/// `failed`. When a part's final attempt is refused with HTTP 429, 503 or 529
+/// (or a succeeded part hit one on an earlier try), the refused parts get one
+/// more chance and all others go one at a time after a minute's rest, which
+/// asks `go_on` every second.
+pub(crate) fn complete_parts<T: Send>(
+    count: usize,
+    rest: &mut Option<u8>,
+    go_on: impl Fn() -> Result<()>,
+    failed: &mut Vec<Attempt>,
+    send: impl Fn(usize, &mut Vec<Attempt>) -> Result<ChainOutput<T>> + Sync,
+) -> Result<Vec<ChainOutput<T>>> {
+    type PartReply<T> = (Result<ChainOutput<T>>, Vec<Attempt>);
+    let is_limit = |text: &str| {
+        ["HTTP 429", "HTTP 503", "HTTP 529"]
+            .iter()
+            .any(|code| text.contains(code))
+    };
+    let limited = |(res, noted): &PartReply<T>| match res {
+        Ok(out) => out.attempts.iter().any(|a| is_limit(&a.outcome)),
+        Err(Error::Inference(msg)) => match noted.last() {
+            Some(last) => is_limit(&last.outcome),
+            None => msg.rsplit(';').next().is_some_and(is_limit),
+        },
+        Err(_) => false,
+    };
+    let fatal = |slot: &PartReply<T>| slot.0.is_err() && !limited(slot);
+    let send = &send;
+    let mut replies: Vec<Option<PartReply<T>>> = (0..count).map(|_| None).collect();
+    for (n, group) in replies.chunks_mut(4).enumerate() {
+        if rest.is_some() {
+            break;
+        }
+        let spawn_err = std::thread::scope(|scope| {
+            for (i, reply) in group.iter_mut().enumerate() {
+                let part = 4 * n + i;
+                if let Err(err) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut noted = Vec::new();
+                    let res = send(part, &mut noted);
+                    *reply = Some((res, noted));
+                }) {
+                    return Some(Error::Internal(format!(
+                        "starting worker thread for part {}: {err}",
+                        part + 1
+                    )));
+                }
+            }
+            None
+        });
+        // Consent, transcript, lease and cancel errors must not be retried:
+        // they are reported before a provider's failure or thread-spawn error.
+        if spawn_err.is_some() || group.iter().flatten().any(fatal) {
+            let mut errs: Vec<Error> = Vec::new();
+            for slot in group.iter_mut().filter_map(Option::take) {
+                let is_fatal = fatal(&slot);
+                let (res, mut noted) = slot;
+                failed.append(&mut noted);
+                if is_fatal && let Err(e) = res {
+                    errs.push(e);
+                }
+            }
+            let refusal = errs
+                .iter()
+                .position(|e| !matches!(e, Error::Inference(_)))
+                .map(|i| errs.swap_remove(i));
+            return Err(refusal
+                .or(spawn_err)
+                .or_else(|| errs.into_iter().next())
+                .unwrap_or_else(|| Error::Internal("missing group error".into())));
+        }
+        if group.iter().flatten().any(limited) {
+            *rest = Some(60);
+        }
+    }
+    let alone = replies.into_iter().enumerate().map(|(part, reply)| {
+        let earlier = match reply {
+            Some((Ok(out), _)) => return Ok(out),
+            Some((Err(e), noted)) => Some((e.to_string(), noted)),
+            None => None,
+        };
+        for _ in 0..rest.replace(0).unwrap_or(0) {
+            go_on()?;
+            std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 1 }));
+        }
+        let mut retry_failed = Vec::new();
+        match send(part, &mut retry_failed) {
+            Ok(mut out) => {
+                if let Some((outcome, noted)) = earlier {
+                    if noted.is_empty() {
+                        out.attempts.insert(
+                            0,
+                            Attempt {
+                                provider: out.provider.clone(),
+                                outcome,
+                            },
+                        );
+                    } else {
+                        out.attempts.splice(0..0, noted);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                if let Some((_, mut noted)) = earlier {
+                    failed.append(&mut noted);
+                }
+                failed.append(&mut retry_failed);
+                Err(e)
+            }
+        }
+    });
+    alone.collect()
+}
+
 /// Runs a transcript generation over `chunks`: one call for a single chunk,
 /// else chunk notes reduced level by level ([`reduce_levels`]) with the
 /// Word-list fallback loop. Returns the final [`ChainOutput`] with all
 /// intermediate attempts and issues folded in, in order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_in_parts<T>(
+pub(crate) fn generate_in_parts<T: Send>(
     env: &Env<'_>,
     meeting: &Meeting,
     providers: &[&dyn LlmProvider],
@@ -1647,16 +1919,22 @@ pub(crate) fn generate_in_parts<T>(
     cancelled: Option<&AtomicBool>,
     what: &str,
     auto: AutoApproval<'_>,
-    check: impl Fn(&Value) -> broscribe_models::llm::Verdict<T>,
-    map_prompt: impl Fn(&Chunk, Option<Part>) -> String,
+    check: impl Fn(&Value) -> broscribe_models::llm::Verdict<T> + Sync,
+    map_prompt: impl Fn(&Chunk, Option<Part>) -> String + Sync,
     size: impl Fn(&T) -> usize,
     reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
 ) -> Result<ChainOutput<T>> {
+    let lib = env.lib;
+    let go_on = || {
+        #[cfg(test)]
+        tests::tick_rest_clock();
+        check_run(cancelled, lease, what)
+    };
     // A failure after an interruption is the interruption.
     let complete = |writers: &[&dyn LlmProvider], prompt: &str, from_word_list, failed: &mut _| {
-        check_cancelled(cancelled, what)?;
+        check_run(cancelled, lease, what)?;
         let scope = RequestScope::Transcript {
-            library: env.lib,
+            library: lib,
             snapshot: meeting,
             job: lease.map(|lease| JobApproval {
                 lease,
@@ -1681,6 +1959,7 @@ pub(crate) fn generate_in_parts<T>(
         )?
     } else {
         let mut writers = providers.to_vec();
+        let mut rest = rest_of(&writers);
         // Why the earlier round failed, for an error that ends the next one.
         let mut before = String::new();
         loop {
@@ -1688,17 +1967,22 @@ pub(crate) fn generate_in_parts<T>(
             let mut kept = false;
             let mut failed = Vec::new();
             let mut pass = || {
-                let mut listed = false;
+                let parallel = rest.is_none();
+                let had_word_list = parallel && writers.iter().any(|p| p.word_list());
+                let replies =
+                    complete_parts(chunks.len(), &mut rest, go_on, &mut failed, |i, noted| {
+                        let chunk = &chunks[i];
+                        let part = Part {
+                            index: i + 1,
+                            count: chunks.len(),
+                            from_s: chunk.from_s,
+                            to_s: chunk.to_s,
+                        };
+                        complete(&writers, &map_prompt(chunk, Some(part)), false, noted)
+                    })?;
+                let mut listed = had_word_list && writers.iter().any(|p| !p.word_list());
                 let mut parts = Vec::with_capacity(chunks.len());
-                for (i, chunk) in chunks.iter().enumerate() {
-                    let part = Part {
-                        index: i + 1,
-                        count: chunks.len(),
-                        from_s: chunk.from_s,
-                        to_s: chunk.to_s,
-                    };
-                    let out =
-                        complete(&writers, &map_prompt(chunk, Some(part)), false, &mut failed)?;
+                for (chunk, out) in chunks.iter().zip(replies) {
                     listed |= out.word_list;
                     attempts.extend(out.attempts);
                     issues.extend(out.issues);
@@ -1711,7 +1995,12 @@ pub(crate) fn generate_in_parts<T>(
                 let reduce = |parts: &[Spanned<T>], stage| {
                     kept = listed;
                     let prompt = reduce_prompt(parts, stage)?;
-                    let out = complete(&writers, &prompt, listed, &mut failed)?;
+                    let out = complete_parts(1, &mut rest, go_on, &mut failed, |_, noted| {
+                        complete(&writers, &prompt, listed, noted)
+                    })?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::Internal("missing merge reply".into()))?;
                     listed |= out.word_list;
                     Ok(out)
                 };
@@ -2631,8 +2920,9 @@ pub(crate) mod tests {
     use broscribe_core::ops;
     use broscribe_core::schema::{Segment, Source, Speaker};
     use broscribe_models::llm::FakeLlm;
-    use broscribe_models::llm::{Completion, ProviderPurpose};
+    use broscribe_models::llm::{Completion, ProviderPurpose, Verdict};
     use serde_json::json;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::testutil::Fixture;
@@ -3550,33 +3840,41 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         let name = |t: Option<Template>| t.map(|t| t.id);
+        let resolve = |job: Option<&str>, cfg: &Config| {
+            ResolvedTemplate::load(job, cfg, dir.path()).into_effective()
+        };
         // No default: the standard summary, silently.
-        assert_eq!(effective_template(None, &config, dir.path()), (None, None));
+        assert_eq!(resolve(None, &config), (None, None));
         config.enrichment.default_template = Some("meeting-notes".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!(name(template), Some("meeting-notes".into()));
         assert_eq!(note, None);
         // The job's own wins; an empty one is the standard summary.
-        let (template, _) = effective_template(Some("bant"), &config, dir.path());
+        let (template, _) = resolve(Some("bant"), &config);
         assert_eq!(name(template), Some("bant".into()));
-        assert_eq!(
-            effective_template(Some(""), &config, dir.path()),
-            (None, None)
-        );
+        assert_eq!(resolve(Some(""), &config), (None, None));
         // A template deleted since it was chosen: the standard summary and a
         // note, never an error.
-        let (template, note) = effective_template(Some("gone"), &config, dir.path());
+        let (template, note) = resolve(Some("gone"), &config);
         assert_eq!(template, None);
         assert!(note.unwrap().contains("template gone is unavailable"));
         config.enrichment.default_template = Some("gone".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!((template, note.is_some()), (None, true));
+        // A hand-edited invalid default_template in config.toml pins cleanly to
+        // Standard instead of failing EnrichJobInput::check with invalid_input.
+        let standard = resolve_template_snapshot(Some(""), &config, dir.path()).unwrap();
+        config.enrichment.default_template = Some("Weekly Notes".into());
+        let invalid_default = resolve_template_snapshot(None, &config, dir.path()).unwrap();
+        assert_eq!(invalid_default.id, None);
+        assert_eq!(invalid_default.pinned_choice(), "");
+        assert_eq!(invalid_default.digest, standard.digest);
         // The choice travels in the job input; an invalid ID is refused.
         let fx = Fixture::new();
         let id = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some(""), None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some(""), None, None))
             .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["template"], "");
@@ -3586,7 +3884,9 @@ pub(crate) mod tests {
         );
         let err = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, Some("Not An Id"), None))
+            .write(|tx| {
+                enqueue_enrich_request(tx, &id, None, None, None, Some("Not An Id"), None, None)
+            })
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         // Jobs queued before templates existed have no choice.
@@ -3625,7 +3925,16 @@ pub(crate) mod tests {
             let job = fx
                 .lib
                 .write(|tx| {
-                    enqueue_enrich_request(tx, &id, None, None, None, choice, Some(&confirmation))
+                    enqueue_enrich_request(
+                        tx,
+                        &id,
+                        None,
+                        None,
+                        None,
+                        choice,
+                        Some(&confirmation),
+                        None,
+                    )
                 })
                 .unwrap();
             if let Some(hook) = before_run {
@@ -3734,7 +4043,7 @@ pub(crate) mod tests {
         let id = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some(""), None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some(""), None, None, None))
             .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["instructions"], "");
@@ -3744,7 +4053,9 @@ pub(crate) mod tests {
         );
         let err = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some("\u{7}"), None, None))
+            .write(|tx| {
+                enqueue_enrich_request(tx, &id, None, None, Some("\u{7}"), None, None, None)
+            })
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         // Automatic runs are marked so `[templates] auto` may follow them.
@@ -4042,7 +4353,16 @@ pub(crate) mod tests {
             .lib
             .write(|tx| {
                 let local = Some("openai-http");
-                enqueue_enrich_request(tx, &meeting, local, None, instructions, None, Some("asked"))
+                enqueue_enrich_request(
+                    tx,
+                    &meeting,
+                    local,
+                    None,
+                    instructions,
+                    None,
+                    Some("asked"),
+                    None,
+                )
             })
             .unwrap();
         let asked = queue.get(&asked).unwrap();
@@ -4859,6 +5179,75 @@ endpoint = "chat/completions"
         assert_eq!(skipped.code(), SUMMARY_ALREADY_EXISTS);
         assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
 
+        // An include-outdated batch bound to an existing summary digest returns
+        // SUMMARY_ALREADY_EXISTS when a fresh (non-stale) summary is now saved,
+        // and SUMMARY_CHANGED when a stale summary was edited after preview.
+        let revision = TranscriptRevision::capture(&fx.lib.load_meeting(&id).unwrap()).unwrap();
+        let stale_digest =
+            broscribe_core::confirmation::digest(&"synthetic-older-summary").unwrap();
+        let already_fresh = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Some(stale_digest.as_str())),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(already_fresh.code(), SUMMARY_ALREADY_EXISTS);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
+        let worker_won = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(worker_won.code(), SUMMARY_ALREADY_EXISTS);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
+        // Mark the existing summary stale, then check digest drift returns SUMMARY_CHANGED
+        // (a per-meeting failure that does not abort the rest of the batch).
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.load_meeting(&id)?;
+                m.enrichment.as_mut().unwrap().stale = true;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        let stale_changed = reserve_interactive(
+            &fx.env(),
+            &revision,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(Some(stale_digest.as_str())),
+            None,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(stale_changed.code(), SUMMARY_CHANGED);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
         // A worker claims between the enqueue and the claim: reported queued.
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let worker = queue
@@ -4876,7 +5265,7 @@ endpoint = "chat/completions"
         assert_eq!(busy.code(), "library_busy");
         let busy = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap_err();
         assert_eq!(busy.code(), "library_busy");
         worker
@@ -4888,7 +5277,16 @@ endpoint = "chat/completions"
         let queued = fx
             .lib
             .write(|tx| {
-                enqueue_enrich_request(tx, &id, Some("fake"), Some("model-x"), None, None, None)
+                enqueue_enrich_request(
+                    tx,
+                    &id,
+                    Some("fake"),
+                    Some("model-x"),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             })
             .unwrap();
         let input = queue.get(&queued).unwrap().input;
@@ -4960,7 +5358,7 @@ endpoint = "chat/completions"
         // Nor does a later automatic enqueue revive it as a retry… only an
         // explicit request does.
         fx.lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap();
         assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
     }
@@ -4973,7 +5371,7 @@ endpoint = "chat/completions"
             let err = fx
                 .lib
                 .write(|tx| {
-                    enqueue_enrich_request(tx, &id, provider, Some(model), None, None, None)
+                    enqueue_enrich_request(tx, &id, provider, Some(model), None, None, None, None)
                 })
                 .unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{model}");
@@ -5840,6 +6238,583 @@ endpoint = "chat/completions"
         }
     }
 
+    /// A server on the network that admits ten requests a minute. The clock is
+    /// simulated: a request sent alone (on the test's thread) takes seven
+    /// seconds, a second of rest takes one, and a group takes none.
+    struct Limited {
+        test: std::thread::ThreadId,
+        status: u16,
+        clock: Mutex<(u32, Vec<u32>)>,
+    }
+
+    impl LlmProvider for Limited {
+        fn id(&self) -> &str {
+            "limited"
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn is_remote_server(&self) -> bool {
+            true
+        }
+        fn complete_json(&self, _: &str, _: &Value, _: Duration) -> Result<Completion> {
+            let mut clock = self.clock.lock().unwrap();
+            let now = clock.0;
+            if clock.1.iter().filter(|&&at| at + 60 > now).count() >= 10 {
+                return Err(Error::Inference(format!("limited: HTTP {}", self.status)));
+            }
+            clock.1.push(now);
+            if std::thread::current().id() == self.test {
+                clock.0 += 7;
+            }
+            Ok(Completion {
+                value: json!({}),
+                reported_model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_limit_per_minute_does_not_fail_a_run_that_works_one_at_a_time() {
+        for status in [429, 503, 529] {
+            for lone in [true, false] {
+                let server = Limited {
+                    test: std::thread::current().id(),
+                    status,
+                    clock: Mutex::default(),
+                };
+                let mut rest = rest_of(&[&server]);
+                assert_eq!(rest, None, "a remote server gets groups");
+                if lone {
+                    rest = Some(0);
+                }
+                let tick = || {
+                    server.clock.lock().unwrap().0 += 1;
+                    Ok(())
+                };
+                let out = complete_parts(45, &mut rest, tick, &mut Vec::new(), |part, noted| {
+                    let (schema, scope) = (json!({}), RequestScope::Direct);
+                    let check = |_: &Value| Verdict::Accept(part);
+                    complete_or_note(
+                        &[&server],
+                        "",
+                        &schema,
+                        DEFAULT_TIMEOUT,
+                        &scope,
+                        noted,
+                        check,
+                    )
+                })
+                .unwrap();
+                assert!(out.iter().map(|o| o.value).eq(0..45), "in order");
+                assert_eq!(rest, Some(0), "one at a time for the rest of the run");
+                assert_eq!(server.clock.lock().unwrap().1.len(), 45);
+                // The refused parts keep each failed attempt in order beside
+                // their neighbors' single "ok" attempts.
+                let refused: Vec<usize> = out
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| (o.attempts.len() > 1).then_some(i))
+                    .collect();
+                assert_eq!(refused.len(), if lone { 0 } else { 2 }, "status {status}");
+                for &idx in &refused {
+                    let a = &out[idx].attempts;
+                    assert_eq!(a.len(), 3, "status {status}: 2 refused + 1 ok: {a:?}");
+                    let code = format!("HTTP {status}");
+                    assert!(a[0].outcome.contains(&code), "{a:?}");
+                    assert!(a[1].outcome.contains(&code), "{a:?}");
+                    assert_eq!(a[2].outcome, "ok");
+                }
+                for (i, o) in out.iter().enumerate() {
+                    if !refused.contains(&i) {
+                        assert_eq!(o.attempts.len(), 1);
+                        assert_eq!(o.attempts[0].outcome, "ok");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permanent_error_after_rate_limit_fails_without_resting_or_third_upload() {
+        for (first, second) in [(503u16, 413u16), (429u16, 401u16)] {
+            struct TransientThenPermanent {
+                first: u16,
+                second: u16,
+                part1_calls: std::sync::atomic::AtomicUsize,
+            }
+            impl LlmProvider for TransientThenPermanent {
+                fn id(&self) -> &str {
+                    "server"
+                }
+                fn model(&self) -> Option<&str> {
+                    None
+                }
+                fn is_remote_server(&self) -> bool {
+                    true
+                }
+                fn complete_json(
+                    &self,
+                    prompt: &str,
+                    _: &Value,
+                    _: Duration,
+                ) -> Result<Completion> {
+                    if prompt == "p1" {
+                        let n = self.part1_calls.fetch_add(1, Ordering::SeqCst);
+                        let code = if n == 0 { self.first } else { self.second };
+                        return Err(Error::Inference(format!("server: HTTP {code}")));
+                    }
+                    Ok(Completion {
+                        value: json!({}),
+                        reported_model: None,
+                    })
+                }
+            }
+            let server = TransientThenPermanent {
+                first,
+                second,
+                part1_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let ticks = std::sync::atomic::AtomicUsize::new(0);
+            let mut rest = rest_of(&[&server]);
+            let err = complete_parts(
+                4,
+                &mut rest,
+                || {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                &mut Vec::new(),
+                |part, noted| {
+                    let (schema, scope) = (json!({}), RequestScope::Direct);
+                    let prompt = format!("p{part}");
+                    complete_or_note(
+                        &[&server],
+                        &prompt,
+                        &schema,
+                        DEFAULT_TIMEOUT,
+                        &scope,
+                        noted,
+                        |_| Verdict::Accept(part),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "inference");
+            assert_eq!(
+                server.part1_calls.load(Ordering::SeqCst),
+                2,
+                "{first}->{second}: must not upload a third time"
+            );
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                0,
+                "{first}->{second}: must not rest on permanent failure"
+            );
+        }
+    }
+
+    type TestClock = std::sync::Arc<std::sync::atomic::AtomicU32>;
+
+    std::thread_local! {
+        static REST_CLOCK: std::cell::RefCell<Option<TestClock>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn tick_rest_clock() {
+        REST_CLOCK.with(|slot| {
+            if let Some(clock) = slot.borrow().as_ref() {
+                clock.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    struct RestClock(TestClock);
+
+    impl RestClock {
+        fn new() -> Self {
+            let clock = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            REST_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock.clone()));
+            Self(clock)
+        }
+    }
+
+    impl Drop for RestClock {
+        fn drop(&mut self) {
+            REST_CLOCK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn merge_after_map_burst_rests_and_retries_without_resending_parts() {
+        /// Admits 4 requests per 60 simulated seconds; map parts run in a group
+        /// at t=0 and fill the minute, so the merge is the first request to get 429.
+        struct QuotaMerge {
+            now: std::sync::Arc<std::sync::atomic::AtomicU32>,
+            history: Mutex<Vec<u32>>,
+            map_calls: std::sync::atomic::AtomicUsize,
+            reduce_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for QuotaMerge {
+            fn id(&self) -> &str {
+                "quota"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                if prompt.contains("This is part ") {
+                    self.map_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let now = self.now.load(Ordering::SeqCst);
+                let mut history = self.history.lock().unwrap();
+                if history.iter().filter(|&&at| at + 60 > now).count() >= 4 {
+                    return Err(Error::Inference("quota: HTTP 429".into()));
+                }
+                history.push(now);
+                Ok(Completion {
+                    value: json!({
+                        "summary": "Note.",
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let clock = RestClock::new();
+        let server = QuotaMerge {
+            now: clock.0.clone(),
+            history: Mutex::default(),
+            map_calls: std::sync::atomic::AtomicUsize::new(0),
+            reduce_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let out = enrich(&fx.env(), &[&server], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(server.map_calls.load(Ordering::SeqCst), 4, "no map resent");
+        assert_eq!(server.reduce_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(clock.0.load(Ordering::SeqCst), 60);
+        // 4 map attempts + 3 merge attempts (429, 429, ok) in exact order.
+        assert_eq!(out.attempts.len(), 7, "{:?}", out.attempts);
+        assert!(out.attempts[4].outcome.contains("HTTP 429"));
+        assert!(out.attempts[5].outcome.contains("HTTP 429"));
+        assert_eq!(out.attempts[6].outcome, "ok");
+    }
+
+    #[test]
+    fn rate_limited_final_map_part_rests_before_merge() {
+        struct RecoverOnPart4 {
+            now: std::sync::Arc<std::sync::atomic::AtomicU32>,
+            part4_calls: std::sync::atomic::AtomicUsize,
+            merge_at: Mutex<Option<u32>>,
+        }
+        impl LlmProvider for RecoverOnPart4 {
+            fn id(&self) -> &str {
+                "recover"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                if prompt.contains("This is part 4 of ")
+                    && self.part4_calls.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err(Error::Inference("recover: HTTP 429".into()));
+                }
+                if !prompt.contains("This is part ") {
+                    *self.merge_at.lock().unwrap() = Some(self.now.load(Ordering::SeqCst));
+                }
+                Ok(Completion {
+                    value: json!({
+                        "summary": "Note.",
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let clock = RestClock::new();
+        let server = RecoverOnPart4 {
+            now: clock.0.clone(),
+            part4_calls: std::sync::atomic::AtomicUsize::new(0),
+            merge_at: Mutex::new(None),
+        };
+        let out = enrich(&fx.env(), &[&server], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(
+            *server.merge_at.lock().unwrap(),
+            Some(60),
+            "pending 60s rest must be consumed before merge fires"
+        );
+    }
+
+    #[test]
+    fn mid_group_word_list_withdrawal_discards_tainted_notes() {
+        /// Part 1 enters while `word_list` is true and waits until sibling
+        /// part 2 withdraws it; all 4 map replies then observe `word_list() == false`.
+        struct MidGroupWithdraw {
+            word_list: AtomicBool,
+            part1_entered: AtomicBool,
+            deadline: std::time::Instant,
+            map_calls: std::sync::atomic::AtomicUsize,
+            reduce_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for MidGroupWithdraw {
+            fn id(&self) -> &str {
+                "remote-wl"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn word_list(&self) -> bool {
+                self.word_list.load(Ordering::SeqCst)
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                let summary = if prompt.contains("This is part ") {
+                    let call = self.map_calls.fetch_add(1, Ordering::SeqCst);
+                    if call < 4 {
+                        if prompt.contains("This is part 1 of ") {
+                            self.part1_entered.store(true, Ordering::SeqCst);
+                            while self.word_list.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            "TAINTED_WORD_LIST_NOTE"
+                        } else if prompt.contains("This is part 2 of ") {
+                            while !self.part1_entered.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            self.word_list.store(false, Ordering::SeqCst);
+                            "Plain part 2."
+                        } else {
+                            while self.word_list.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            "Plain part."
+                        }
+                    } else {
+                        "Clean part."
+                    }
+                } else {
+                    self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        !prompt.contains("TAINTED_WORD_LIST_NOTE"),
+                        "tainted notes must never reach reduce after withdrawal"
+                    );
+                    "Clean final summary."
+                };
+                Ok(Completion {
+                    value: json!({
+                        "summary": summary,
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let provider = MidGroupWithdraw {
+            word_list: AtomicBool::new(true),
+            part1_entered: AtomicBool::new(false),
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            map_calls: std::sync::atomic::AtomicUsize::new(0),
+            reduce_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let out = enrich(&fx.env(), &[&provider], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(provider.map_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(provider.reduce_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refusal_in_a_group_ends_the_run_and_comes_before_a_provider_failure() {
+        for refusal in ["withdrawn", "withdrawn after HTTP 429"] {
+            let sent = Mutex::new(Vec::new());
+            let out = complete_parts::<()>(
+                10,
+                &mut None,
+                || Ok(()),
+                &mut Vec::new(),
+                |part, _| {
+                    sent.lock().unwrap().push(part);
+                    Err(match part {
+                        2 => Error::ConsentRequired(refusal.into()),
+                        1 => Error::Inference("fake: HTTP 429".into()),
+                        _ => Error::Inference("fake: HTTP 500".into()),
+                    })
+                },
+            );
+            assert_eq!(out.unwrap_err().code(), "consent_required");
+            let mut sent = sent.into_inner().unwrap();
+            sent.sort_unstable();
+            assert_eq!(sent, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_rate_limit_rest_stops_before_retrying() {
+        for code in ["interrupted", "lease_lost"] {
+            let ticks = std::sync::atomic::AtomicUsize::new(0);
+            let sent = Mutex::new(Vec::new());
+            let mut rest = None;
+            let out = complete_parts::<usize>(
+                10,
+                &mut rest,
+                || {
+                    if ticks.fetch_add(1, Ordering::SeqCst) >= 4 {
+                        return Err(if code == "interrupted" {
+                            interrupted("test")
+                        } else {
+                            Error::LeaseLost("job test".into())
+                        });
+                    }
+                    Ok(())
+                },
+                &mut Vec::new(),
+                |part, _| {
+                    sent.lock().unwrap().push(part);
+                    if part == 2 {
+                        return Err(Error::Inference("fake: HTTP 429".into()));
+                    }
+                    Ok(ChainOutput {
+                        value: part,
+                        provider: "fake".into(),
+                        requested_model: None,
+                        reported_model: None,
+                        attempts: Vec::new(),
+                        issues: Vec::new(),
+                        word_list: false,
+                    })
+                },
+            );
+            assert_eq!(out.unwrap_err().code(), code);
+            assert_eq!(ticks.load(Ordering::SeqCst), 5);
+            let mut sent = sent.into_inner().unwrap();
+            sent.sort_unstable();
+            assert_eq!(sent, [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn long_summaries_and_templates_send_four_parts_at_a_time_in_order() {
+        /// Holds map replies until four ran together, tagging each part with
+        /// its part number so the reduce prompt proves original part order.
+        struct Remote {
+            template: bool,
+            deadline: std::time::Instant,
+            running: Mutex<(usize, usize)>,
+            reduce_prompts: Mutex<Vec<String>>,
+        }
+        impl LlmProvider for Remote {
+            fn id(&self) -> &str {
+                "remote"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                let marker = prompt.split("This is part ").nth(1).and_then(|rest| {
+                    rest.split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                });
+                let text = if let Some(part) = marker {
+                    {
+                        let mut running = self.running.lock().unwrap();
+                        running.0 += 1;
+                        running.1 = running.1.max(running.0);
+                    }
+                    while self.running.lock().unwrap().1 < 4
+                        && std::time::Instant::now() < self.deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.running.lock().unwrap().0 -= 1;
+                    format!("PART_MARKER_{part}")
+                } else {
+                    self.reduce_prompts.lock().unwrap().push(prompt.to_owned());
+                    "Final merged output.".to_owned()
+                };
+                let value = if self.template {
+                    json!({"markdown": text})
+                } else {
+                    json!({
+                        "summary": text,
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    })
+                };
+                Ok(Completion {
+                    value,
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 6);
+        let template = templates::get(&fx.input, "meddic").unwrap();
+        for is_template in [false, true] {
+            let llm = Remote {
+                template: is_template,
+                deadline: std::time::Instant::now() + Duration::from_secs(10),
+                running: Mutex::default(),
+                reduce_prompts: Mutex::default(),
+            };
+            if is_template {
+                let out = crate::template::tests::run(&fx.env(), &[&llm], &id, &template);
+                assert_eq!(out.chunks, 6);
+            } else {
+                let out = enrich(&fx.env(), &[&llm], &id).unwrap();
+                assert_eq!(out.chunks, 6);
+            }
+            assert_eq!(
+                *llm.running.lock().unwrap(),
+                (0, 4),
+                "template={is_template}: single remote server gets groups of four"
+            );
+            assert_eq!(rest_of(&[&llm, &llm]), Some(0));
+            let reduces = llm.reduce_prompts.into_inner().unwrap();
+            assert_eq!(reduces.len(), 1);
+            let positions: Vec<usize> = (1..=6)
+                .map(|part| {
+                    reduces[0]
+                        .find(&format!("PART_MARKER_{part}"))
+                        .unwrap_or_else(|| panic!("missing PART_MARKER_{part}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "template={is_template}: reduce must see parts in exact order: {positions:?}"
+            );
+        }
+    }
+
     #[test]
     fn reduce_levels_merge_spans_until_one_final_call() {
         let parts = || -> Vec<Spanned<Vec<usize>>> {
@@ -6260,5 +7235,69 @@ endpoint = "chat/completions"
             prefs_end1 > 1_000,
             "static prefix includes rules and preferences"
         );
+    }
+
+    #[test]
+    fn f33_body_only_template_edit_after_queuing_is_refused_without_sending() {
+        use broscribe_core::queue::Queue;
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let fx = Fixture::new();
+        let id = add_meeting(&fx);
+        templates::save_user(&fx.input, "weekly", "Weekly focus", "", "Original body.").unwrap();
+
+        let (base_url, calls) = serve_chat_counted(&reply("{{S2}} writes notes", "S2", &[]));
+
+        let mut config = Config::default();
+        let mut provider = consented_http();
+        provider.base_url = Some(base_url);
+        config.providers.insert("openai-http".into(), provider);
+        config.enrichment.default_template = Some("weekly".into());
+        config.save(&fx.input).unwrap();
+
+        let registry = ProviderRegistry::load(&fx.input).unwrap();
+        let (_, provider_conf) = llm_confirmation(&config, &registry, None).unwrap();
+        let tpl_conf = resolve_template_snapshot(None, &config, &fx.input)
+            .unwrap()
+            .digest;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich_request(
+                    tx,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&provider_conf),
+                    Some(&tpl_conf),
+                )
+            })
+            .unwrap();
+
+        // Body-only edit: keep template ID and name identical.
+        templates::save_user(
+            &fx.input,
+            "weekly",
+            "Weekly focus",
+            "",
+            "Modified instructions.",
+        )
+        .unwrap();
+
+        let probe = FakeProcessProbe::new(std::process::id());
+        let lease = queue.claim(&fx.lib, &job, &probe).unwrap().unwrap();
+        let input = lease.claimed_job().input.clone();
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let err = run_enrich_job(&fx.env(), &input, &fx.input, &secrets, Some(&lease)).unwrap_err();
+        assert_eq!(err.code(), TEMPLATE_CHANGED, "{err}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "provider must not be contacted after a body-only template edit"
+        );
+        lease.release(&fx.lib).unwrap();
     }
 }

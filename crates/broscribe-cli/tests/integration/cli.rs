@@ -7370,7 +7370,10 @@ fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
     };
     let tuesday = "2026-11-24T22:30:00-03:00";
     assert_eq!((import(tuesday), stale()), (1, serde_json::json!(true)));
-    let (_, refused) = json_fail(&f, &["enrich", "--all"]);
+    // Bare `--all` defaults to missing-only; `--include-outdated` picks up the stale summary.
+    let missing_only = f.json(&["enrich", "--all"]);
+    assert_eq!(missing_only["enriched"].as_array().unwrap().len(), 0);
+    let (_, refused) = json_fail(&f, &["enrich", "--all", "--include-outdated"]);
     assert!(
         refused
             .to_string()
@@ -15448,4 +15451,1046 @@ endpoint = "embeddings"
         Config::load(&f.data_dir()).unwrap().profile.text_embedding,
         before
     );
+}
+
+#[test]
+fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_action_edits() {
+    use broscribe_core::schema::{Action, ActionOwner, ActionStatus, ImportKind, StatusSource};
+
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        MeetingId::parse(
+            f.json(&["import", path.to_str().unwrap()])["meeting_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let missing_id = import_distinct("f33-missing.wav", 0.1);
+    let stale_id = import_distinct("f33-stale.wav", 0.2);
+    let current_id = import_distinct("f33-current.wav", 0.3);
+    let other_id = import_distinct("f33-other.wav", 0.4);
+    assert_eq!(
+        std::collections::HashSet::from([
+            missing_id.clone(),
+            stale_id.clone(),
+            current_id.clone(),
+            other_id.clone(),
+        ])
+        .len(),
+        4
+    );
+
+    let lib = f.library();
+    lib.write(|tx| {
+        let mut stale = tx.load_meeting(&stale_id)?;
+        let action = Action {
+            id: "a1".into(),
+            text: "Send follow-up checklist".into(),
+            owner_speaker: None,
+            owner_name: Some("Avery Example".into()),
+            original_owner: Some(ActionOwner {
+                speaker: None,
+                name: Some("Sam Example".into()),
+            }),
+            due_user_set: true,
+            due: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()),
+            at_s: 0.0,
+            status: ActionStatus::Done,
+            status_source: StatusSource::User,
+            status_updated_at: Some(broscribe_core::schema::now()),
+            stale: false,
+        };
+        stale.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai-http",
+                "created_at": broscribe_core::schema::now(),
+                "summary": "Old summary before speaker fix.",
+                "stale": true,
+                "revision": "old-rev",
+                "decisions": [],
+                "actions": [action],
+                "topics": ["planning"],
+                "keywords": [],
+                "tags": []
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&stale)?;
+
+        let mut current = tx.load_meeting(&current_id)?;
+        let rev = broscribe_core::index::meeting_window_revision(&current);
+        current.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai-http",
+                "created_at": broscribe_core::schema::now(),
+                "summary": "Up-to-date summary.",
+                "stale": false,
+                "revision": rev
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&current)?;
+
+        let mut other = tx.load_meeting(&other_id)?;
+        other.import_kind = ImportKind::OtherAudio;
+        tx.save_meeting(&other)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let summary_reply = serde_json::json!({
+        "title": null,
+        "summary": "Refreshed synthetic summary.",
+        "decisions": [],
+        "actions": [{
+            "text": "Send follow-up checklist",
+            "owner_speaker": null,
+            "owner_name": "Sam Example",
+            "due": null,
+            "status": "open",
+            "at_s": 0.0
+        }],
+        "topics": ["planning"],
+        "keywords": [],
+        "tags": []
+    });
+    let body = serde_json::json!({
+        "choices": [{"message": {"content": summary_reply.to_string()}}]
+    })
+    .to_string();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    enable_http(&f, "openai-http", port);
+
+    // Save a user template as the default so we can prove body-only edits
+    // (same ID and name) invalidate the preview confirmation.
+    broscribe_core::templates::save_user(
+        &f.data_dir(),
+        "weekly-batch",
+        "Weekly batch",
+        "",
+        "Original template instructions.",
+    )
+    .unwrap();
+    Config::update(&f.data_dir(), |config| {
+        config.enrichment.default_template = Some("weekly-batch".into());
+        Ok(())
+    })
+    .unwrap();
+
+    // Bare `enrich --all --dry-run` defaults to missing-only (excludes stale, current, other-audio).
+    let bare_preview = f.json(&["enrich", "--all", "--dry-run"]);
+    assert_eq!(bare_preview["scope"], "missing_only", "{bare_preview}");
+    assert_eq!(bare_preview["meetings"], 1, "{bare_preview}");
+    assert_eq!(bare_preview["missing"], 1, "{bare_preview}");
+    assert_eq!(bare_preview["replacing"], 0, "{bare_preview}");
+
+    // Explicit `--missing-only` stays accepted and matches bare `--all`.
+    let missing_preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(
+        missing_preview["scope"], "missing_only",
+        "{missing_preview}"
+    );
+    assert_eq!(missing_preview["meetings"], 1, "{missing_preview}");
+    assert_eq!(missing_preview["missing"], 1, "{missing_preview}");
+    assert_eq!(missing_preview["replacing"], 0, "{missing_preview}");
+
+    // `--missing-only` and `--include-outdated` are mutually exclusive.
+    assert_eq!(
+        f.run(&[
+            "enrich",
+            "--all",
+            "--missing-only",
+            "--include-outdated",
+            "--dry-run"
+        ])
+        .0,
+        2
+    );
+
+    // `--include-outdated` selects both missing and stale, disclosing replacing count.
+    let outdated_preview = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
+    assert_eq!(
+        outdated_preview["scope"], "missing_and_outdated",
+        "{outdated_preview}"
+    );
+    assert_eq!(outdated_preview["meetings"], 2, "{outdated_preview}");
+    assert_eq!(outdated_preview["missing"], 1, "{outdated_preview}");
+    assert_eq!(outdated_preview["replacing"], 1, "{outdated_preview}");
+    let outdated_token = outdated_preview["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A missing-only token cannot be replayed against `--include-outdated`.
+    let (code, wrong_scope) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--include-outdated",
+            "--yes",
+            "--expect-preview",
+            missing_preview["preview_confirmation"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "{wrong_scope}");
+    assert_eq!(wrong_scope["error"]["code"], "preview_changed");
+
+    // A body-only edit to the saved template (keeping ID and name identical)
+    // invalidates the bound preview confirmation.
+    broscribe_core::templates::save_user(
+        &f.data_dir(),
+        "weekly-batch",
+        "Weekly batch",
+        "",
+        "Edited template body instructions.",
+    )
+    .unwrap();
+    let (code, body_changed) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--include-outdated",
+            "--yes",
+            "--expect-preview",
+            &outdated_token,
+        ],
+    );
+    assert_eq!(code, 1, "{body_changed}");
+    assert_eq!(body_changed["error"]["code"], "preview_changed");
+
+    // Changing the existing stale summary invalidates a fresh preview even
+    // when the transcript itself did not change.
+    let before_stale_edit = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
+    let before_stale_token = before_stale_edit["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lib.write(|tx| {
+        let mut stale = tx.load_meeting(&stale_id)?;
+        stale.enrichment.as_mut().unwrap().summary = "Edited stale summary.".into();
+        tx.save_meeting(&stale)
+    })
+    .unwrap();
+    let (code, stale_changed) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--include-outdated",
+            "--yes",
+            "--expect-preview",
+            &before_stale_token,
+        ],
+    );
+    assert_eq!(code, 1, "{stale_changed}");
+    assert_eq!(stale_changed["error"]["code"], "preview_changed");
+
+    // Re-preview after the change, then change the provider model (CLI flag and
+    // config.toml) to confirm provider binding invalidates the preview.
+    let fresh_preview = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
+    let fresh_token = fresh_preview["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, model_changed) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--include-outdated",
+            "--yes",
+            "--provider",
+            "openai-http",
+            "--model",
+            "other-model",
+            "--expect-preview",
+            &fresh_token,
+        ],
+    );
+    assert_eq!(code, 1, "{model_changed}");
+    assert_eq!(model_changed["error"]["code"], "preview_changed");
+
+    Config::update(&f.data_dir(), |config| {
+        config.providers.get_mut("openai-http").unwrap().model = Some("changed-in-config".into());
+        Ok(())
+    })
+    .unwrap();
+    let (code, config_model_changed) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--include-outdated",
+            "--yes",
+            "--expect-preview",
+            &fresh_token,
+        ],
+    );
+    assert_eq!(code, 1, "{config_model_changed}");
+    assert_eq!(config_model_changed["error"]["code"], "preview_changed");
+    Config::update(&f.data_dir(), |config| {
+        config.providers.get_mut("openai-http").unwrap().model = Some("synthetic-model".into());
+        Ok(())
+    })
+    .unwrap();
+
+    // Bare `enrich --all --yes` applies missing-only: summarizes only `missing_id`,
+    // leaving `stale_id` untouched.
+    let bare_applied = f.json(&["enrich", "--all", "--yes"]);
+    assert_eq!(bare_applied["status"], "complete", "{bare_applied}");
+    let bare_enriched: Vec<&str> = bare_applied["enriched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["meeting_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(bare_enriched, [missing_id.as_str()], "{bare_applied}");
+    assert_eq!(
+        lib.load_meeting(&stale_id)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .summary,
+        "Edited stale summary.",
+        "bare `enrich --all --yes` must not replace outdated summaries"
+    );
+
+    // Explicit `--include-outdated` now previews and replaces only `stale_id`,
+    // carrying over user action edits while leaving current and other-audio untouched.
+    let stale_only_preview = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
+    assert_eq!(stale_only_preview["meetings"], 1, "{stale_only_preview}");
+    assert_eq!(stale_only_preview["missing"], 0, "{stale_only_preview}");
+    assert_eq!(stale_only_preview["replacing"], 1, "{stale_only_preview}");
+    let stale_only_token = stale_only_preview["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let applied = f.json(&[
+        "enrich",
+        "--all",
+        "--include-outdated",
+        "--yes",
+        "--expect-preview",
+        &stale_only_token,
+    ]);
+    assert_eq!(applied["status"], "complete", "{applied}");
+    let enriched: Vec<&str> = applied["enriched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["meeting_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(enriched, [stale_id.as_str()], "{applied}");
+
+    let refreshed_stale = lib.load_meeting(&stale_id).unwrap();
+    let refreshed_enrichment = refreshed_stale.enrichment.as_ref().unwrap();
+    assert_eq!(refreshed_enrichment.summary, "Refreshed synthetic summary.");
+    assert!(!refreshed_enrichment.stale);
+    let carried = &refreshed_enrichment.actions[0];
+    assert_eq!(carried.status, ActionStatus::Done);
+    assert_eq!(carried.status_source, StatusSource::User);
+    assert_eq!(carried.owner_name.as_deref(), Some("Avery Example"));
+    assert_eq!(
+        carried.due,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap())
+    );
+
+    // Current summary and OtherAudio remain untouched.
+    assert_eq!(
+        lib.load_meeting(&current_id)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .summary,
+        "Up-to-date summary."
+    );
+    assert!(lib.load_meeting(&other_id).unwrap().enrichment.is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_stale_edit() {
+    use broscribe_core::index::windows::meeting_window_revision;
+    use broscribe_core::schema::now;
+
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        let id = f.json(&["import", path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        MeetingId::parse(&id).unwrap()
+    };
+
+    // Deterministic meeting-ID ordering is enforced by `home_dirs` (meeting IDs
+    // sort ascending). Capture three meetings and sort them so we know which
+    // runs first, second, and third.
+    let mut ids = [
+        import_distinct("f33-race-1.wav", 0.12),
+        import_distinct("f33-race-2.wav", 0.23),
+        import_distinct("f33-race-3.wav", 0.34),
+    ];
+    ids.sort();
+    let (first_id, second_id, third_id) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+
+    let lib = f.library();
+    // Give `second_id` a stale summary and leave `first_id` and `third_id` missing.
+    lib.write(|tx| {
+        let mut second = tx.load_meeting(&second_id)?;
+        second.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai-http",
+                "created_at": now(),
+                "summary": "Initial stale summary.",
+                "stale": true,
+                "revision": "older-rev"
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&second)
+    })
+    .unwrap();
+
+    let summary_reply = serde_json::json!({
+        "title": null,
+        "summary": "Batch generated summary.",
+        "decisions": [],
+        "actions": [],
+        "topics": [],
+        "keywords": [],
+        "tags": []
+    });
+    let body = serde_json::json!({
+        "choices": [{"message": {"content": summary_reply.to_string()}}]
+    })
+    .to_string();
+
+    // While `first_id` is in flight, edit `second_id`'s stale summary and finish a fresh
+    // summary on `third_id` so `second_id` reports `summary_changed` and `third_id` skips.
+    let lib_root = f.lib().to_path_buf();
+    let second_clone = second_id.clone();
+    let third_clone = third_id.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+
+        let hook_lib = Library::open(&lib_root).unwrap();
+        hook_lib
+            .write(|tx| {
+                // User edits `second_id`'s stale summary while `first_id` runs.
+                let mut second = tx.load_meeting(&second_clone)?;
+                second.enrichment.as_mut().unwrap().summary = "User edited mid-batch.".into();
+                tx.save_meeting(&second)?;
+
+                // Background worker finishes a fresh summary for `third_id` while `first_id` runs.
+                let mut third = tx.load_meeting(&third_clone)?;
+                let rev = meeting_window_revision(&third);
+                third.enrichment = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "provider": "openai-http",
+                        "created_at": now(),
+                        "summary": "Worker fresh summary.",
+                        "stale": false,
+                        "revision": rev
+                    }))
+                    .unwrap(),
+                );
+                tx.save_meeting(&third)
+            })
+            .unwrap();
+
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    enable_http(&f, "openai-http", port);
+
+    // Run `--all --include-outdated --yes` WITHOUT `--expect-preview`.
+    let applied = f.json(&["enrich", "--all", "--include-outdated", "--yes"]);
+    assert_eq!(applied["status"], "complete", "{applied}");
+    assert_eq!(
+        applied["enriched"].as_array().unwrap().len(),
+        1,
+        "{applied}"
+    );
+    assert_eq!(applied["enriched"][0]["meeting_id"], first_id.as_str());
+    assert_eq!(applied["failed"].as_array().unwrap().len(), 1, "{applied}");
+    assert_eq!(applied["failed"][0]["meeting_id"], second_id.as_str());
+    assert_eq!(applied["failed"][0]["code"], "summary_changed");
+    assert_eq!(applied["skipped_existing"], 1, "{applied}");
+    assert!(applied["not_started"].as_array().unwrap().is_empty());
+
+    // Neither the edited stale summary nor the worker's fresh summary was overwritten.
+    assert_eq!(
+        lib.load_meeting(&second_id)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .summary,
+        "User edited mid-batch."
+    );
+    assert_eq!(
+        lib.load_meeting(&third_id)
+            .unwrap()
+            .enrichment
+            .unwrap()
+            .summary,
+        "Worker fresh summary."
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_clobbers() {
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32, title: &str, tag: &str| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        let id = MeetingId::parse(
+            f.json(&["import", path.to_str().unwrap(), "--title", title])["meeting_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = f.json(&["tag", id.as_str(), tag]);
+        id
+    };
+
+    let m1 = import_distinct("f27-1.wav", 0.11, "Client X Kickoff", "+client-x");
+    let m2 = import_distinct("f27-2.wav", 0.22, "Client X Review", "+client-x");
+    let _m3 = import_distinct("f27-3.wav", 0.33, "Internal Sync", "+internal");
+
+    // Store private Saved Notes on m1 so we can prove default batch export omits them.
+    let lib = f.library();
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&m1)?;
+        meeting.notes_body = Some("SECRET_SAVED_NOTE_BODY".into());
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+
+    // Refuse --out-dir inside library or data_dir.
+    let lib_str = f.lib().to_string_lossy().into_owned();
+    let data_str = f.data_dir().to_string_lossy().into_owned();
+    for protected in [&lib_str, &data_str] {
+        let (code, err) = json_fail(&f, &["export", "--out-dir", protected, "--tag", "client-x"]);
+        assert_eq!(code, 1, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_input", "{err}");
+    }
+
+    let out_dir = f.tmp.path().join("vault-export");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_str = out_dir.to_string_lossy().into_owned();
+
+    // Preview freezes matching IDs + unique filenames without writing any files.
+    let preview = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["meetings"], 2, "{preview}");
+    assert_eq!(preview["new_files"], 2, "{preview}");
+    assert_eq!(preview["include_saved_notes"], false, "{preview}");
+    assert_eq!(preview["existing_conflicts"], 0, "{preview}");
+    let planned = preview["planned"].as_array().unwrap();
+    assert_eq!(planned.len(), 2, "{preview}");
+    let m1_entry = planned
+        .iter()
+        .find(|row| row["meeting_id"] == m1.as_str())
+        .expect("m1 in preview");
+    let m2_entry = planned
+        .iter()
+        .find(|row| row["meeting_id"] == m2.as_str())
+        .expect("m2 in preview");
+    let m1_file = m1_entry["filename"].as_str().unwrap().to_owned();
+    let m2_file = m2_entry["filename"].as_str().unwrap().to_owned();
+    assert!(m1_file.ends_with(&format!("-{m1}.md")), "{m1_file}");
+    assert!(m2_file.ends_with(&format!("-{m2}.md")), "{m2_file}");
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+    let token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+
+    // Replacing the empty destination directory with a different empty directory
+    // at the exact same path invalidates the bound preview token.
+    let displaced = f.tmp.path().join("vault-export-displaced");
+    std::fs::rename(&out_dir, &displaced).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (code, dir_replaced) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token,
+        ],
+    );
+    assert_eq!(code, 1, "{dir_replaced}");
+    assert_eq!(
+        dir_replaced["error"]["code"], "preview_changed",
+        "equal-path directory replacement must invalidate preview: {dir_replaced}"
+    );
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // Re-preview on the replacement folder, then pre-create m2's target file:
+    // stale --expect-preview fails before writing anything.
+    let preview_fresh = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    let token_fresh = preview_fresh["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(out_dir.join(&m2_file), b"DO_NOT_OVERWRITE").unwrap();
+    let (code, changed) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token_fresh,
+        ],
+    );
+    assert_eq!(code, 1, "{changed}");
+    assert_eq!(changed["error"]["code"], "preview_changed", "{changed}");
+    assert!(!out_dir.join(&m1_file).exists());
+
+    // Refresh preview: discloses existing conflict, and applying writes m1
+    // (without Saved Notes, mode 0600 on Unix) while refusing to clobber m2.
+    let preview2 = f.json(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(preview2["new_files"], 1, "{preview2}");
+    assert_eq!(preview2["existing_conflicts"], 1, "{preview2}");
+    let (text_code, text_preview, _) = f.run(&[
+        "export",
+        "--out-dir",
+        &out_str,
+        "--tag",
+        "client-x",
+        "--dry-run",
+    ]);
+    assert_eq!(text_code, 0, "{text_preview}");
+    assert!(
+        text_preview.contains("2 matching meeting(s): 1 new file(s)")
+            && text_preview.contains("1 existing file(s)")
+            && text_preview.contains("--dry-run --json"),
+        "{text_preview}"
+    );
+    let token2 = preview2["preview_confirmation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, partial) = json_fail(
+        &f,
+        &[
+            "export",
+            "--out-dir",
+            &out_str,
+            "--tag",
+            "client-x",
+            "--expect-preview",
+            &token2,
+        ],
+    );
+    assert_eq!(code, 1, "{partial}");
+    assert_eq!(partial["status"], "partial", "{partial}");
+    assert_eq!(partial["include_saved_notes"], false, "{partial}");
+    assert_eq!(
+        partial["exported"].as_array().unwrap().len(),
+        1,
+        "{partial}"
+    );
+    assert_eq!(partial["exported"][0]["meeting_id"], m1.as_str());
+    assert_eq!(partial["failed"].as_array().unwrap().len(), 1, "{partial}");
+    assert_eq!(partial["failed"][0]["meeting_id"], m2.as_str());
+    assert_eq!(partial["failed"][0]["code"], "already_exists");
+    assert!(partial["not_started"].as_array().unwrap().is_empty());
+
+    // Directory holds ONLY the expected visible files — zero leftover scratch dotfiles.
+    let mut actual_entries: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    actual_entries.sort();
+    let mut expected_entries = vec![m1_file.clone(), m2_file.clone()];
+    expected_entries.sort();
+    assert_eq!(
+        actual_entries, expected_entries,
+        "batch export must leave zero hidden temporary files after success or conflict"
+    );
+
+    // Verify existing file stayed untouched and exported file omitted Saved Notes.
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join(&m2_file)).unwrap(),
+        "DO_NOT_OVERWRITE"
+    );
+    let m1_content = std::fs::read_to_string(out_dir.join(&m1_file)).unwrap();
+    assert!(m1_content.contains("Client X Kickoff"), "{m1_content}");
+    assert!(
+        !m1_content.contains("SECRET_SAVED_NOTE_BODY"),
+        "default batch export must exclude private Saved Notes"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(out_dir.join(&m1_file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Opt-in Saved Notes requires explicit --include notes --include-saved-notes.
+    let notes_dir = f.tmp.path().join("vault-with-notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let notes_str = notes_dir.to_string_lossy().into_owned();
+    let with_notes = f.json(&[
+        "export",
+        "--out-dir",
+        &notes_str,
+        "--query",
+        "Kickoff",
+        "--include",
+        "notes",
+        "--include-saved-notes",
+    ]);
+    assert_eq!(with_notes["status"], "complete", "{with_notes}");
+    assert_eq!(with_notes["include_saved_notes"], true, "{with_notes}");
+    let notes_content = std::fs::read_to_string(notes_dir.join(&m1_file)).unwrap();
+    assert!(
+        notes_content.contains("SECRET_SAVED_NOTE_BODY"),
+        "{notes_content}"
+    );
+    let notes_entries: Vec<String> = std::fs::read_dir(&notes_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(notes_entries, vec![m1_file.clone()]);
+
+    // Maintenance mode refuses `export --out-dir` (including `--dry-run`).
+    f.json(&["maintenance", "enable"]);
+    let (code, maint) = json_fail(&f, &["export", "--out-dir", &out_str, "--dry-run"]);
+    assert_eq!(code, 1, "{maint}");
+    assert_eq!(
+        maint["error"]["code"],
+        broscribe_core::maintenance::ERROR_CODE,
+        "{maint}"
+    );
+    f.json(&["maintenance", "disable"]);
+}
+
+#[test]
+fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when_edited() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use broscribe_core::queue::JobId;
+
+    let f = Fixture::new();
+    let import_distinct = |name: &str, marker: f32| -> MeetingId {
+        let path = f.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        let id = f.json(&["import", path.to_str().unwrap()])["meeting_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        MeetingId::parse(&id).unwrap()
+    };
+    let first_id = import_distinct("f33-queued-1.wav", 0.14);
+    let second_id = import_distinct("f33-queued-2.wav", 0.28);
+    let third_id = import_distinct("f33-queued-3.wav", 0.42);
+    let fourth_id = import_distinct("f33-queued-4.wav", 0.56);
+
+    let summary_reply = serde_json::json!({
+        "title": null,
+        "summary": "Queued standard fallback summary.",
+        "decisions": [],
+        "actions": [],
+        "topics": [],
+        "keywords": [],
+        "tags": []
+    });
+    let body = serde_json::json!({
+        "choices": [{"message": {"content": summary_reply.to_string()}}]
+    })
+    .to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let payloads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hits_bg = hits.clone();
+    let stop_bg = stop.clone();
+    let payloads_bg = payloads.clone();
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for stream in listener.incoming() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut stream = stream.unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            payloads_bg
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&payload).into_owned());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    enable_http(&f, "openai-http", port);
+
+    // Part A: queue with a saved default template (no `--template` flag), delete
+    // the template via the real `templates delete` command before worker claim,
+    // and assert the worker falls back cleanly to Standard summary with a notice.
+    f.json_stdin(
+        &["templates", "new", "weekly-queued", "--stdin"],
+        r#"{"name":"Weekly queued","body":"SENTINEL_DELETED_TEMPLATE_BODY"}"#,
+    );
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+
+    let queued_first = f.json(&["enrich", first_id.as_str(), "--queue"]);
+    let job1_id = JobId::parse(queued_first["job_id"].as_str().unwrap()).unwrap();
+    let queue = Queue::open(f.lib()).unwrap();
+    assert_eq!(
+        queue.get(&job1_id).unwrap().input["template"],
+        "weekly-queued"
+    );
+
+    f.json(&["templates", "delete", "weekly-queued"]);
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(
+            "template weekly-queued is unavailable (not_found): the standard summary was used"
+        ),
+        "expected Standard fallback notice in worker stderr: {err}"
+    );
+    assert!(
+        queue.get(&job1_id).is_err() || queue.get(&job1_id).unwrap().state == JobState::Done,
+        "deleted default template job should complete cleanly"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !payloads.lock().unwrap()[0].contains("SENTINEL_DELETED_TEMPLATE_BODY"),
+        "fallback run must use Standard summary instructions"
+    );
+    let lib = f.library();
+    assert_eq!(
+        lib.load_meeting(&first_id)
+            .unwrap()
+            .enrichment
+            .expect("first meeting should complete with Standard fallback")
+            .summary,
+        "Queued standard fallback summary."
+    );
+
+    // Part B: re-create default template, queue a second meeting, apply a
+    // body-only edit via `templates edit`, and assert `queue work` fails
+    // permanently on the first attempt with zero additional provider calls.
+    f.json_stdin(
+        &["templates", "new", "weekly-queued", "--stdin"],
+        r#"{"name":"Weekly queued","body":"Original queued instructions."}"#,
+    );
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+    let queued_second = f.json(&["enrich", second_id.as_str(), "--queue"]);
+    let job2_id = JobId::parse(queued_second["job_id"].as_str().unwrap()).unwrap();
+
+    f.json_stdin(
+        &["templates", "edit", "weekly-queued", "--stdin"],
+        r#"{"body":"Edited queued instructions."}"#,
+    );
+    let _ = f.run(&["queue", "work", "--once"]);
+    let job2 = queue.get(&job2_id).unwrap();
+    assert_eq!(job2.state, JobState::Failed, "{job2:?}");
+    assert!(
+        job2.attempts >= broscribe_core::queue::MAX_ATTEMPTS,
+        "template_changed must fail terminally without retrying: {job2:?}"
+    );
+    let job2_err = job2
+        .error
+        .as_deref()
+        .expect("terminal template_changed failure should record its message");
+    assert!(
+        job2_err.contains("The summary template changed"),
+        "expected template-changed error message on failed job: {job2_err}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "provider must not be contacted after a body-only template edit"
+    );
+    assert!(lib.load_meeting(&second_id).unwrap().enrichment.is_none());
+
+    // Part C: queue with no default template saved, then configure a default
+    // template before worker claim; the queued job stays pinned to Standard
+    // (`""`) and completes cleanly instead of failing with `template_changed`.
+    f.json(&["enrich", "template", "clear"]);
+    let queued_third = f.json(&["enrich", third_id.as_str(), "--queue"]);
+    let job3_id = JobId::parse(queued_third["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!(queue.get(&job3_id).unwrap().input["template"], "");
+
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        queue.get(&job3_id).is_err() || queue.get(&job3_id).unwrap().state == JobState::Done,
+        "job queued with no default template should finish with Standard even after a default is set"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !payloads.lock().unwrap()[1].contains("Edited queued instructions."),
+        "pinned Standard job must not send a default template added after queuing"
+    );
+    assert_eq!(
+        lib.load_meeting(&third_id)
+            .unwrap()
+            .enrichment
+            .expect("third meeting should complete with Standard summary")
+            .summary,
+        "Queued standard fallback summary."
+    );
+
+    // Part D: a hand-edited invalid `[enrichment] default_template` in
+    // config.toml falls back cleanly to Standard when queuing without an
+    // explicit flag, while explicit `--template "Weekly Notes"` stays refused.
+    Config::update(&f.data_dir(), |config| {
+        config.enrichment.default_template = Some("Weekly Notes".into());
+        Ok(())
+    })
+    .unwrap();
+    let (code, bad_explicit) = json_fail(
+        &f,
+        &[
+            "enrich",
+            fourth_id.as_str(),
+            "--queue",
+            "--template",
+            "Weekly Notes",
+        ],
+    );
+    assert_eq!(code, 1, "{bad_explicit}");
+    assert_eq!(bad_explicit["error"]["code"], "invalid_input");
+
+    let queued_fourth = f.json(&["enrich", fourth_id.as_str(), "--queue"]);
+    let job4_id = JobId::parse(queued_fourth["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!(queue.get(&job4_id).unwrap().input["template"], "");
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        queue.get(&job4_id).is_err() || queue.get(&job4_id).unwrap().state == JobState::Done,
+        "hand-edited invalid default_template should queue and run as Standard"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        lib.load_meeting(&fourth_id)
+            .unwrap()
+            .enrichment
+            .expect("fourth meeting should complete with Standard fallback")
+            .summary,
+        "Queued standard fallback summary."
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    server.join().unwrap();
 }

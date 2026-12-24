@@ -33,6 +33,7 @@ pub fn api_key_secret(provider_id: &str) -> String {
 pub(crate) struct JsonEndpoint {
     pub id: String,
     pub url: String,
+    pub remote: bool,
     pub model: String,
     api_key: Option<String>,
     /// The context's shared connection pool and TLS strategy. Each request sets
@@ -75,10 +76,12 @@ impl JsonEndpoint {
             .ok_or_else(|| Error::InvalidInput(format!("provider {} needs model", entry.id)))?;
         validate_model_name(model)?;
         let url = endpoint_url(base, endpoint)?;
+        let remote = is_remote_address(base);
         let agent = execution.http_agent(&url)?.clone();
         Ok(Self {
             id: entry.id.clone(),
             url,
+            remote,
             model: model.to_owned(),
             api_key: api_key.filter(|k| !k.is_empty()),
             agent,
@@ -136,6 +139,22 @@ pub struct OpenAiHttpProvider {
 
 pub fn http_endpoint_is_local(base_url: &str) -> Result<bool> {
     Ok(loopback_host(parse_provider_address(base_url)?.host))
+}
+
+/// Whether `base_url` names a non-loopback host for concurrent request
+/// scheduling, canonicalising IPv6 and IPv4-mapped IPv6 literals and failing
+/// closed on invalid addresses.
+fn is_remote_address(base_url: &str) -> bool {
+    let Ok(addr) = parse_provider_address(base_url) else {
+        return false;
+    };
+    let host = addr.host.strip_suffix('.').unwrap_or(addr.host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// `base_url` + `endpoint`. `https` anywhere; plain `http` only for loopback
@@ -415,6 +434,10 @@ impl LlmProvider for OpenAiHttpProvider {
         Some(&self.http.model)
     }
 
+    fn is_remote_server(&self) -> bool {
+        self.http.remote
+    }
+
     fn word_list(&self) -> bool {
         (self.http.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
     }
@@ -602,11 +625,9 @@ pub(crate) mod tests {
             OpenAiHttpProvider::new(e, &cfg("https://127.0.0.1:1/v1"), None, None, &unavailable)
                 .unwrap_err();
         assert_eq!(err.code(), crate::TRUST_STORE_UNAVAILABLE, "{err}");
-        assert!(
-            OpenAiHttpProvider::new(e, &cfg("http://127.0.0.1:1/v1"), None, None, &unavailable)
-                .is_ok(),
-            "a local server needs no trust store"
-        );
+        let local =
+            OpenAiHttpProvider::new(e, &cfg("http://127.0.0.1:1/v1"), None, None, &unavailable);
+        assert!(!local.unwrap().is_remote_server(), "needs no trust store");
         let trust = std::sync::Arc::new(FakeTrustStore::default());
         *trust.policy.lock().unwrap() = Some(broscribe_platform::TlsTrust::Certificates(vec![
             vec![0x30, 0x03, 0x02, 0x01, 0x01],
@@ -615,10 +636,36 @@ pub(crate) mod tests {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             trust,
         );
-        assert!(
-            OpenAiHttpProvider::new(e, &cfg("https://api.example.org/v1"), None, None, &system)
-                .is_ok()
-        );
+        let local_https =
+            OpenAiHttpProvider::new(e, &cfg("https://127.0.0.1:1/v1"), None, None, &system);
+        assert!(!local_https.unwrap().is_remote_server());
+        for loopback in [
+            "https://[0:0:0:0:0:0:0:1]:8443/v1",
+            "https://[::ffff:127.0.0.1]:8443/v1",
+            "https://localhost.:8443/v1",
+        ] {
+            let p = OpenAiHttpProvider::new(e, &cfg(loopback), None, None, &system).unwrap();
+            assert!(!p.is_remote_server(), "{loopback}");
+        }
+        for remote_url in [
+            "https://api.example.org/v1",
+            "https://[::ffff:203.0.113.1]:8443/v1",
+        ] {
+            let p = OpenAiHttpProvider::new(e, &cfg(remote_url), None, None, &system).unwrap();
+            assert!(p.is_remote_server(), "{remote_url}");
+        }
+        let mut query_entry = e.clone();
+        query_entry.endpoint = Some("chat/completions?api-version=2024-02-01".into());
+        let query_remote = OpenAiHttpProvider::new(
+            &query_entry,
+            &cfg("https://api.example.org/v1"),
+            None,
+            None,
+            &system,
+        )
+        .unwrap();
+        assert!(query_remote.is_remote_server());
+        assert!(!crate::llm::FakeLlm::new("default").is_remote_server());
     }
 
     #[test]

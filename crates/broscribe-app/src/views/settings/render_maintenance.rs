@@ -45,7 +45,7 @@ impl SettingsView {
         })
     }
 
-    fn maintenance_feedback(&self, op: Operation, cx: &Context<Self>) -> Div {
+    pub(super) fn maintenance_feedback(&self, op: Operation, cx: &Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let feedback = self
             .maintenance
@@ -586,17 +586,6 @@ impl SettingsView {
                     .w_full()
                     .items_stretch(),
             )
-    }
-
-    pub(super) fn maintenance_card(
-        &self,
-        title: &'static str,
-        help: &'static str,
-        op: Operation,
-        button: Button,
-        cx: &Context<Self>,
-    ) -> Div {
-        settings_group(cx).child(self.maintenance_row_stacked(title, help, op, button, cx))
     }
 
     fn maintenance_row(

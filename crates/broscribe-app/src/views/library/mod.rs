@@ -6308,4 +6308,72 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn f33_no_summary_filter_offers_library_wide_batch_shortcut(cx: &mut gpui::TestAppContext) {
+        let (_dir, lib, state, _, _, _) =
+            setup_library_test(cx, &["Quarterly review", "Weekly sync"]);
+        // Add a tag to the first meeting so we verify the shortcut discloses
+        // whole-library scope even when another filter narrows the list.
+        let ids = lib.list_meeting_ids().unwrap();
+        lib.write(|tx| {
+            let mut first = tx.load_meeting(&ids[0])?;
+            first.tags.push("project-alpha".into());
+            tx.save_meeting(&first)?;
+            broscribe_core::index::Index::open(tx.root())?.upsert_meeting(tx, &first)
+        })
+        .unwrap();
+        state.update(cx, |state, cx| state.refresh_all(cx));
+        cx.run_until_parked();
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&state, move |_, event, _| {
+                if let crate::state::AppEvent::OpenSummarySettings(section) = event {
+                    sink.borrow_mut().push(*section);
+                }
+            })
+        });
+
+        let (view, visual) = crate::ui::kit::root_window(cx, 1280., 760., |window, cx| {
+            cx.new(|cx| LibraryView::new(state.clone(), window, cx))
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        // Hidden while No summary filter is off.
+        assert!(
+            visual.debug_bounds("library-summarize-missing").is_none(),
+            "shortcut must not appear without No summary filter"
+        );
+
+        // Turn on No summary AND narrow by tag: button still appears and discloses whole library.
+        view.update(visual, |view, cx| {
+            view.filters.has_summary = Some(false);
+            view.filters.tag = "project-alpha".into();
+            view.search_now(cx);
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+
+        let button = visual
+            .debug_bounds("library-summarize-missing")
+            .expect("shortcut button visible for No summary results");
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let label = tree.read(tree.find("library-summarize-missing")).1;
+            assert!(
+                label.contains("whole library"),
+                "shortcut must disclose library-wide scope: {label}"
+            );
+        });
+
+        visual.simulate_click(button.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &[crate::state::SummarySettingsSection::BulkSummaries]
+        );
+    }
 }

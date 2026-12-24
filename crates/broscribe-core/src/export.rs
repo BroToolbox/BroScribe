@@ -20,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -29,7 +30,7 @@ use crate::render::{
 };
 use crate::schema::{Action, ActionStatus, Meeting, TemplateResult};
 use crate::translation::{Line, View};
-use crate::{Error, Result, fsutil};
+use crate::{Error, MeetingId, Result, fsutil};
 
 mod srt;
 
@@ -297,6 +298,24 @@ pub fn outside_profile_parent(
 /// 0600 where the platform has Unix permissions).
 pub fn write_export(path: &Path, text: &str) -> Result<()> {
     fsutil::write_atomic_with_mode(path, text.as_bytes(), Some(0o600))
+}
+
+/// Deterministic, unique filename `<YYYY-MM-DD-slug-id>.<ext>` for batch
+/// exports (in the meeting's own UTC offset, ASCII-safe across platforms).
+pub fn batch_export_filename(
+    started_at: &DateTime<FixedOffset>,
+    title: Option<&str>,
+    id: &MeetingId,
+    format: ExportFormat,
+) -> String {
+    let slug = title.map(crate::paths::slugify).filter(|s| !s.is_empty());
+    format!(
+        "{}-{}-{}.{}",
+        started_at.format("%Y-%m-%d"),
+        slug.as_deref().unwrap_or("untitled"),
+        id,
+        format.extension()
+    )
 }
 
 fn title(meeting: &Meeting) -> &str {

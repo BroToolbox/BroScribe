@@ -1622,7 +1622,7 @@ pub struct SettingsView {
     failed_language_add: Option<String>,
     setting_notices: BTreeMap<&'static str, SettingNotice>,
     saving: std::collections::BTreeSet<&'static str>,
-    summary_section_focus: [FocusHandle; 3],
+    summary_section_focus: [FocusHandle; 4],
     window_page: SettingsPage,
     page_scroll: gpui::ScrollHandle,
     retention_result_scroll: gpui::ScrollHandle,
@@ -2278,9 +2278,9 @@ impl SettingsView {
 
     pub(crate) const fn page_for_summary_section(section: SummarySettingsSection) -> SettingsPage {
         match section {
-            SummarySettingsSection::Providers | SummarySettingsSection::AutomaticSummaries => {
-                SettingsPage::SummariesAndAi
-            }
+            SummarySettingsSection::Providers
+            | SummarySettingsSection::AutomaticSummaries
+            | SummarySettingsSection::BulkSummaries => SettingsPage::SummariesAndAi,
             SummarySettingsSection::Templates => SettingsPage::SummaryTemplates,
         }
     }
@@ -2665,6 +2665,13 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.landing = None;
+        if section == SummarySettingsSection::BulkSummaries
+            && !self
+                .maintenance
+                .is_busy(maintenance::Operation::Summarise, cx)
+        {
+            self.maintenance.include_outdated_summaries = false;
+        }
         let (index, item) = summary_section_target(section);
         let focus = self.summary_section_focus[index].clone();
         let scroll = self.page_scroll.clone();
@@ -4972,6 +4979,7 @@ fn summary_section_target(section: SummarySettingsSection) -> (usize, usize) {
         SummarySettingsSection::Providers => (0, 1),
         SummarySettingsSection::AutomaticSummaries => (1, 2),
         SummarySettingsSection::Templates => (2, 1),
+        SummarySettingsSection::BulkSummaries => (3, 3),
     }
 }
 
@@ -5986,7 +5994,9 @@ mod tests {
         let cases = [
             (Request::Recheck, Operation::Recheck, "Voice recheck failed"),
             (
-                Request::Summarise,
+                Request::Summarise {
+                    include_outdated: false,
+                },
                 Operation::Summarise,
                 "Bulk summary failed",
             ),
@@ -6034,7 +6044,9 @@ mod tests {
                 "Voice recheck finished",
             ),
             (
-                Request::Summarise,
+                Request::Summarise {
+                    include_outdated: false,
+                },
                 Operation::Summarise,
                 SettingsPage::SummariesAndAi,
                 "Bulk summary finished",
@@ -13422,6 +13434,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             SummarySettingsSection::Providers,
             SummarySettingsSection::AutomaticSummaries,
             SummarySettingsSection::Templates,
+            SummarySettingsSection::BulkSummaries,
         ]
         .into_iter()
         .enumerate()
