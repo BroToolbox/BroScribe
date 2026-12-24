@@ -397,6 +397,86 @@ impl SetupAssistant {
         body.into_any_element()
     }
 
+    fn cancel_download_button(
+        &self,
+        id: &'static str,
+        downloads: &ModelDownloads,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let can_cancel = downloads.can_cancel();
+        let stopping = downloads.stopping();
+        (can_cancel || stopping).then(|| {
+            kit::focus_target(
+                Button::new(id)
+                    .outline()
+                    .tab_stop(true)
+                    .label(if stopping {
+                        i18n::t(Key::SpeechCancelling, cx)
+                    } else {
+                        i18n::t(Key::SpeechCancelDownload, cx)
+                    })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.download(cx).clone().update(cx, ModelDownloads::cancel)
+                    })),
+            )
+            .into_any_element()
+        })
+    }
+
+    fn render_download_running(
+        &self,
+        target: DownloadTarget,
+        downloads: &ModelDownloads,
+        percent: u8,
+        total: u64,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (state_id, cancel_id, progress_id, progress_key, label_key) = match target {
+            DownloadTarget::SpeechProfile => (
+                "setup-download-state",
+                "cancel-download-profile",
+                "setup-download",
+                Key::SpeechProgress,
+                Key::SpeechDownload,
+            ),
+            DownloadTarget::LinuxOcr => (
+                "setup-linux-ocr-download-state",
+                "cancel-download-linux-ocr",
+                "setup-linux-ocr-download",
+                Key::SetupStepsOcrProgress,
+                Key::SetupStepsOcrDownload,
+            ),
+        };
+        let locale = i18n::locale(cx);
+        let current = (total as u128 * u128::from(percent) / 100) as u64;
+        let status_row = row()
+            .flex_wrap()
+            .child(kit::status_line(
+                state_id,
+                kit::StatusKind::Pending,
+                i18n::fmt(
+                    progress_key,
+                    &[
+                        ("current", &crate::ui::format::bytes_in(locale, current)),
+                        ("total", &crate::ui::format::bytes_in(locale, total)),
+                        ("percent", &crate::ui::format::percent_in(locale, percent)),
+                    ],
+                    cx,
+                ),
+                cx,
+            ))
+            .children(self.cancel_download_button(cancel_id, downloads, cx));
+        kit::stack().items_start().child(status_row).child(
+            kit::progress(
+                progress_id,
+                i18n::t(label_key, cx),
+                f32::from(percent) / 100.,
+            )
+            .max_w(gpui::rems(30.)),
+        )
+    }
+
     pub(in crate::views::setup) fn render_download(
         &self,
         target: DownloadTarget,
@@ -417,51 +497,9 @@ impl SetupAssistant {
                 if downloads.is_speech_profile(profile)
                     && let DownloadStatus::Running { percent, total } = downloads.status
                 {
-                    let can_cancel = downloads.can_cancel();
-                    let stopping = downloads.stopping();
-                    let current = (total as u128 * percent as u128 / 100) as u64;
-                    let mut status_row = row().flex_wrap().child(kit::status_line(
-                        "setup-download-state",
-                        Pending,
-                        i18n::fmt(
-                            Key::SpeechProgress,
-                            &[
-                                ("current", &bytes(current)),
-                                ("total", &bytes(total)),
-                                (
-                                    "percent",
-                                    &crate::ui::format::percent_in(i18n::locale(cx), percent),
-                                ),
-                            ],
-                            cx,
-                        ),
-                        cx,
-                    ));
-                    if can_cancel || stopping {
-                        status_row = status_row.child(kit::focus_target(
-                            Button::new("cancel-download-profile")
-                                .outline()
-                                .tab_stop(true)
-                                .label(if stopping {
-                                    i18n::t(Key::SpeechCancelling, cx)
-                                } else {
-                                    i18n::t(Key::SpeechCancelDownload, cx)
-                                })
-                                .disabled(stopping)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.download(cx).clone().update(cx, ModelDownloads::cancel)
-                                })),
-                        ));
-                    }
-                    body = body.child(status_row).child(
-                        kit::progress(
-                            "setup-download",
-                            i18n::t(Key::SpeechDownload, cx),
-                            f32::from(percent) / 100.,
-                        )
-                        .max_w(gpui::rems(30.)),
+                    return Some(
+                        self.render_download_running(target, downloads, percent, total, cx),
                     );
-                    return Some(body);
                 }
 
                 // 2. Authoritative catalog & profile-resolution check.
@@ -516,32 +554,20 @@ impl SetupAssistant {
 
                 // 4. Active non-matching transfer while speech models are missing.
                 if downloads.running() && !downloads.is_speech_profile(profile) {
-                    let can_cancel = downloads.can_cancel();
-                    let stopping = downloads.stopping();
-                    let mut status_row = row().flex_wrap().child(kit::status_line(
-                        "setup-download-state",
-                        Pending,
-                        i18n::t(Key::SpeechWaitingDownload, cx),
-                        cx,
-                    ));
-                    if can_cancel || stopping {
-                        status_row = status_row.child(kit::focus_target(
-                            Button::new("cancel-download-profile")
-                                .outline()
-                                .tab_stop(true)
-                                .label(if stopping {
-                                    i18n::t(Key::SpeechCancelling, cx)
-                                } else {
-                                    i18n::t(Key::SpeechCancelDownload, cx)
-                                })
-                                .disabled(stopping)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.download(cx).clone().update(cx, ModelDownloads::cancel)
-                                })),
+                    let status_row = row()
+                        .flex_wrap()
+                        .child(kit::status_line(
+                            "setup-download-state",
+                            Pending,
+                            i18n::t(Key::SpeechWaitingDownload, cx),
+                            cx,
+                        ))
+                        .children(self.cancel_download_button(
+                            "cancel-download-profile",
+                            downloads,
+                            cx,
                         ));
-                    }
-                    body = body.child(status_row);
-                    return Some(body);
+                    return Some(body.child(status_row));
                 }
 
                 // 5. Terminal failure/cancel for missing models.
@@ -591,82 +617,26 @@ impl SetupAssistant {
                 }
                 match &downloads.status {
                     DownloadStatus::Running { percent, total } => {
-                        let can_cancel = downloads.can_cancel();
-                        let stopping = downloads.stopping();
-                        let current = (*total as u128 * *percent as u128 / 100) as u64;
-                        let mut status_row = row().flex_wrap().child(kit::status_line(
-                            "setup-linux-ocr-download-state",
-                            Pending,
-                            i18n::fmt(
-                                Key::SetupStepsOcrProgress,
-                                &[
-                                    ("current", &bytes(current)),
-                                    ("total", &bytes(*total)),
-                                    (
-                                        "percent",
-                                        &crate::ui::format::percent_in(i18n::locale(cx), *percent),
-                                    ),
-                                ],
-                                cx,
-                            ),
-                            cx,
-                        ));
-                        if can_cancel || stopping {
-                            status_row = status_row.child(kit::focus_target(
-                                Button::new("cancel-download-linux-ocr")
-                                    .outline()
-                                    .tab_stop(true)
-                                    .label(if stopping {
-                                        i18n::t(Key::SpeechCancelling, cx)
-                                    } else {
-                                        i18n::t(Key::SpeechCancelDownload, cx)
-                                    })
-                                    .disabled(stopping)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download(cx).clone().update(cx, ModelDownloads::cancel)
-                                    })),
-                            ));
-                        }
-                        body = body.child(status_row).child(
-                            kit::progress(
-                                "setup-linux-ocr-download",
-                                i18n::t(Key::SetupStepsOcrDownload, cx),
-                                f32::from(*percent) / 100.,
-                            )
-                            .max_w(gpui::rems(30.)),
-                        );
-                        Some(body)
+                        Some(self.render_download_running(target, downloads, *percent, *total, cx))
                     }
-                    DownloadStatus::Cancelled => {
-                        let retry_disabled =
-                            self.busy || downloads.running() || catalog.has_action_in_flight();
-                        body = body
-                            .child(kit::status_line(
-                                "setup-linux-ocr-download-state",
+                    DownloadStatus::Cancelled | DownloadStatus::Failed(_) => {
+                        let (kind, text) = match &downloads.status {
+                            DownloadStatus::Cancelled => (
                                 Attention,
-                                i18n::t(Key::SetupStepsOcrCanceled, cx),
-                                cx,
-                            ))
-                            .child(kit::focus_target(
-                                Button::new("setup-linux-ocr-retry")
-                                    .outline()
-                                    .label(i18n::t(Key::SpeechRetry, cx))
-                                    .tab_stop(true)
-                                    .disabled(retry_disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download_linux_ocr(cx);
-                                    })),
-                            ));
-                        Some(body)
-                    }
-                    DownloadStatus::Failed(message) => {
+                                i18n::t(Key::SetupStepsOcrCanceled, cx).to_owned(),
+                            ),
+                            DownloadStatus::Failed(message) => {
+                                (Failed, message.words_in(i18n::locale(cx)))
+                            }
+                            _ => return None,
+                        };
                         let retry_disabled =
                             self.busy || downloads.running() || catalog.has_action_in_flight();
-                        body = body
-                            .child(kit::status_line(
+                        Some(
+                            body.child(kit::status_line(
                                 "setup-linux-ocr-download-state",
-                                Failed,
-                                message.words_in(i18n::locale(cx)),
+                                kind,
+                                text,
                                 cx,
                             ))
                             .child(kit::focus_target(
@@ -678,8 +648,8 @@ impl SetupAssistant {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.download_linux_ocr(cx);
                                     })),
-                            ));
-                        Some(body)
+                            )),
+                        )
                     }
                     DownloadStatus::Idle | DownloadStatus::Done(_) => None,
                 }
