@@ -26,6 +26,10 @@ fn click(visual: &mut VisualTestContext, id: &str) {
 }
 
 fn prepare(spec: &Value, kind: ImportKind) -> Value {
+    prepare_with(spec, kind, |_| {})
+}
+
+fn prepare_with(spec: &Value, kind: ImportKind, edit: impl FnOnce(&mut Meeting)) -> Value {
     let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
     m.import_kind = kind;
     for i in 0..28 {
@@ -52,6 +56,7 @@ fn prepare(spec: &Value, kind: ImportKind) -> Value {
         m.segments[3].track = "mic".into();
         m.segments[3].speaker = Some(mic);
     }
+    edit(&mut m);
     let file = json!({"meeting":m,"sha256":"abc","bytes":42});
     std::fs::write(spec["out"].as_str().unwrap(), file.to_string()).unwrap();
     json!({"out":spec["out"],"sha256":"abc","bytes":42})
@@ -603,4 +608,154 @@ fn import_global_file_command_rejects_a_response_after_the_draft_is_replaced(
         visual.run_until_parked();
         sheet.read_with(visual, |s, _| assert!(s.paths.is_empty()));
     }
+}
+
+#[gpui::test]
+fn temporary_result_find_matches_folded_text_across_pages_and_clears_on_reset(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("private-long.wav");
+    std::fs::write(&recording, []).unwrap();
+    let (state, lib, _) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+        let args = req.joined();
+        if !args.starts_with("import ") {
+            return Ok(json!({}));
+        }
+        let spec: Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+        Ok(prepare_with(&spec, ImportKind::OtherAudio, |m| {
+            m.segments[2].text = "Opening café briefing".into();
+            m.segments[26].text = "Follow-up CAFE budget".into();
+            m.segments[27].text = "Final Café sign-off".into();
+        }))
+    });
+    let before_ids = lib.list_meeting_ids().unwrap();
+    let (sheet, visual) = kit::root_window(cx, 1280., 1100., |window, cx| {
+        cx.new(|cx| ImportSheet::page(state.clone(), window, cx))
+    });
+    sheet.update_in(visual, |sheet, window, cx| {
+        sheet.append_paths(vec![recording], window, cx)
+    });
+    visual.run_until_parked();
+    click(visual, "import-other");
+    click(visual, "import-temporary");
+    click(visual, "import-submit");
+
+    // Copy before Find so we can verify copy output stays untouched.
+    click(visual, "import-copy");
+    let copied_before = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+
+    // Focus Find input and type a query with accent folding.
+    let find_input = sheet.read_with(visual, |s, _| s.result_find.clone());
+    find_input.update_in(visual, |input, window, cx| input.focus(window, cx));
+    visual.simulate_input("cafe");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "1 of 3");
+        assert_eq!(
+            tree.read(tree.find("import-line-2")).1,
+            "Match: Opening café briefing"
+        );
+    });
+
+    // Enter advances to match 2 on the final partial page (25–28 -> index 2 is line 26).
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "2 of 3");
+        assert_eq!(
+            tree.read(tree.find("import-line-2")).1,
+            "Match: Follow-up CAFE budget"
+        );
+        assert_eq!(tree.read(tree.find("import-range")).1, "Lines 25–28 of 28");
+    });
+
+    // Next button moves to match 3 (last line on partial page), Shift+Enter steps back.
+    click(visual, "import-find-step-1");
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "3 of 3");
+        assert_eq!(
+            tree.read(tree.find("import-line-3")).1,
+            "Match: Final Café sign-off"
+        );
+    });
+    find_input.update_in(visual, |input, window, cx| input.focus(window, cx));
+    visual.simulate_keystrokes("shift-enter");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "2 of 3");
+    });
+
+    // Leading/trailing spaces trim like MeetingView::update_find; whitespace-only produces no status.
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("  cafe  ", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "2 of 3");
+    });
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("budget ", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "1 of 1");
+    });
+    for blank in [" ", "   "] {
+        find_input.update_in(visual, |input, window, cx| {
+            input.replace_all(blank, window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("import-find-status").is_empty(),
+                "blank query {blank:?} must not match or show No matches"
+            );
+        });
+    }
+
+    // No-match query shows status and disables step buttons.
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("nomatchterm", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "No matches");
+    });
+
+    // Escape in Find clears the query without discarding the temporary result.
+    find_input.update_in(visual, |input, window, cx| input.focus(window, cx));
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    sheet.read_with(visual, |s, cx| {
+        assert!(matches!(s.flow, Flow::Result { .. }));
+        assert!(s.result_find.read(cx).value().is_empty());
+    });
+
+    // Copy output is identical to before Find, and nothing was written to the library or search.
+    click(visual, "import-copy");
+    let copied_after = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copied_after, copied_before);
+    assert_eq!(lib.list_meeting_ids().unwrap(), before_ids);
+    assert!(state.read_with(visual, |s, _| s.search().query().text.is_none()));
+
+    // Discarding the result via reset clears all Find state.
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("cafe", window, cx);
+    });
+    visual.run_until_parked();
+    sheet.update_in(visual, |s, window, cx| s.reset(window, cx));
+    visual.run_until_parked();
+    sheet.read_with(visual, |s, cx| {
+        assert!(matches!(s.flow, Flow::Draft));
+        assert!(s.result_find.read(cx).value().is_empty());
+    });
 }

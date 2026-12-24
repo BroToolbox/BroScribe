@@ -1,21 +1,119 @@
 //! Saved recording availability, playback clips and timeline annotations.
 
 use std::collections::HashMap;
+use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use broscribe_core::cleanup::CheckedExportDir;
 use broscribe_core::library::TolerantMeetingLookup;
 use broscribe_core::ops::{
-    Clip, ClipFiles, ClipSource, enqueue_playback_cache, locate_clip, locate_meeting_clip_at,
+    Clip, ClipFiles, ClipSource, ClipUnavailableReason, enqueue_playback_cache, locate_clip,
+    locate_meeting_clip_at,
 };
-use broscribe_core::render::format_hms;
+use broscribe_core::render::{PeopleLookup, format_hms};
 use broscribe_core::schema::{Meeting, Recording, RecordingState, Voiceprint};
+use broscribe_core::transcript::{self, TranscriptFilter};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
-use broscribe_pipeline::audio::{Samples as _, TARGET_RATE, decode_ranges_16k, playback_clip};
+use broscribe_pipeline::audio::{
+    Samples as _, TARGET_RATE, decode_ranges_16k, playback_clip_checked,
+};
 use broscribe_pipeline::worker::wav_16k_bytes;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::{Ctx, args::parse_clock};
+
+const MAX_CLIP_SPEC_BYTES: u64 = 1 << 20;
+
+fn recording_changed_error() -> Error {
+    Error::Service {
+        code: "recording_changed",
+        message: "The recording changed since this clip was chosen.".into(),
+    }
+}
+
+fn line_changed_error() -> Error {
+    Error::Service {
+        code: "line_changed",
+        message: "The transcript line changed since this clip was chosen.".into(),
+    }
+}
+
+fn read_clip_spec_stdin(ctx: &Ctx<'_>) -> Result<(crate::cli::MeetingClipSpec, Arc<AtomicBool>)> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(input) = ctx.request_input.as_deref() {
+        let line = input.lines().next().unwrap_or(input);
+        let spec: crate::cli::MeetingClipSpec = serde_json::from_str(line)
+            .map_err(|e| Error::InvalidInput(format!("meeting clip input on stdin: {e}")))?;
+        return Ok((spec, cancel));
+    }
+    if ctx.request_cancel.is_some() {
+        return Err(Error::Internal("missing MCP input for meeting clip".into()));
+    }
+    let mut reader = std::io::BufReader::new(std::io::stdin());
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take(MAX_CLIP_SPEC_BYTES + 1)
+        .read_line(&mut line)
+        .map_err(|e| Error::io("reading meeting clip input from stdin", e))?;
+    if n as u64 > MAX_CLIP_SPEC_BYTES {
+        return Err(Error::InvalidInput(
+            "meeting clip input on stdin is too large".into(),
+        ));
+    }
+    let spec: crate::cli::MeetingClipSpec = serde_json::from_str(line.trim())
+        .map_err(|e| Error::InvalidInput(format!("meeting clip input on stdin: {e}")))?;
+    if spec.cancel_on_stdin_eof {
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            flag.store(true, Ordering::SeqCst);
+        });
+    }
+    Ok((spec, cancel))
+}
+
+fn verify_checked_line(
+    meeting: &Meeting,
+    from: f64,
+    to: f64,
+    checks: &[crate::cli::ClipSegmentCheck],
+) -> Result<()> {
+    if checks.is_empty() {
+        return Err(line_changed_error());
+    }
+    let ids: Vec<u32> = checks.iter().map(|c| c.id).collect();
+    let Some(fps) = ops::unique_line_fingerprints(meeting, &ids) else {
+        return Err(line_changed_error());
+    };
+    if fps.iter().zip(checks).any(|(fp, c)| *fp != c.fingerprint) {
+        return Err(line_changed_error());
+    }
+    let people = PeopleLookup::default();
+    let lines = transcript::merge_lines(&transcript::transcript(
+        meeting,
+        &people,
+        &TranscriptFilter::default(),
+    ));
+    let Some(line) = lines.into_iter().find(|line| line.segment_ids == ids) else {
+        return Err(line_changed_error());
+    };
+    if (line.start - from).abs() > 1e-6 || (line.end - to).abs() > 1e-6 {
+        return Err(line_changed_error());
+    }
+    Ok(())
+}
 
 pub(super) fn check_recording(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
@@ -77,58 +175,169 @@ pub(super) fn meeting_clip(
     meeting: &str,
     from: &str,
     to: &str,
-    path: &Path,
+    out: Option<&Path>,
+    spec_stdin: bool,
 ) -> Result<()> {
     let id = super::meeting_id(meeting)?;
     let lib = ctx.library_existing(&ctx.config()?)?;
+    let (path, sha256, expect_segments, cancel) = if spec_stdin {
+        let (spec, cancel) = read_clip_spec_stdin(ctx)?;
+        (
+            spec.out,
+            spec.recording_sha256,
+            spec.expect_segments,
+            cancel,
+        )
+    } else {
+        let out = out
+            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?
+            .to_path_buf();
+        (out, None, None, Arc::new(AtomicBool::new(false)))
+    };
     let clip = Clip {
         source: ClipSource::Meeting {
             meeting_id: id,
-            sha256: None,
+            sha256,
         },
         start_s: parse_clock(from)?,
         end_s: parse_clock(to)?,
     };
-    write_clip(ctx, &lib, &clip, path)
+    let stop = ctx.stop_check(&cancel);
+    write_clip(
+        ctx,
+        &lib,
+        &clip,
+        &path,
+        spec_stdin,
+        expect_segments.as_deref(),
+        &stop,
+    )
 }
 
-fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Result<()> {
+fn write_clip(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    clip: &Clip,
+    path: &Path,
+    verify_owned: bool,
+    expect_segments: Option<&[crate::cli::ClipSegmentCheck]>,
+    stop: &Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<()> {
     let (from, to) = (clip.start_s, clip.end_s);
     if !from.is_finite() || !to.is_finite() || from < 0.0 || to <= from {
         return Err(Error::InvalidInput("clip requires 0 <= start < end".into()));
     }
-    let destination = if ctx.request_library.is_some() {
-        super::export::mcp_export_path(ctx.data_dir(), lib.root(), path, "wav")?
+    let (checked_dir, name) = if ctx.request_library.is_some() {
+        let dest = super::export::mcp_export_path(ctx.data_dir(), lib.root(), path, "wav")?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?
+            .to_path_buf();
+        let name = dest
+            .file_name()
+            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?
+            .to_os_string();
+        (CheckedExportDir::open(parent)?, name)
     } else {
-        let parent =
-            broscribe_core::export::outside_library_parent(lib.root(), path).ok_or_else(|| {
-                Error::InvalidInput("choose an existing folder outside the library".into())
-            })?;
         let name = path
             .file_name()
-            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?;
-        parent.join(name)
+            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?
+            .to_os_string();
+        let parent = super::export::outside_profile_parent(ctx.data_dir(), lib.root(), path)?
+            .ok_or_else(|| {
+                let exists = path
+                    .parent()
+                    .map(|p| {
+                        if p.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            p
+                        }
+                    })
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| p.is_dir());
+                if exists {
+                    Error::Service {
+                        code: "destination_inside_profile",
+                        message: "Choose a folder outside the library and data folder.".into(),
+                    }
+                } else {
+                    Error::InvalidInput("choose an existing destination folder".into())
+                }
+            })?;
+        (CheckedExportDir::open(parent)?, name)
     };
-    let path_text = super::export::export_path_text(&destination)?;
-    let parent = destination
-        .parent()
-        .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?;
+    let destination = checked_dir.path().join(&name);
+    let path_text = super::export::export_path_text(&destination)?.to_owned();
+    if checked_dir.entry_exists(&name)? {
+        return Err(Error::AlreadyExists(path_text));
+    }
     let cache = &ctx.paths.cache_dir;
-    let (files, meeting) = match &clip.source {
+    let checked_clip = verify_owned
+        || expect_segments.is_some()
+        || matches!(
+            &clip.source,
+            ClipSource::Meeting {
+                sha256: Some(_),
+                ..
+            }
+        );
+    let (files, meeting_state) = match &clip.source {
         ClipSource::Meeting { meeting_id, sha256 } => {
-            let (dir, m) = lib.find_meeting_without_segments(meeting_id)?;
+            let (dir, version, m) = if expect_segments.is_some() {
+                lib.find_meeting_without_words_versioned(meeting_id)?
+            } else if checked_clip {
+                lib.find_meeting_without_segments_versioned(meeting_id)?
+            } else {
+                let (dir, m) = lib.find_meeting_without_segments(meeting_id)?;
+                (dir, None, m)
+            };
+            if let Some(checks) = expect_segments {
+                verify_checked_line(&m, from, to, checks)?;
+            }
             let files = locate_meeting_clip_at(lib, cache, &dir, &m, sha256.as_deref())?;
-            (files, Some(m))
+            (
+                files,
+                Some((meeting_id.clone(), sha256.clone(), dir, version, m)),
+            )
         }
         source => (locate_clip(lib, cache, source)?, None),
     };
-    let ClipFiles::Found { audio, .. } = files else {
-        return Err(Error::NotFound("source audio for this clip".into()));
+    let audio = match files {
+        ClipFiles::Found { audio, .. } => audio,
+        ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
+            return Err(recording_changed_error());
+        }
+        ClipFiles::Unavailable(_) => {
+            return Err(Error::NotFound("source audio for this clip".into()));
+        }
     };
+    let check_stop = |ctx: &Ctx<'_>| -> Result<()> {
+        if stop() {
+            return Err(crate::mcp::cancelled());
+        }
+        ctx.check_request_cancelled()
+    };
+    check_stop(ctx)?;
     let start = (from * f64::from(TARGET_RATE)).round() as usize;
     let end = (to * f64::from(TARGET_RATE)).round() as usize;
-    let samples = if let Some(m) = &meeting {
-        playback_clip(lib, &ctx.deps.decoder, m, start..end)?
+    let samples = if let Some((_, _, _, _, m)) = &meeting_state {
+        playback_clip_checked(
+            lib,
+            &ctx.deps.decoder,
+            m,
+            start..end,
+            checked_clip,
+            expect_segments.is_some(),
+            stop.as_ref(),
+        )
+        .map_err(|e| {
+            if ops::is_recording_changed(&e) {
+                recording_changed_error()
+            } else {
+                e
+            }
+        })?
     } else {
         let kept = decode_ranges_16k(&ctx.deps.decoder, &audio, &[(from, to)])?;
         if end <= kept.total() {
@@ -140,8 +349,34 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
     .filter(|s| !s.is_empty())
     .ok_or_else(|| Error::InvalidInput("clip range falls outside the recording".into()))?;
     let bytes = wav_16k_bytes(&samples)?;
-    ctx.check_request_cancelled()?;
-    super::write_new_private_file(parent, &destination, &bytes)?;
+    check_stop(ctx)?;
+    if checked_clip
+        && let Some((meeting_id, sha256, dir, version, m)) = &meeting_state
+        && (version.is_none() || lib.meeting_json_version(dir) != *version)
+    {
+        let (new_dir, new_m) = if expect_segments.is_some() {
+            lib.find_meeting_without_words(meeting_id)?
+        } else {
+            lib.find_meeting_without_segments(meeting_id)?
+        };
+        if let Some(checks) = expect_segments {
+            verify_checked_line(&new_m, from, to, checks)?;
+        }
+        let expected_sha = sha256
+            .as_deref()
+            .or_else(|| m.recording.as_ref().map(|r| r.sha256.as_str()));
+        match locate_meeting_clip_at(lib, cache, &new_dir, &new_m, expected_sha)? {
+            ClipFiles::Found { .. } => {}
+            ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
+                return Err(recording_changed_error());
+            }
+            ClipFiles::Unavailable(_) => {
+                return Err(Error::NotFound("source audio for this clip".into()));
+            }
+        }
+    }
+    check_stop(ctx)?;
+    checked_dir.write_new_private_file(&name, &bytes)?;
     ctx.emit(
         json!({"path": path_text, "from_s": from, "to_s": to}),
         |out| writeln!(out, "Saved {path_text}"),
@@ -304,7 +539,9 @@ pub(super) fn person_clip(
         .find(|vp| vp.id == sample)
         .and_then(|vp| ops::clip_of_sample(&lib, &id, &vp.source))
         .ok_or_else(|| Error::NotFound("playable voice sample".into()))?;
-    write_clip(ctx, &lib, &clip, path)
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = ctx.stop_check(&cancel);
+    write_clip(ctx, &lib, &clip, path, false, None, &stop)
 }
 
 /// One bookmark or note, as the meeting view's timeline shows it.
@@ -463,5 +700,137 @@ mod tests {
         assert_eq!((row.from_s, row.to_s), (clip.start_s, clip.end_s));
         assert_eq!(row.duration_s, clip.end_s - clip.start_s);
         assert_eq!((row.from_s, row.to_s, row.duration_s), (100.0, 103.0, 3.0));
+    }
+
+    #[test]
+    fn cancel_during_revision_revalidation_leaves_destination_empty() {
+        use broscribe_core::schema::{Handling, Recording, RecordingState};
+        use broscribe_platform::fakes::FakePaths;
+        use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
+        use broscribe_platform::{DecoderChain, MediaDecoder, MediaInfo, PcmSink};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EditTitleAfterDecode {
+            lib: Library,
+            meeting_id: MeetingId,
+        }
+
+        impl MediaDecoder for EditTitleAfterDecode {
+            fn name(&self) -> &str {
+                "edit-title-after-decode"
+            }
+            fn probe(&self, path: &Path) -> Result<MediaInfo> {
+                SymphoniaDecoder.probe(path)
+            }
+            fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+                let info = SymphoniaDecoder.decode(path, sink)?;
+                let mut m = self.lib.load_meeting(&self.meeting_id)?;
+                m.title = Some("Renamed mid-decode".into());
+                self.lib.write(|tx| tx.save_meeting(&m))?;
+                Ok(info)
+            }
+            fn decode_track(
+                &self,
+                path: &Path,
+                index: usize,
+                sink: &mut dyn PcmSink,
+            ) -> Result<MediaInfo> {
+                let info = SymphoniaDecoder.decode_track(path, index, sink)?;
+                let mut m = self.lib.load_meeting(&self.meeting_id)?;
+                m.title = Some("Renamed mid-decode".into());
+                self.lib.write(|tx| tx.save_meeting(&m))?;
+                Ok(info)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut m = broscribe_core::schema::Meeting::new(
+            MeetingId::parse("m-000099").unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        m.duration_s = 1.0;
+        let dir = lib.write(|tx| tx.create_meeting_dir(&m)).unwrap();
+        let wav_bytes = wav_16k_bytes(&vec![0.1f32; TARGET_RATE as usize]).unwrap();
+        let audio_rel = "recording.wav";
+        std::fs::write(dir.join(audio_rel), &wav_bytes).unwrap();
+        let sha = broscribe_core::schema::sha256_hex(&wav_bytes);
+        m.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: audio_rel.into(),
+            original_path: None,
+            bytes: wav_bytes.len() as u64,
+            sha256: sha,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: None,
+            delete_after: None,
+        });
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        let initial_ver = lib.meeting_json_version(&dir).unwrap();
+
+        let out_dir = tmp.path().join("exports");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out_path = out_dir.join("reval-cancelled.wav");
+
+        let mut deps = crate::tests::deps();
+        deps.paths = Box::new(FakePaths::new(tmp.path()));
+        deps.decoder = DecoderChain::new(vec![Box::new(EditTitleAfterDecode {
+            lib: Library::open(lib.root()).unwrap(),
+            meeting_id: m.id.clone(),
+        })]);
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        // Allow the post-decode check (1st observation of the edited version),
+        // then trip cancellation immediately after revision revalidation (2nd observation).
+        let seen_after_edit = Arc::new(AtomicUsize::new(0));
+        let lib_check = Library::open(lib.root()).unwrap();
+        let dir_check = dir.clone();
+        let seen_clone = Arc::clone(&seen_after_edit);
+        let stop: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            if lib_check.meeting_json_version(&dir_check) != Some(initial_ver) {
+                return seen_clone.fetch_add(1, Ordering::SeqCst) >= 1;
+            }
+            false
+        });
+        let clip = Clip {
+            source: ClipSource::Meeting {
+                meeting_id: m.id.clone(),
+                sha256: None,
+            },
+            start_s: 0.0,
+            end_s: 0.5,
+        };
+        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+        let err = Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths,
+            None,
+            &mut out_buf,
+            &mut err_buf,
+            |ctx| write_clip(ctx, &lib, &clip, &out_path, true, None, &stop),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Service {
+                    code: "cancelled",
+                    ..
+                }
+            ),
+            "expected cancelled error, got {err:?}"
+        );
+        assert_eq!(seen_after_edit.load(Ordering::SeqCst), 2);
+        assert!(
+            std::fs::read_dir(&out_dir).unwrap().next().is_none(),
+            "destination folder must stay empty when cancelled after revision revalidation"
+        );
     }
 }

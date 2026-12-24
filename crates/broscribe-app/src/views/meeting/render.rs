@@ -928,6 +928,7 @@ impl MeetingView {
             .children(self.line_draft_rows(cx))
             .children(self.edit_line(&EditTarget::Merge, "meeting-merge-status", cx))
             .children(self.replace_status(cx))
+            .children(self.line_clip_panel(cx))
             .when_some(self.vector_refresh_failed.as_ref(), |tools, error| {
                 let detail = error.message_in(i18n::locale(cx), None);
                 tools.child(
@@ -962,13 +963,19 @@ impl MeetingView {
                         ),
                 )
             })
-            .when(
-                self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
-                |tools| {
+            .when_some(
+                match self.transcript_copy_status {
+                    Some(saved_transcript::CopyStatus::Line) => Some(Key::MeetingLineCopied),
+                    Some(saved_transcript::CopyStatus::Visible) => {
+                        Some(Key::MeetingTranscriptVisibleCopied)
+                    }
+                    _ => None,
+                },
+                |tools, key| {
                     tools.child(kit::status_line(
                         "transcript-copy-status",
                         StatusKind::Done,
-                        i18n::t(Key::MeetingLineCopied, cx),
+                        i18n::t(key, cx),
                         cx,
                     ))
                 },

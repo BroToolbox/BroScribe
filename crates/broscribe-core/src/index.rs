@@ -1429,11 +1429,11 @@ impl Index {
 
     /// Replaces every person's rows and refreshes affected meetings in a single
     /// write transaction (avoids N separate SQLite commits during bulk imports).
-    pub fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
+    fn upsert_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
         self.upsert_people_inner(tx, people, false)
     }
 
-    /// [`Self::upsert_people`] for records just persisted by
+    /// Batched person indexing for records just persisted by
     /// [`WriteTx::save_people_batch_returning`]: reuses their finalized
     /// `hue` directly instead of re-reading every `person.md` from disk.
     pub fn upsert_saved_people(&mut self, tx: &WriteTx<'_>, people: &[Person]) -> Result<()> {
@@ -2246,24 +2246,34 @@ fn delete_transcript_rows(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the meeting's `meetings_fts` rows via the indexed
-/// `meeting_fts_rowids` map rather than scanning the unindexed FTS table.
-fn delete_meeting_fts_rows(conn: &Connection, id: &str) -> Result<()> {
-    conn.prepare_cached(
-        "DELETE FROM meetings_fts WHERE rowid IN (
-             SELECT fts_rowid FROM meeting_fts_rowids
-             WHERE kind = 'meeting' AND meeting_id = ?1
-         )",
-    )
-    .map_err(db)?
-    .execute([id])
-    .map_err(db)?;
-    conn.prepare_cached(
-        "DELETE FROM meeting_fts_rowids WHERE kind = 'meeting' AND meeting_id = ?1",
-    )
-    .map_err(db)?
-    .execute([id])
-    .map_err(db)?;
+/// Deletes one meeting's rows of `kind` from its FTS table and
+/// `meeting_fts_rowids` via the indexed map rather than scanning the
+/// unindexed FTS table.
+fn delete_fts_rows(conn: &Connection, id: &str, kind: &str) -> Result<()> {
+    let fts_sql = match kind {
+        "meeting" => {
+            "DELETE FROM meetings_fts WHERE rowid IN (
+                 SELECT fts_rowid FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1
+             )"
+        }
+        "enrichment" | "note" => {
+            "DELETE FROM enrichment_fts WHERE rowid IN (
+                 SELECT fts_rowid FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1
+             )"
+        }
+        other => {
+            return Err(Error::Internal(format!("unknown FTS row kind: {other}")));
+        }
+    };
+    for sql in [
+        fts_sql,
+        "DELETE FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1",
+    ] {
+        conn.prepare_cached(sql)
+            .map_err(db)?
+            .execute([id, kind])
+            .map_err(db)?;
+    }
     Ok(())
 }
 
@@ -2274,7 +2284,7 @@ fn delete_meeting_level_rows(conn: &Connection, id: &str) -> Result<bool> {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
     }
-    delete_meeting_fts_rows(conn, id)?;
+    delete_fts_rows(conn, id, "meeting")?;
     enrichment::delete_rows(conn, id)?;
     let removed = conn
         .execute("DELETE FROM meetings WHERE id = ?1", [id])
@@ -2964,7 +2974,7 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 /// tags, participants (names, e-mails, linked people) and named speakers.
 fn refresh_meeting_fts(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        delete_meeting_fts_rows(conn, id)?;
+        delete_fts_rows(conn, id, "meeting")?;
     }
     let title: Option<String> = match conn
         .prepare_cached("SELECT title FROM meetings WHERE id = ?1")
@@ -3070,29 +3080,21 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     // `meeting_fts_rowids` lookup table so neither FTS table is ever scanned.
     let ids_json = serde_json::to_string(&ids)
         .map_err(|e| Error::Internal(format!("encoding affected meeting IDs: {e}")))?;
-    conn.execute(
+    for sql in [
         "DELETE FROM meetings_fts WHERE rowid IN (
              SELECT fts_rowid FROM meeting_fts_rowids
              WHERE kind = 'meeting' AND meeting_id IN (SELECT value FROM json_each(?1))
          )",
-        [&ids_json],
-    )
-    .map_err(db)?;
-    conn.execute(
         "DELETE FROM enrichment_fts WHERE rowid IN (
              SELECT fts_rowid FROM meeting_fts_rowids
              WHERE kind = 'enrichment' AND meeting_id IN (SELECT value FROM json_each(?1))
          )",
-        [&ids_json],
-    )
-    .map_err(db)?;
-    conn.execute(
         "DELETE FROM meeting_fts_rowids
          WHERE kind IN ('meeting', 'enrichment')
            AND meeting_id IN (SELECT value FROM json_each(?1))",
-        [&ids_json],
-    )
-    .map_err(db)?;
+    ] {
+        conn.execute(sql, [&ids_json]).map_err(db)?;
+    }
     for id in &ids {
         refresh_meeting_fts(conn, id, false)?;
         enrichment::refresh_fts_inner(conn, id, false)?;

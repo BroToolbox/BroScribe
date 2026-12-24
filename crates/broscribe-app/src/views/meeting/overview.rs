@@ -1054,23 +1054,59 @@ fn timestamp(id: impl Into<ElementId>, at: f64, cx: &Context<MeetingView>) -> Bu
     ))
 }
 
-pub(super) fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
-    if result.topics.is_empty() {
+pub(super) fn visible_topics(result: &Enrichment) -> impl Iterator<Item = &str> {
+    result
+        .topics
+        .iter()
+        .map(String::as_str)
+        .filter(|topic| !topic.trim().is_empty())
+}
+
+pub(super) fn topics(result: &Enrichment, cx: &Context<MeetingView>) -> Option<Div> {
+    let topics: Vec<&str> = visible_topics(result).collect();
+    if topics.is_empty() {
         return None;
     }
+    let locale = i18n::locale(cx);
+    let radius = cx.theme().radius_lg;
     Some(
         kit::stack().child(
             div()
                 .id("overview-topic-list")
                 .role(Role::List)
-                .aria_label(i18n::t(Key::MeetingOverviewTopics, cx))
+                .aria_label(i18n::t_in(locale, Key::MeetingOverviewTopics))
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .children(result.topics.iter().enumerate().map(|(ix, topic)| {
-                    kit::tag_chip(topic.clone(), cx)
+                .children(topics.into_iter().enumerate().map(|(ix, topic)| {
+                    let target = topic.to_owned();
+                    let label =
+                        i18n::fmt_in(locale, Key::MeetingOverviewOpenTopic, &[("topic", topic)]);
+                    div()
                         .id(("overview-topic", ix))
-                        .spoken(Role::ListItem, topic.clone())
+                        .spoken(Role::ListItem, target.clone())
+                        .child(
+                            kit::design_button(
+                                ("overview-topic-link", ix),
+                                target.clone(),
+                                kit::ActionStyle {
+                                    variant: kit::ActionVariant::Outline,
+                                    size: kit::ActionSize::Small,
+                                    ..Default::default()
+                                },
+                                cx,
+                                move |this, _, cx| {
+                                    let topic = target.clone();
+                                    this.state.update(cx, |_, cx| {
+                                        cx.emit(crate::state::AppEvent::OpenTopicMeetings(topic));
+                                    });
+                                },
+                            )
+                            .role(Role::Link)
+                            .rounded(radius)
+                            .accessibility_label(label.clone())
+                            .tooltip(label),
+                        )
                 })),
         ),
     )
@@ -2360,6 +2396,21 @@ mod tests {
             tree.read(tree.find("overview-topic-0")),
             ("ListItem", "Beta planning")
         );
+        // Whitespace-only topics are filtered out completely (no empty chips).
+        handle
+            .update(&mut visual, |view, _, cx| {
+                let mut data = view.data.take().unwrap();
+                std::sync::Arc::make_mut(&mut data.meeting).enrichment = Some(Enrichment {
+                    topics: vec!["   ".into(), "\t".into()],
+                    ..result()
+                });
+                view.overview.update(&data, i18n::locale(cx));
+                view.data = Some(data);
+                cx.notify();
+            })
+            .unwrap();
+        let tree = visual.update(draw_and_read);
+        assert!(tree.all("overview-topic-list").is_empty());
         handle
             .update(&mut visual, |view, _, cx| {
                 let mut data = view.data.take().unwrap();

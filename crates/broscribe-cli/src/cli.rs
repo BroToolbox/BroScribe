@@ -1107,6 +1107,31 @@ pub(crate) struct ExportSpec {
     pub saved_notes_revision: Option<String>,
 }
 
+/// `meeting clip --spec-stdin` input.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MeetingClipSpec {
+    /// Destination WAV file. An existing file is refused.
+    pub out: PathBuf,
+    /// Expected recording SHA-256; refused if the recording was replaced.
+    #[serde(default)]
+    pub recording_sha256: Option<String>,
+    /// Expected segment IDs and fingerprints of the selected line.
+    #[serde(default)]
+    pub expect_segments: Option<Vec<ClipSegmentCheck>>,
+    /// Keep reading stdin after the JSON line and cancel cooperatively on EOF
+    /// (the desktop app keeps the pipe open and closes it on Cancel).
+    #[serde(default)]
+    pub cancel_on_stdin_eof: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClipSegmentCheck {
+    pub id: u32,
+    pub fingerprint: broscribe_core::schema::SegmentFingerprint,
+}
+
 /// Keyset paging of `meetings`, `search` and `actions`, the same pages MCP
 /// and the app read (`Index::search_meetings_page`, `Index::search_page`,
 /// `Index::list_actions_page`). With `--page-size` the output is one page:
@@ -2357,8 +2382,16 @@ pub(crate) enum MeetingCmd {
         #[arg(long)]
         to: String,
         /// Destination WAV file. An existing file is refused.
-        #[arg(long)]
-        out: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "spec_stdin",
+            required_unless_present = "spec_stdin"
+        )]
+        out: Option<PathBuf>,
+        /// Read destination and optional revision checks from stdin as JSON, so
+        /// the path never appears in argv (the app's path).
+        #[arg(long, conflicts_with = "out", required_unless_present = "out")]
+        spec_stdin: bool,
     },
     /// List the bookmarks and recording notes, in recording-time order.
     Timeline { meeting: String },
@@ -4966,6 +4999,7 @@ mod recording_args_tests {
             "import --spec-stdin",
             "import --spec-stdin --date 2026-11-10 --lang en",
             "export m-0000a1 --spec-stdin --format txt",
+            "meeting clip m-0000a1 --from 0 --to 5 --spec-stdin",
             "setup --non-interactive --spec-stdin",
             "setup voice --from-file synthetic.wav --spec-stdin",
         ] {
@@ -5043,6 +5077,8 @@ mod recording_args_tests {
             "integrations setup system-calendar --spec-stdin --clear-calendars",
             "integrations setup google --spec-stdin --client-secret-stdin",
             "export m-0000a1 --spec-stdin --out synthetic.md",
+            "meeting clip m-0000a1 --from 0 --to 5",
+            "meeting clip m-0000a1 --from 0 --to 5 --spec-stdin --out synthetic.wav",
             "setup --spec-stdin",
             "setup --non-interactive --spec-stdin --name X",
             "setup --non-interactive --spec-stdin --people-file synthetic.csv",

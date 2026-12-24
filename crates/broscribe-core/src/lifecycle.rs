@@ -79,7 +79,7 @@ pub fn wal_chain_hash(prev_chain: Option<&str>, json_payload: &[u8]) -> String {
 }
 
 /// Splits a newline-free `session.wal` line formatted as `<64-hex> <json>`.
-pub fn split_wal_line(line: &[u8]) -> Option<(&str, &[u8])> {
+fn split_wal_line(line: &[u8]) -> Option<(&str, &[u8])> {
     if line.len() <= 65 || line[64] != b' ' {
         return None;
     }
@@ -363,9 +363,9 @@ fn replace_session_title(session_dir: &Path, title: &SessionTitle) -> Result<()>
 
 /// A durable request to discard a recording session; identifiers only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscardIntent {
-    pub session_id: String,
-    pub created_at: DateTime<FixedOffset>,
+struct DiscardIntent {
+    session_id: String,
+    created_at: DateTime<FixedOffset>,
     #[serde(default)]
     request_id: String,
     /// Explicit deletion of a legacy journal that cannot be attributed to a library.
@@ -1534,6 +1534,31 @@ pub fn session_meetings_batch(
     out
 }
 
+fn published_session_meeting_with(
+    lib: &Library,
+    queue: &Queue,
+    journal: &Path,
+    session_id: &str,
+    load: impl FnOnce(&MeetingId) -> Result<Meeting>,
+) -> Result<Option<Meeting>> {
+    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
+    match queue.get(&final_job) {
+        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
+        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
+        return Ok(None);
+    };
+    match load(&id) {
+        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
+            && meeting.processing.status == ProcessingStatus::Done)
+            .then_some(meeting)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The saved meeting explicitly bound to this journal by the final job.
 /// The caller holds the library write lock.
 pub fn published_session_meeting(
@@ -1544,22 +1569,7 @@ pub fn published_session_meeting(
     let Some(queue) = Queue::open_existing(lib.root())? else {
         return Ok(None);
     };
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match lib.load_meeting(&id) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, &queue, journal, session_id, |id| lib.load_meeting(id))
 }
 
 /// Batched equivalent of [`published_session_meeting`] reusing an already-opened
@@ -1571,22 +1581,7 @@ pub fn published_session_meeting_in(
     journal: &Path,
     session_id: &str,
 ) -> Result<Option<Meeting>> {
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match meetings.load(&id) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, queue, journal, session_id, |id| meetings.load(id))
 }
 
 /// [`published_session_meeting_in`] backed by a shared [`MeetingCandidateCache`]
@@ -1599,22 +1594,9 @@ pub fn published_session_meeting_cached(
     session_id: &str,
     cache: &mut MeetingCandidateCache,
 ) -> Result<Option<Meeting>> {
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match meetings.load_cached(&id, cache) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, queue, journal, session_id, |id| {
+        meetings.load_cached(id, cache)
+    })
 }
 
 /// The meeting in folder `dir` when it is recording `session_id`'s, through
@@ -3641,7 +3623,7 @@ pub fn sweep_admitted_orphan_temps(
 }
 
 /// Meeting targets already named by the legacy deletion files and folders.
-pub fn legacy_removal_targets(root: &Path) -> Result<BTreeSet<MeetingId>> {
+fn legacy_removal_targets(root: &Path) -> Result<BTreeSet<MeetingId>> {
     let dir = root.join(DELETING_DIR);
     let mut ids = BTreeSet::new();
     for (folder, suffix) in [(&dir, ".json"), (&root.join(DELETED_DIR), "")] {
@@ -3868,7 +3850,7 @@ pub enum CaptureOwnership {
 
 /// A session journal's capture state, read from its manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JournalCapture {
+enum JournalCapture {
     /// No manifest (never written, or already removed).
     Missing,
     /// Capture closed the journal.
@@ -3984,7 +3966,7 @@ pub fn unpublished_meeting_dirs(
 }
 
 /// Reads the capture state of the journal in `dir` of session `session_id`.
-pub fn journal_capture(dir: &Path, session_id: &str) -> JournalCapture {
+fn journal_capture(dir: &Path, session_id: &str) -> JournalCapture {
     let path = dir.join(SESSION_MANIFEST);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -4022,7 +4004,7 @@ fn capture_may_be_live(
     }
 }
 
-/// Cleans up a recording whose [`DiscardIntent`] exists, as one removal
+/// Cleans up a recording whose discard intent exists, as one removal
 /// ([`cleanup::remove`]): its provisional meetings (as a meeting deletion
 /// takes them), the session's job folders, what an unpublished attempt
 /// left, the live-preview decisions and the journal; then the learned

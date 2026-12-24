@@ -5,32 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{LiveAction, LiveAttribution, LiveOutcome, ROUNDING_S, refresh_review_notes};
 use crate::intervals::IntervalIndex;
-use crate::ops::{SegmentFingerprint, segment_fingerprint};
-use crate::schema::{Meeting, UtterancePerson};
+use crate::ops::segment_fingerprint;
+use crate::schema::{FingerprintKey, Meeting, UtterancePerson};
 use crate::{Error, Library, PersonId, Result};
 
 fn overlap(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.1.min(b.1) - a.0.max(b.0)).max(0.0)
-}
-
-type Key = (String, u64, u64, String);
-
-fn key_of(fp: &SegmentFingerprint) -> Key {
-    (
-        fp.track.clone(),
-        fp.start.to_bits(),
-        fp.end.to_bits(),
-        fp.text_sha256.clone(),
-    )
-}
-
-fn entry_key(u: &UtterancePerson) -> Key {
-    (
-        u.track.clone(),
-        u.start.to_bits(),
-        u.end.to_bits(),
-        u.text_sha256.clone(),
-    )
 }
 
 /// The names of the people `records` refer to that still exist (a person
@@ -111,12 +91,13 @@ pub(crate) fn reconcile(
     // Compute segment fingerprints lazily only for segments actually referenced
     // by a record, avoiding hashing untouched segments and reusing the digest
     // when publishing applied lines.
-    let mut keys: Vec<Option<Key>> = vec![None; meeting.segments.len()];
-    let key_of_seg = |keys: &mut [Option<Key>], segments: &[crate::schema::Segment], idx: usize| {
-        keys[idx]
-            .get_or_insert_with(|| key_of(&segment_fingerprint(&segments[idx])))
-            .clone()
-    };
+    let mut keys: Vec<Option<FingerprintKey>> = vec![None; meeting.segments.len()];
+    let key_of_seg =
+        |keys: &mut [Option<FingerprintKey>], segments: &[crate::schema::Segment], idx: usize| {
+            keys[idx]
+                .get_or_insert_with(|| segment_fingerprint(&segments[idx]).key())
+                .clone()
+        };
     // Coverage is shared by all decisions for a person on a track. A
     // different name still conflicts at the individual segment below.
     let mut coverage = BTreeMap::<_, Vec<_>>::new();
@@ -161,12 +142,12 @@ pub(crate) fn reconcile(
         }
     }
     // Index manual (non-live) line attributions by fingerprint key.
-    let mut user_claims: HashMap<Key, SegClaim<'_>> = HashMap::new();
+    let mut user_claims: HashMap<FingerprintKey, SegClaim<'_>> = HashMap::new();
     for u in &meeting.utterance_people {
         if u.live_decision.is_some() {
             continue;
         }
-        let k = entry_key(u);
+        let k = u.fingerprint_key();
         let p = Some(&u.person_id);
         user_claims
             .entry(k)
@@ -211,7 +192,7 @@ pub(crate) fn reconcile(
                 return false;
             }
             let key =
-                keys[i].get_or_insert_with(|| key_of(&segment_fingerprint(&meeting.segments[i])));
+                keys[i].get_or_insert_with(|| segment_fingerprint(&meeting.segments[i]).key());
             match user_claims.get(key) {
                 None | Some(SegClaim::Empty) => false,
                 Some(SegClaim::Single(p)) => *p != person,
@@ -240,7 +221,7 @@ pub(crate) fn reconcile(
     }
 
     // Lines each decision may keep: the segments it fully supports now.
-    let mut entitled: BTreeSet<(u64, Key)> = BTreeSet::new();
+    let mut entitled: BTreeSet<(u64, FingerprintKey)> = BTreeSet::new();
     for (idx, (outcome, _)) in outcomes.iter().enumerate() {
         if *outcome == LiveOutcome::Applied {
             for &i in &overlapping[idx] {
@@ -254,13 +235,13 @@ pub(crate) fn reconcile(
     // Retract every live-created line that lost its support (or whose
     // decision is gone); the user's own lines are never touched.
     meeting.utterance_people.retain(|u| match u.live_decision {
-        Some(d) => entitled.contains(&(d, entry_key(u))),
+        Some(d) => entitled.contains(&(d, u.fingerprint_key())),
         None => true,
     });
-    let mut existing_pairs: HashSet<(Key, PersonId)> = meeting
+    let mut existing_pairs: HashSet<(FingerprintKey, PersonId)> = meeting
         .utterance_people
         .iter()
-        .map(|u| (entry_key(u), u.person_id.clone()))
+        .map(|u| (u.fingerprint_key(), u.person_id.clone()))
         .collect();
 
     for (idx, (outcome, supported)) in outcomes.into_iter().enumerate() {

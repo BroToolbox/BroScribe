@@ -10,13 +10,7 @@ pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Val
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
     let mut files = ops::ReviewFiles::new(lib);
-    let groups = match ops::configured_review_queue_using(lib, config, &mut files) {
-        Ok(queue) => queue.groups?,
-        Err(Error::NotFound(_)) if !broscribe_core::index::Index::path(lib.root()).exists() => {
-            Vec::new()
-        }
-        Err(e) => return Err(e),
-    };
+    let groups = ops::configured_review_queue_using(lib, config, &mut files)?.groups?;
     Ok(json!({
         "identification": groups,
         "duplicates": ops::review_person_duplicates(lib, model, thresholds.as_ref(), &mut files)?,

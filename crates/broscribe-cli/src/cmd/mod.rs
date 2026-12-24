@@ -151,8 +151,13 @@ fn write_new_private_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()
     temp.write_all(bytes)
         .and_then(|()| broscribe_core::fsutil::sync_file(temp.as_file()))
         .map_err(|e| Error::io_at(path, e))?;
-    temp.persist_noclobber(path)
-        .map_err(|e| Error::io_at(path, e.error))?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::AlreadyExists(path.display().to_string())
+        } else {
+            Error::io_at(path, e.error)
+        }
+    })?;
     broscribe_core::fsutil::sync_dir(parent)
 }
 
@@ -194,7 +199,8 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 from,
                 to,
                 out,
-            } => timeline::meeting_clip(ctx, &meeting, &from, &to, &out),
+                spec_stdin,
+            } => timeline::meeting_clip(ctx, &meeting, &from, &to, out.as_deref(), spec_stdin),
             MeetingCmd::Timeline { meeting } => timeline::timeline(ctx, &meeting),
             MeetingCmd::Bookmark {
                 meeting,

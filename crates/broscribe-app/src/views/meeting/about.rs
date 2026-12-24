@@ -74,6 +74,12 @@ impl Expansion {
 }
 
 impl MeetingView {
+    #[cfg(test)]
+    pub(crate) fn open_about_topics_for_test(&mut self, cx: &mut Context<Self>) {
+        self.about_expansion.open(Section::Topics);
+        cx.notify();
+    }
+
     pub(super) fn about_label(&self, cx: &App) -> &'static str {
         if self
             .data
@@ -274,7 +280,9 @@ impl MeetingView {
                         result.map_or(0, |result| result.actions.len())
                             + data.linked_actions.unwrap_or(0),
                     ),
-                    Section::Topics => result.map(|result| result.topics.len()),
+                    Section::Topics => {
+                        result.map(|result| overview::visible_topics(result).count())
+                    }
                     _ => None,
                 }
                 .filter(|count| *count > 0);

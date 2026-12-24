@@ -385,6 +385,7 @@ pub enum AppEvent {
         owner: Option<PersonId>,
     },
     MeetingsWithoutSummary,
+    OpenTopicMeetings(String),
     OpenWordList,
     FocusImports(gpui::WindowId),
     OpenRecordingControls,

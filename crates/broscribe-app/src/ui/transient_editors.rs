@@ -81,7 +81,7 @@ const SURFACES: &[Surface] = &[
     ("views/generate.rs", "new", Field, 2, In("Run options")),
     ("views/generate.rs", "open_options", Dialog, 1, Component),
     ("views/generate.rs", "options_trigger", Popover, 1, Component),
-    ("views/import_sheet.rs", "new", Field, 2, In("Import dialog")),
+    ("views/import_sheet.rs", "new", Field, 3, In("Import dialog and result Find")),
     ("views/settings/dictation.rs", "confirm_clear_recents", Confirm, 1, SharedConfirmation),
     ("views/settings/integrations.rs", "account_menu", Menu, 1, Component),
     ("views/settings/integrations.rs", "ensure_direct_inputs", Field, 1, Persistent),

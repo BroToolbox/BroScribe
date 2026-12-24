@@ -23,8 +23,8 @@ use crate::publication::TranscriptRevision;
 use crate::queue::{self, Queue};
 use crate::render::{format_hms, is_line_label, map_placeholders};
 use crate::schema::{
-    self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
-    Voiceprint, hex, sha256_hex,
+    self, Action, FingerprintKey, GeneratedContent, Meeting, Segment, Speaker, TemplateResult,
+    UtterancePerson, Voiceprint, hex, sha256_hex,
 };
 use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
 
@@ -296,23 +296,8 @@ pub fn set_utterance_people(
     if fingerprints.is_empty() {
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
-    let current: BTreeSet<(&str, u64, u64, String)> = meeting
-        .segments
-        .iter()
-        .map(|s| {
-            (
-                s.track.as_str(),
-                s.start.to_bits(),
-                s.end.to_bits(),
-                sha256_hex(s.text.as_bytes()),
-            )
-        })
-        .collect();
-    let key = |f: &SegmentFingerprint| (f.start.to_bits(), f.end.to_bits(), f.text_sha256.clone());
-    if !fingerprints.iter().all(|f| {
-        let (start, end, hash) = key(f);
-        current.contains(&(f.track.as_str(), start, end, hash))
-    }) {
+    let lookup = super::transcript_edits::SegmentLookup::for_count(&meeting, fingerprints.len());
+    if !fingerprints.iter().all(|f| lookup.find(f).is_some()) {
         return Err(Error::InvalidInput("the transcript changed; reload".into()));
     }
 
@@ -335,13 +320,8 @@ pub fn set_utterance_people(
         capture.person(&lib, person)?;
     }
 
-    let targets: BTreeSet<(String, u64, u64, String)> = fingerprints
-        .iter()
-        .map(|f| {
-            let (start, end, hash) = key(f);
-            (f.track.clone(), start, end, hash)
-        })
-        .collect();
+    let targets: BTreeSet<FingerprintKey> =
+        fingerprints.iter().map(SegmentFingerprint::key).collect();
     let before = meeting.utterance_people.clone();
     let at = schema::now();
     let mut kept: Vec<UtterancePerson> = Vec::with_capacity(before.len() + targets.len());
@@ -351,12 +331,7 @@ pub fn set_utterance_people(
     // ever add it back.
     let mut overridden: BTreeSet<u64> = BTreeSet::new();
     for e in before.iter() {
-        let k = (
-            e.track.clone(),
-            e.start.to_bits(),
-            e.end.to_bits(),
-            e.text_sha256.clone(),
-        );
+        let k = e.fingerprint_key();
         if !targets.contains(&k) {
             kept.push(e.clone());
             continue;
@@ -406,8 +381,7 @@ pub fn set_utterance_people(
     }
     if let Some(person) = &person {
         for f in fingerprints {
-            let (start, end, hash) = key(f);
-            let k = (f.track.clone(), start, end, hash);
+            let k = f.key();
             if unchanged.contains(&k) {
                 continue;
             }
@@ -440,15 +414,10 @@ pub fn set_utterance_people(
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
-        let lines = meeting.utterance_people.iter().filter(|line| {
-            &line.person_id == person
-                && targets.contains(&(
-                    line.track.clone(),
-                    line.start.to_bits(),
-                    line.end.to_bits(),
-                    line.text_sha256.clone(),
-                ))
-        });
+        let lines = meeting
+            .utterance_people
+            .iter()
+            .filter(|line| &line.person_id == person && targets.contains(&line.fingerprint_key()));
         queue_line_confirmations(tx, &meeting, model, lines, false)?;
     }
     if !changed {
@@ -477,12 +446,11 @@ fn matching_line<'a>(
     meeting: &'a Meeting,
     fingerprint: &SegmentFingerprint,
 ) -> Option<&'a UtterancePerson> {
-    meeting.utterance_people.iter().rev().find(|line| {
-        line.track == fingerprint.track
-            && line.start.to_bits() == fingerprint.start.to_bits()
-            && line.end.to_bits() == fingerprint.end.to_bits()
-            && line.text_sha256 == fingerprint.text_sha256
-    })
+    meeting
+        .utterance_people
+        .iter()
+        .rev()
+        .find(|line| fingerprint.matches_utterance(line))
 }
 
 /// The audio for a manually attributed line may teach a voice only when the
@@ -493,12 +461,9 @@ fn clean_line_speaker<'a>(
     fingerprint: &SegmentFingerprint,
     mut near: impl Iterator<Item = &'a schema::Segment> + Clone,
 ) -> Option<&'a Speaker> {
-    let target = near.clone().find(|segment| {
-        segment.track == fingerprint.track
-            && segment.start.to_bits() == fingerprint.start.to_bits()
-            && segment.end.to_bits() == fingerprint.end.to_bits()
-            && sha256_hex(segment.text.as_bytes()) == fingerprint.text_sha256
-    })?;
+    let target = near
+        .clone()
+        .find(|segment| fingerprint.matches_segment(segment))?;
     let speaker = meeting.speaker(target.speaker?)?;
     (speaker.track == target.track
         && target.speech_overlap.is_empty()

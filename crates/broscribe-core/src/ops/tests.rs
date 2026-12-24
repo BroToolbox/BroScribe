@@ -8668,8 +8668,8 @@ fn assert_counts_agree(lib: &Library, config: &Config, expected: &[(&str, usize)
         .iter()
         .map(|(id, count)| (mid(id), *count))
         .collect();
-    if Index::path(lib.root()).exists() {
-        assert_eq!(queue_counts(lib, config), expected);
+    assert_eq!(queue_counts(lib, config), expected);
+    if Index::open_unmigrated(lib.root()).is_ok() {
         assert_eq!(review_naming_counts(lib, config).unwrap(), expected);
     }
     for id in lib.list_meeting_ids().unwrap() {
@@ -8741,11 +8741,18 @@ fn every_speaker_count_surface_agrees() {
     config.set_review_min_speech_s(3.0).unwrap();
     let expected_with_recurring = [(MA, 3), (MB, 3), (MC, 1), (MD, 1), (ME, 1)];
     assert_counts_agree(&lib, &config, &expected_with_recurring);
+    let expected_review_count = review_count(&lib, &config).unwrap();
+    let expected_voices_needing_names = voices_needing_names(&lib, &config).unwrap();
 
     // Without an index every surface falls back to the saved meetings and keeps recurring promotion.
     fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
     assert!(!Index::path(lib.root()).exists());
     assert_counts_agree(&lib, &config, &expected_with_recurring);
+    assert_eq!(review_count(&lib, &config).unwrap(), expected_review_count);
+    assert_eq!(
+        voices_needing_names(&lib, &config).unwrap(),
+        expected_voices_needing_names
+    );
 
     let unreadable = lib.meeting_dir(&mid(MC)).unwrap().join(paths::MEETING_JSON);
     let original = fs::read(&unreadable).unwrap();
@@ -8761,9 +8768,117 @@ fn every_speaker_count_surface_agrees() {
     assert_eq!(total, 8);
     fs::write(&unreadable, original).unwrap();
 
+    // Any library write while the index is absent recreates an incomplete database
+    // (`meta.complete = '0'`, `pending.rebuild = false`); every review surface must
+    // still fall back to canonical files until a rebuild completes.
+    lib.write(|_| Ok(())).unwrap();
+    assert!(Index::path(lib.root()).exists());
+    assert!(!Index::pending_review_state(lib.root()).unwrap().rebuild);
+    assert!(matches!(
+        Index::open_unmigrated(lib.root()),
+        Err(Error::NotFound(_))
+    ));
+    assert_counts_agree(&lib, &config, &expected_with_recurring);
+    assert_eq!(review_count(&lib, &config).unwrap(), expected_review_count);
+    assert_eq!(
+        voices_needing_names(&lib, &config).unwrap(),
+        expected_voices_needing_names
+    );
+
     // After rebuilding the index, every surface still reports the exact same counts.
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     assert_counts_agree(&lib, &config, &expected_with_recurring);
+    assert_eq!(review_count(&lib, &config).unwrap(), expected_review_count);
+    assert_eq!(
+        voices_needing_names(&lib, &config).unwrap(),
+        expected_voices_needing_names
+    );
+}
+
+#[test]
+fn short_review_dismissal_succeeds_across_missing_and_incomplete_index() {
+    let mut long_voice = spk(1, Some(basis(0)));
+    long_voice.talk_s = 10.0;
+    let mut short_voice = spk(2, Some(basis(1)));
+    short_voice.talk_s = 1.0;
+    let m = meeting(MA, 10, vec![long_voice, short_voice]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    config.set_review_min_speech_s(3.0).unwrap();
+
+    fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
+    assert!(!Index::path(lib.root()).exists());
+
+    // Preview while the index is missing sees the 1 s voice.
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    assert_eq!(
+        (preview.voices, preview.meetings, preview.targets.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(preview.targets[0].speaker_id, sid(2));
+
+    // An unrelated write recreates an incomplete database (`meta.complete = '0'`,
+    // `pending.rebuild = false`); review surfaces and confirmation keep working
+    // without an intervening rebuild.
+    lib.write(|_| Ok(())).unwrap();
+    assert!(Index::path(lib.root()).exists());
+    assert!(!Index::pending_review_state(lib.root()).unwrap().rebuild);
+    assert!(matches!(
+        Index::open_unmigrated(lib.root()),
+        Err(Error::NotFound(_))
+    ));
+
+    let loaded = lib.load_meeting(&mid(MA)).unwrap();
+    let review = meeting_voice_review(&lib, &config, &loaded).unwrap();
+    assert_eq!(review.needs_names, vec![sid(1)]);
+    assert_eq!(review.too_short, vec![sid(2)]);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 1);
+
+    let (outcome, _undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(outcome.changed.len(), 1);
+    assert!(outcome.skipped.is_empty());
+    let after = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(review_dismissed(&after, sid(2)));
+    assert!(!review_dismissed(&after, sid(1)));
+    let review_after = meeting_voice_review(&lib, &config, &after).unwrap();
+    assert_eq!(review_after.needs_names, vec![sid(1)]);
+    assert!(review_after.too_short.is_empty());
+
+    // Corrupt index files must still surface errors on every review surface.
+    fs::write(Index::path(lib.root()), b"not a database").unwrap();
+    assert!(meeting_voice_review(&lib, &config, &after).is_err());
+    assert!(review_count(&lib, &config).is_err());
+    assert!(voices_needing_names(&lib, &config).is_err());
+    assert!(configured_review_queue(&lib, &config).is_err());
+}
+
+#[test]
+fn unindexed_meeting_voice_review_skips_clustering_without_short_voices() {
+    let m = meeting(
+        "m-c01dc1",
+        15,
+        vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))],
+    );
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    config.set_review_min_speech_s(0.0).unwrap();
+
+    fs::remove_dir_all(Index::path(lib.root()).parent().unwrap()).unwrap();
+    let loaded = lib.load_meeting(&mid("m-c01dc1")).unwrap();
+    let clusters_before = CLUSTER_RUNS.get();
+    let review = meeting_voice_review(&lib, &config, &loaded).unwrap();
+    assert_eq!(review.needs_names, vec![sid(2), sid(1)]);
+    assert!(review.too_short.is_empty());
+    assert_eq!(
+        CLUSTER_RUNS.get(),
+        clusters_before,
+        "meeting voice review without short voices should not cluster"
+    );
 }
 
 #[test]

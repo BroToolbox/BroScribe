@@ -841,6 +841,42 @@ impl Library {
         )
     }
 
+    fn find_meeting_versioned(
+        &self,
+        id: &MeetingId,
+        load: impl Fn(&Path) -> Result<Option<Meeting>>,
+    ) -> Result<(PathBuf, Option<crate::cleanup::FileVersion>, Meeting)> {
+        let root = crate::cleanup::StoreRoot::open(&self.root).ok().flatten();
+        let version_of = |dir: &Path| {
+            root.as_ref()
+                .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
+        };
+        let version = std::cell::Cell::new(None);
+        self.find_meeting_with(
+            id,
+            |d| {
+                let before = version_of(d);
+                let loaded = load(d)?;
+                if loaded.as_ref().is_some_and(|m| m.id == *id) {
+                    let after = version_of(d);
+                    version.set(before.filter(|v| after == Some(*v)));
+                }
+                Ok(loaded)
+            },
+            |d, m| (d, version.get(), m),
+        )
+    }
+
+    /// Like [`Self::find_meeting_without_words`], also returning the
+    /// `meeting.json` [`crate::cleanup::FileVersion`] when the same regular
+    /// file inside the library root bracketed the read.
+    pub fn find_meeting_without_words_versioned(
+        &self,
+        id: &MeetingId,
+    ) -> Result<(PathBuf, Option<crate::cleanup::FileVersion>, Meeting)> {
+        self.find_meeting_versioned(id, |d| self.load_meeting_candidate_without_words(d))
+    }
+
     /// [`Self::load_meeting`] without retaining `segments` (validates every
     /// segment, word, and overlap entry while discarding allocations). Never
     /// save the returned [`Meeting`] back to disk.
@@ -864,25 +900,7 @@ impl Library {
         &self,
         id: &MeetingId,
     ) -> Result<(PathBuf, Option<crate::cleanup::FileVersion>, Meeting)> {
-        let root = crate::cleanup::StoreRoot::open(&self.root).ok().flatten();
-        let version_of = |dir: &Path| {
-            root.as_ref()
-                .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
-        };
-        let version = std::cell::Cell::new(None);
-        self.find_meeting_with(
-            id,
-            |d| {
-                let before = version_of(d);
-                let loaded = self.load_meeting_candidate_without_segments(d)?;
-                if loaded.as_ref().is_some_and(|m| m.id == *id) {
-                    let after = version_of(d);
-                    version.set(before.filter(|v| after == Some(*v)));
-                }
-                Ok(loaded)
-            },
-            |d, m| (d, version.get(), m),
-        )
+        self.find_meeting_versioned(id, |d| self.load_meeting_candidate_without_segments(d))
     }
 
     /// Like [`Self::load_meeting_without_segments`], also returning the
@@ -2927,7 +2945,7 @@ impl WriteTx<'_> {
         fsutil::write_atomic(&path, &bytes)
     }
 
-    fn capture_review_person(&mut self, id: &PersonId) -> Result<()> {
+    pub(crate) fn capture_review_person(&mut self, id: &PersonId) -> Result<()> {
         if let Some(edit) = &mut self.review_edit {
             edit.person(self.lib, id)?;
         }
