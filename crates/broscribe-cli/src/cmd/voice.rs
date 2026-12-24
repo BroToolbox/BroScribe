@@ -290,7 +290,7 @@ fn sweep_dead_runs(root: &Path, probe: &dyn ProcessProbe) {
 
 /// Mono samples at `from` Hz to `to` Hz: a box filter when decimating,
 /// linear interpolation otherwise.
-pub(super) fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() || from == 0 || to == 0 {
         return samples.to_vec();
     }

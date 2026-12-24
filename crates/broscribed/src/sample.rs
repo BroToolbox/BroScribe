@@ -411,7 +411,7 @@ pub(crate) fn capture(
         return Err(IpcError::new("io", "setup capture failed or overran"));
     }
     let duration = epoch.elapsed().as_secs_f64().min(seconds);
-    let samples = crate::audio_check::place_chunks(
+    let samples = broscribe_capture::resample::place_chunks(
         chunks,
         epoch,
         (duration * 16000.0).ceil() as usize,

@@ -3,7 +3,7 @@ use broscribe_core::{Error, Result};
 use broscribe_dsp::{
     AudioCheckReport, AudioCheckThresholds, TestSignalSpec, analyze_audio_check, test_signal,
 };
-use broscribe_platform::{AudioPlayer, MicCapture, MicChunk, PlayerState};
+use broscribe_platform::{AudioPlayer, MicCapture, PlayerState};
 use std::{
     io::Write,
     path::Path,
@@ -211,7 +211,8 @@ impl AudioCheck for DeviceAudioCheck {
         if chunks.is_empty() {
             return Err(Error::Internal("microphone returned no audio".into()));
         }
-        let recorded = place_chunks(chunks, played_at, played.len(), RATE)?;
+        let recorded =
+            broscribe_capture::resample::place_chunks(chunks, played_at, played.len(), RATE)?;
         let output_rate = self
             .devices
             .default_output()
@@ -234,59 +235,6 @@ impl AudioCheck for DeviceAudioCheck {
             &AudioCheckThresholds::default(),
         ))
     }
-}
-
-pub(crate) fn place_chunks(
-    chunks: Vec<MicChunk>,
-    epoch: Instant,
-    length: usize,
-    rate: u32,
-) -> Result<Vec<f32>> {
-    let mut recorded = vec![0.0; length];
-    let mut cursor = 0usize;
-    let mut cached: Option<(u32, broscribe_capture::resample::Resampler)> = None;
-    let mut samples = Vec::new();
-    for chunk in chunks {
-        if !(8_000..=384_000).contains(&chunk.sample_rate) {
-            return Err(Error::InvalidInput(
-                "unsupported audio check capture rate".into(),
-            ));
-        }
-        let resampler = match &mut cached {
-            Some((r, resampler)) if *r == chunk.sample_rate => resampler,
-            slot => {
-                &mut slot
-                    .insert((
-                        chunk.sample_rate,
-                        broscribe_capture::resample::Resampler::new(
-                            f64::from(chunk.sample_rate),
-                            f64::from(rate),
-                        ),
-                    ))
-                    .1
-            }
-        };
-        resampler.process(&chunk.samples_mono_f32, &mut samples);
-        let n = samples.len();
-        let offset = chunk.host_time.map(|at| {
-            if at >= epoch {
-                at.duration_since(epoch).as_secs_f64()
-            } else {
-                -epoch.duration_since(at).as_secs_f64()
-            }
-        });
-        let signed_start = offset
-            .map(|seconds| (seconds * f64::from(rate)).round() as i64)
-            .unwrap_or(cursor as i64);
-        let skip = (-signed_start).max(0) as usize;
-        let start = signed_start.max(0) as usize;
-        if start < length && skip < n {
-            let take = (n - skip).min(length - start);
-            recorded[start..start + take].copy_from_slice(&samples[skip..skip + take]);
-            cursor = start + take;
-        }
-    }
-    Ok(recorded)
 }
 
 pub(crate) fn write_wav(file: &mut std::fs::File, samples: &[f32], rate: u32) -> Result<()> {
@@ -316,7 +264,7 @@ pub(crate) fn write_wav(file: &mut std::fs::File, samples: &[f32], rate: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_platform::{AudioDevice, CaptureSession, MicSink};
+    use broscribe_platform::{AudioDevice, CaptureSession, MicChunk, MicSink};
     use std::sync::atomic::AtomicUsize;
     /// Captured PCM, and the device each start asked for.
     struct Mic(Vec<f32>, std::sync::Mutex<Vec<Option<String>>>);
@@ -449,5 +397,40 @@ mod tests {
         assert!(report.correlation_peak > 0.5);
         assert!((-35.0..-33.0).contains(&report.leakage_db.unwrap()));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn place_chunks_keeps_fractional_block_timing_without_host_times() {
+        let mut spec = TestSignalSpec::new(16_000);
+        spec.lead_silence_s = 0.4;
+        spec.chirp_s = 1.8;
+        spec.noise_s = 1.2;
+        spec.tail_silence_s = 0.6;
+        let played = test_signal(&spec);
+        // Generate the exact delayed echo at 48 kHz (25 ms delay, -20 dB)
+        // and slice it into 512-sample untimed blocks (512 / 3 = 170.667).
+        let at_48k = broscribe_capture::resample::resample(&played, 16_000.0, 48_000.0);
+        let delay_samples_48k = 1_200; // 25.0 ms at 48 kHz
+        let mut delayed = vec![0.0f32; delay_samples_48k];
+        delayed.extend(at_48k.iter().map(|s| s * 0.1));
+        let chunks: Vec<MicChunk> = delayed
+            .chunks(512)
+            .map(|block| MicChunk::new(block.to_vec(), 48_000))
+            .collect();
+        let placed =
+            broscribe_capture::resample::place_chunks(chunks, Instant::now(), played.len(), 16_000)
+                .unwrap();
+        let report = analyze_audio_check(
+            &played,
+            &placed,
+            16_000,
+            None,
+            &AudioCheckThresholds::default(),
+        );
+        let delay = report.delay_ms.expect("measurable delay");
+        assert!(
+            (delay - 25.0).abs() < 1.0,
+            "expected ~25.0 ms without fractional drift, got {delay:.2} ms ({report:?})"
+        );
     }
 }
