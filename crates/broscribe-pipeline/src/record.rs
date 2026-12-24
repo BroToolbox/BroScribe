@@ -8641,6 +8641,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn a_finished_recording_reads_each_other_meeting_once() {
         let reads = |others| {

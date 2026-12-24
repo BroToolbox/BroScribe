@@ -42,6 +42,8 @@ thread_local! {
     pub(crate) static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The same, but the writer dies there instead of returning.
     pub(crate) static CRASH_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: runs once right after writing `meeting.md` and before writing/skipping templates.
+    static AFTER_MEETING_MD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static PERSON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -844,6 +846,43 @@ impl Library {
     /// save the returned [`Meeting`] back to disk.
     pub fn load_meeting_without_segments(&self, id: &MeetingId) -> Result<Meeting> {
         self.find_meeting_without_segments(id).map(|(_, m)| m)
+    }
+
+    /// Regular-file version of `dir/meeting.json` reached inside the library
+    /// root without following symlinks.
+    pub fn meeting_json_version(&self, dir: &Path) -> Option<crate::cleanup::FileVersion> {
+        crate::cleanup::StoreRoot::open(&self.root)
+            .ok()
+            .flatten()
+            .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
+    }
+
+    /// Like [`Self::find_meeting_without_segments`], also returning the
+    /// `meeting.json` [`crate::cleanup::FileVersion`] when the same regular
+    /// file inside the library root bracketed the read.
+    pub fn find_meeting_without_segments_versioned(
+        &self,
+        id: &MeetingId,
+    ) -> Result<(PathBuf, Option<crate::cleanup::FileVersion>, Meeting)> {
+        let root = crate::cleanup::StoreRoot::open(&self.root).ok().flatten();
+        let version_of = |dir: &Path| {
+            root.as_ref()
+                .and_then(|root| root.file_version(&dir.join(paths::MEETING_JSON)))
+        };
+        let version = std::cell::Cell::new(None);
+        self.find_meeting_with(
+            id,
+            |d| {
+                let before = version_of(d);
+                let loaded = self.load_meeting_candidate_without_segments(d)?;
+                if loaded.as_ref().is_some_and(|m| m.id == *id) {
+                    let after = version_of(d);
+                    version.set(before.filter(|v| after == Some(*v)));
+                }
+                Ok(loaded)
+            },
+            |d, m| (d, version.get(), m),
+        )
     }
 
     /// Like [`Self::load_meeting_without_segments`], also returning the
@@ -2260,18 +2299,21 @@ impl WriteTx<'_> {
             .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
         let path = templates.join(format!("{template_id}.md"));
         let files = ledger::Store::library(self.root());
-        files.relocate_meeting(id, &dir)?;
-        let before =
-            files.template_write_mark(&ledger::Owner::Meeting(id.clone()), &path, || {
-                Ok(ledger::prove_template_file(
-                    &store,
-                    &path,
-                    &meeting,
-                    template_id,
-                    &self.people_lookup()?,
-                ))
-            })?;
-        ledger::check_file_write(&path, before.as_ref())?;
+        let owner = ledger::Owner::Meeting(id.clone());
+        let mut ledger = files.read(&owner)?;
+        if let Some(ledger) = &mut ledger {
+            files.relocate_meeting_ledger(ledger, &dir)?;
+        }
+        let awaiting_repair = files.awaiting_repair(&files.file(&owner));
+        files.template_preflight_mark(&store, ledger.as_ref(), awaiting_repair, &path, || {
+            Ok(ledger::prove_template_file(
+                &store,
+                &path,
+                &meeting,
+                template_id,
+                &self.people_lookup()?,
+            ))
+        })?;
         Ok(meeting)
     }
 
@@ -2368,41 +2410,63 @@ impl WriteTx<'_> {
             .filter(|r| crate::templates::validate_id(&r.template_id).is_ok())
             .map(|r| (templates.join(format!("{}.md", r.template_id)), r))
             .collect::<BTreeMap<_, _>>();
-        if !outputs.is_empty()
-            && files
-                .read(&owner)?
-                .is_some_and(|l| l.meeting_folders().next().is_some())
+        let mut ledger = if !outputs.is_empty() {
+            files.read(&owner)?
+        } else {
+            None
+        };
+        if let Some(ledger) = &mut ledger
+            && ledger.meeting_folders().next().is_some()
         {
-            files.relocate_meeting(&meeting.id, &dir)?;
+            files.relocate_meeting_ledger(ledger, &dir)?;
         }
-        let kept_reason = |path: &Path| -> Result<crate::cleanup::Left> {
-            let listed = files.read(&owner)?.is_some_and(|ledger| {
+        let awaiting_repair = !outputs.is_empty() && files.awaiting_repair(&files.file(&owner));
+        let kept_reason = |path: &Path| -> crate::cleanup::Left {
+            let listed = ledger.as_ref().is_some_and(|ledger| {
                 ledger
                     .entries
                     .iter()
                     .any(|entry| files.resolve(entry) == path)
             });
-            Ok(if listed {
+            if listed {
                 crate::cleanup::Left::Changed
             } else {
                 crate::cleanup::Left::Unlisted
-            })
+            }
         };
-        let mut stored: Option<Option<Meeting>> = None;
+        let mut stored: Option<Option<(Meeting, String, String)>> = None;
         let mut to_write = Vec::with_capacity(outputs.len());
         let mut kept = Vec::new();
         for (path, result) in outputs {
             let keep_conflict = policy != MeetingWrite::Refuse(&result.template_id);
-            let before = files.template_write_mark(&owner, &path, || {
-                let saved = stored.get_or_insert_with(|| self.lib.load_meeting_at(&dir).ok());
-                Ok(saved.as_ref().and_then(|old| {
-                    ledger::prove_template_file(&store, &path, old, &result.template_id, &people)
-                }))
-            })?;
-            match ledger::check_file_write(&path, before.as_ref()) {
-                Ok(_) => to_write.push((path, result, before, keep_conflict)),
+            match files.template_preflight_mark(
+                &store,
+                ledger.as_ref(),
+                awaiting_repair,
+                &path,
+                || {
+                    let saved = stored.get_or_insert_with(|| {
+                        let old = self.lib.load_meeting_at(&dir).ok()?;
+                        let window_rev = crate::index::meeting_window_revision(&old);
+                        let attr_rev = crate::ops::attribution_revision(&old);
+                        Some((old, window_rev, attr_rev))
+                    });
+                    Ok(saved.as_ref().and_then(|(old, window_rev, attr_rev)| {
+                        ledger::prove_template_file_with_revisions(
+                            &store,
+                            &path,
+                            old,
+                            &result.template_id,
+                            &people,
+                            window_rev,
+                            attr_rev,
+                        )
+                    }))
+                },
+            ) {
+                Ok(preflight) => to_write.push((path, result, preflight, keep_conflict)),
                 Err(Error::AlreadyExists(_)) if keep_conflict => {
-                    let reason = kept_reason(&path)?;
+                    let reason = kept_reason(&path);
                     kept.push(crate::cleanup::LeftItem { path, reason });
                 }
                 Err(e) => return Err(e),
@@ -2445,11 +2509,14 @@ impl WriteTx<'_> {
                 return Err(Error::Internal("failpoint after meeting.json".into()));
             }
             fsutil::write_atomic(&md_path, md.as_bytes())?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_MEETING_MD.with(|cell| cell.borrow_mut().take()) {
+                hook();
+            }
             if !to_write.is_empty() {
-                fsutil::create_dir_durable(&templates)?;
                 let window_rev = crate::index::meeting_window_revision(meeting);
                 let attr_rev = crate::ops::attribution_revision(meeting);
-                for (path, result, before, keep_conflict) in to_write {
+                for (path, result, preflight, keep_conflict) in to_write {
                     let text = crate::render::render_template_file_with_revisions(
                         meeting,
                         result,
@@ -2457,17 +2524,34 @@ impl WriteTx<'_> {
                         &window_rev,
                         &attr_rev,
                     );
-                    match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
-                        ledger::check_file_write(&path, before.as_ref())
-                    }) {
-                        Ok(()) => files.record_mark(
-                            &owner,
-                            &path,
-                            ledger::Kind::Record,
-                            ledger::full_bytes_mark(text.as_bytes()),
-                        )?,
+                    let new_mark = ledger::full_bytes_mark(text.as_bytes());
+                    if keep_conflict
+                        && preflight.version.is_some()
+                        && preflight.mark.as_ref() == Some(&new_mark)
+                        && store.file_version(&path) == preflight.version
+                    {
+                        continue;
+                    }
+                    let checked_templates = store
+                        .check(&templates, fs::Metadata::is_dir)
+                        .map_err(|(at, reason)| crate::cleanup::unproven(&at, reason.words()))?;
+                    let present = checked_templates.is_some() && crate::cleanup::present(&path)?;
+                    let write_res = if !present {
+                        store.create_marked_file(&path, text.as_bytes()).map(|_| ())
+                    } else {
+                        fsutil::write_atomic_checked(&path, text.as_bytes(), || {
+                            store.check(&templates, fs::Metadata::is_dir).map_err(
+                                |(at, reason)| crate::cleanup::unproven(&at, reason.words()),
+                            )?;
+                            ledger::check_file_write(&path, preflight.mark.as_ref())
+                        })
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            files.record_mark(&owner, &path, ledger::Kind::Record, new_mark)?
+                        }
                         Err(Error::AlreadyExists(_)) if keep_conflict => {
-                            let reason = kept_reason(&path)?;
+                            let reason = kept_reason(&path);
                             kept.push(crate::cleanup::LeftItem { path, reason });
                         }
                         Err(e) => return Err(e),
@@ -3325,6 +3409,216 @@ mod tests {
             snap.cleanup_details["template-files"]
                 .text
                 .contains("notes.md")
+        );
+    }
+
+    #[test]
+    fn unchanged_templates_skip_rewrite_and_ledger_churn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let lib = Library::open(&root)
+            .unwrap()
+            .with_cleanup_profile(&tmp.path().join("data"));
+        let mut m = sample_meeting();
+        let tpl = |id: &str, body: &str| {
+            serde_json::from_value(serde_json::json!({
+                "template_id": id,
+                "template_name": id,
+                "instructions_sha256": "",
+                "provider": "synthetic",
+                "created_at": m.started_at,
+                "markdown": body,
+            }))
+            .unwrap()
+        };
+        m.template_results = vec![tpl("alpha", "Alpha body"), tpl("beta", "Beta body")];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
+        let beta = dir.join(paths::MEETING_TEMPLATES_DIR).join("beta.md");
+        let store = ledger::Store::library(&root);
+        let owner = ledger::Owner::Meeting(m.id.clone());
+        let ledger_path = store.file(&owner);
+        let version =
+            |p: &Path| crate::cleanup::FileVersion::from_file(&fs::File::open(p).unwrap()).unwrap();
+
+        let alpha_v0 = version(&alpha);
+        let beta_v0 = version(&beta);
+        let ledger_v0 = version(&ledger_path);
+
+        // Unrelated metadata edit must not rewrite unchanged template files or the ledger.
+        m.tags.push("tag-only".into());
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_eq!(
+            version(&alpha),
+            alpha_v0,
+            "unchanged template alpha.md must not be rewritten"
+        );
+        assert_eq!(
+            version(&beta),
+            beta_v0,
+            "unchanged template beta.md must not be rewritten"
+        );
+        assert_eq!(
+            version(&ledger_path),
+            ledger_v0,
+            "unchanged template marks must not rewrite the ledger"
+        );
+
+        // Changing one template rewrites only that template and updates its ledger mark.
+        m.template_results[0].markdown = "Alpha updated".into();
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_ne!(version(&alpha), alpha_v0);
+        assert_eq!(
+            version(&beta),
+            beta_v0,
+            "sibling unchanged template beta.md must not be rewritten"
+        );
+        assert!(
+            fs::read_to_string(&alpha)
+                .unwrap()
+                .contains("Alpha updated")
+        );
+        assert!(matches!(
+            store.current_mark(&owner, &alpha, ledger::Kind::Record),
+            Some(ledger::Mark::FullFile { .. })
+        ));
+    }
+
+    #[test]
+    fn late_external_edit_or_delete_of_unchanged_template_is_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let data = tmp.path().join("data");
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        let mut m = sample_meeting();
+        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
+            "template_id": "alpha",
+            "template_name": "alpha",
+            "instructions_sha256": "",
+            "provider": "synthetic",
+            "created_at": m.started_at,
+            "markdown": "Alpha body",
+        }))
+        .unwrap();
+        m.template_results = vec![tpl];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
+        let store = ledger::Store::library(&root);
+        let owner = ledger::Owner::Meeting(m.id.clone());
+        let original_bytes = fs::read(&alpha).unwrap();
+        let original_mark = store
+            .current_mark(&owner, &alpha, ledger::Kind::Record)
+            .unwrap();
+
+        // 1. External edit between preflight and skip must preserve the edited bytes,
+        // emit a kept-output notice (Left::Changed), and keep the prior ledger mark.
+        let edited_bytes = b"# alpha\n\nHand-edited late!\n";
+        let alpha_for_edit = alpha.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::write(&alpha_for_edit, edited_bytes).unwrap();
+            }));
+        });
+        m.tags.push("late-edit".into());
+        let mut kept = Vec::new();
+        lib.write(|tx| tx.save_meeting_keeping_templates(&m, Some(&mut kept)))
+            .unwrap();
+        assert_eq!(fs::read(&alpha).unwrap(), edited_bytes);
+        assert!(
+            kept.iter()
+                .any(|item| item.path == alpha && item.reason == crate::cleanup::Left::Changed),
+            "late external edit of an unchanged template must report Left::Changed, got {kept:?}"
+        );
+        let ledger = store.read(&owner).unwrap().unwrap();
+        let entry = ledger
+            .entries
+            .iter()
+            .find(|e| store.resolve(e) == alpha)
+            .unwrap();
+        assert_eq!(entry.mark, original_mark);
+
+        // Restore original bytes so preflight verifies unchanged again.
+        fs::write(&alpha, &original_bytes).unwrap();
+
+        // 2. External deletion between preflight and skip must recreate the template file
+        // instead of silently skipping.
+        let alpha_for_delete = alpha.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&alpha_for_delete).unwrap();
+            }));
+        });
+        m.tags.push("late-delete".into());
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert!(
+            alpha.is_file(),
+            "late external deletion of an unchanged template must recreate the file"
+        );
+        assert_eq!(fs::read(&alpha).unwrap(), original_bytes);
+        assert_eq!(
+            store.current_mark(&owner, &alpha, ledger::Kind::Record),
+            Some(original_mark)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_symlinked_templates_dir_fails_closed_without_writing_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside-empty");
+        fs::create_dir_all(&outside).unwrap();
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        let mut m = sample_meeting();
+        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
+            "template_id": "alpha",
+            "template_name": "alpha",
+            "instructions_sha256": "",
+            "provider": "synthetic",
+            "created_at": m.started_at,
+            "markdown": "Alpha body",
+        }))
+        .unwrap();
+        m.template_results = vec![tpl];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let templates_dir = dir.join(paths::MEETING_TEMPLATES_DIR);
+        assert!(templates_dir.join("alpha.md").is_file());
+
+        // Between preflight and the fallback write, swap templates/ for a symlink
+        // pointing to an empty external directory.
+        let templates_for_hook = templates_dir.clone();
+        let outside_for_hook = outside.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(&templates_for_hook).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, &templates_for_hook).unwrap();
+            }));
+        });
+        m.tags.push("late-symlink-templates".into());
+        let err = lib.write(|tx| tx.save_meeting(&m)).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "late symlinked templates/ must fail closed without writing anything outside the library"
         );
     }
 

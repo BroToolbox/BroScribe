@@ -30,33 +30,136 @@ gpui::actions!(
     ]
 );
 
-pub(super) struct TranscriptTextEdit {
+struct EditableLine {
+    line: TranscriptLine,
+    indices: Vec<usize>,
+    fingerprints: Vec<ops::SegmentFingerprint>,
+    fence: SpeakerFence,
+}
+
+pub(super) struct LineEdit {
     pub(super) generation: u64,
     pub(super) segment_ids: Vec<u32>,
     pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
+    pub(super) fence: SpeakerFence,
+    pub(super) form_focus: gpui::FocusHandle,
+    pub(super) opener: gpui::FocusHandle,
+    pub(super) kind: LineEditKind,
+}
+
+pub(super) struct TextEdit {
     pub(super) line_start: f64,
     pub(super) line_end: f64,
     pub(super) current_text: String,
     pub(super) was_edited: bool,
-    pub(super) fence: SpeakerFence,
     pub(super) textarea: Entity<TextareaState>,
-    pub(super) form_focus: gpui::FocusHandle,
-    pub(super) opener: gpui::FocusHandle,
     pub(super) _subscription: Subscription,
 }
 
-impl TranscriptTextEdit {
+pub(super) struct SplitEdit {
+    pub(super) slots: Vec<ops::LineWordSlot>,
+    pub(super) split_index: usize,
+    /// `None` creates a new voice; `Some(id)` moves the second part to `id`.
+    pub(super) target_speaker: Option<SpeakerId>,
+}
+
+pub(super) enum LineEditKind {
+    Text(TextEdit),
+    Split(SplitEdit),
+}
+
+impl LineEdit {
+    pub(super) fn text(&self) -> Option<&TextEdit> {
+        match &self.kind {
+            LineEditKind::Text(text) => Some(text),
+            LineEditKind::Split(_) => None,
+        }
+    }
+
+    pub(super) fn split(&self) -> Option<&SplitEdit> {
+        match &self.kind {
+            LineEditKind::Split(split) => Some(split),
+            LineEditKind::Text(_) => None,
+        }
+    }
+
+    pub(super) fn split_mut(&mut self) -> Option<&mut SplitEdit> {
+        match &mut self.kind {
+            LineEditKind::Split(split) => Some(split),
+            LineEditKind::Text(_) => None,
+        }
+    }
+
     /// The typed text, unless it says what the line already says.
     fn draft(&self, cx: &App) -> Option<LineDraft> {
-        let text = self.textarea.read(cx).value();
+        let edit = self.text()?;
+        let text = edit.textarea.read(cx).value();
         let typed = text.trim();
-        (!typed.is_empty() && typed != self.current_text.trim()).then(|| LineDraft {
+        (!typed.is_empty() && typed != edit.current_text.trim()).then(|| LineDraft {
             segment_ids: self.segment_ids.clone(),
             fingerprints: self.fingerprints.clone(),
-            start: self.line_start,
+            start: edit.line_start,
             text: text.to_string(),
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fenced_line_write<T>(
+    lib: &broscribe_core::Library,
+    id: &MeetingId,
+    model: &str,
+    segment_ids: &[u32],
+    fingerprints: &[ops::SegmentFingerprint],
+    fence: &SpeakerFence,
+    changed: impl FnOnce(&T) -> bool,
+    op: impl FnOnce(
+        &mut broscribe_core::WriteTx<'_>,
+        &mut broscribe_core::index::Index,
+        &Meeting,
+    ) -> Result<T>,
+) -> Result<(T, Option<ops::ReviewEdit>, Option<Error>)> {
+    ops::with_index(lib, |tx, index| {
+        let (outcome, edit_receipt) = ops::record_review_edit(tx, index, model, |tx, index| {
+            let before = tx.load_meeting(id)?;
+            ops::check_speaker_fence(&before, fence)?;
+            if !line_fingerprints_match(&before, segment_ids, fingerprints) {
+                return Err(Error::InvalidInput(
+                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
+                ));
+            }
+            op(tx, index, &before)
+        })?;
+        let vector_err = if changed(&outcome) {
+            broscribe_core::queue::request_vectors(tx, id, None).err()
+        } else {
+            None
+        };
+        Ok((outcome, edit_receipt, vector_err))
+    })
+}
+
+fn inline_editor_shell(
+    id: (&'static str, usize),
+    selector: String,
+    form_focus: &gpui::FocusHandle,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .track_focus(form_focus)
+        .flex()
+        .flex_col()
+        .gap(kit::SPACE_2)
+        .p(kit::SPACE_2)
+        .mt(kit::SPACE_1)
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
 }
 
 /// Text from a line editor that closed without Save or Cancel. In memory
@@ -73,13 +176,18 @@ impl LineDraft {
     /// Whether its own segments, still the same pieces of the recording,
     /// now say this and nothing else.
     pub(super) fn saved_in(&self, data: &MeetingData) -> bool {
+        if self.segment_ids.len() != self.fingerprints.len() {
+            return false;
+        }
+        let Some(indices) = data.unique_line_segment_indices(&self.segment_ids) else {
+            return false;
+        };
         let mut shown = Vec::new();
-        for (id, was) in self.segment_ids.iter().zip(&self.fingerprints) {
-            let Some(now) = data
-                .segment_indices
-                .get(id)
-                .and_then(|&ix| data.meeting.segments.get(ix))
-                .filter(|now| (&now.track, now.start, now.end) == (&was.track, was.start, was.end))
+        for ((id, was), ix) in self.segment_ids.iter().zip(&self.fingerprints).zip(indices) {
+            let Some(now) =
+                data.meeting.segments.get(ix).filter(|now| {
+                    (&now.track, now.start, now.end) == (&was.track, was.start, was.end)
+                })
             else {
                 return false;
             };
@@ -98,32 +206,14 @@ impl LineDraft {
     }
 }
 
-pub(super) struct TranscriptSplitEdit {
-    pub(super) generation: u64,
-    pub(super) segment_ids: Vec<u32>,
-    pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
-    pub(super) slots: Vec<ops::LineWordSlot>,
-    pub(super) split_index: usize,
-    /// `None` creates a new voice; `Some(id)` moves the second part to `id`.
-    pub(super) target_speaker: Option<SpeakerId>,
-    pub(super) fence: SpeakerFence,
-    pub(super) form_focus: gpui::FocusHandle,
-    pub(super) opener: gpui::FocusHandle,
-}
-
 pub(super) fn line_fingerprints_match(
     meeting: &Meeting,
     segment_ids: &[u32],
     fingerprints: &[ops::SegmentFingerprint],
 ) -> bool {
     segment_ids.len() == fingerprints.len()
-        && segment_ids.iter().zip(fingerprints).all(|(seg_id, fp)| {
-            meeting
-                .segments
-                .iter()
-                .find(|s| s.id == *seg_id)
-                .is_some_and(|s| ops::segment_fingerprint(s) == *fp)
-        })
+        && ops::unique_line_fingerprints(meeting, segment_ids)
+            .is_some_and(|actual| actual == fingerprints)
 }
 
 /// The shown line made of exactly these segments, with the same words.
@@ -135,7 +225,7 @@ pub(super) fn unchanged_line(
     data.lines
         .iter()
         .position(|line| line.segment_ids == segment_ids)
-        .filter(|_| line_fingerprints_match(&data.meeting, segment_ids, fingerprints))
+        .filter(|_| data.line_fingerprints_match(segment_ids, fingerprints))
 }
 
 const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
@@ -419,13 +509,13 @@ impl MeetingView {
     /// no line editor is open.
     fn keep_one_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let in_rail = self.rail_focus.contains_focused(window, cx);
-        let editor = if let Some(edit) = &self.transcript_text_edit {
-            let field = edit.textarea.read(cx).focus_handle(cx);
+        let editor = if let Some(edit) = &self.line_edit {
+            let focus = edit.text().map_or_else(
+                || edit.form_focus.clone(),
+                |t| t.textarea.read(cx).focus_handle(cx),
+            );
             let focused = edit.form_focus.contains_focused(window, cx);
-            Some((edit.segment_ids[0], field, focused))
-        } else if let Some(edit) = &self.transcript_split_edit {
-            let focused = edit.form_focus.contains_focused(window, cx);
-            Some((edit.segment_ids[0], edit.form_focus.clone(), focused))
+            Some((edit.segment_ids[0], focus, focused))
         } else {
             let merge = self.pending_merge.as_ref();
             let focused = self.merge_has_focus(window, cx);
@@ -691,45 +781,45 @@ impl MeetingView {
         }
     }
 
-    pub(super) fn open_transcript_text_edit(
+    fn editable_line(&self, ix: usize, require_meeting: bool) -> Option<EditableLine> {
+        let data = self.data.as_ref()?;
+        if data.meeting.processing.status != ProcessingStatus::Done
+            || (require_meeting && !data.meeting.import_kind.is_meeting())
+        {
+            return None;
+        }
+        let line = data.lines.get(ix)?.clone();
+        let indices = data.unique_line_segment_indices(&line.segment_ids)?;
+        let fingerprints = indices
+            .iter()
+            .map(|&idx| ops::segment_fingerprint(&data.meeting.segments[idx]))
+            .collect();
+        Some(EditableLine {
+            line,
+            indices,
+            fingerprints,
+            fence: SpeakerFence::of(&data.meeting),
+        })
+    }
+
+    fn open_line_edit(
         &mut self,
         ix: usize,
+        editable: EditableLine,
         window: &mut Window,
         cx: &mut Context<Self>,
+        build: impl FnOnce(
+            TranscriptLine,
+            &gpui::FocusHandle,
+            &mut Self,
+            &mut Window,
+            &mut Context<Self>,
+        ) -> LineEditKind,
     ) {
-        if self.translation.active() {
-            return;
-        }
-        self.close_merge(cx);
-        let Some(data) = &self.data else { return };
-        if data.meeting.processing.status != ProcessingStatus::Done {
-            return;
-        }
-        let Some(line) = data.lines.get(ix).cloned() else {
-            return;
-        };
-        let fingerprints: Vec<_> = line
-            .segment_ids
-            .iter()
-            .filter_map(|id| {
-                data.segment_indices
-                    .get(id)
-                    .and_then(|&idx| data.meeting.segments.get(idx))
-                    .map(ops::segment_fingerprint)
-            })
-            .collect();
-        if fingerprints.len() != line.segment_ids.len() {
-            return;
-        }
-        let fence = SpeakerFence::of(&data.meeting);
         self.dismiss_line_naming(window, cx);
         self.transcript_menu = None;
-        if let Some(prev) = self.transcript_split_edit.take() {
-            self.stop_transcript_edit_previews(cx);
-            self.remeasure_transcript_line(&prev.segment_ids);
-        }
         self.keep_line_draft(cx);
-        if let Some(prev) = self.transcript_text_edit.take() {
+        if let Some(prev) = self.line_edit.take() {
             self.stop_transcript_edit_previews(cx);
             self.remeasure_transcript_line(&prev.segment_ids);
         }
@@ -741,70 +831,87 @@ impl MeetingView {
         self.following_transcript = false;
         let opener = self.transcript_rows[row].clone();
         let form_focus = cx.focus_handle();
-        let initial = self.state.update(cx, |state, _| {
-            let kept = state
-                .line_drafts(&self.meeting_id)
-                .find(|draft| {
-                    draft.segment_ids == line.segment_ids && draft.fingerprints == fingerprints
-                })
-                .cloned()?;
-            state.retain_line_drafts(&self.meeting_id, |draft| *draft != kept);
-            Some(kept.text)
-        });
-        let initial = initial.unwrap_or_else(|| line.text.clone());
-        let textarea = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder(i18n::t(Key::MeetingLineText, cx))
-                .default_value(initial)
-        });
-        textarea.update(cx, |state, cx| state.focus(window, cx));
-        let subscription = cx.subscribe_in(
-            &textarea,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    this.update_replacement(cx);
-                    cx.notify();
-                }
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => {
-                    this.submit_transcript_text_edit(window, cx);
-                }
-                _ => {}
-            },
-        );
+        let segment_ids = editable.line.segment_ids.clone();
+        let kind = build(editable.line, &form_focus, self, window, cx);
         self.edit_status
-            .remove(&EditTarget::Line(line.segment_ids.clone()));
-        let segs = line.segment_ids.clone();
+            .remove(&EditTarget::Line(segment_ids.clone()));
+        let segs = segment_ids.clone();
         self.transcript_edit_generation = self.transcript_edit_generation.wrapping_add(1);
-        let generation = self.transcript_edit_generation;
-        self.transcript_text_edit = Some(TranscriptTextEdit {
-            generation,
-            segment_ids: line.segment_ids,
-            fingerprints,
-            line_start: line.start,
-            line_end: line.end,
-            current_text: line.text,
-            was_edited: line.edited,
-            fence,
-            textarea,
+        self.line_edit = Some(LineEdit {
+            generation: self.transcript_edit_generation,
+            segment_ids,
+            fingerprints: editable.fingerprints,
+            fence: editable.fence,
             form_focus,
             opener,
-            _subscription: subscription,
+            kind,
         });
         self.finish_opening_inline_editor(ix, &segs, already_visible);
         cx.notify();
     }
 
+    pub(super) fn open_transcript_text_edit(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.translation.active() {
+            return;
+        }
+        self.close_merge(cx);
+        let Some(editable) = self.editable_line(ix, false) else {
+            return;
+        };
+        let segs = editable.line.segment_ids.clone();
+        let fps = editable.fingerprints.clone();
+        self.open_line_edit(ix, editable, window, cx, |line, _, this, window, cx| {
+            let initial = this.state.update(cx, |state, _| {
+                let kept = state
+                    .line_drafts(&this.meeting_id)
+                    .find(|draft| draft.segment_ids == segs && draft.fingerprints == fps)
+                    .cloned()?;
+                state.retain_line_drafts(&this.meeting_id, |draft| *draft != kept);
+                Some(kept.text)
+            });
+            let initial = initial.unwrap_or_else(|| line.text.clone());
+            let textarea = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder(i18n::t(Key::MeetingLineText, cx))
+                    .default_value(initial)
+            });
+            textarea.update(cx, |state, cx| state.focus(window, cx));
+            let subscription = cx.subscribe_in(
+                &textarea,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => {
+                        this.update_replacement(cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => {
+                        this.submit_transcript_text_edit(window, cx);
+                    }
+                    _ => {}
+                },
+            );
+            LineEditKind::Text(TextEdit {
+                line_start: line.start,
+                line_end: line.end,
+                current_text: line.text,
+                was_edited: line.edited,
+                textarea,
+                _subscription: subscription,
+            })
+        });
+    }
+
     /// Keeps changed text of the open line editor, before something other
     /// than Save or Cancel closes it.
     pub(super) fn keep_line_draft(&mut self, cx: &mut App) {
-        if let Some(draft) = self
-            .transcript_text_edit
-            .as_ref()
-            .and_then(|edit| edit.draft(cx))
-        {
+        if let Some(draft) = self.line_edit.as_ref().and_then(|edit| edit.draft(cx)) {
             let id = self.meeting_id.clone();
             self.state
                 .update(cx, |state, _| state.keep_line_draft(id, draft));
@@ -816,7 +923,7 @@ impl MeetingView {
         let state = self.state.read(cx);
         state.line_drafts(&self.meeting_id).next().is_some()
             || self
-                .transcript_text_edit
+                .line_edit
                 .as_ref()
                 .is_some_and(|edit| edit.draft(cx).is_some())
     }
@@ -831,8 +938,12 @@ impl MeetingView {
             .line_drafts(&self.meeting_id)
             .enumerate()
             .map(|(n, draft)| {
-                let line = data
-                    .and_then(|data| unchanged_line(data, &draft.segment_ids, &draft.fingerprints));
+                let line = data.and_then(|data| {
+                    unchanged_line(data, &draft.segment_ids, &draft.fingerprints).filter(|_| {
+                        data.unique_line_segment_indices(&draft.segment_ids)
+                            .is_some()
+                    })
+                });
                 let message = if line.is_some() || data.is_none() {
                     Key::MeetingLineUnsaved
                 } else {
@@ -932,31 +1043,159 @@ impl MeetingView {
         })
     }
 
-    pub(super) fn cancel_transcript_text_edit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.finish_transcript_text_edit(true, window, cx);
+    pub(super) fn cancel_line_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_line_edit(true, window, cx);
     }
 
-    pub(super) fn finish_transcript_text_edit(
+    pub(super) fn clear_line_edit(&mut self, cx: &mut Context<Self>) -> Option<gpui::FocusHandle> {
+        let edit = self.line_edit.take()?;
+        self.stop_transcript_edit_previews(cx);
+        self.remeasure_transcript_line(&edit.segment_ids);
+        self.resume_translation(cx);
+        if edit.text().is_some() {
+            self.update_replacement(cx);
+        }
+        cx.notify();
+        Some(edit.opener)
+    }
+
+    pub(super) fn finish_line_edit(
         &mut self,
         restore_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = self.transcript_text_edit.take() else {
-            return;
-        };
-        self.stop_transcript_edit_previews(cx);
-        self.remeasure_transcript_line(&edit.segment_ids);
-        self.resume_translation(cx);
-        self.update_replacement(cx);
-        if restore_focus {
-            edit.opener.focus(window, cx);
+        if let Some(opener) = self.clear_line_edit(cx)
+            && restore_focus
+        {
+            opener.focus(window, cx);
         }
-        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_line_text_write(
+        &mut self,
+        segment_ids: Vec<u32>,
+        fingerprints: Vec<ops::SegmentFingerprint>,
+        fence: SpeakerFence,
+        closing_generation: Option<u64>,
+        edit: Option<(String, oneshot::Sender<()>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (wait_key, history_kind, saved_key, unchanged_key, failure_key) = if edit.is_some() {
+            (
+                Key::MeetingLineWaitEdit,
+                MeetingEditKind::EditTranscript,
+                Key::MeetingEditTextSaved,
+                Key::MeetingLineUnchanged,
+                Key::MeetingFailureSaveText,
+            )
+        } else {
+            (
+                Key::MeetingLineWaitRestore,
+                MeetingEditKind::RestoreOriginalText,
+                Key::MeetingEditTextRestored,
+                Key::MeetingLineAlreadyOriginal,
+                Key::MeetingFailureRestoreText,
+            )
+        };
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        let target = EditTarget::Line(segment_ids.clone());
+        let history_target = target.clone();
+        let (draft, written) = match edit {
+            Some((draft, written)) => (Some(draft), Some(written)),
+            None => (None, None),
+        };
+        self.run_write_then(
+            target,
+            wait_key,
+            window,
+            cx,
+            move |lib| {
+                run_fenced_line_write(
+                    lib,
+                    &id,
+                    &model,
+                    &segment_ids,
+                    &fingerprints,
+                    &fence,
+                    |outcome: &ops::EditTextOutcome| outcome.changed,
+                    |tx, index, before| {
+                        let empty = || ops::EditTextOutcome {
+                            meeting_id: id.clone(),
+                            segments: Vec::new(),
+                            changed: false,
+                            followup_warnings: Vec::new(),
+                        };
+                        match draft {
+                            Some(draft) => {
+                                let edits =
+                                    ops::plan_line_text_edits(before, &segment_ids, &draft)?;
+                                if edits.is_empty() {
+                                    return Ok(empty());
+                                }
+                                ops::edit_transcript_text(
+                                    tx,
+                                    index,
+                                    &id,
+                                    &edits,
+                                    Some(&fence),
+                                    Some(&model),
+                                )
+                            }
+                            None => {
+                                let fps =
+                                    ops::plan_line_restore_fingerprints(before, &segment_ids)?;
+                                if fps.is_empty() {
+                                    return Ok(empty());
+                                }
+                                ops::restore_transcript_text(
+                                    tx,
+                                    index,
+                                    &id,
+                                    &fps,
+                                    Some(&fence),
+                                    Some(&model),
+                                )
+                            }
+                        }
+                    },
+                )
+                .inspect(|_| {
+                    if let Some(written) = written {
+                        let _ = written.send(());
+                    }
+                })
+            },
+            move |view, result, window, cx| match result {
+                Ok((outcome, edit_receipt, vector_err)) => {
+                    if let Some(gen_id) = closing_generation
+                        && let Some(edit) = view
+                            .line_edit
+                            .as_ref()
+                            .filter(|e| e.text().is_some() && e.generation == gen_id)
+                    {
+                        let had_focus = edit.form_focus.contains_focused(window, cx);
+                        view.finish_line_edit(had_focus, window, cx);
+                    }
+                    view.remember_identity(history_target, history_kind, edit_receipt);
+                    if outcome.changed {
+                        view.finish_vector_refresh(
+                            vector_err,
+                            SavedEdit::Message(
+                                unfinished(&outcome.followup_warnings).unwrap_or(saved_key),
+                            ),
+                            cx,
+                        )
+                    } else {
+                        Notice::Done(unchanged_key)
+                    }
+                }
+                Err(e) => Notice::failed(failure_key, &e),
+            },
+        );
     }
 
     pub(super) fn submit_transcript_text_edit(
@@ -964,7 +1203,7 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &self.transcript_text_edit else {
+        let Some(edit) = self.line_edit.as_ref().filter(|e| e.text().is_some()) else {
             return;
         };
         let Some(saving) = edit.draft(cx) else {
@@ -975,10 +1214,6 @@ impl MeetingView {
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
         let fence = edit.fence.clone();
-        let id = self.meeting_id.clone();
-        let model = self.model_and_thresholds(cx).0;
-        let target = EditTarget::Line(segment_ids.clone());
-        let history_target = target.clone();
         // The editor, or the whole view, may close before the write ends.
         let (written, saved) = oneshot::channel();
         let state = self.state.downgrade();
@@ -992,81 +1227,14 @@ impl MeetingView {
             }
         })
         .detach();
-        self.run_write_then(
-            target,
-            Key::MeetingLineWaitEdit,
+        self.commit_line_text_write(
+            segment_ids,
+            fingerprints,
+            fence,
+            Some(edit_generation),
+            Some((draft, written)),
             window,
             cx,
-            move |lib| {
-                ops::with_index(lib, |tx, index| {
-                    let (outcome, edit_receipt) =
-                        ops::record_review_edit(tx, index, &model, |tx, index| {
-                            let before = tx.load_meeting(&id)?;
-                            ops::check_speaker_fence(&before, &fence)?;
-                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                                return Err(Error::InvalidInput(
-                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
-                                ));
-                            }
-                            let edits = ops::plan_line_text_edits(&before, &segment_ids, &draft)?;
-                            if edits.is_empty() {
-                                return Ok(ops::EditTextOutcome {
-                                    meeting_id: id.clone(),
-                                    segments: Vec::new(),
-                                    changed: false,
-                                    followup_warnings: Vec::new(),
-                                });
-                            }
-                            ops::edit_transcript_text(
-                                tx,
-                                index,
-                                &id,
-                                &edits,
-                                Some(&fence),
-                                Some(&model),
-                            )
-                        })?;
-                    let vector_err = if outcome.changed {
-                        broscribe_core::queue::request_vectors(tx, &id, None).err()
-                    } else {
-                        None
-                    };
-                    Ok((outcome, edit_receipt, vector_err))
-                })
-                .inspect(|_| {
-                    let _ = written.send(());
-                })
-            },
-            move |view, result, window, cx| match result {
-                Ok((outcome, edit_receipt, vector_err)) => {
-                    if let Some(edit) = view
-                        .transcript_text_edit
-                        .as_ref()
-                        .filter(|e| e.generation == edit_generation)
-                    {
-                        let had_focus = edit.form_focus.contains_focused(window, cx);
-                        view.finish_transcript_text_edit(had_focus, window, cx);
-                    }
-                    view.remember_identity(
-                        history_target,
-                        MeetingEditKind::EditTranscript,
-                        edit_receipt,
-                    );
-                    if outcome.changed {
-                        view.finish_vector_refresh(
-                            vector_err,
-                            SavedEdit::Message(
-                                unfinished(&outcome.followup_warnings)
-                                    .unwrap_or(Key::MeetingEditTextSaved),
-                            ),
-                            cx,
-                        )
-                    } else {
-                        Notice::Done(Key::MeetingLineUnchanged)
-                    }
-                }
-                Err(e) => Notice::failed(Key::MeetingFailureSaveText, &e),
-            },
         );
     }
 
@@ -1076,112 +1244,32 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(data) = &self.data else { return };
-        if self.translation.active() || data.meeting.processing.status != ProcessingStatus::Done {
+        if self.translation.active() {
             return;
         }
-        let Some(line) = data.lines.get(ix) else {
+        let Some(editable) = self.editable_line(ix, false) else {
             return;
         };
-        if !line.edited {
-            return;
-        }
-        let segment_ids = line.segment_ids.clone();
-        let fingerprints: Vec<_> = segment_ids
-            .iter()
-            .filter_map(|seg_id| {
-                data.segment_indices
-                    .get(seg_id)
-                    .and_then(|&idx| data.meeting.segments.get(idx))
-                    .map(ops::segment_fingerprint)
+        if !editable.line.edited
+            || self.data.as_ref().is_none_or(|d| {
+                ops::plan_line_restore_fingerprints(&d.meeting, &editable.line.segment_ids).is_err()
             })
-            .collect();
-        if fingerprints.len() != segment_ids.len() {
+        {
             return;
         }
-        let fence = SpeakerFence::of(&data.meeting);
-        let id = self.meeting_id.clone();
-        let model = self.model_and_thresholds(cx).0;
-        let target = EditTarget::Line(segment_ids.clone());
-        let history_target = target.clone();
         let closing_generation = self
-            .transcript_text_edit
+            .line_edit
             .as_ref()
-            .filter(|e| e.segment_ids == segment_ids)
+            .filter(|e| e.text().is_some() && e.segment_ids == editable.line.segment_ids)
             .map(|e| e.generation);
-        self.run_write_then(
-            target,
-            Key::MeetingLineWaitRestore,
+        self.commit_line_text_write(
+            editable.line.segment_ids,
+            editable.fingerprints,
+            editable.fence,
+            closing_generation,
+            None,
             window,
             cx,
-            move |lib| {
-                ops::with_index(lib, |tx, index| {
-                    let (outcome, edit_receipt) =
-                        ops::record_review_edit(tx, index, &model, |tx, index| {
-                            let before = tx.load_meeting(&id)?;
-                            ops::check_speaker_fence(&before, &fence)?;
-                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                                return Err(Error::InvalidInput(
-                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
-                                ));
-                            }
-                            let fps = ops::line_restore_fingerprints(&before, &segment_ids);
-                            if fps.is_empty() {
-                                return Ok(ops::EditTextOutcome {
-                                    meeting_id: id.clone(),
-                                    segments: Vec::new(),
-                                    changed: false,
-                                    followup_warnings: Vec::new(),
-                                });
-                            }
-                            ops::restore_transcript_text(
-                                tx,
-                                index,
-                                &id,
-                                &fps,
-                                Some(&fence),
-                                Some(&model),
-                            )
-                        })?;
-                    let vector_err = if outcome.changed {
-                        broscribe_core::queue::request_vectors(tx, &id, None).err()
-                    } else {
-                        None
-                    };
-                    Ok((outcome, edit_receipt, vector_err))
-                })
-            },
-            move |view, result, window, cx| match result {
-                Ok((outcome, edit_receipt, vector_err)) => {
-                    if let Some(gen_id) = closing_generation
-                        && let Some(edit) = view
-                            .transcript_text_edit
-                            .as_ref()
-                            .filter(|e| e.generation == gen_id)
-                    {
-                        let had_focus = edit.form_focus.contains_focused(window, cx);
-                        view.finish_transcript_text_edit(had_focus, window, cx);
-                    }
-                    view.remember_identity(
-                        history_target,
-                        MeetingEditKind::RestoreOriginalText,
-                        edit_receipt,
-                    );
-                    if outcome.changed {
-                        view.finish_vector_refresh(
-                            vector_err,
-                            SavedEdit::Message(
-                                unfinished(&outcome.followup_warnings)
-                                    .unwrap_or(Key::MeetingEditTextRestored),
-                            ),
-                            cx,
-                        )
-                    } else {
-                        Notice::Done(Key::MeetingLineAlreadyOriginal)
-                    }
-                }
-                Err(e) => Notice::failed(Key::MeetingFailureRestoreText, &e),
-            },
         );
     }
 
@@ -1255,8 +1343,7 @@ impl MeetingView {
         !self.translation.active()
             && self.transcript_speaker.is_empty()
             && self.naming.is_none()
-            && self.transcript_text_edit.is_none()
-            && self.transcript_split_edit.is_none()
+            && self.line_edit.is_none()
             && data.meeting.processing.status == ProcessingStatus::Done
             && data.meeting.import_kind.is_meeting()
             && data.lines.get(ix..=ix + 1).is_some_and(|lines| {
@@ -1305,12 +1392,9 @@ impl MeetingView {
         // Never merge across a hidden line or a display boundary that disagrees
         // with the chronological runs used by the durable edit.
         let Some(spec) = spec.ok().filter(|spec| {
-            line_fingerprints_match(&data.meeting, &ids, &spec.first)
-                && line_fingerprints_match(
-                    &data.meeting,
-                    &data.lines[ix + 1].segment_ids,
-                    &spec.second,
-                )
+            data.unique_line_fingerprints_match(&ids, &spec.first)
+                && data
+                    .unique_line_fingerprints_match(&data.lines[ix + 1].segment_ids, &spec.second)
         }) else {
             self.edit_status
                 .insert(EditTarget::Merge, Notice::Failure(Key::MeetingMergeFailed));
@@ -1391,105 +1475,30 @@ impl MeetingView {
             return;
         }
         self.close_merge(cx);
-        let Some(data) = &self.data else { return };
-        if !data.meeting.import_kind.is_meeting()
-            || data.meeting.processing.status != ProcessingStatus::Done
-        {
-            return;
-        }
-        let Some(line) = data.lines.get(ix).cloned() else {
+        let Some(editable) = self.editable_line(ix, true) else {
             return;
         };
-        if line.overlapping_speech {
+        if editable.line.overlapping_speech {
             return;
         }
-        let slots = ops::line_word_slots(&data.meeting, &line.segment_ids);
+        let Some(data) = &self.data else { return };
+        let slots = ops::line_word_slots_at(&data.meeting, &editable.indices);
         if slots.len() < 2 {
             return;
         }
-        let fingerprints: Vec<_> = line
-            .segment_ids
-            .iter()
-            .filter_map(|id| {
-                data.segment_indices
-                    .get(id)
-                    .and_then(|&idx| data.meeting.segments.get(idx))
-                    .map(ops::segment_fingerprint)
+        self.open_line_edit(ix, editable, window, cx, |_, form_focus, _, window, cx| {
+            form_focus.focus(window, cx);
+            let split_index = default_split_index(&slots);
+            LineEditKind::Split(SplitEdit {
+                slots,
+                split_index,
+                target_speaker: None,
             })
-            .collect();
-        if fingerprints.len() != line.segment_ids.len() {
-            return;
-        }
-        let fence = SpeakerFence::of(&data.meeting);
-        self.dismiss_line_naming(window, cx);
-        self.transcript_menu = None;
-        self.keep_line_draft(cx);
-        if let Some(prev) = self.transcript_text_edit.take() {
-            self.stop_transcript_edit_previews(cx);
-            self.remeasure_transcript_line(&prev.segment_ids);
-        }
-        if let Some(prev) = self.transcript_split_edit.take() {
-            self.stop_transcript_edit_previews(cx);
-            self.remeasure_transcript_line(&prev.segment_ids);
-        }
-        let Some(row) = self.transcript_row(ix) else {
-            return;
-        };
-        let already_visible = self.transcript_row_fully_visible(row);
-        self.transcript_cursor = Some(row);
-        self.following_transcript = false;
-        let opener = self.transcript_rows[row].clone();
-        let form_focus = cx.focus_handle();
-        form_focus.focus(window, cx);
-        let split_index = default_split_index(&slots);
-        self.edit_status
-            .remove(&EditTarget::Line(line.segment_ids.clone()));
-        let segs = line.segment_ids.clone();
-        self.transcript_edit_generation = self.transcript_edit_generation.wrapping_add(1);
-        let generation = self.transcript_edit_generation;
-        self.transcript_split_edit = Some(TranscriptSplitEdit {
-            generation,
-            segment_ids: line.segment_ids,
-            fingerprints,
-            slots,
-            split_index,
-            target_speaker: None,
-            fence,
-            form_focus,
-            opener,
         });
-        self.finish_opening_inline_editor(ix, &segs, already_visible);
-        cx.notify();
-    }
-
-    pub(super) fn cancel_transcript_split_edit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.finish_transcript_split_edit(true, window, cx);
-    }
-
-    fn finish_transcript_split_edit(
-        &mut self,
-        restore_focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(edit) = self.transcript_split_edit.take() else {
-            return;
-        };
-        self.stop_transcript_edit_previews(cx);
-        self.remeasure_transcript_line(&edit.segment_ids);
-        self.resume_translation(cx);
-        if restore_focus {
-            edit.opener.focus(window, cx);
-        }
-        cx.notify();
     }
 
     fn set_split_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(edit) = &mut self.transcript_split_edit else {
+        let Some(edit) = self.line_edit.as_mut().and_then(LineEdit::split_mut) else {
             return;
         };
         if edit.slots.len() < 2 {
@@ -1509,7 +1518,7 @@ impl MeetingView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &mut self.transcript_split_edit else {
+        let Some(edit) = self.line_edit.as_mut().and_then(LineEdit::split_mut) else {
             return;
         };
         edit.target_speaker = if key.is_empty() {
@@ -1520,59 +1529,19 @@ impl MeetingView {
         cx.notify();
     }
 
-    fn toggle_edit_preview(&mut self, cx: &mut Context<Self>) {
-        let Some((start, end)) = self
-            .transcript_text_edit
-            .as_ref()
-            .map(|e| (e.line_start, e.line_end))
-        else {
-            return;
-        };
+    fn toggle_line_preview(
+        &mut self,
+        key: &'static str,
+        start: f64,
+        end: f64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(source) = self.sample_source() else {
             return;
         };
         if end <= start {
             return;
         }
-        self.reference_voice_origin = None;
-        self.prepare_sample_player(cx);
-        self.samples.toggle(
-            SharedString::from(EDIT_PREVIEW_KEY),
-            Clip {
-                source,
-                start_s: start,
-                end_s: end,
-            },
-            &self.state,
-            cx,
-            samples_of,
-        );
-    }
-
-    fn toggle_split_preview(&mut self, first_part: bool, cx: &mut Context<Self>) {
-        let Some((start, end)) = self.transcript_split_edit.as_ref().and_then(|edit| {
-            if edit.split_index == 0 || edit.split_index >= edit.slots.len() {
-                return None;
-            }
-            if first_part {
-                Some((edit.slots[0].start, edit.slots[edit.split_index - 1].end))
-            } else {
-                Some((edit.slots[edit.split_index].start, edit.slots.last()?.end))
-            }
-        }) else {
-            return;
-        };
-        let Some(source) = self.sample_source() else {
-            return;
-        };
-        if end <= start {
-            return;
-        }
-        let key = if first_part {
-            SPLIT_PREVIEW_FIRST_KEY
-        } else {
-            SPLIT_PREVIEW_SECOND_KEY
-        };
         self.reference_voice_origin = None;
         self.prepare_sample_player(cx);
         self.samples.toggle(
@@ -1588,22 +1557,63 @@ impl MeetingView {
         );
     }
 
+    fn toggle_edit_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((start, end)) = self
+            .line_edit
+            .as_ref()
+            .and_then(LineEdit::text)
+            .map(|e| (e.line_start, e.line_end))
+        else {
+            return;
+        };
+        self.toggle_line_preview(EDIT_PREVIEW_KEY, start, end, cx);
+    }
+
+    fn toggle_split_preview(&mut self, first_part: bool, cx: &mut Context<Self>) {
+        let Some((start, end)) =
+            self.line_edit
+                .as_ref()
+                .and_then(LineEdit::split)
+                .and_then(|edit| {
+                    if edit.split_index == 0 || edit.split_index >= edit.slots.len() {
+                        return None;
+                    }
+                    if first_part {
+                        Some((edit.slots[0].start, edit.slots[edit.split_index - 1].end))
+                    } else {
+                        Some((edit.slots[edit.split_index].start, edit.slots.last()?.end))
+                    }
+                })
+        else {
+            return;
+        };
+        let key = if first_part {
+            SPLIT_PREVIEW_FIRST_KEY
+        } else {
+            SPLIT_PREVIEW_SECOND_KEY
+        };
+        self.toggle_line_preview(key, start, end, cx);
+    }
+
     pub(super) fn submit_transcript_split_edit(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = &self.transcript_split_edit else {
+        let Some(edit) = &self.line_edit else {
             return;
         };
-        if edit.slots.len() < 2 {
+        let Some(split) = edit.split() else {
+            return;
+        };
+        if split.slots.len() < 2 {
             return;
         }
         let edit_generation = edit.generation;
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
-        let split_index = edit.split_index.clamp(1, edit.slots.len() - 1);
-        let target_speaker = edit.target_speaker;
+        let split_index = split.split_index.clamp(1, split.slots.len() - 1);
+        let target_speaker = split.target_speaker;
         let fence = edit.fence.clone();
         let id = self.meeting_id.clone();
         let model = self.model_and_thresholds(cx).0;
@@ -1615,56 +1625,50 @@ impl MeetingView {
             window,
             cx,
             move |lib| {
-                ops::with_index(lib, |tx, index| {
-                    let (outcome, edit_receipt) =
-                        ops::record_review_edit(tx, index, &model, |tx, index| {
-                            let before = tx.load_meeting(&id)?;
-                            ops::check_speaker_fence(&before, &fence)?;
-                            if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
-                                return Err(Error::InvalidInput(
-                                    crate::jobs::TRANSCRIPT_EDIT_CHANGED.into(),
-                                ));
-                            }
-                            let speaker_target = match target_speaker {
-                                Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
-                                None => ops::SplitSpeakerTarget::NewSpeaker,
-                            };
-                            let mut spec = ops::plan_line_split(
-                                &before,
-                                &segment_ids,
-                                split_index,
-                                speaker_target,
-                            )?;
-                            spec.fence = Some(fence.clone());
-                            ops::split_transcript_line(tx, index, &id, &spec, &model)
-                        })?;
-                    let vector_err = broscribe_core::queue::request_vectors(tx, &id, None).err();
-                    Ok((outcome, edit_receipt, vector_err))
-                })
+                run_fenced_line_write(
+                    lib,
+                    &id,
+                    &model,
+                    &segment_ids,
+                    &fingerprints,
+                    &fence,
+                    |_| true,
+                    |tx, index, before| {
+                        let speaker_target = match target_speaker {
+                            Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
+                            None => ops::SplitSpeakerTarget::NewSpeaker,
+                        };
+                        let mut spec = ops::plan_line_split(
+                            before,
+                            &segment_ids,
+                            split_index,
+                            speaker_target,
+                        )?;
+                        spec.fence = Some(fence.clone());
+                        ops::split_transcript_line(tx, index, &id, &spec, &model)
+                    },
+                )
             },
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
                     let closed_same = view
-                        .transcript_split_edit
+                        .line_edit
                         .as_ref()
-                        .is_some_and(|e| e.generation == edit_generation);
+                        .is_some_and(|e| e.split().is_some() && e.generation == edit_generation);
                     let had_focus = view
-                        .transcript_split_edit
+                        .line_edit
                         .as_ref()
-                        .filter(|e| e.generation == edit_generation)
+                        .filter(|e| e.split().is_some() && e.generation == edit_generation)
                         .is_some_and(|e| e.form_focus.contains_focused(window, cx));
                     if closed_same {
-                        view.finish_transcript_split_edit(false, window, cx);
+                        view.finish_line_edit(false, window, cx);
                     }
                     let should_focus = had_focus
                         && !view.find_open
                         && view.transcript_visible()
                         && view.naming.is_none()
                         && view.rename.is_none();
-                    if closed_same
-                        || (view.transcript_text_edit.is_none()
-                            && view.transcript_split_edit.is_none())
-                    {
+                    if closed_same || view.line_edit.is_none() {
                         view.pending_focus_segment = outcome
                             .right_segment_ids
                             .first()
@@ -1698,134 +1702,128 @@ impl MeetingView {
         &self,
         ix: usize,
         line: &TranscriptLine,
-        edit: &TranscriptTextEdit,
+        edit: &LineEdit,
+        text: &TextEdit,
         can_play: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let draft = edit.textarea.read(cx).value();
+        let draft = text.textarea.read(cx).value();
         let trimmed = draft.trim();
         let saving = self.busy.as_ref().is_some_and(
             |(target, _)| matches!(target, EditTarget::Line(ids) if *ids == edit.segment_ids),
         );
         let can_save =
-            !trimmed.is_empty() && trimmed != edit.current_text.trim() && self.busy.is_none();
+            !trimmed.is_empty() && trimmed != text.current_text.trim() && self.busy.is_none();
         let playing = self.samples.is_playing(EDIT_PREVIEW_KEY);
-        let note = if edit.was_edited {
+        let note = if text.was_edited {
             i18n::t(Key::MeetingLineEditedNote, cx)
         } else {
             i18n::t(Key::MeetingLineOriginalNote, cx)
         };
         kit::focus_context(
-            div()
-                .id(("line-text-editor", ix))
-                .debug_selector(move || format!("line-text-editor-{ix}"))
-                .track_focus(&edit.form_focus)
-                .flex()
-                .flex_col()
-                .gap(kit::SPACE_2)
-                .p(kit::SPACE_2)
-                .mt(kit::SPACE_1)
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    Textarea::new(&edit.textarea)
-                        .h(rems(4.5))
-                        .aria_label(i18n::t(Key::MeetingLineEditText, cx))
-                        .disabled(saving),
-                )
-                .child(
-                    text_line(("line-text-edit-note", ix), Role::Note, note)
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(kit::SPACE_2)
-                        .child(
-                            button(
-                                ("line-text-save", ix),
-                                i18n::t(Key::ActionsSave, cx),
-                                can_save,
-                                cx,
-                                |this, window, cx| this.submit_transcript_text_edit(window, cx),
-                            )
-                            .map(|button| kit::primary(button, !can_save, cx))
-                            .small(),
+            inline_editor_shell(
+                ("line-text-editor", ix),
+                format!("line-text-editor-{ix}"),
+                &edit.form_focus,
+                cx,
+            )
+            .child(
+                Textarea::new(&text.textarea)
+                    .h(rems(4.5))
+                    .aria_label(i18n::t(Key::MeetingLineEditText, cx))
+                    .disabled(saving),
+            )
+            .child(
+                text_line(("line-text-edit-note", ix), Role::Note, note)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        button(
+                            ("line-text-save", ix),
+                            i18n::t(Key::ActionsSave, cx),
+                            can_save,
+                            cx,
+                            |this, window, cx| this.submit_transcript_text_edit(window, cx),
                         )
-                        .child(
+                        .map(|button| kit::primary(button, !can_save, cx))
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("line-text-cancel", ix),
+                            i18n::t(Key::CommonCancel, cx),
+                            true,
+                            cx,
+                            |this, window, cx| this.cancel_line_edit(window, cx),
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                    .when(can_play && text.line_end > text.line_start, |bar| {
+                        bar.child(
                             button(
-                                ("line-text-cancel", ix),
-                                i18n::t(Key::CommonCancel, cx),
+                                ("line-text-play", ix),
+                                if playing {
+                                    i18n::t(Key::ReviewStop, cx)
+                                } else {
+                                    i18n::t(Key::MeetingLinePlay, cx)
+                                },
                                 true,
                                 cx,
-                                |this, window, cx| this.cancel_transcript_text_edit(window, cx),
+                                |this, _, cx| this.toggle_edit_preview(cx),
                             )
+                            .icon(if playing {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
                             .ghost()
                             .small(),
                         )
-                        .when(can_play && edit.line_end > edit.line_start, |bar| {
-                            bar.child(
-                                button(
-                                    ("line-text-play", ix),
-                                    if playing {
-                                        i18n::t(Key::ReviewStop, cx)
-                                    } else {
-                                        i18n::t(Key::MeetingLinePlay, cx)
-                                    },
-                                    true,
-                                    cx,
-                                    |this, _, cx| this.toggle_edit_preview(cx),
-                                )
-                                .icon(if playing {
-                                    crate::ui::icons::STOP
-                                } else {
-                                    crate::ui::icons::PLAY
-                                })
-                                .ghost()
-                                .small(),
+                    })
+                    .when(text.was_edited, |bar| {
+                        bar.child(
+                            button(
+                                ("line-text-restore", ix),
+                                i18n::t(Key::MeetingLineRestore, cx),
+                                self.busy.is_none(),
+                                cx,
+                                move |this, window, cx| {
+                                    this.restore_transcript_line_text(ix, window, cx)
+                                },
                             )
-                        })
-                        .when(edit.was_edited, |bar| {
-                            bar.child(
-                                button(
-                                    ("line-text-restore", ix),
-                                    i18n::t(Key::MeetingLineRestore, cx),
-                                    self.busy.is_none(),
-                                    cx,
-                                    move |this, window, cx| {
-                                        this.restore_transcript_line_text(ix, window, cx)
-                                    },
-                                )
-                                .icon(IconName::Undo)
-                                .outline()
-                                .small(),
-                            )
-                        }),
-                )
-                .children(self.line_refusal(ix, line, cx)),
+                            .icon(IconName::Undo)
+                            .outline()
+                            .small(),
+                        )
+                    }),
+            )
+            .children(self.line_refusal(ix, line, cx)),
         )
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_transcript_split_editor(
         &self,
         ix: usize,
         line: &TranscriptLine,
-        edit: &TranscriptSplitEdit,
+        edit: &LineEdit,
+        split: &SplitEdit,
         data: &MeetingData,
         can_play: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let split_at = edit
+        let split_at = split
             .slots
-            .get(edit.split_index)
+            .get(split.split_index)
             .map_or(line.start, |slot| slot.start);
         let next_speaker_num = data
             .meeting
@@ -1865,7 +1863,7 @@ impl MeetingView {
                 ));
             }
         }
-        let selected_target = edit
+        let selected_target = split
             .target_speaker
             .map_or_else(String::new, |id| id.to_string());
         let playing_first = self.samples.is_playing(SPLIT_PREVIEW_FIRST_KEY);
@@ -1883,8 +1881,8 @@ impl MeetingView {
             .border_color(cx.theme().border)
             .bg(cx.theme().background);
 
-        for (w_ix, slot) in edit.slots.iter().enumerate() {
-            if w_ix == edit.split_index {
+        for (w_ix, slot) in split.slots.iter().enumerate() {
+            if w_ix == split.split_index {
                 words_row = words_row.child(
                     div()
                         .id(("split-marker", ix))
@@ -1920,7 +1918,7 @@ impl MeetingView {
                         .child(slot.text.clone()),
                 );
             } else {
-                let in_second = w_ix >= edit.split_index;
+                let in_second = w_ix >= split.split_index;
                 let word_btn = Button::new(("split-word", w_ix))
                     .label(slot.text.clone())
                     .accessibility_label(i18n::fmt(
@@ -1939,138 +1937,56 @@ impl MeetingView {
         }
 
         kit::focus_context(
-            div()
-                .id(("line-split-editor", ix))
-                .debug_selector(move || format!("line-split-editor-{ix}"))
-                .track_focus(&edit.form_focus)
-                .flex()
-                .flex_col()
-                .gap(kit::SPACE_2)
-                .p(kit::SPACE_2)
-                .mt(kit::SPACE_1)
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
+            inline_editor_shell(
+                ("line-split-editor", ix),
+                format!("line-split-editor-{ix}"),
+                &edit.form_focus,
+                cx,
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let Some(current) = this
+                    .line_edit
+                    .as_ref()
+                    .and_then(LineEdit::split)
+                    .map(|e| e.split_index)
+                else {
+                    return;
+                };
+                match event.keystroke.key.as_str() {
+                    "left" => {
+                        this.set_split_index(current.saturating_sub(1), cx);
+                        cx.stop_propagation();
                     }
-                    let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
-                    else {
-                        return;
-                    };
-                    match event.keystroke.key.as_str() {
-                        "left" => {
-                            this.set_split_index(current.saturating_sub(1), cx);
-                            cx.stop_propagation();
-                        }
-                        "right" => {
-                            this.set_split_index(current + 1, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                    "right" => {
+                        this.set_split_index(current + 1, cx);
+                        cx.stop_propagation();
                     }
-                }))
-                .child(crate::ui::heading(
-                    ("line-split-heading", ix),
-                    i18n::fmt(
-                        Key::MeetingLineSplitAt,
-                        &[("time", &format_clock(split_at))],
-                        cx,
-                    ),
-                ))
-                .child(
-                    text_line(
-                        ("line-split-caption", ix),
-                        Role::Note,
-                        i18n::t(Key::MeetingLineSplitHelp, cx),
-                    )
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
+                    _ => {}
+                }
+            }))
+            .child(crate::ui::heading(
+                ("line-split-heading", ix),
+                i18n::fmt(
+                    Key::MeetingLineSplitAt,
+                    &[("time", &format_clock(split_at))],
+                    cx,
+                ),
+            ))
+            .child(
+                text_line(
+                    ("line-split-caption", ix),
+                    Role::Note,
+                    i18n::t(Key::MeetingLineSplitHelp, cx),
                 )
-                .child(words_row)
-                .when(can_play, |panel| {
-                    panel.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(kit::SPACE_2)
-                            .child(
-                                button(
-                                    ("split-play-first", ix),
-                                    if playing_first {
-                                        i18n::t(Key::MeetingLineStopFirst, cx)
-                                    } else {
-                                        i18n::t(Key::MeetingLinePlayFirst, cx)
-                                    },
-                                    true,
-                                    cx,
-                                    |this, _, cx| this.toggle_split_preview(true, cx),
-                                )
-                                .icon(if playing_first {
-                                    crate::ui::icons::STOP
-                                } else {
-                                    crate::ui::icons::PLAY
-                                })
-                                .ghost()
-                                .small(),
-                            )
-                            .child(
-                                button(
-                                    ("split-play-second", ix),
-                                    if playing_second {
-                                        i18n::t(Key::MeetingLineStopSecond, cx)
-                                    } else {
-                                        i18n::t(Key::MeetingLinePlaySecond, cx)
-                                    },
-                                    true,
-                                    cx,
-                                    |this, _, cx| this.toggle_split_preview(false, cx),
-                                )
-                                .icon(if playing_second {
-                                    crate::ui::icons::STOP
-                                } else {
-                                    crate::ui::icons::PLAY
-                                })
-                                .ghost()
-                                .small(),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(kit::SPACE_2)
-                        .child(
-                            text_line(
-                                ("split-target-label", ix),
-                                Role::Label,
-                                i18n::t(Key::MeetingVoiceSecond, cx),
-                            )
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div().w(rems(13.)).min_w_0().child(
-                                Picker::new(
-                                    ("split-target-picker", ix),
-                                    i18n::t(Key::MeetingVoiceSecond, cx),
-                                    speaker_options,
-                                    &selected_target,
-                                    cx,
-                                    Self::set_split_target_speaker,
-                                )
-                                .compact(),
-                            ),
-                        ),
-                )
-                .child(
+                .text_role(TextRole::Caption)
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(words_row)
+            .when(can_play, |panel| {
+                panel.child(
                     div()
                         .flex()
                         .flex_wrap()
@@ -2078,28 +1994,105 @@ impl MeetingView {
                         .gap(kit::SPACE_2)
                         .child(
                             button(
-                                ("split-confirm", ix),
-                                i18n::t(Key::MeetingLineSplitLine, cx),
-                                self.busy.is_none(),
+                                ("split-play-first", ix),
+                                if playing_first {
+                                    i18n::t(Key::MeetingLineStopFirst, cx)
+                                } else {
+                                    i18n::t(Key::MeetingLinePlayFirst, cx)
+                                },
+                                true,
                                 cx,
-                                |this, window, cx| this.submit_transcript_split_edit(window, cx),
+                                |this, _, cx| this.toggle_split_preview(true, cx),
                             )
-                            .map(|button| kit::primary(button, self.busy.is_some(), cx))
+                            .icon(if playing_first {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
+                            .ghost()
                             .small(),
                         )
                         .child(
                             button(
-                                ("split-cancel", ix),
-                                i18n::t(Key::CommonCancel, cx),
+                                ("split-play-second", ix),
+                                if playing_second {
+                                    i18n::t(Key::MeetingLineStopSecond, cx)
+                                } else {
+                                    i18n::t(Key::MeetingLinePlaySecond, cx)
+                                },
                                 true,
                                 cx,
-                                |this, window, cx| this.cancel_transcript_split_edit(window, cx),
+                                |this, _, cx| this.toggle_split_preview(false, cx),
                             )
+                            .icon(if playing_second {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
                             .ghost()
                             .small(),
                         ),
                 )
-                .children(self.line_refusal(ix, line, cx)),
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        text_line(
+                            ("split-target-label", ix),
+                            Role::Label,
+                            i18n::t(Key::MeetingVoiceSecond, cx),
+                        )
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div().w(rems(13.)).min_w_0().child(
+                            Picker::new(
+                                ("split-target-picker", ix),
+                                i18n::t(Key::MeetingVoiceSecond, cx),
+                                speaker_options,
+                                &selected_target,
+                                cx,
+                                Self::set_split_target_speaker,
+                            )
+                            .compact(),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        button(
+                            ("split-confirm", ix),
+                            i18n::t(Key::MeetingLineSplitLine, cx),
+                            self.busy.is_none(),
+                            cx,
+                            |this, window, cx| this.submit_transcript_split_edit(window, cx),
+                        )
+                        .map(|button| kit::primary(button, self.busy.is_some(), cx))
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("split-cancel", ix),
+                            i18n::t(Key::CommonCancel, cx),
+                            true,
+                            cx,
+                            |this, window, cx| this.cancel_line_edit(window, cx),
+                        )
+                        .ghost()
+                        .small(),
+                    ),
+            )
+            .children(self.line_refusal(ix, line, cx)),
         )
         .into_any_element()
     }
@@ -2238,8 +2231,7 @@ impl MeetingView {
             return;
         }
         self.keep_line_draft(cx);
-        self.finish_transcript_text_edit(false, window, cx);
-        self.finish_transcript_split_edit(false, window, cx);
+        self.clear_line_edit(cx);
         self.close_merge(cx);
         self.dismiss_line_naming(window, cx);
         self.pending_focus_segment = self.pending_focus_segment.map(|(id, _)| (id, false));
@@ -2385,14 +2377,14 @@ impl MeetingView {
                         if row.is_none() {
                             return None;
                         }
-                        let text_hit = if translated {
-                            fold_search_text(self.translation.text(ix, &line.text))
-                                .contains(&self.find_query)
-                        } else {
-                            data.folded_line_texts
-                                .get(ix)
-                                .is_some_and(|folded| folded.contains(&self.find_query))
-                        };
+                        let text_hit = data.folded_line_texts.get(ix).is_some_and(|original| {
+                            let haystack = if translated {
+                                self.translation.folded_text(ix, original)
+                            } else {
+                                original.as_str()
+                            };
+                            haystack.contains(&self.find_query)
+                        });
                         if text_hit {
                             return Some(ix);
                         }
@@ -2452,8 +2444,7 @@ impl MeetingView {
                 .sum();
             return;
         }
-        let editor = self.transcript_text_edit.as_ref();
-        let open = editor.and_then(|edit| edit.draft(cx));
+        let open = self.line_edit.as_ref().and_then(|edit| edit.draft(cx));
         let kept = self.state.read(cx).line_drafts(&self.meeting_id);
         let typed: Vec<u32> = kept
             .chain(&open)
@@ -3135,7 +3126,9 @@ impl MeetingView {
         let can_split = has_speakers
             && can_edit_meeting
             && !line.overlapping_speech
-            && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
+            && data
+                .line_segment_indices(&line.segment_ids)
+                .is_some_and(|indices| ops::line_word_slots_at(&data.meeting, &indices).len() >= 2);
         let can_merge = self.can_merge_lines(data, ix);
         let line_edited = line.edited;
         let can_add_action =
@@ -3621,7 +3614,7 @@ impl MeetingView {
     /// Asks for the optional label of a bookmark at this line. The dialog
     /// keeps the text, and cannot be left, until its save has ended.
     pub(super) fn bookmark_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let editing = self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
+        let editing = self.line_edit.is_some();
         let open = self.dialog_open() || window.has_active_dialog(cx);
         if open || editing || self.translation.active() || !self.finished() {
             return;
@@ -3925,15 +3918,11 @@ impl MeetingView {
             return row.into_any_element();
         }
         let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
-        let editing_text = self
-            .transcript_text_edit
+        let active_edit = self
+            .line_edit
             .as_ref()
             .filter(|e| e.segment_ids == line.segment_ids);
-        let editing_split = self
-            .transcript_split_edit
-            .as_ref()
-            .filter(|e| e.segment_ids == line.segment_ids);
-        let inline_editor_open = editing_text.is_some() || editing_split.is_some();
+        let inline_editor_open = active_edit.is_some();
         let has_speakers = data.meeting.import_kind.is_meeting();
         let can_split = has_speakers
             && can_edit_meeting
@@ -4419,10 +4408,15 @@ impl MeetingView {
                         .when(has_speakers, |header| header.child(actions))
                         .children(header_edits),
                 )
-                .child(if let Some(edit) = editing_text {
-                    self.render_transcript_text_editor(ix, line, edit, can_play, cx)
-                } else if let Some(edit) = editing_split {
-                    self.render_transcript_split_editor(ix, line, edit, data, can_play, cx)
+                .child(if let Some(edit) = active_edit {
+                    match &edit.kind {
+                        LineEditKind::Text(text) => {
+                            self.render_transcript_text_editor(ix, line, edit, text, can_play, cx)
+                        }
+                        LineEditKind::Split(split) => self.render_transcript_split_editor(
+                            ix, line, edit, split, data, can_play, cx,
+                        ),
+                    }
                 } else {
                     div()
                         .id(("line-words", ix))
@@ -4578,8 +4572,7 @@ impl MeetingView {
             .flex_1()
             .min_h_0()
             .on_action(cx.listener(|this, _: &NameTranscriptLine, window, cx| {
-                if this.transcript_text_edit.is_none()
-                    && this.transcript_split_edit.is_none()
+                if this.line_edit.is_none()
                     && let Some(ix) = this.focused_transcript_row(window)
                 {
                     this.start_line_naming(ix, window, cx);
@@ -4588,8 +4581,7 @@ impl MeetingView {
                 }
             }))
             .on_action(cx.listener(|this, _: &EditTranscriptLine, window, cx| {
-                if this.transcript_text_edit.is_none()
-                    && this.transcript_split_edit.is_none()
+                if this.line_edit.is_none()
                     && let Some(ix) = this.focused_transcript_row(window)
                 {
                     this.open_transcript_text_edit(ix, window, cx);
@@ -4598,8 +4590,7 @@ impl MeetingView {
                 }
             }))
             .on_action(cx.listener(|this, _: &SplitTranscriptLine, window, cx| {
-                if this.transcript_text_edit.is_none()
-                    && this.transcript_split_edit.is_none()
+                if this.line_edit.is_none()
                     && let Some(ix) = this.focused_transcript_row(window)
                 {
                     this.open_transcript_split_edit(ix, window, cx);
@@ -4613,8 +4604,7 @@ impl MeetingView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PlayTranscriptLine, window, cx| {
-                if this.transcript_text_edit.is_none()
-                    && this.transcript_split_edit.is_none()
+                if this.line_edit.is_none()
                     && let Some(at) = this.focused_playback_position(window)
                 {
                     this.play_from(at, window, cx);

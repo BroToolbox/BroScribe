@@ -15,7 +15,7 @@
 //!   one by reassigning the moved line's segments to the kept line's speaker and
 //!   line correction; segments themselves are never concatenated or deleted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -213,30 +213,65 @@ pub fn realign_words(
     out
 }
 
-/// Resolves `segment_ids` to segment indices preserving first-match semantics,
-/// indexing by ID when resolving more than two IDs to avoid O(K * U) scans.
+/// Rejects any ID in `target_ids` that appears more than once in
+/// `meeting.segments`, so mutations never silently resolve an ambiguous ID.
+fn ensure_unique_segment_ids(
+    meeting: &Meeting,
+    target_ids: impl IntoIterator<Item = u32>,
+) -> Result<()> {
+    let targets: BTreeSet<u32> = target_ids.into_iter().collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for seg in &meeting.segments {
+        if targets.contains(&seg.id) && !seen.insert(seg.id) {
+            return Err(Error::InvalidInput(
+                "duplicate segment ID in transcript; reload".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `segment_ids` to unique segment indices, rejecting missing IDs,
+/// repeated IDs in `segment_ids`, and any target ID duplicated in `meeting.segments`.
 fn resolve_segment_indices(meeting: &Meeting, segment_ids: &[u32]) -> Result<Vec<usize>> {
     let stale = || Error::InvalidInput("the transcript changed; reload".into());
-    if segment_ids.len() <= 2 {
-        return segment_ids
-            .iter()
-            .map(|id| {
-                meeting
-                    .segments
-                    .iter()
-                    .position(|s| s.id == *id)
-                    .ok_or_else(stale)
-            })
-            .collect();
+    let dup_id = || Error::InvalidInput("duplicate segment ID in transcript; reload".into());
+    let mut wanted: HashMap<u32, Option<usize>> = HashMap::with_capacity(segment_ids.len());
+    for &id in segment_ids {
+        if wanted.insert(id, None).is_some() {
+            return Err(dup_id());
+        }
     }
-    let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
     for (idx, seg) in meeting.segments.iter().enumerate() {
-        index_by_id.entry(seg.id).or_insert(idx);
+        if let Some(slot) = wanted.get_mut(&seg.id) {
+            if slot.is_some() {
+                return Err(dup_id());
+            }
+            *slot = Some(idx);
+        }
     }
     segment_ids
         .iter()
-        .map(|id| index_by_id.get(id).copied().ok_or_else(stale))
+        .map(|id| wanted.get(id).copied().flatten().ok_or_else(stale))
         .collect()
+}
+
+/// Fingerprints for `segment_ids` only when every ID resolves uniquely in `meeting`.
+pub fn unique_line_fingerprints(
+    meeting: &Meeting,
+    segment_ids: &[u32],
+) -> Option<Vec<SegmentFingerprint>> {
+    resolve_segment_indices(meeting, segment_ids)
+        .ok()
+        .map(|indices| {
+            indices
+                .into_iter()
+                .map(|idx| segment_fingerprint(&meeting.segments[idx]))
+                .collect()
+        })
 }
 
 /// Plans minimal per-segment edits for editing a merged `TranscriptLine`
@@ -383,10 +418,7 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
         .filter(|&i| include_empty || !meeting.segments[i].text.trim().is_empty())
         .collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
     let key_of = |i: usize| {
         let seg = &meeting.segments[i];
@@ -410,14 +442,18 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
     runs
 }
 
-/// Returns fingerprints of every edited segment belonging to the displayed
+/// Plans fingerprints of every edited segment belonging to the displayed
 /// merged line `segment_ids`, including adjacent segments in the same
-/// chronological turn that were emptied by an earlier edit (whether or not
-/// the remaining visible segments have explicit line attributions).
-pub fn line_restore_fingerprints(
+/// chronological turn that were emptied by an earlier edit, rejecting
+/// missing or ambiguous duplicate segment IDs (including on emptied attachments).
+pub fn plan_line_restore_fingerprints(
     meeting: &Meeting,
     segment_ids: &[u32],
-) -> Vec<SegmentFingerprint> {
+) -> Result<Vec<SegmentFingerprint>> {
+    if segment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _ = resolve_segment_indices(meeting, segment_ids)?;
     let mut target_ids: BTreeSet<u32> = segment_ids.iter().copied().collect();
     let attachments = crate::transcript::emptied_edit_attachments(meeting);
     for seg_id in segment_ids {
@@ -425,6 +461,7 @@ pub fn line_restore_fingerprints(
             target_ids.extend(emptied.iter().copied());
         }
     }
+    ensure_unique_segment_ids(meeting, target_ids.iter().copied())?;
     let mut order: Vec<usize> = (0..meeting.segments.len())
         .filter(|&i| {
             let seg = &meeting.segments[i];
@@ -432,15 +469,12 @@ pub fn line_restore_fingerprints(
         })
         .collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
-    order
+    Ok(order
         .into_iter()
         .map(|i| segment_fingerprint(&meeting.segments[i]))
-        .collect()
+        .collect())
 }
 
 /// Applies text edits to one or more transcript segments of `meeting_id`.
@@ -747,12 +781,13 @@ fn apply_transcript_text_edits_inner(
 
     // Resolve and validate every restore and edit fingerprint against this single
     // snapshot before mutating or saving anything.
+    let lookup = SegmentLookup::for_count(&meeting, restore.len() + edits.len());
     let mut all_segment_ids = Vec::with_capacity(restore.len() + edits.len());
     let mut seen_indices = BTreeSet::new();
     let mut resolved_plan: Vec<(usize, String)> = Vec::with_capacity(restore.len() + edits.len());
 
     for fp in restore {
-        let Some(idx) = find_segment_by_fingerprint(&meeting, fp) else {
+        let Some(idx) = lookup.find(fp) else {
             return Err(Error::InvalidInput("the transcript changed; reload".into()));
         };
         if !seen_indices.insert(idx) {
@@ -768,7 +803,7 @@ fn apply_transcript_text_edits_inner(
     }
 
     for (edit, text) in edits.iter().zip(normalized) {
-        let Some(idx) = find_segment_by_fingerprint(&meeting, &edit.fingerprint) else {
+        let Some(idx) = lookup.find(&edit.fingerprint) else {
             return Err(Error::InvalidInput("the transcript changed; reload".into()));
         };
         if !seen_indices.insert(idx) {
@@ -779,6 +814,7 @@ fn apply_transcript_text_edits_inner(
         all_segment_ids.push(meeting.segments[idx].id);
         resolved_plan.push((idx, text));
     }
+    ensure_unique_segment_ids(&meeting, all_segment_ids.iter().copied())?;
 
     if resolved_plan.is_empty() {
         return Ok(EditTextOutcome {
@@ -1187,30 +1223,22 @@ pub struct LineWordSlot {
 }
 
 /// Expands a `TranscriptLine`'s segments into its ordered word slots with
-/// exact or interpolated timestamps.
+/// exact or interpolated timestamps, skipping any missing segment IDs.
 pub fn line_word_slots(meeting: &Meeting, segment_ids: &[u32]) -> Vec<LineWordSlot> {
-    let indices: Vec<usize> = if segment_ids.len() <= 2 {
-        segment_ids
-            .iter()
-            .filter_map(|id| meeting.segments.iter().position(|s| s.id == *id))
-            .collect()
-    } else {
-        let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
-        for (idx, seg) in meeting.segments.iter().enumerate() {
-            index_by_id.entry(seg.id).or_insert(idx);
-        }
-        segment_ids
-            .iter()
-            .filter_map(|id| index_by_id.get(id).copied())
-            .collect()
-    };
+    let indices: Vec<usize> = crate::transcript::segment_positions(meeting, segment_ids)
+        .into_iter()
+        .flatten()
+        .collect();
     line_word_slots_at(meeting, &indices)
 }
 
-fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineWordSlot> {
+/// Expands already-resolved segment positions into ordered word slots.
+pub fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineWordSlot> {
     let mut slots = Vec::new();
-    for &idx in seg_indices {
-        let seg = &meeting.segments[idx];
+    for seg in seg_indices
+        .iter()
+        .filter_map(|&idx| meeting.segments.get(idx))
+    {
         let tokens: Vec<&str> = seg.text.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
@@ -1286,30 +1314,22 @@ pub fn plan_line_split(
         .iter()
         .position(|&id| id == chosen.segment_id)
         .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
-    let fp_of = |id: u32| -> Result<SegmentFingerprint> {
-        meeting
-            .segments
-            .iter()
-            .find(|s| s.id == id)
-            .map(segment_fingerprint)
-            .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
-    };
     let (split_segment, trailing_start) = if chosen.word_index == 0 {
         (None, seg_pos)
     } else {
         (
             Some(SegmentSplitPoint {
-                fingerprint: fp_of(chosen.segment_id)?,
+                fingerprint: segment_fingerprint(&meeting.segments[seg_indices[seg_pos]]),
                 word_index: chosen.word_index,
                 split_at_s: None,
             }),
             seg_pos + 1,
         )
     };
-    let trailing_fingerprints = segment_ids[trailing_start..]
+    let trailing_fingerprints = seg_indices[trailing_start..]
         .iter()
-        .map(|&id| fp_of(id))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|&idx| segment_fingerprint(&meeting.segments[idx]))
+        .collect();
     Ok(SplitSegmentSpec {
         split_segment,
         trailing_fingerprints,
@@ -1373,9 +1393,14 @@ pub fn split_transcript_line(
     let mut meeting = before_meeting.clone();
 
     // Resolve all referenced segments and validate consistency.
+    let lookup = SegmentLookup::for_count(
+        &meeting,
+        usize::from(spec.split_segment.is_some()) + spec.trailing_fingerprints.len(),
+    );
     let split_idx = match &spec.split_segment {
         Some(point) => Some(
-            find_segment_by_fingerprint(&meeting, &point.fingerprint)
+            lookup
+                .find(&point.fingerprint)
                 .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?,
         ),
         None => None,
@@ -1386,7 +1411,8 @@ pub fn split_transcript_line(
         seen_indices.insert(idx);
     }
     for fp in &spec.trailing_fingerprints {
-        let idx = find_segment_by_fingerprint(&meeting, fp)
+        let idx = lookup
+            .find(fp)
             .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
         if !seen_indices.insert(idx) {
             return Err(Error::InvalidInput(
@@ -1403,6 +1429,10 @@ pub fn split_transcript_line(
         affected_indices.push(idx);
     }
     affected_indices.extend_from_slice(&trailing_indices);
+    ensure_unique_segment_ids(
+        &meeting,
+        affected_indices.iter().map(|&idx| meeting.segments[idx].id),
+    )?;
 
     let first_idx = affected_indices[0];
     let track = meeting.segments[first_idx].track.clone();
@@ -1928,10 +1958,10 @@ impl MergeLinesSpec {
         into: &[SegmentFingerprint],
         from: &[SegmentFingerprint],
     ) -> Option<bool> {
-        let indices = MergeSegmentIndices::of(meeting);
+        let indices = SegmentLookup::for_count(meeting, into.len() + from.len());
         let runs = chronological_line_runs(meeting, false);
         let resolve = |fps: &[SegmentFingerprint]| -> Option<usize> {
-            let indices = indices.resolve(fps).ok()?;
+            let indices = indices.resolve_unique(fps).ok()?;
             runs.iter().position(|run| *run == indices)
         };
         Some(resolve(into)? <= resolve(from)?)
@@ -2017,6 +2047,13 @@ pub fn plan_line_merge(
     let second = runs
         .get(at + 1)
         .ok_or_else(|| Error::InvalidInput("There is no following line to merge with.".into()))?;
+    ensure_unique_segment_ids(
+        meeting,
+        runs[at]
+            .iter()
+            .chain(second)
+            .map(|&i| meeting.segments[i].id),
+    )?;
     let attribution = super::effective_attribution(meeting);
     let fps = |run: &[usize]| -> Vec<SegmentFingerprint> {
         run.iter()
@@ -2054,10 +2091,7 @@ fn attached_empty_segments(
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..meeting.segments.len()).collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
     let mut inv_pos = vec![0usize; order.len()];
     for (pos, &seg_idx) in order.iter().enumerate() {
@@ -2597,9 +2631,13 @@ fn merge_lines_locked(
     let mut meeting = before_meeting.clone();
 
     // Revalidate both complete displayed runs against the whole transcript.
-    let indices = MergeSegmentIndices::of(&meeting);
-    let first = indices.resolve(&spec.first)?;
-    let second = indices.resolve(&spec.second)?;
+    let indices = SegmentLookup::for_count(&meeting, spec.first.len() + spec.second.len());
+    let first = indices.resolve_unique(&spec.first)?;
+    let second = indices.resolve_unique(&spec.second)?;
+    ensure_unique_segment_ids(
+        &meeting,
+        first.iter().chain(&second).map(|&i| meeting.segments[i].id),
+    )?;
     let runs = chronological_line_runs(&meeting, false);
     let first_at = runs.iter().position(|r| *r == first).ok_or_else(stale)?;
     let second_at = runs.iter().position(|r| *r == second).ok_or_else(stale)?;
@@ -2669,6 +2707,7 @@ fn merge_lines_locked(
         moved_run,
         Some(moved_shown),
     ));
+    ensure_unique_segment_ids(&meeting, moved_all.iter().map(|&i| meeting.segments[i].id))?;
     let reassigned: Vec<usize> = moved_all
         .iter()
         .copied()
@@ -3158,38 +3197,52 @@ fn word_byte_spans(text: &str) -> Vec<(usize, usize, &str)> {
     spans
 }
 
-struct MergeSegmentIndices<'a>(BTreeMap<(&'a str, u64, u64, String), usize>);
+/// Resolves segment fingerprints against one meeting snapshot, using a direct
+/// scan for tiny batches and a span-bucketed index (hashing only candidates in
+/// matching `(track, start, end)` spans) for larger batches.
+pub(super) enum SegmentLookup<'a> {
+    Direct(&'a Meeting),
+    Indexed(&'a Meeting, HashMap<(&'a str, u64, u64), Vec<usize>>),
+}
 
-impl<'a> MergeSegmentIndices<'a> {
-    fn of(meeting: &'a Meeting) -> Self {
-        let mut indices = BTreeMap::new();
+impl<'a> SegmentLookup<'a> {
+    pub(super) fn for_count(meeting: &'a Meeting, queries: usize) -> Self {
+        if queries <= 2 {
+            return Self::Direct(meeting);
+        }
+        let mut by_span: HashMap<(&'a str, u64, u64), Vec<usize>> =
+            HashMap::with_capacity(meeting.segments.len());
         for (index, segment) in meeting.segments.iter().enumerate() {
-            indices
+            by_span
                 .entry((
                     segment.track.as_str(),
                     segment.start.to_bits(),
                     segment.end.to_bits(),
-                    sha256_hex(segment.text.as_bytes()),
                 ))
-                .or_insert(index);
+                .or_default()
+                .push(index);
         }
-        Self(indices)
+        Self::Indexed(meeting, by_span)
     }
 
-    fn resolve(&self, fingerprints: &[SegmentFingerprint]) -> Result<Vec<usize>> {
+    pub(super) fn find(&self, fp: &SegmentFingerprint) -> Option<usize> {
+        match self {
+            Self::Direct(meeting) => find_segment_by_fingerprint(meeting, fp),
+            Self::Indexed(meeting, by_span) => by_span
+                .get(&(fp.track.as_str(), fp.start.to_bits(), fp.end.to_bits()))?
+                .iter()
+                .copied()
+                .find(|&idx| sha256_hex(meeting.segments[idx].text.as_bytes()) == fp.text_sha256),
+        }
+    }
+
+    fn resolve_unique(&self, fingerprints: &[SegmentFingerprint]) -> Result<Vec<usize>> {
         let mut seen = BTreeSet::new();
         fingerprints
             .iter()
             .map(|fp| {
-                let key = (
-                    fp.track.as_str(),
-                    fp.start.to_bits(),
-                    fp.end.to_bits(),
-                    fp.text_sha256.clone(),
-                );
-                let &index = self
-                    .0
-                    .get(&key)
+                let index = self
+                    .find(fp)
                     .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
                 if !seen.insert(index) {
                     return Err(Error::InvalidInput(
@@ -4329,8 +4382,8 @@ mod tests {
         assert_eq!(lines[0].text, "Let's start.");
         assert!(lines[0].edited);
 
-        // Restoring via line_restore_fingerprints recovers the emptied segment too.
-        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        // Restoring via plan_line_restore_fingerprints recovers the emptied segment too.
+        let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
         super::super::with_index(&lib, |tx, idx| {
             restore_transcript_text(tx, idx, &m.id, &restore_fps, None, None)
@@ -4698,7 +4751,7 @@ mod tests {
             "attributed line with adjacent emptied segment must stay marked edited"
         );
 
-        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
         super::super::with_index(&lib, |tx, idx| {
             restore_transcript_text(

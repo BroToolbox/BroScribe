@@ -2581,6 +2581,17 @@ impl StoreRoot {
             .ok_or_else(|| super::unproven(path, Doubt::OwnerUnknown.words()))
     }
 
+    /// Regular-file version reached inside this store without following links.
+    pub fn file_version(&self, path: &Path) -> Option<FileVersion> {
+        let at = self.bound_location(path).ok()?;
+        let dir = at.parent()?;
+        let name = at.file_name()?;
+        let (_, stamp) = Dir::open(dir)
+            .and_then(|parent| parent.read_file(name))
+            .ok()?;
+        (stamp.kind == Kind::File).then(|| FileVersion::from_stamp(stamp))
+    }
+
     /// Read and mark a regular file through its directory, without following links.
     pub(crate) fn read_marked_bytes(
         &self,

@@ -3616,6 +3616,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn an_import_reads_each_other_meeting_once_to_find_its_duplicate() {
         let reads = |others| {

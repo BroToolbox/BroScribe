@@ -588,36 +588,61 @@ pub(crate) fn finish_meeting_with_cache(
 ) -> Result<Finished> {
     let lib = tx.library().clone();
     let mut meeting = lib.load_meeting(id)?;
+    let out = if meeting.import_kind.is_meeting()
+        && let Some(cache) = people_cache
+        && cache.model == model
+    {
+        let people = cache.get_or_reload(&lib)?;
+        finish_meeting_in_memory(tx, &mut meeting, model, thresholds, Some(people))?
+    } else {
+        finish_meeting_in_memory(tx, &mut meeting, model, thresholds, None)?
+    };
+    tx.save_meeting(&meeting)?;
+    index.upsert_meeting(tx, &meeting)?;
+    Ok(out)
+}
+
+/// Runs [`finish_meeting`]'s identity resolution, first-finish auto-grouping,
+/// automatic-name guards, and weak-sample sync directly on `meeting` without
+/// reloading, saving, or indexing.
+pub(crate) fn finish_meeting_in_memory(
+    tx: &mut WriteTx<'_>,
+    meeting: &mut Meeting,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    preloaded: Option<&ops::PeopleSamples>,
+) -> Result<Finished> {
     if meeting.processing.status == ProcessingStatus::Provisional {
         return Err(broscribe_core::Error::InvalidInput(
             "provisional recording must complete final analysis before import finalization".into(),
         ));
     }
+    let lib = tx.library().clone();
     let mut out = Finished::default();
     if meeting.import_kind.is_meeting() {
         let fresh;
-        let people = match people_cache {
-            Some(cache) if cache.model == model => cache.get_or_reload(&lib)?,
-            _ => {
+        let people = match preloaded {
+            Some(people) => people,
+            None => {
                 fresh = ops::load_person_samples(&lib, model)?;
                 &fresh
             }
         };
         let invitees = lib.invitees_for_suggestions();
         out.invitees = invitees;
-        out.changes = resolve_identities(&mut meeting, model, people, thresholds, invitees)?;
+        out.changes = resolve_identities(meeting, model, people, thresholds, invitees)?;
         if meeting.processing.status == ProcessingStatus::Analyzed {
-            let shown = ops::effective_speakers(&meeting).count();
-            let proven = ops::caption_proven(&lib, &meeting)?;
-            ops::apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
-            out.merged = shown - ops::effective_speakers(&meeting).count();
+            let shown = ops::effective_speakers(meeting).count();
+            let proven = ops::caption_proven(&lib, meeting)?;
+            ops::apply_auto_groups(meeting, model, thresholds, &proven)?;
+            out.merged = shown - ops::effective_speakers(meeting).count();
             // A kept speaker never stays named as someone a member rejected.
             let roster = meeting.roster_person_ids(invitees);
             let again =
-                ops::resolve_rejected_kept(&mut meeting, model, people, thresholds, Some(&roster))?;
+                ops::resolve_rejected_kept(meeting, model, people, thresholds, Some(&roster))?;
             ops::merge_changes(&mut out.changes, again);
         }
-        let conflicted = ops::guard_automatic_names(&mut meeting);
+        let conflicted = ops::guard_automatic_names(meeting);
         ops::merge_changes(&mut out.changes, conflicted);
     }
     meeting.processing.status = ProcessingStatus::Done;
@@ -625,10 +650,8 @@ pub(crate) fn finish_meeting_with_cache(
     meeting.updated_at = broscribe_core::schema::now();
     crate::batch::failpoint(crate::batch::FailPoint::FinishBeforeIndex)?;
     if meeting.import_kind.is_meeting() {
-        ops::sync_weak_samples(tx, &meeting, &out.changes)?;
+        ops::sync_weak_samples(tx, meeting, &out.changes)?;
     }
-    tx.save_meeting(&meeting)?;
-    index.upsert_meeting(tx, &meeting)?;
     for s in &meeting.speakers {
         match s.assignment {
             Assignment::Auto => out.auto += 1,

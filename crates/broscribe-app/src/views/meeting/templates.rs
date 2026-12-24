@@ -140,6 +140,7 @@ pub struct TemplatesTab {
     state: Entity<AppState>,
     meeting_id: MeetingId,
     meeting: Option<(std::sync::Arc<Meeting>, PeopleLookup)>,
+    meeting_version: Option<(PathBuf, broscribe_core::cleanup::FileVersion)>,
     definitions: Option<broscribe_core::Result<Vec<Template>>>,
     jobs: HashMap<String, Option<JobState>>,
     /// The rows in this language, until the meeting or the definitions
@@ -170,6 +171,7 @@ impl TemplatesTab {
             state,
             meeting_id,
             meeting: None,
+            meeting_version: None,
             definitions: None,
             jobs: HashMap::new(),
             rows: None,
@@ -199,6 +201,16 @@ impl TemplatesTab {
     #[cfg(test)]
     pub fn scroll_handle(&self) -> &ScrollHandle {
         &self.scroll
+    }
+
+    /// Records the last verified `meeting.json` directory/version so template
+    /// panels can skip rereading the file on unchanged pending polls.
+    pub(crate) fn set_meeting_version(
+        &mut self,
+        dir: Option<PathBuf>,
+        version: Option<broscribe_core::cleanup::FileVersion>,
+    ) {
+        self.meeting_version = dir.zip(version);
     }
 
     /// The meeting as the view loaded it; reads the definitions and the
@@ -356,6 +368,7 @@ impl TemplatesTab {
                 row,
                 self.jobs.get(&row.id).copied().flatten(),
                 has_previous,
+                self.meeting_version.as_ref(),
                 cx,
             );
             let subscriptions = [
@@ -386,6 +399,7 @@ impl TemplatesTab {
                     self.meeting.as_ref().is_some_and(|(meeting, _)| {
                         meeting.previous_template_results.contains_key(&row.id)
                     }),
+                    self.meeting_version.as_ref(),
                     cx,
                 );
             }
@@ -397,6 +411,7 @@ impl TemplatesTab {
         row: &TemplateRow,
         job: Option<JobState>,
         can_restore: bool,
+        meeting_version: Option<&(PathBuf, broscribe_core::cleanup::FileVersion)>,
         cx: &mut Context<Self>,
     ) {
         panel.update(cx, |p, cx| {
@@ -409,7 +424,13 @@ impl TemplatesTab {
                 cx,
             );
             p.set_can_restore(can_restore, cx);
-            p.set_meeting(row.result.as_ref().map(|r| r.created_at), false, job, cx);
+            let created = row.result.as_ref().map(|r| r.created_at);
+            p.set_meeting_version(
+                meeting_version.map(|(dir, _)| dir.as_path()),
+                meeting_version.map(|(_, version)| *version),
+                created,
+            );
+            p.set_meeting(created, false, job, cx);
         });
     }
 

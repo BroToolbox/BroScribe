@@ -99,9 +99,9 @@ use broscribe_core::schema::{
     ActionStatus, Assignment, Enrichment, GroupOrigin, Meeting, ProcessingStatus, RecordingState,
     ReviewNote, ReviewSource,
 };
-use broscribe_core::transcript::{
-    self, TranscriptFilter, TranscriptLine, line_fingerprints, merge_lines,
-};
+#[cfg(test)]
+use broscribe_core::transcript::line_fingerprints;
+use broscribe_core::transcript::{self, TranscriptFilter, TranscriptLine, merge_lines};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
 use broscribe_platform::PlayerState;
 use broscribe_platform::player::{
@@ -1208,6 +1208,7 @@ pub struct MeetingData {
     /// scanning every line and allocating a `HashSet` on each paint.
     transcript_speaker_keys: Vec<(String, usize)>,
     segment_indices: HashMap<u32, usize>,
+    duplicate_segment_ids: std::collections::HashSet<u32>,
     pub speakers: Vec<SpeakerRow>,
     speakers_without_evidence: Vec<SpeakerRow>,
     voice_review: Result<ops::MeetingVoiceReview, std::sync::Arc<Error>>,
@@ -1245,6 +1246,87 @@ pub struct MeetingData {
     /// speaker's proposal or identity conflict names, so the meeting's voice
     /// can be compared with theirs. A person without one has no entry.
     pub reference_voices: BTreeMap<PersonId, ops::Clip>,
+}
+
+impl MeetingData {
+    /// First-match segment positions for `segment_ids` (all of them, or `None`
+    /// when any ID is missing).
+    pub(super) fn line_segment_indices(&self, segment_ids: &[u32]) -> Option<Vec<usize>> {
+        segment_ids
+            .iter()
+            .map(|id| {
+                self.segment_indices
+                    .get(id)
+                    .copied()
+                    .filter(|&idx| idx < self.meeting.segments.len())
+            })
+            .collect()
+    }
+
+    /// Unique segment positions for `segment_ids` (all present, none repeated
+    /// in `segment_ids` or duplicated in `meeting.segments`), for mutations.
+    pub(super) fn unique_line_segment_indices(&self, segment_ids: &[u32]) -> Option<Vec<usize>> {
+        let mut seen = std::collections::BTreeSet::new();
+        segment_ids
+            .iter()
+            .map(|id| {
+                if !seen.insert(*id) || self.duplicate_segment_ids.contains(id) {
+                    return None;
+                }
+                self.segment_indices
+                    .get(id)
+                    .copied()
+                    .filter(|&idx| idx < self.meeting.segments.len())
+            })
+            .collect()
+    }
+
+    /// Fingerprints for `segment_ids` only when every ID resolves uniquely.
+    pub(super) fn unique_line_fingerprints(
+        &self,
+        segment_ids: &[u32],
+    ) -> Option<Vec<ops::SegmentFingerprint>> {
+        self.unique_line_segment_indices(segment_ids)
+            .map(|indices| {
+                indices
+                    .into_iter()
+                    .map(|idx| ops::segment_fingerprint(&self.meeting.segments[idx]))
+                    .collect()
+            })
+    }
+
+    /// Whether every ID in `segment_ids` resolves uniquely and matches the
+    /// corresponding fingerprint in this loaded meeting snapshot.
+    pub(super) fn unique_line_fingerprints_match(
+        &self,
+        segment_ids: &[u32],
+        fingerprints: &[ops::SegmentFingerprint],
+    ) -> bool {
+        segment_ids.len() == fingerprints.len()
+            && self
+                .unique_line_segment_indices(segment_ids)
+                .is_some_and(|indices| {
+                    indices.into_iter().zip(fingerprints).all(|(idx, fp)| {
+                        ops::segment_fingerprint(&self.meeting.segments[idx]) == *fp
+                    })
+                })
+    }
+
+    /// Whether every ID in `segment_ids` matches the corresponding fingerprint
+    /// in this loaded meeting snapshot.
+    pub(super) fn line_fingerprints_match(
+        &self,
+        segment_ids: &[u32],
+        fingerprints: &[ops::SegmentFingerprint],
+    ) -> bool {
+        segment_ids.len() == fingerprints.len()
+            && segment_ids.iter().zip(fingerprints).all(|(id, fp)| {
+                self.segment_indices
+                    .get(id)
+                    .and_then(|&idx| self.meeting.segments.get(idx))
+                    .is_some_and(|seg| ops::segment_fingerprint(seg) == *fp)
+            })
+    }
 }
 
 fn index_live_review_segments(
@@ -1393,7 +1475,12 @@ pub(crate) fn load_meeting_data(
     load_meeting_data_inner(lib, id, cache_dir, true)
 }
 
-fn meeting_json_version_if_regular(dir: &Path) -> Option<broscribe_core::cleanup::FileVersion> {
+pub(crate) fn meeting_json_version_if_regular(
+    dir: &Path,
+) -> Option<broscribe_core::cleanup::FileVersion> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
     let path = dir.join(broscribe_core::paths::MEETING_JSON);
     if !matches!(broscribe_core::cleanup::regular_file(&path), Ok(true)) {
         return None;
@@ -1519,12 +1606,18 @@ fn load_meeting_data_inner(
     }
     let live_review = live_review_items(&meeting);
     let live_review_segments = index_live_review_segments(&meeting, &live_review);
-    let segment_indices = meeting
-        .segments
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id, i))
-        .collect();
+    let mut segment_indices = HashMap::with_capacity(meeting.segments.len());
+    let mut duplicate_segment_ids = std::collections::HashSet::new();
+    for (i, s) in meeting.segments.iter().enumerate() {
+        match segment_indices.entry(s.id) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                duplicate_segment_ids.insert(s.id);
+            }
+        }
+    }
     let participants = participant_chips(&meeting, &people);
     let enrichment_stale = ops::enrichment_is_stale(&meeting);
     let app_name = meeting.app.clone();
@@ -1546,6 +1639,7 @@ fn load_meeting_data_inner(
         folded_line_texts,
         transcript_speaker_keys,
         segment_indices,
+        duplicate_segment_ids,
         speakers,
         speakers_without_evidence,
         voice_review: Ok(ops::MeetingVoiceReview::default()),
@@ -3100,8 +3194,7 @@ pub struct MeetingView {
     transcript_cursor: Option<usize>,
     transcript_menu: Option<kit::RowPopup>,
     transcript_copy_status: Option<saved_transcript::CopyStatus>,
-    transcript_text_edit: Option<saved_transcript::TranscriptTextEdit>,
-    transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
+    line_edit: Option<saved_transcript::LineEdit>,
     transcript_edit_generation: u64,
     vector_refresh_failed: Option<MeetingCause>,
     vector_refresh_retrying: bool,
@@ -3275,7 +3368,11 @@ impl MeetingView {
                     let name = i18n::t(Key::ImportDate, cx);
                     field.update(cx, |field, cx| field.relabel(name, name, cx));
                 }
-                if let Some(edit) = &this.transcript_text_edit {
+                if let Some(edit) = this
+                    .line_edit
+                    .as_ref()
+                    .and_then(saved_transcript::LineEdit::text)
+                {
                     edit.textarea.update(cx, |input, cx| {
                         input.set_placeholder(i18n::t(Key::MeetingLineText, cx), window, cx);
                     });
@@ -3481,8 +3578,7 @@ impl MeetingView {
             transcript_invalidated: false,
             transcript_menu: None,
             transcript_copy_status: None,
-            transcript_text_edit: None,
-            transcript_split_edit: None,
+            line_edit: None,
             transcript_edit_generation: 0,
             vector_refresh_failed: None,
             vector_refresh_retrying: false,
@@ -3578,6 +3674,17 @@ impl MeetingView {
         this
     }
 
+    #[cfg(test)]
+    fn text_edit_textarea(&self) -> Entity<gpui::component::input::TextareaState> {
+        self.line_edit
+            .as_ref()
+            .unwrap()
+            .text()
+            .unwrap()
+            .textarea
+            .clone()
+    }
+
     pub fn meeting_id(&self) -> &MeetingId {
         &self.meeting_id
     }
@@ -3634,8 +3741,9 @@ impl MeetingView {
             || (self.tag_open && focused(&self.tag_input))
             || self.find_focused(window, cx)
             || self
-                .transcript_text_edit
+                .line_edit
                 .as_ref()
+                .and_then(saved_transcript::LineEdit::text)
                 .is_some_and(|edit| edit.textarea.read(cx).focus_handle(cx).is_focused(window));
         if state.typing || !self.detail_focus.contains_focused(window, cx) {
             state.undo = None;
@@ -3882,19 +3990,9 @@ impl MeetingView {
             self.end_naming(cx);
             if !self.transcript_visible() {
                 self.close_merge(cx);
-                let was_editing =
-                    self.transcript_text_edit.is_some() || self.transcript_split_edit.is_some();
-                self.keep_line_draft(cx);
-                if let Some(prev) = self.transcript_text_edit.take() {
-                    self.stop_transcript_edit_previews(cx);
-                    self.remeasure_transcript_line(&prev.segment_ids);
-                }
-                if let Some(prev) = self.transcript_split_edit.take() {
-                    self.stop_transcript_edit_previews(cx);
-                    self.remeasure_transcript_line(&prev.segment_ids);
-                }
-                if was_editing {
-                    self.resume_translation(cx);
+                if self.line_edit.is_some() {
+                    self.keep_line_draft(cx);
+                    self.clear_line_edit(cx);
                 }
             }
             if self.samples.active().is_some() {
@@ -4154,8 +4252,7 @@ impl MeetingView {
                 self.sample_cursor = SampleCursor::default();
                 self.end_naming(cx);
                 self.keep_line_draft(cx);
-                self.transcript_text_edit = None;
-                self.transcript_split_edit = None;
+                self.line_edit = None;
                 self.speaker_details = None;
                 self.sync_transcript_rows(Some(&[]), Vec::new(), window, cx);
                 self.data = None;
@@ -4247,16 +4344,20 @@ impl MeetingView {
         self.generate.update(cx, |g, cx| {
             g.set_summary(data.meeting.enrichment.as_ref(), cx);
             g.set_can_restore(data.meeting.previous_enrichment.is_some(), cx);
-            g.set_meeting(
-                data.meeting.enrichment.as_ref().map(|e| e.created_at),
-                data.enrichment_stale,
-                data.enrich_job,
-                cx,
-            )
+            let created = data.meeting.enrichment.as_ref().map(|e| e.created_at);
+            g.set_meeting_version(
+                data.meeting_dir.as_deref(),
+                data.meeting_json_version,
+                created,
+            );
+            g.set_meeting(created, data.enrichment_stale, data.enrich_job, cx)
         });
         let (meeting, people) = (data.meeting.clone(), data.people.clone());
-        self.templates
-            .update(cx, |t, cx| t.set_meeting(meeting, people, cx));
+        let (meeting_dir, meeting_version) = (data.meeting_dir.clone(), data.meeting_json_version);
+        self.templates.update(cx, |t, cx| {
+            t.set_meeting_version(meeting_dir, meeting_version);
+            t.set_meeting(meeting, people, cx)
+        });
         self.native = match &data.audio {
             AudioSource::Available { path, sha256, .. }
                 if data
@@ -4526,36 +4627,35 @@ impl MeetingView {
         });
         let current_fence = SpeakerFence::of(&data.meeting);
         let mut closed_editors: Vec<Vec<u32>> = Vec::new();
-        let edited_line_shown = self.transcript_text_edit.as_ref().is_some_and(|edit| {
-            saved_transcript::unchanged_line(&data, &edit.segment_ids, &edit.fingerprints)
-                .is_some_and(|ix| self.transcript_row(ix).is_some())
+        let keep_edit = self.line_edit.as_ref().is_some_and(|edit| {
+            let unchanged =
+                saved_transcript::unchanged_line(&data, &edit.segment_ids, &edit.fingerprints);
+            match edit.kind {
+                saved_transcript::LineEditKind::Text(_) => {
+                    unchanged.is_some_and(|ix| self.transcript_row(ix).is_some())
+                }
+                saved_transcript::LineEditKind::Split(_) => {
+                    edit.fence == current_fence && unchanged.is_some()
+                }
+            }
         });
-        if edited_line_shown && let Some(edit) = &mut self.transcript_text_edit {
-            // Regrouped speakers don't change the words being edited. Save
-            // checks the speakers now shown.
-            edit.fence = current_fence.clone();
+        if keep_edit {
+            if let Some(edit) = &mut self.line_edit
+                && edit.text().is_some()
+            {
+                // Regrouped speakers don't change the words being edited. Save
+                // checks the speakers now shown.
+                edit.fence = current_fence.clone();
+            }
         } else {
             self.keep_line_draft(cx);
-            if let Some(edit) = self.transcript_text_edit.take() {
+            if let Some(edit) = self.line_edit.take() {
                 let had_focus = edit.form_focus.contains_focused(window, cx);
                 self.stop_transcript_edit_previews(cx);
                 closed_editors.push(edit.segment_ids);
                 if had_focus {
                     self.detail_focus.focus(window, cx);
                 }
-            }
-        }
-        if self.transcript_split_edit.as_ref().is_some_and(|edit| {
-            edit.fence != current_fence
-                || saved_transcript::unchanged_line(&data, &edit.segment_ids, &edit.fingerprints)
-                    .is_none()
-        }) && let Some(edit) = self.transcript_split_edit.take()
-        {
-            let had_focus = edit.form_focus.contains_focused(window, cx);
-            self.stop_transcript_edit_previews(cx);
-            closed_editors.push(edit.segment_ids);
-            if had_focus {
-                self.detail_focus.focus(window, cx);
             }
         }
         if let Some((ids, _)) = self.pending_merge.take() {
@@ -4570,7 +4670,7 @@ impl MeetingView {
         self.notes.sync(&data.meeting, window, cx);
         // An async translation can arrive while the original is being edited.
         // Leave the original visible and focused until the editor closes.
-        if self.transcript_text_edit.is_none() && self.transcript_split_edit.is_none() {
+        if self.line_edit.is_none() {
             let was_active = self.translation.active();
             self.translation.refresh(&data);
             if !was_active && self.translation.active() {
@@ -4594,8 +4694,7 @@ impl MeetingView {
             && focus_row
             && self.transcript_visible()
             && !self.find_open
-            && self.transcript_text_edit.is_none()
-            && self.transcript_split_edit.is_none()
+            && self.line_edit.is_none()
             && self.naming.is_none()
             && self.rename.is_none()
             && let Some(ix) = self
@@ -6835,17 +6934,11 @@ impl MeetingView {
         let transcript_visible = self.transcript_visible();
         let find_focused = transcript_visible && self.find_focused(window, cx);
         if self
-            .transcript_text_edit
+            .line_edit
             .as_ref()
             .is_some_and(|edit| edit.form_focus.contains_focused(window, cx))
         {
-            self.cancel_transcript_text_edit(window, cx);
-        } else if self
-            .transcript_split_edit
-            .as_ref()
-            .is_some_and(|edit| edit.form_focus.contains_focused(window, cx))
-        {
-            self.cancel_transcript_split_edit(window, cx);
+            self.cancel_line_edit(window, cx);
         } else if self.rename.is_some() && self.rename_form_focus.contains_focused(window, cx) {
             self.cancel_rename(window, cx);
         } else if let Some(field) = self.date_edit.as_ref().map(|(field, _)| field.clone())
@@ -7147,7 +7240,7 @@ impl MeetingView {
         let Some(line) = data.lines.get(ix) else {
             return;
         };
-        let Some(fingerprints) = line_fingerprints(&data.meeting, &line.segment_ids) else {
+        let Some(fingerprints) = data.unique_line_fingerprints(&line.segment_ids) else {
             return;
         };
         let target = NamingTarget::Line {
@@ -7531,7 +7624,7 @@ impl MeetingView {
         let segment_ids = line.segment_ids.clone();
         let Some((fingerprints, fence)) = self.data.as_ref().and_then(|d| {
             Some((
-                line_fingerprints(&d.meeting, &segment_ids)?,
+                d.unique_line_fingerprints(&segment_ids)?,
                 SpeakerFence::of(&d.meeting),
             ))
         }) else {
@@ -8888,6 +8981,41 @@ mod tests {
             ]
         );
         assert_eq!(line_fingerprints(&m, &[0, 99]), None);
+
+        // MeetingData::segment_indices and Scope::Line preserve first-match
+        // semantics on duplicate IDs and handle >2-segment lines via indexed paths.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let mut dup = m.clone();
+        dup.id = lib.new_meeting_id().unwrap();
+        let mut shadow = dup.segments[0].clone();
+        shadow.text = "shadow duplicate".into();
+        shadow.start = 20.0;
+        shadow.end = 21.0;
+        dup.segments.push(shadow);
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&dup)?;
+            tx.save_meeting(&dup)?;
+            index.upsert_meeting(tx, &dup)
+        })
+        .unwrap();
+        let data = load_meeting_data(&lib, &dup.id, dir.path()).unwrap();
+        assert_eq!(data.line_segment_indices(&[0]), Some(vec![0]));
+        let expected_first = ops::segment_fingerprint(&dup.segments[0]);
+        assert!(data.line_fingerprints_match(&[0], std::slice::from_ref(&expected_first)));
+        assert!(!data.line_fingerprints_match(
+            &[0],
+            &[ops::segment_fingerprint(dup.segments.last().unwrap())]
+        ));
+        let three_fps = line_fingerprints(&dup, &[0, 1, 2]).unwrap();
+        let scope = history::Scope::Line {
+            fingerprints: three_fps.clone(),
+            fence: SpeakerFence::of(&dup),
+        };
+        assert!(scope.read(&dup).is_ok());
+        let mut mutated = dup.clone();
+        mutated.segments[2].text = "altered".into();
+        assert!(scope.read(&mutated).is_err());
     }
 
     /// An in-process fake `broscribe`: argv to `args.log`, stdin to `stdin.log`
@@ -13924,7 +14052,7 @@ mod tests {
         // the viewport (rather than leaving Save/Cancel off-screen).
         handle
             .update(&mut visual, |view, window, cx| {
-                view.cancel_transcript_text_edit(window, cx);
+                view.cancel_line_edit(window, cx);
                 view.select_transcript_row(0, window, cx);
             })
             .unwrap();
@@ -13977,7 +14105,7 @@ mod tests {
         );
         handle
             .update(&mut visual, |view, window, cx| {
-                let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+                let textarea = view.text_edit_textarea();
                 textarea.update(cx, |input, cx| input.set_value("Changed", window, cx));
             })
             .unwrap();
@@ -13986,7 +14114,7 @@ mod tests {
 
         handle
             .update(&mut visual, |view, window, cx| {
-                view.cancel_transcript_text_edit(window, cx);
+                view.cancel_line_edit(window, cx);
                 view.select_transcript_row(0, window, cx);
             })
             .unwrap();
@@ -14011,7 +14139,7 @@ mod tests {
         // inside the viewport via `kit::focus_context`.
         handle
             .update(&mut visual, |view, window, cx| {
-                view.cancel_transcript_split_edit(window, cx);
+                view.cancel_line_edit(window, cx);
                 view.select_transcript_row(0, window, cx);
             })
             .unwrap();
@@ -14051,7 +14179,7 @@ mod tests {
         );
         handle
             .update(&mut visual, |view, window, cx| {
-                view.cancel_transcript_text_edit(window, cx);
+                view.cancel_line_edit(window, cx);
                 view.select_transcript_row(0, window, cx);
             })
             .unwrap();
@@ -14668,7 +14796,7 @@ mod tests {
     ) {
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_text_edit(line, window, cx);
-            let input = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let input = view.text_edit_textarea();
             input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
         });
     }
@@ -17532,9 +17660,7 @@ mod lane_tests {
         draw(visual);
         visual.simulate_keystrokes("b");
         assert!(!asking(visual));
-        meeting.update_in(visual, |view, window, cx| {
-            view.cancel_transcript_text_edit(window, cx)
-        });
+        meeting.update_in(visual, |view, window, cx| view.cancel_line_edit(window, cx));
         visual.run_until_parked();
 
         // Saved, but the index refused it: a warning, for the Undo too.
@@ -18087,7 +18213,7 @@ mod lane_tests {
         draw(visual);
         visual.update(|window, cx| {
             let view = meeting.read(cx);
-            assert!(view.transcript_text_edit.is_some());
+            assert!(view.line_edit.as_ref().is_some_and(|e| e.text().is_some()));
             let menu = view.menu_state_for_focus(window, cx).unwrap();
             assert!(menu.typing);
             assert!(menu.undo.is_none());
@@ -18095,9 +18221,7 @@ mod lane_tests {
 
         // Clearing the draft reveals the placeholder. A language change
         // should neither restore the original words nor leave the editor.
-        let textarea = meeting.read_with(visual, |view, _| {
-            view.transcript_text_edit.as_ref().unwrap().textarea.clone()
-        });
+        let textarea = meeting.read_with(visual, |view, _| view.text_edit_textarea());
         textarea.update_in(visual, |input, window, cx| input.set_value("", window, cx));
         for locale in [Locale::FrFr, Locale::PtBr, Locale::EnUs] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
@@ -18124,7 +18248,7 @@ mod lane_tests {
         draw(visual);
         visual.update(|window, cx| {
             let view = meeting.read(cx);
-            assert!(view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             assert_eq!(view.focused_transcript_row(window), Some(0));
         });
 
@@ -18132,7 +18256,7 @@ mod lane_tests {
         visual.simulate_keystrokes("e");
         visual.run_until_parked();
         meeting.update_in(visual, |view, window, cx| {
-            let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let textarea = view.text_edit_textarea();
             textarea.update(cx, |state, cx| {
                 state.set_value("Corrected synthetic greeting", window, cx);
             });
@@ -18145,7 +18269,7 @@ mod lane_tests {
         });
 
         meeting.read_with(visual, |view, _| {
-            assert!(view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             let line = &view.data.as_ref().unwrap().lines[0];
             assert_eq!(line.text, "Corrected synthetic greeting");
             assert!(line.edited);
@@ -18187,7 +18311,7 @@ mod lane_tests {
         });
         visual.run_until_parked();
         meeting.read_with(visual, |view, _| {
-            assert!(view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             let line = &view.data.as_ref().unwrap().lines[0];
             assert_eq!(line.text, original);
             assert!(!line.edited);
@@ -18196,9 +18320,9 @@ mod lane_tests {
         // Changing the speaker filter while an inline editor is open closes it so shortcuts stay active.
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_text_edit(0, window, cx);
-            assert!(view.transcript_text_edit.is_some());
+            assert!(view.line_edit.as_ref().is_some_and(|e| e.text().is_some()));
             view.set_transcript_speaker("S2", window, cx);
-            assert!(view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             view.set_transcript_speaker("", window, cx);
         });
     }
@@ -18253,14 +18377,16 @@ mod lane_tests {
         visual.simulate_keystrokes("s");
         visual.run_until_parked();
         draw(visual);
-        assert!(meeting.read_with(visual, |view, _| view.transcript_split_edit.is_some()));
+        assert!(meeting.read_with(visual, |view, _| {
+            view.line_edit.as_ref().is_some_and(|e| e.split().is_some())
+        }));
 
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         draw(visual);
         visual.update(|window, cx| {
             let view = meeting.read(cx);
-            assert!(view.transcript_split_edit.is_none());
+            assert!(view.line_edit.is_none());
             assert_eq!(view.focused_transcript_row(window), Some(0));
         });
 
@@ -18276,20 +18402,35 @@ mod lane_tests {
         visual.run_until_parked();
         draw(visual);
         let default_ix = meeting.read_with(visual, |view, _| {
-            view.transcript_split_edit.as_ref().unwrap().split_index
+            view.line_edit
+                .as_ref()
+                .unwrap()
+                .split()
+                .unwrap()
+                .split_index
         });
         assert_eq!(default_ix, 3);
         visual.simulate_keystrokes("right");
         assert_eq!(
             meeting.read_with(visual, |view, _| {
-                view.transcript_split_edit.as_ref().unwrap().split_index
+                view.line_edit
+                    .as_ref()
+                    .unwrap()
+                    .split()
+                    .unwrap()
+                    .split_index
             }),
             4
         );
         visual.simulate_keystrokes("left");
         assert_eq!(
             meeting.read_with(visual, |view, _| {
-                view.transcript_split_edit.as_ref().unwrap().split_index
+                view.line_edit
+                    .as_ref()
+                    .unwrap()
+                    .split()
+                    .unwrap()
+                    .split_index
             }),
             3
         );
@@ -18302,7 +18443,7 @@ mod lane_tests {
 
         visual.update(|window, cx| {
             let view = meeting.read(cx);
-            assert!(view.transcript_split_edit.is_none());
+            assert!(view.line_edit.is_none());
             let lines = &view.data.as_ref().unwrap().lines;
             assert_eq!(lines.len(), initial_lines + 1);
             assert_eq!(lines[0].text, "Alpha bravo charlie");
@@ -18347,7 +18488,12 @@ mod lane_tests {
         visual.run_until_parked();
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_split_edit(0, window, cx);
-            view.transcript_split_edit.as_mut().unwrap().target_speaker = Some(existing_same_track);
+            view.line_edit
+                .as_mut()
+                .unwrap()
+                .split_mut()
+                .unwrap()
+                .target_speaker = Some(existing_same_track);
             view.submit_transcript_split_edit(window, cx);
         });
         visual.run_until_parked();
@@ -18394,7 +18540,7 @@ mod lane_tests {
 
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_text_edit(0, window, cx);
-            let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let textarea = view.text_edit_textarea();
             textarea.update(cx, |state, cx| {
                 state.set_value("Corrected even without vectors", window, cx);
             });
@@ -18409,7 +18555,7 @@ mod lane_tests {
             "Corrected even without vectors"
         );
         meeting.read_with(visual, |view, _| {
-            assert!(view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             assert_eq!(view.undo_edits.len(), 1);
             assert!(
                 view.vector_refresh_failed.is_some(),
@@ -18501,14 +18647,14 @@ mod lane_tests {
         // before line 0's background write completes.
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_text_edit(0, window, cx);
-            let textarea = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let textarea = view.text_edit_textarea();
             textarea.update(cx, |state, cx| {
                 state.set_value("Line zero updated", window, cx);
             });
             view.submit_transcript_text_edit(window, cx);
-            view.cancel_transcript_text_edit(window, cx);
+            view.cancel_line_edit(window, cx);
             view.open_transcript_text_edit(1, window, cx);
-            let textarea_b = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let textarea_b = view.text_edit_textarea();
             textarea_b.update(cx, |state, cx| {
                 state.set_value("Line one draft preserved", window, cx);
             });
@@ -18525,12 +18671,13 @@ mod lane_tests {
         meeting.read_with(visual, |view, cx| {
             assert_eq!(view.undo_edits.len(), 1);
             let edit = view
-                .transcript_text_edit
+                .line_edit
                 .as_ref()
+                .filter(|e| e.text().is_some())
                 .expect("line 1 editor must remain open");
             assert_eq!(edit.segment_ids, line1_ids);
             assert_eq!(
-                edit.textarea.read(cx).value().as_str(),
+                edit.text().unwrap().textarea.read(cx).value().as_str(),
                 "Line one draft preserved"
             );
         });
@@ -18753,7 +18900,7 @@ mod lane_tests {
         let id = &s.meeting;
         let typed = |visual: &mut gpui::VisualTestContext| {
             meeting.read_with(visual, |view, cx| {
-                let edit = view.transcript_text_edit.as_ref()?;
+                let edit = view.line_edit.as_ref()?.text()?;
                 Some(edit.textarea.read(cx).value().to_string())
             })
         };
@@ -18811,9 +18958,7 @@ mod lane_tests {
         });
         assert_eq!(typed(visual).as_deref(), Some("Second correction"));
         // Cancel is a decision: nothing is kept.
-        meeting.update_in(visual, |view, window, cx| {
-            view.cancel_transcript_text_edit(window, cx)
-        });
+        meeting.update_in(visual, |view, window, cx| view.cancel_line_edit(window, cx));
         assert!(visual.update(|_, cx| pending_notes(cx)).is_none());
     }
 
@@ -18864,7 +19009,7 @@ mod lane_tests {
         visual.run_until_parked();
         assert!(saved().eq(["Acorn ships. An Acorn!", said[1], "Acrons wait for Acorn."]));
         meeting.update_in(visual, |view, _, cx| {
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             assert_eq!(edit.textarea.read(cx).value().as_str(), "Call Acorn now.");
             assert_eq!(view.undo_edits.len(), 1);
             let notice = &view.edit_status[&EditTarget::Replace];
@@ -18873,7 +19018,7 @@ mod lane_tests {
             view.set_tab(MeetingTab::Overview, cx);
             view.set_tab(MeetingTab::Transcript, cx);
             view.update_find(cx);
-            assert!(view.transcript_text_edit.is_none() && view.line_text_unsaved(cx));
+            assert!(view.line_edit.is_none() && view.line_text_unsaved(cx));
         });
         assert_eq!(counted(visual), (0, 1));
 
@@ -19058,7 +19203,7 @@ mod lane_tests {
         assert_eq!(pending(visual), Some(s.meeting));
         fixture::click_meeting_control(visual, "line-draft-edit-0");
         meeting.read_with(visual, |view, cx| {
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             assert_eq!(edit.current_text, "Yes Yes");
             assert_eq!(edit.textarea.read(cx).value().as_str(), "Yes");
         });
@@ -19102,9 +19247,7 @@ mod lane_tests {
         let editor = visual.debug_bounds("line-text-editor-9").unwrap();
         let shown = list.intersect(&editor).size.height;
         assert!(shown > px(60.), "{editor:?} in {list:?}");
-        meeting.update_in(visual, |view, window, cx| {
-            view.cancel_transcript_text_edit(window, cx)
-        });
+        meeting.update_in(visual, |view, window, cx| view.cancel_line_edit(window, cx));
         crate::ui::kit::resize(visual, 960., 900.);
         crate::ui::kit::assert_tab_region_at_both_sizes(
             visual,
@@ -19143,9 +19286,9 @@ mod lane_tests {
         assert!(shown > px(60.), "{editor:?} in {list:?}");
         meeting.update_in(visual, |view, window, cx| {
             assert!(view.stacked && view.speaker_menu.is_none());
-            let field = view.transcript_text_edit.as_ref().unwrap().textarea.clone();
+            let field = view.text_edit_textarea();
             assert!(field.read(cx).focus_handle(cx).is_focused(window));
-            view.cancel_transcript_text_edit(window, cx);
+            view.cancel_line_edit(window, cx);
         });
 
         // Notes stay while they are typed in, although the rail was used last.
@@ -19206,5 +19349,247 @@ mod lane_tests {
         assert_eq!(row(visual), Some(1));
         visual.simulate_keystrokes("down");
         assert_eq!(row(visual), Some(2));
+    }
+
+    #[gpui::test]
+    fn duplicate_segment_id_line_refuses_save_and_restore_without_rewriting_other_speaker(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, _app, lib, s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let mk = |id, speaker, start, end, text: &str, orig: Option<&str>| Segment {
+                    id,
+                    track: "system".into(),
+                    start,
+                    end,
+                    text: text.into(),
+                    original_text: orig.map(str::to_owned),
+                    speaker: Some(speaker),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                };
+                meeting.segments = vec![
+                    mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
+                    mk(7, s2, 3.0, 4.0, "Bravo", Some("Original Bravo")),
+                    mk(8, s2, 4.0, 5.0, "tail", None),
+                ];
+            });
+
+        // Second displayed line is S2 "Bravo tail" with segment_ids [7, 8].
+        meeting.read_with(visual, |view, _| {
+            let data = view.data.as_ref().unwrap();
+            assert_eq!(data.lines.len(), 2);
+            assert_eq!(data.lines[0].text, "Alpha");
+            assert_eq!(data.lines[1].text, "Bravo tail");
+            assert_eq!(data.lines[1].segment_ids, vec![7, 8]);
+            // Reads keep first-match semantics.
+            assert_eq!(data.line_segment_indices(&[7]), Some(vec![0]));
+        });
+
+        // Attempt to edit and save the second displayed line ("Bravo tail" -> "Charlie tail").
+        let mut opened_for_edit = false;
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(1, window, cx);
+            opened_for_edit = view.line_edit.is_some();
+            if opened_for_edit {
+                let textarea = view.text_edit_textarea();
+                textarea.update(cx, |state, cx| {
+                    state.set_value("Charlie tail", window, cx);
+                });
+                view.submit_transcript_text_edit(window, cx);
+            }
+        });
+        visual.run_until_parked();
+        assert!(
+            !opened_for_edit,
+            "duplicate-ID line must be refused when preparing a text edit"
+        );
+        let after_save = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(after_save.segments[0].text, "Alpha");
+        assert_eq!(
+            after_save.segments[0].original_text.as_deref(),
+            Some("Original Alpha")
+        );
+        assert_eq!(after_save.segments[1].text, "Bravo");
+        assert_eq!(
+            after_save.segments[1].original_text.as_deref(),
+            Some("Original Bravo")
+        );
+        assert_eq!(after_save.segments[2].text, "tail");
+
+        // Attempt to restore the second displayed line.
+        meeting.update_in(visual, |view, window, cx| {
+            view.restore_transcript_line_text(1, window, cx);
+        });
+        visual.run_until_parked();
+        let after_restore = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(after_restore.segments[0].text, "Alpha");
+        assert_eq!(
+            after_restore.segments[0].original_text.as_deref(),
+            Some("Original Alpha")
+        );
+        assert_eq!(after_restore.segments[1].text, "Bravo");
+        assert_eq!(
+            after_restore.segments[1].original_text.as_deref(),
+            Some("Original Bravo")
+        );
+        assert_eq!(after_restore.segments[2].text, "tail");
+
+        // Split and merge preparation also refuse the duplicate-ID line.
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_split_edit(1, window, cx);
+            assert!(view.line_edit.is_none());
+            view.preview_merge(0, window, cx);
+            assert!(view.pending_merge.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn mid_edit_duplicate_segment_id_refuses_save_and_preserves_draft(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, _app, lib, s, _dir) =
+            fixture::open_edited_rooted(cx, |meeting, _| {
+                let mk = |id, speaker, start, end, text: &str| Segment {
+                    id,
+                    track: "system".into(),
+                    start,
+                    end,
+                    text: text.into(),
+                    original_text: None,
+                    speaker: Some(speaker),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                };
+                meeting.segments = vec![mk(7, s1, 1.0, 2.0, "Alpha"), mk(8, s2, 3.0, 4.0, "Bravo")];
+            });
+
+        // Open line 0 ("Alpha") while IDs are unique and type a draft.
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.text_edit_textarea();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Edited Alpha draft", window, cx);
+            });
+        });
+
+        // Introduce a duplicate segment ID 7 on disk before saving.
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&s.meeting)?;
+            m.segments.push(Segment {
+                id: 7,
+                track: "system".into(),
+                start: 5.0,
+                end: 6.0,
+                text: "Shadow".into(),
+                original_text: None,
+                speaker: Some(s2),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        // Save must be refused under the write lock while preserving the user's draft.
+        meeting.update_in(visual, |view, window, cx| {
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+
+        let saved = lib.load_meeting(&s.meeting).unwrap();
+        assert_eq!(saved.segments[0].text, "Alpha");
+        assert_eq!(saved.segments[2].text, "Shadow");
+        meeting.read_with(visual, |view, cx| {
+            let edit = view
+                .line_edit
+                .as_ref()
+                .and_then(|e| e.text())
+                .expect("refused save must keep the editor open with the user's draft");
+            assert_eq!(
+                edit.textarea.read(cx).value().as_str(),
+                "Edited Alpha draft"
+            );
+            assert!(
+                matches!(
+                    view.edit_status.get(&EditTarget::Line(vec![7])),
+                    Some(Notice::FailedWithCause(
+                        Some(Key::MeetingFailureSaveText),
+                        _
+                    ))
+                ),
+                "expected save failure notice, got {:?}",
+                view.edit_status.get(&EditTarget::Line(vec![7]))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn refused_duplicate_id_draft_survives_tab_switch_and_reload(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+            let mk = |id, speaker, start, end, text: &str| Segment {
+                id,
+                track: "system".into(),
+                start,
+                end,
+                text: text.into(),
+                original_text: None,
+                speaker: Some(speaker),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            };
+            meeting.segments = vec![mk(7, s1, 1.0, 2.0, "No"), mk(8, s2, 3.0, 4.0, "Yes")];
+        });
+
+        // Open S1 ID 7 ("No") and type "Yes" (matching S2's text).
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.text_edit_textarea();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Yes", window, cx);
+            });
+        });
+
+        // Mutate S2's "Yes" segment to duplicate ID 7 on disk before saving.
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&s.meeting)?;
+            m.segments[1].id = 7;
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        // Attempt Save -> refused under the write lock.
+        meeting.update_in(visual, |view, window, cx| {
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(lib.load_meeting(&s.meeting).unwrap().segments[0].text, "No");
+
+        // Switch away from the Transcript tab (keeping the draft in AppState) and reload.
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Notes, cx);
+            assert!(
+                view.line_edit.is_none(),
+                "leaving Transcript tab should close the inline editor and stash the draft"
+            );
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+
+        // Reload must NOT clear S1's refused draft "Yes" by matching S2's duplicate-ID line.
+        app.read_with(visual, |state, _| {
+            let kept = state.line_drafts(&s.meeting).count();
+            assert_eq!(
+                kept, 1,
+                "refused duplicate-ID draft must survive tab switch and reload"
+            );
+        });
     }
 }

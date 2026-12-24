@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use broscribe_core::config::{AutoEnrich, ProviderConfig};
 use broscribe_core::index::GeneratedKind;
 use broscribe_core::ops;

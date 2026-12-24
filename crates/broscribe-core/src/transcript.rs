@@ -517,12 +517,7 @@ pub(crate) fn emptied_edit_attachments(
     }
     let attribution = ops::effective_attribution(meeting);
     let mut all_order: Vec<usize> = (0..meeting.segments.len()).collect();
-    all_order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
-    });
+    all_order.sort_by(|&a, &b| compare_segments(&meeting.segments[a], &meeting.segments[b]));
     let turn_key = |i: usize| {
         let seg = &meeting.segments[i];
         (
@@ -623,22 +618,40 @@ pub fn format_line(start: f64, label: &str, text: &str, style: NameStyle) -> Str
     }
 }
 
+/// Resolves `segment_ids` to first-match positions in `meeting.segments`,
+/// indexing by ID when resolving more than two IDs to avoid O(K * U) scans.
+pub(crate) fn segment_positions(meeting: &Meeting, segment_ids: &[u32]) -> Vec<Option<usize>> {
+    if segment_ids.len() <= 2 {
+        return segment_ids
+            .iter()
+            .map(|id| meeting.segments.iter().position(|s| s.id == *id))
+            .collect();
+    }
+    let mut index_by_id = std::collections::HashMap::with_capacity(meeting.segments.len());
+    for (idx, seg) in meeting.segments.iter().enumerate() {
+        index_by_id.entry(seg.id).or_insert(idx);
+    }
+    segment_ids
+        .iter()
+        .map(|id| index_by_id.get(id).copied())
+        .collect()
+}
+
 /// Fingerprints of `segment_ids` in `meeting` (all of them, or `None` when
 /// one is gone): what a line correction is written against.
 pub fn line_fingerprints(
     meeting: &Meeting,
     segment_ids: &[u32],
 ) -> Option<Vec<SegmentFingerprint>> {
-    segment_ids
-        .iter()
-        .map(|id| {
-            meeting
-                .segments
-                .iter()
-                .find(|s| s.id == *id)
-                .map(ops::segment_fingerprint)
-        })
+    segment_positions(meeting, segment_ids)
+        .into_iter()
+        .map(|idx| Some(ops::segment_fingerprint(&meeting.segments[idx?])))
         .collect()
+}
+
+/// Canonical chronological order of transcript segments: by start time, then ID.
+pub(crate) fn compare_segments(a: &Segment, b: &Segment) -> std::cmp::Ordering {
+    a.start.total_cmp(&b.start).then(a.id.cmp(&b.id))
 }
 
 /// Indices of the non-empty segments of `meeting` in transcript order.
@@ -647,12 +660,7 @@ fn order(meeting: &Meeting) -> Vec<usize> {
     let mut order: Vec<usize> = (0..segs.len())
         .filter(|&i| has_text(&segs[i].text))
         .collect();
-    order.sort_by(|&a, &b| {
-        segs[a]
-            .start
-            .total_cmp(&segs[b].start)
-            .then(segs[a].id.cmp(&segs[b].id))
-    });
+    order.sort_by(|&a, &b| compare_segments(&segs[a], &segs[b]));
     order
 }
 
