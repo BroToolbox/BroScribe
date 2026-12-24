@@ -1654,63 +1654,116 @@ pub(crate) fn rest_of(providers: &[&dyn LlmProvider]) -> Option<u8> {
 }
 
 /// Sends the parts `0..count` and returns the replies in order. A failure ends
-/// the run with its group. When the server refuses one as too many requests,
-/// the refused parts, with one more chance, and all others go one at a time
-/// after a minute's rest, which asks `go_on` every second.
+/// the run with its group, appending any recorded provider attempts to
+/// `failed`. When a part's final attempt is refused with HTTP 429, 503 or 529
+/// (or a succeeded part hit one on an earlier try), the refused parts get one
+/// more chance and all others go one at a time after a minute's rest, which
+/// asks `go_on` every second.
 pub(crate) fn complete_parts<T: Send>(
     count: usize,
     rest: &mut Option<u8>,
     go_on: impl Fn() -> Result<()>,
-    send: impl Fn(usize) -> Result<ChainOutput<T>> + Sync,
+    failed: &mut Vec<Attempt>,
+    send: impl Fn(usize, &mut Vec<Attempt>) -> Result<ChainOutput<T>> + Sync,
 ) -> Result<Vec<ChainOutput<T>>> {
+    type PartReply<T> = (Result<ChainOutput<T>>, Vec<Attempt>);
     let is_limit = |text: &str| {
         ["HTTP 429", "HTTP 503", "HTTP 529"]
             .iter()
             .any(|code| text.contains(code))
     };
-    let limited = |reply: &Result<ChainOutput<T>>| match reply {
+    let limited = |(res, noted): &PartReply<T>| match res {
         Ok(out) => out.attempts.iter().any(|a| is_limit(&a.outcome)),
-        Err(Error::Inference(msg)) => is_limit(msg),
+        Err(Error::Inference(msg)) => match noted.last() {
+            Some(last) => is_limit(&last.outcome),
+            None => msg.rsplit(';').next().is_some_and(is_limit),
+        },
         Err(_) => false,
     };
+    let fatal = |slot: &PartReply<T>| slot.0.is_err() && !limited(slot);
     let send = &send;
-    let mut replies: Vec<Option<Result<ChainOutput<T>>>> = (0..count).map(|_| None).collect();
+    let mut replies: Vec<Option<PartReply<T>>> = (0..count).map(|_| None).collect();
     for (n, group) in replies.chunks_mut(4).enumerate() {
         if rest.is_some() {
             break;
         }
-        std::thread::scope(|scope| {
+        let spawn_err = std::thread::scope(|scope| {
             for (i, reply) in group.iter_mut().enumerate() {
-                scope.spawn(move || *reply = Some(send(4 * n + i)));
+                let part = 4 * n + i;
+                if let Err(err) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut noted = Vec::new();
+                    let res = send(part, &mut noted);
+                    *reply = Some((res, noted));
+                }) {
+                    return Some(Error::Internal(format!(
+                        "starting worker thread for part {}: {err}",
+                        part + 1
+                    )));
+                }
             }
+            None
         });
         // Consent, transcript, lease and cancel errors must not be retried:
-        // they are reported before a provider's failure.
-        let failed = (group.iter_mut())
-            .filter_map(|r| r.take_if(|r| r.is_err() && !limited(r))?.err())
-            .min_by_key(|e| matches!(e, Error::Inference(_)));
-        if let Some(e) = failed {
-            return Err(e);
+        // they are reported before a provider's failure or thread-spawn error.
+        if spawn_err.is_some() || group.iter().flatten().any(fatal) {
+            let mut errs: Vec<Error> = Vec::new();
+            for slot in group.iter_mut().filter_map(Option::take) {
+                let is_fatal = fatal(&slot);
+                let (res, mut noted) = slot;
+                failed.append(&mut noted);
+                if is_fatal && let Err(e) = res {
+                    errs.push(e);
+                }
+            }
+            let refusal = errs
+                .iter()
+                .position(|e| !matches!(e, Error::Inference(_)))
+                .map(|i| errs.swap_remove(i));
+            return Err(refusal
+                .or(spawn_err)
+                .or_else(|| errs.into_iter().next())
+                .unwrap_or_else(|| Error::Internal("missing group error".into())));
         }
         if group.iter().flatten().any(limited) {
             *rest = Some(60);
         }
     }
     let alone = replies.into_iter().enumerate().map(|(part, reply)| {
-        let refused = match reply {
-            Some(Ok(out)) => return Ok(out),
-            Some(Err(e)) => Some(e.to_string()),
+        let earlier = match reply {
+            Some((Ok(out), _)) => return Ok(out),
+            Some((Err(e), noted)) => Some((e.to_string(), noted)),
             None => None,
         };
         for _ in 0..rest.replace(0).unwrap_or(0) {
             go_on()?;
             std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 1 }));
         }
-        let mut out = send(part)?;
-        let provider = out.provider.clone();
-        let earlier = refused.map(|outcome| Attempt { provider, outcome });
-        out.attempts.splice(0..0, earlier);
-        Ok(out)
+        let mut retry_failed = Vec::new();
+        match send(part, &mut retry_failed) {
+            Ok(mut out) => {
+                if let Some((outcome, noted)) = earlier {
+                    if noted.is_empty() {
+                        out.attempts.insert(
+                            0,
+                            Attempt {
+                                provider: out.provider.clone(),
+                                outcome,
+                            },
+                        );
+                    } else {
+                        out.attempts.splice(0..0, noted);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                if let Some((_, mut noted)) = earlier {
+                    failed.append(&mut noted);
+                }
+                failed.append(&mut retry_failed);
+                Err(e)
+            }
+        }
     });
     alone.collect()
 }
@@ -1737,10 +1790,14 @@ pub(crate) fn generate_in_parts<T: Send>(
     reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
 ) -> Result<ChainOutput<T>> {
     let lib = env.lib;
-    let go_on = || check_run(cancelled, lease, what);
+    let go_on = || {
+        #[cfg(test)]
+        tests::tick_rest_clock();
+        check_run(cancelled, lease, what)
+    };
     // A failure after an interruption is the interruption.
     let complete = |writers: &[&dyn LlmProvider], prompt: &str, from_word_list, failed: &mut _| {
-        go_on()?;
+        check_run(cancelled, lease, what)?;
         let scope = RequestScope::Transcript {
             library: lib,
             snapshot: meeting,
@@ -1777,22 +1834,17 @@ pub(crate) fn generate_in_parts<T: Send>(
             let mut pass = || {
                 let parallel = rest.is_none();
                 let had_word_list = parallel && writers.iter().any(|p| p.word_list());
-                let replies = complete_parts(chunks.len(), &mut rest, go_on, |i| {
-                    let chunk = &chunks[i];
-                    let part = Part {
-                        index: i + 1,
-                        count: chunks.len(),
-                        from_s: chunk.from_s,
-                        to_s: chunk.to_s,
-                    };
-                    let mut discarded = Vec::new();
-                    complete(
-                        &writers,
-                        &map_prompt(chunk, Some(part)),
-                        false,
-                        &mut discarded,
-                    )
-                })?;
+                let replies =
+                    complete_parts(chunks.len(), &mut rest, go_on, &mut failed, |i, noted| {
+                        let chunk = &chunks[i];
+                        let part = Part {
+                            index: i + 1,
+                            count: chunks.len(),
+                            from_s: chunk.from_s,
+                            to_s: chunk.to_s,
+                        };
+                        complete(&writers, &map_prompt(chunk, Some(part)), false, noted)
+                    })?;
                 let mut listed = had_word_list && writers.iter().any(|p| !p.word_list());
                 let mut parts = Vec::with_capacity(chunks.len());
                 for (chunk, out) in chunks.iter().zip(replies) {
@@ -1808,7 +1860,12 @@ pub(crate) fn generate_in_parts<T: Send>(
                 let reduce = |parts: &[Spanned<T>], stage| {
                     kept = listed;
                     let prompt = reduce_prompt(parts, stage)?;
-                    let out = complete(&writers, &prompt, listed, &mut failed)?;
+                    let out = complete_parts(1, &mut rest, go_on, &mut failed, |_, noted| {
+                        complete(&writers, &prompt, listed, noted)
+                    })?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::Internal("missing merge reply".into()))?;
                     listed |= out.word_list;
                     Ok(out)
                 };
@@ -2728,7 +2785,7 @@ pub(crate) mod tests {
     use broscribe_core::ops;
     use broscribe_core::schema::{Segment, Source, Speaker};
     use broscribe_models::llm::FakeLlm;
-    use broscribe_models::llm::{Completion, ProviderPurpose, Verdict, complete_with_fallback};
+    use broscribe_models::llm::{Completion, ProviderPurpose, Verdict};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -5992,38 +6049,376 @@ endpoint = "chat/completions"
                     server.clock.lock().unwrap().0 += 1;
                     Ok(())
                 };
-                let out = complete_parts(45, &mut rest, tick, |part| {
+                let out = complete_parts(45, &mut rest, tick, &mut Vec::new(), |part, noted| {
                     let (schema, scope) = (json!({}), RequestScope::Direct);
                     let check = |_: &Value| Verdict::Accept(part);
-                    complete_with_fallback(&[&server], "", &schema, DEFAULT_TIMEOUT, &scope, check)
+                    complete_or_note(
+                        &[&server],
+                        "",
+                        &schema,
+                        DEFAULT_TIMEOUT,
+                        &scope,
+                        noted,
+                        check,
+                    )
                 })
                 .unwrap();
                 assert!(out.iter().map(|o| o.value).eq(0..45), "in order");
                 assert_eq!(rest, Some(0), "one at a time for the rest of the run");
                 assert_eq!(server.clock.lock().unwrap().1.len(), 45);
-                // The refused parts say so in the report.
-                let refused = out.iter().filter(|o| o.attempts.len() > 1).count();
-                assert_eq!(refused, if lone { 0 } else { 2 }, "status {status}");
+                // The refused parts keep each failed attempt in order beside
+                // their neighbors' single "ok" attempts.
+                let refused: Vec<usize> = out
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| (o.attempts.len() > 1).then_some(i))
+                    .collect();
+                assert_eq!(refused.len(), if lone { 0 } else { 2 }, "status {status}");
+                for &idx in &refused {
+                    let a = &out[idx].attempts;
+                    assert_eq!(a.len(), 3, "status {status}: 2 refused + 1 ok: {a:?}");
+                    let code = format!("HTTP {status}");
+                    assert!(a[0].outcome.contains(&code), "{a:?}");
+                    assert!(a[1].outcome.contains(&code), "{a:?}");
+                    assert_eq!(a[2].outcome, "ok");
+                }
+                for (i, o) in out.iter().enumerate() {
+                    if !refused.contains(&i) {
+                        assert_eq!(o.attempts.len(), 1);
+                        assert_eq!(o.attempts[0].outcome, "ok");
+                    }
+                }
             }
         }
     }
 
     #[test]
+    fn permanent_error_after_rate_limit_fails_without_resting_or_third_upload() {
+        for (first, second) in [(503u16, 413u16), (429u16, 401u16)] {
+            struct TransientThenPermanent {
+                first: u16,
+                second: u16,
+                part1_calls: std::sync::atomic::AtomicUsize,
+            }
+            impl LlmProvider for TransientThenPermanent {
+                fn id(&self) -> &str {
+                    "server"
+                }
+                fn model(&self) -> Option<&str> {
+                    None
+                }
+                fn is_remote_server(&self) -> bool {
+                    true
+                }
+                fn complete_json(
+                    &self,
+                    prompt: &str,
+                    _: &Value,
+                    _: Duration,
+                ) -> Result<Completion> {
+                    if prompt == "p1" {
+                        let n = self.part1_calls.fetch_add(1, Ordering::SeqCst);
+                        let code = if n == 0 { self.first } else { self.second };
+                        return Err(Error::Inference(format!("server: HTTP {code}")));
+                    }
+                    Ok(Completion {
+                        value: json!({}),
+                        reported_model: None,
+                    })
+                }
+            }
+            let server = TransientThenPermanent {
+                first,
+                second,
+                part1_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let ticks = std::sync::atomic::AtomicUsize::new(0);
+            let mut rest = rest_of(&[&server]);
+            let err = complete_parts(
+                4,
+                &mut rest,
+                || {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                &mut Vec::new(),
+                |part, noted| {
+                    let (schema, scope) = (json!({}), RequestScope::Direct);
+                    let prompt = format!("p{part}");
+                    complete_or_note(
+                        &[&server],
+                        &prompt,
+                        &schema,
+                        DEFAULT_TIMEOUT,
+                        &scope,
+                        noted,
+                        |_| Verdict::Accept(part),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "inference");
+            assert_eq!(
+                server.part1_calls.load(Ordering::SeqCst),
+                2,
+                "{first}->{second}: must not upload a third time"
+            );
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                0,
+                "{first}->{second}: must not rest on permanent failure"
+            );
+        }
+    }
+
+    type TestClock = std::sync::Arc<std::sync::atomic::AtomicU32>;
+
+    std::thread_local! {
+        static REST_CLOCK: std::cell::RefCell<Option<TestClock>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn tick_rest_clock() {
+        REST_CLOCK.with(|slot| {
+            if let Some(clock) = slot.borrow().as_ref() {
+                clock.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    struct RestClock(TestClock);
+
+    impl RestClock {
+        fn new() -> Self {
+            let clock = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            REST_CLOCK.with(|slot| *slot.borrow_mut() = Some(clock.clone()));
+            Self(clock)
+        }
+    }
+
+    impl Drop for RestClock {
+        fn drop(&mut self) {
+            REST_CLOCK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn merge_after_map_burst_rests_and_retries_without_resending_parts() {
+        /// Admits 4 requests per 60 simulated seconds; map parts run in a group
+        /// at t=0 and fill the minute, so the merge is the first request to get 429.
+        struct QuotaMerge {
+            now: std::sync::Arc<std::sync::atomic::AtomicU32>,
+            history: Mutex<Vec<u32>>,
+            map_calls: std::sync::atomic::AtomicUsize,
+            reduce_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for QuotaMerge {
+            fn id(&self) -> &str {
+                "quota"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                if prompt.contains("This is part ") {
+                    self.map_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let now = self.now.load(Ordering::SeqCst);
+                let mut history = self.history.lock().unwrap();
+                if history.iter().filter(|&&at| at + 60 > now).count() >= 4 {
+                    return Err(Error::Inference("quota: HTTP 429".into()));
+                }
+                history.push(now);
+                Ok(Completion {
+                    value: json!({
+                        "summary": "Note.",
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let clock = RestClock::new();
+        let server = QuotaMerge {
+            now: clock.0.clone(),
+            history: Mutex::default(),
+            map_calls: std::sync::atomic::AtomicUsize::new(0),
+            reduce_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let out = enrich(&fx.env(), &[&server], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(server.map_calls.load(Ordering::SeqCst), 4, "no map resent");
+        assert_eq!(server.reduce_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(clock.0.load(Ordering::SeqCst), 60);
+        // 4 map attempts + 3 merge attempts (429, 429, ok) in exact order.
+        assert_eq!(out.attempts.len(), 7, "{:?}", out.attempts);
+        assert!(out.attempts[4].outcome.contains("HTTP 429"));
+        assert!(out.attempts[5].outcome.contains("HTTP 429"));
+        assert_eq!(out.attempts[6].outcome, "ok");
+    }
+
+    #[test]
+    fn rate_limited_final_map_part_rests_before_merge() {
+        struct RecoverOnPart4 {
+            now: std::sync::Arc<std::sync::atomic::AtomicU32>,
+            part4_calls: std::sync::atomic::AtomicUsize,
+            merge_at: Mutex<Option<u32>>,
+        }
+        impl LlmProvider for RecoverOnPart4 {
+            fn id(&self) -> &str {
+                "recover"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                if prompt.contains("This is part 4 of ")
+                    && self.part4_calls.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err(Error::Inference("recover: HTTP 429".into()));
+                }
+                if !prompt.contains("This is part ") {
+                    *self.merge_at.lock().unwrap() = Some(self.now.load(Ordering::SeqCst));
+                }
+                Ok(Completion {
+                    value: json!({
+                        "summary": "Note.",
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let clock = RestClock::new();
+        let server = RecoverOnPart4 {
+            now: clock.0.clone(),
+            part4_calls: std::sync::atomic::AtomicUsize::new(0),
+            merge_at: Mutex::new(None),
+        };
+        let out = enrich(&fx.env(), &[&server], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(
+            *server.merge_at.lock().unwrap(),
+            Some(60),
+            "pending 60s rest must be consumed before merge fires"
+        );
+    }
+
+    #[test]
+    fn mid_group_word_list_withdrawal_discards_tainted_notes() {
+        /// Part 1 enters while `word_list` is true and waits until sibling
+        /// part 2 withdraws it; all 4 map replies then observe `word_list() == false`.
+        struct MidGroupWithdraw {
+            word_list: AtomicBool,
+            part1_entered: AtomicBool,
+            deadline: std::time::Instant,
+            map_calls: std::sync::atomic::AtomicUsize,
+            reduce_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for MidGroupWithdraw {
+            fn id(&self) -> &str {
+                "remote-wl"
+            }
+            fn model(&self) -> Option<&str> {
+                None
+            }
+            fn is_remote_server(&self) -> bool {
+                true
+            }
+            fn word_list(&self) -> bool {
+                self.word_list.load(Ordering::SeqCst)
+            }
+            fn complete_json(&self, prompt: &str, _: &Value, _: Duration) -> Result<Completion> {
+                let summary = if prompt.contains("This is part ") {
+                    let call = self.map_calls.fetch_add(1, Ordering::SeqCst);
+                    if call < 4 {
+                        if prompt.contains("This is part 1 of ") {
+                            self.part1_entered.store(true, Ordering::SeqCst);
+                            while self.word_list.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            "TAINTED_WORD_LIST_NOTE"
+                        } else if prompt.contains("This is part 2 of ") {
+                            while !self.part1_entered.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            self.word_list.store(false, Ordering::SeqCst);
+                            "Plain part 2."
+                        } else {
+                            while self.word_list.load(Ordering::SeqCst)
+                                && std::time::Instant::now() < self.deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            "Plain part."
+                        }
+                    } else {
+                        "Clean part."
+                    }
+                } else {
+                    self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        !prompt.contains("TAINTED_WORD_LIST_NOTE"),
+                        "tainted notes must never reach reduce after withdrawal"
+                    );
+                    "Clean final summary."
+                };
+                Ok(Completion {
+                    value: json!({
+                        "summary": summary,
+                        "topics": [], "keywords": [], "tags": [],
+                        "decisions": [], "actions": []
+                    }),
+                    reported_model: None,
+                })
+            }
+        }
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 4);
+        let provider = MidGroupWithdraw {
+            word_list: AtomicBool::new(true),
+            part1_entered: AtomicBool::new(false),
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            map_calls: std::sync::atomic::AtomicUsize::new(0),
+            reduce_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let out = enrich(&fx.env(), &[&provider], &id).unwrap();
+        assert_eq!(out.chunks, 4);
+        assert_eq!(provider.map_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(provider.reduce_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_refusal_in_a_group_ends_the_run_and_comes_before_a_provider_failure() {
-        for refusal in [
-            Error::ConsentRequired("withdrawn".into()),
-            // A non-provider refusal mentioning a limit code is never retried.
-            Error::ConsentRequired("withdrawn after HTTP 429".into()),
-        ] {
+        for refusal in ["withdrawn", "withdrawn after HTTP 429"] {
             let sent = Mutex::new(Vec::new());
             let out = complete_parts::<()>(
                 10,
                 &mut None,
                 || Ok(()),
-                |part| {
+                &mut Vec::new(),
+                |part, _| {
                     sent.lock().unwrap().push(part);
                     Err(match part {
-                        2 => Error::ConsentRequired(refusal.to_string()),
+                        2 => Error::ConsentRequired(refusal.into()),
                         1 => Error::Inference("fake: HTTP 429".into()),
                         _ => Error::Inference("fake: HTTP 500".into()),
                     })
@@ -6055,7 +6450,8 @@ endpoint = "chat/completions"
                     }
                     Ok(())
                 },
-                |part| {
+                &mut Vec::new(),
+                |part, _| {
                     sent.lock().unwrap().push(part);
                     if part == 2 {
                         return Err(Error::Inference("fake: HTTP 429".into()));
