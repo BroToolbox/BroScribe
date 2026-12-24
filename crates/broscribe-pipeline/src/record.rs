@@ -1555,9 +1555,20 @@ fn publish_pass(
             Default::default()
         });
         for participant in &mut meeting.participants {
+            if participant.person_id.is_none() && participant.email.is_none() {
+                continue;
+            }
+            // Without its mark nobody knows, and the recording is saved.
             let forgotten = |address, name| {
                 let since = meeting.started_at;
                 ops::person_forgotten_since(tx.library(), &leaving, since, address, name)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(
+                            code = error.code(),
+                            "A forget mark couldn't be read. Saving the recording without the address or link it may be about."
+                        );
+                        true
+                    })
             };
             let address = participant.email.as_deref();
             let same = |email: &String| address.is_some_and(|a| fold(email) == fold(a));
@@ -1574,7 +1585,7 @@ fn publish_pass(
                     .chain([own_name])
                     .collect::<std::collections::BTreeSet<_>>()
                 {
-                    address_gone |= forgotten(address, name)?;
+                    address_gone |= forgotten(address, name);
                 }
             }
             // Unless the user chose that person, or is that person.
@@ -1585,7 +1596,7 @@ fn publish_pass(
             let link_gone = by_name
                 && !participant.is_self
                 && (address_gone && only(&["calendar"])
-                    || only(&["calendar", "roster"]) && forgotten(None, own_name)?);
+                    || only(&["calendar", "roster"]) && forgotten(None, own_name));
             if address_gone {
                 participant.email = None;
             }
@@ -5061,6 +5072,59 @@ mod tests {
             let rows = vec![there.unwrap_or_else(|| guest(None))];
             assert_eq!(read(&id), (rows, vec![]), "{roster:?} {address:?}");
         }
+    }
+
+    #[test]
+    fn record_saves_the_recording_when_a_forget_mark_cannot_be_read() {
+        let mut fixture = Fixture::new();
+        let lib = fixture.lib.clone();
+        let kim = Person::new(lib.new_person_id(), "Kim Example");
+        save_people(&lib, &[&kim]);
+        let prepare = |dir: &std::path::Path, at| {
+            let guests = vec![attendee("Lee Example", Some("lee@two.invalid"))];
+            let google = Some(GOOGLE_AUTHORITY);
+            let events = vec![google_event("Synthetic planning", at, google, guests)];
+            let calendar = broscribe_integrations::CalendarCache { events };
+            let path = dir.join("calendar.json");
+            broscribe_core::fsutil::write_json_atomic(&path, &calendar).unwrap();
+            prove(&path);
+            let member = |name: &str| broscribe_readers::RosterMember {
+                name: name.into(),
+                email: None,
+                is_self: false,
+            };
+            let roster = broscribe_readers::RosterEvent {
+                observed_s: 1.0,
+                members: vec![member("Kim Example"), member("Riley Example")],
+            };
+            let path = dir.join("roster.json");
+            broscribe_core::fsutil::write_json_atomic(&path, &roster).unwrap();
+            prove(&path);
+        };
+        let rows = |id: &MeetingId| {
+            let rows = lib.load_meeting(id).unwrap().participants.into_iter();
+            rows.map(|p| (p.name.unwrap(), p.person_id, p.email))
+                .collect::<Vec<_>>()
+        };
+        let row = |name: &str, person: Option<&Person>, email: Option<&str>| {
+            let person = person.map(|p| p.id.clone());
+            (name.to_owned(), person, email.map(String::from))
+        };
+        let id = record_passes(&mut fixture, prepare, |_, id| {
+            let before = [
+                row("Kim Example", Some(&kim), None),
+                row("Riley Example", None, None),
+                row("Lee Example", None, Some("lee@two.invalid")),
+            ];
+            assert_eq!(rows(id), before);
+            for name in ["kim example", "riley example", "lee example"] {
+                let mark = &schema::sha256_hex(name.as_bytes())[..16];
+                let mark = lib.root().join(ops::FORGOTTEN_DIR).join(mark);
+                std::fs::create_dir_all(mark).unwrap();
+            }
+        });
+        let after = ["Kim Example", "Riley Example", "Lee Example"];
+        assert_eq!(rows(&id), after.map(|name| row(name, None, None)));
     }
 
     /// [`NoQuery`] until the check before the final commit, when this runs.

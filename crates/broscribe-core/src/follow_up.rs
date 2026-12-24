@@ -75,10 +75,10 @@ impl FollowUp {
             crate::ops::person_forgotten_since(lib, &leaving, since, Some(address), name)
                 .unwrap_or(true)
         };
-        let people = lib.people_lookup()?;
-        let staying = people.iter().filter(|p| !leaving.contains_key(&p.id));
-        let people = crate::render::PeopleLookup::new(staying.cloned());
-        Ok(offered_addresses(meeting, &people, forgotten))
+        let leaving = |id: &crate::PersonId| leaving.contains_key(id);
+        let people = lib.list_people()?.into_iter().filter(|p| !leaving(&p.id));
+        let people = crate::render::PeopleLookup::new(people);
+        Ok(offered_addresses(meeting, &people, leaving, forgotten))
     }
 
     /// Drafts start without recipients. Call this only when the user asks.
@@ -178,6 +178,7 @@ impl FollowUp {
 fn offered_addresses(
     meeting: &crate::schema::Meeting,
     people: &crate::render::PeopleLookup,
+    leaving: impl Fn(&crate::PersonId) -> bool,
     forgotten: impl Fn(&str, Option<&str>) -> bool,
 ) -> Vec<String> {
     use crate::fold;
@@ -209,7 +210,10 @@ fn offered_addresses(
         .collect();
 
     let calendar = |row: &&Participant| row.evidence.iter().any(|e| e == "calendar");
-    let invited = rows.iter().filter(calendar).filter_map(|row| {
+    // Whoever has that address too: it goes with the person of the row.
+    let staying = |row: &&Participant| !row.person_id.as_ref().is_some_and(&leaving);
+    let invited = rows.iter().filter(calendar).filter(staying);
+    let invited = invited.filter_map(|row| {
         let person = holder(row).or_else(|| linked(row));
         // A link to a profile that is gone is a forget under way.
         let known = person.is_some() || row.person_id.is_none();
@@ -797,9 +801,10 @@ mod tests {
             voice
         });
         meeting.speakers = confirmed.collect();
-        offered_addresses(&meeting, &people, |address, name| {
+        let forgotten = |address: &str, name: Option<&str>| {
             address == "gone@example.test" || name == Some("Gone Example")
-        })
+        };
+        offered_addresses(&meeting, &people, |_| false, forgotten)
     }
 
     #[test]

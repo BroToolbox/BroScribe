@@ -5154,8 +5154,13 @@ fn mark_time(mark: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(mark.split_whitespace().next()?).ok()
 }
 
-/// When the mark at `path` says a person was forgotten, not only a voice.
-fn person_forgotten_at(lib: &Library, path: &Path) -> Result<Option<DateTime<FixedOffset>>> {
+/// When the mark at `path` says a person was forgotten, not only a voice. An
+/// old mark from before `since` is not told apart.
+fn person_forgotten_at(
+    lib: &Library,
+    path: &Path,
+    since: Option<DateTime<FixedOffset>>,
+) -> Result<Option<DateTime<FixedOffset>>> {
     let Some(mark) = read_mark(path)? else {
         return Ok(None);
     };
@@ -5163,9 +5168,11 @@ fn person_forgotten_at(lib: &Library, path: &Path) -> Result<Option<DateTime<Fix
     if let Some(at) = tokens.find_map(|token| token.strip_prefix(PERSON_BEFORE)) {
         return Ok(mark_time(at));
     }
+    let at = mark_time(&mark);
     let mut tokens = mark.split_whitespace();
-    let voice = tokens.any(|token| token == VOICE_ONLY) || is_old_voice_mark(lib, &mark)?;
-    Ok(mark_time(&mark).filter(|_| !voice))
+    let voice =
+        tokens.any(|token| token == VOICE_ONLY) || at >= since && is_old_voice_mark(lib, &mark)?;
+    Ok(at.filter(|_| !voice))
 }
 
 /// When a person whose name or alias reads as `name` under caption
@@ -5190,14 +5197,21 @@ fn name_keys(name: &str) -> [String; 3] {
 }
 
 /// The people an unfinished Forget person is removing, each with the marks it
-/// may not have written yet.
+/// may not have written yet. An error when nothing says who that person is.
 pub fn people_leaving(lib: &Library) -> Result<BTreeMap<PersonId, BTreeSet<String>>> {
     let mut leaving = BTreeMap::new();
     for entry in crate::cleanup::pending_entries(lib.root())? {
         if let crate::cleanup::Target::Person(id) = entry.target {
-            // inspected: without a profile the ID's mark has the digests
-            let mut keys = HintKeys::new(&id, lib.load_person(&id).ok().as_ref());
-            keys.digests = pending_scrub(lib.root(), &id)?.0;
+            let digests = pending_scrub(lib.root(), &id)?.0;
+            let person = match lib.load_person(&id) {
+                Ok(person) => Some(person),
+                Err(_) if !digests.is_empty() => None,
+                // A started removal writes every mark before the profile goes.
+                Err(Error::NotFound(_)) if !entry.untouched => None,
+                Err(error) => return Err(error),
+            };
+            let mut keys = HintKeys::new(&id, person.as_ref());
+            keys.digests = digests;
             leaving.insert(id, keys.tombstone_digests());
         }
     }
@@ -5217,12 +5231,11 @@ pub fn person_forgotten_since(
     let names = name.map(name_keys).into_iter().flatten();
     let keys: BTreeSet<_> = address.map(fold).into_iter().chain(names).collect();
     for key in keys {
-        // The time first: only a recent mark is compared with every profile's.
+        let (path, since) = (tombstone_path(lib.root(), &key), Some(since));
         if leaving
             .values()
             .any(|marks| marks.contains(&key_digest(&key)))
-            || forgotten_since(lib, &key)? >= Some(since)
-                && person_forgotten_at(lib, &tombstone_path(lib.root(), &key))? >= Some(since)
+            || person_forgotten_at(lib, &path, since)? >= since
         {
             return Ok(true);
         }
@@ -5612,9 +5625,10 @@ fn forget(
                 // voice from the mark of a person.
                 for digest in keys.other_marks() {
                     let path = root.join(FORGOTTEN_DIR).join(&digest);
-                    let person = person_forgotten_at(&lib, &path)?.map_or_else(String::new, |at| {
-                        format!(" {PERSON_BEFORE}{}", at.to_rfc3339())
-                    });
+                    let person = person_forgotten_at(&lib, &path, None)?
+                        .map_or_else(String::new, |at| {
+                            format!(" {PERSON_BEFORE}{}", at.to_rfc3339())
+                        });
                     notes.insert(digest, format!(" {VOICE_ONLY}{person}"));
                 }
             }
