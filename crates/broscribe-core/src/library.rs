@@ -2260,18 +2260,21 @@ impl WriteTx<'_> {
             .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
         let path = templates.join(format!("{template_id}.md"));
         let files = ledger::Store::library(self.root());
-        files.relocate_meeting(id, &dir)?;
-        let before =
-            files.template_write_mark(&ledger::Owner::Meeting(id.clone()), &path, || {
-                Ok(ledger::prove_template_file(
-                    &store,
-                    &path,
-                    &meeting,
-                    template_id,
-                    &self.people_lookup()?,
-                ))
-            })?;
-        ledger::check_file_write(&path, before.as_ref())?;
+        let owner = ledger::Owner::Meeting(id.clone());
+        let mut ledger = files.read(&owner)?;
+        if let Some(ledger) = &mut ledger {
+            files.relocate_meeting_ledger(ledger, &dir)?;
+        }
+        let awaiting_repair = files.awaiting_repair(&files.file(&owner));
+        files.template_preflight_mark(&store, ledger.as_ref(), awaiting_repair, &path, || {
+            Ok(ledger::prove_template_file(
+                &store,
+                &path,
+                &meeting,
+                template_id,
+                &self.people_lookup()?,
+            ))
+        })?;
         Ok(meeting)
     }
 
@@ -2368,41 +2371,63 @@ impl WriteTx<'_> {
             .filter(|r| crate::templates::validate_id(&r.template_id).is_ok())
             .map(|r| (templates.join(format!("{}.md", r.template_id)), r))
             .collect::<BTreeMap<_, _>>();
-        if !outputs.is_empty()
-            && files
-                .read(&owner)?
-                .is_some_and(|l| l.meeting_folders().next().is_some())
+        let mut ledger = if !outputs.is_empty() {
+            files.read(&owner)?
+        } else {
+            None
+        };
+        if let Some(ledger) = &mut ledger
+            && ledger.meeting_folders().next().is_some()
         {
-            files.relocate_meeting(&meeting.id, &dir)?;
+            files.relocate_meeting_ledger(ledger, &dir)?;
         }
-        let kept_reason = |path: &Path| -> Result<crate::cleanup::Left> {
-            let listed = files.read(&owner)?.is_some_and(|ledger| {
+        let awaiting_repair = !outputs.is_empty() && files.awaiting_repair(&files.file(&owner));
+        let kept_reason = |path: &Path| -> crate::cleanup::Left {
+            let listed = ledger.as_ref().is_some_and(|ledger| {
                 ledger
                     .entries
                     .iter()
                     .any(|entry| files.resolve(entry) == path)
             });
-            Ok(if listed {
+            if listed {
                 crate::cleanup::Left::Changed
             } else {
                 crate::cleanup::Left::Unlisted
-            })
+            }
         };
-        let mut stored: Option<Option<Meeting>> = None;
+        let mut stored: Option<Option<(Meeting, String, String)>> = None;
         let mut to_write = Vec::with_capacity(outputs.len());
         let mut kept = Vec::new();
         for (path, result) in outputs {
             let keep_conflict = policy != MeetingWrite::Refuse(&result.template_id);
-            let before = files.template_write_mark(&owner, &path, || {
-                let saved = stored.get_or_insert_with(|| self.lib.load_meeting_at(&dir).ok());
-                Ok(saved.as_ref().and_then(|old| {
-                    ledger::prove_template_file(&store, &path, old, &result.template_id, &people)
-                }))
-            })?;
-            match ledger::check_file_write(&path, before.as_ref()) {
-                Ok(_) => to_write.push((path, result, before, keep_conflict)),
+            match files.template_preflight_mark(
+                &store,
+                ledger.as_ref(),
+                awaiting_repair,
+                &path,
+                || {
+                    let saved = stored.get_or_insert_with(|| {
+                        let old = self.lib.load_meeting_at(&dir).ok()?;
+                        let window_rev = crate::index::meeting_window_revision(&old);
+                        let attr_rev = crate::ops::attribution_revision(&old);
+                        Some((old, window_rev, attr_rev))
+                    });
+                    Ok(saved.as_ref().and_then(|(old, window_rev, attr_rev)| {
+                        ledger::prove_template_file_with_revisions(
+                            &store,
+                            &path,
+                            old,
+                            &result.template_id,
+                            &people,
+                            window_rev,
+                            attr_rev,
+                        )
+                    }))
+                },
+            ) {
+                Ok(preflight) => to_write.push((path, result, preflight, keep_conflict)),
                 Err(Error::AlreadyExists(_)) if keep_conflict => {
-                    let reason = kept_reason(&path)?;
+                    let reason = kept_reason(&path);
                     kept.push(crate::cleanup::LeftItem { path, reason });
                 }
                 Err(e) => return Err(e),
@@ -2446,10 +2471,10 @@ impl WriteTx<'_> {
             }
             fsutil::write_atomic(&md_path, md.as_bytes())?;
             if !to_write.is_empty() {
-                fsutil::create_dir_durable(&templates)?;
+                let mut templates_dir_ready = false;
                 let window_rev = crate::index::meeting_window_revision(meeting);
                 let attr_rev = crate::ops::attribution_revision(meeting);
-                for (path, result, before, keep_conflict) in to_write {
+                for (path, result, preflight, keep_conflict) in to_write {
                     let text = crate::render::render_template_file_with_revisions(
                         meeting,
                         result,
@@ -2457,17 +2482,25 @@ impl WriteTx<'_> {
                         &window_rev,
                         &attr_rev,
                     );
+                    let new_mark = ledger::full_bytes_mark(text.as_bytes());
+                    if keep_conflict
+                        && preflight.recorded
+                        && preflight.mark.as_ref() == Some(&new_mark)
+                    {
+                        continue;
+                    }
+                    if !templates_dir_ready {
+                        fsutil::create_dir_durable(&templates)?;
+                        templates_dir_ready = true;
+                    }
                     match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
-                        ledger::check_file_write(&path, before.as_ref())
+                        ledger::check_file_write(&path, preflight.mark.as_ref())
                     }) {
-                        Ok(()) => files.record_mark(
-                            &owner,
-                            &path,
-                            ledger::Kind::Record,
-                            ledger::full_bytes_mark(text.as_bytes()),
-                        )?,
+                        Ok(()) => {
+                            files.record_mark(&owner, &path, ledger::Kind::Record, new_mark)?
+                        }
                         Err(Error::AlreadyExists(_)) if keep_conflict => {
-                            let reason = kept_reason(&path)?;
+                            let reason = kept_reason(&path);
                             kept.push(crate::cleanup::LeftItem { path, reason });
                         }
                         Err(e) => return Err(e),
@@ -3326,6 +3359,84 @@ mod tests {
                 .text
                 .contains("notes.md")
         );
+    }
+
+    #[test]
+    fn unchanged_templates_skip_rewrite_and_ledger_churn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let lib = Library::open(&root)
+            .unwrap()
+            .with_cleanup_profile(&tmp.path().join("data"));
+        let mut m = sample_meeting();
+        let tpl = |id: &str, body: &str| {
+            serde_json::from_value(serde_json::json!({
+                "template_id": id,
+                "template_name": id,
+                "instructions_sha256": "",
+                "provider": "synthetic",
+                "created_at": m.started_at,
+                "markdown": body,
+            }))
+            .unwrap()
+        };
+        m.template_results = vec![tpl("alpha", "Alpha body"), tpl("beta", "Beta body")];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let alpha = dir.join(paths::MEETING_TEMPLATES_DIR).join("alpha.md");
+        let beta = dir.join(paths::MEETING_TEMPLATES_DIR).join("beta.md");
+        let store = ledger::Store::library(&root);
+        let owner = ledger::Owner::Meeting(m.id.clone());
+        let ledger_path = store.file(&owner);
+        let version =
+            |p: &Path| crate::cleanup::FileVersion::from_file(&fs::File::open(p).unwrap()).unwrap();
+
+        let alpha_v0 = version(&alpha);
+        let beta_v0 = version(&beta);
+        let ledger_v0 = version(&ledger_path);
+
+        // Unrelated metadata edit must not rewrite unchanged template files or the ledger.
+        m.tags.push("tag-only".into());
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_eq!(
+            version(&alpha),
+            alpha_v0,
+            "unchanged template alpha.md must not be rewritten"
+        );
+        assert_eq!(
+            version(&beta),
+            beta_v0,
+            "unchanged template beta.md must not be rewritten"
+        );
+        assert_eq!(
+            version(&ledger_path),
+            ledger_v0,
+            "unchanged template marks must not rewrite the ledger"
+        );
+
+        // Changing one template rewrites only that template and updates its ledger mark.
+        m.template_results[0].markdown = "Alpha updated".into();
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_ne!(version(&alpha), alpha_v0);
+        assert_eq!(
+            version(&beta),
+            beta_v0,
+            "sibling unchanged template beta.md must not be rewritten"
+        );
+        assert!(
+            fs::read_to_string(&alpha)
+                .unwrap()
+                .contains("Alpha updated")
+        );
+        assert!(matches!(
+            store.current_mark(&owner, &alpha, ledger::Kind::Record),
+            Some(ledger::Mark::FullFile { .. })
+        ));
     }
 
     #[cfg(unix)]

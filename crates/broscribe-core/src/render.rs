@@ -1052,32 +1052,26 @@ pub(crate) fn render_template_file_with_revisions(
     window_rev: &str,
     attr_rev: &str,
 ) -> String {
-    let mut out = format!(
-        "# {}\n\n",
-        NameStyle::Markdown.apply(result.template_name.trim())
-    );
-    if crate::ops::generated_is_stale(result, || window_rev, || attr_rev) {
-        out.push_str("> This result predates changes to the transcript.\n\n");
-    }
-    out.push_str(&substitute_speakers_as(
+    render_template_file_as_with_revisions(
         meeting,
-        &result.line_people,
-        result.markdown.trim(),
+        result,
         people,
         NameStyle::Markdown,
-    ));
-    out.push('\n');
-    out
+        window_rev,
+        attr_rev,
+    )
 }
 
-pub(crate) fn render_template_file_as(
+pub(crate) fn render_template_file_as_with_revisions(
     meeting: &Meeting,
     result: &TemplateResult,
     people: &PeopleLookup,
     style: NameStyle,
+    window_rev: &str,
+    attr_rev: &str,
 ) -> String {
     let mut out = format!("# {}\n\n", style.apply(result.template_name.trim()));
-    if crate::ops::template_is_stale(meeting, result) {
+    if crate::ops::generated_is_stale(result, || window_rev, || attr_rev) {
         out.push_str("> This result predates changes to the transcript.\n\n");
     }
     out.push_str(&substitute_speakers_as(
@@ -1089,6 +1083,18 @@ pub(crate) fn render_template_file_as(
     ));
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+pub(crate) fn render_template_file_as(
+    meeting: &Meeting,
+    result: &TemplateResult,
+    people: &PeopleLookup,
+    style: NameStyle,
+) -> String {
+    let window_rev = crate::index::meeting_window_revision(meeting);
+    let attr_rev = crate::ops::attribution_revision(meeting);
+    render_template_file_as_with_revisions(meeting, result, people, style, &window_rev, &attr_rev)
 }
 
 /// `## Summary`, `## Decisions` and `## Actions`, each only when non-empty.

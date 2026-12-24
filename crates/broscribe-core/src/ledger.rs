@@ -942,13 +942,18 @@ impl Store {
     /// Moves a meeting's existing evidence when its folder moves. The caller
     /// holds the library write lock and has found the folder by meeting ID.
     pub fn relocate_meeting(&self, id: &MeetingId, dir: &Path) -> Result<()> {
-        if let Some(mut ledger) = self.read(&Owner::Meeting(id.clone()))?
-            && !ledger.only_jobs()
-            && self.rebase_meeting(&mut ledger, dir)?
-        {
-            self.write(&ledger)?;
+        if let Some(mut ledger) = self.read(&Owner::Meeting(id.clone()))? {
+            self.relocate_meeting_ledger(&mut ledger, dir)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn relocate_meeting_ledger(&self, ledger: &mut Ledger, dir: &Path) -> Result<bool> {
+        if !ledger.only_jobs() && self.rebase_meeting(ledger, dir)? {
+            self.write(ledger)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Creation evidence for this owner's unchanged item.
@@ -1052,17 +1057,51 @@ impl Store {
         Some(bytes)
     }
 
-    pub(crate) fn template_write_mark(
+    pub(crate) fn template_preflight_mark(
         &self,
-        owner: &Owner,
+        root: &StoreRoot,
+        ledger: Option<&Ledger>,
+        awaiting_repair: bool,
         path: &Path,
         prove_legacy: impl FnOnce() -> Result<Option<Mark>>,
-    ) -> Result<Option<Mark>> {
-        let mark = self.current_mark(owner, path, Kind::Record);
-        if matches!(mark, Some(Mark::Rewritten)) && crate::cleanup::present(path)? {
-            return prove_legacy();
+    ) -> Result<TemplatePreflight> {
+        if !crate::cleanup::present(path)? {
+            return Ok(TemplatePreflight {
+                mark: None,
+                recorded: false,
+            });
         }
-        Ok(mark)
+        if awaiting_repair {
+            return Err(write_conflict(path));
+        }
+        let Some(ledger) = ledger else {
+            return Err(write_conflict(path));
+        };
+        let Some(entry) = ledger.entries.iter().find(|entry| {
+            entry.kind == Kind::Record
+                && self.resolve(entry) == path
+                && !is_legacy_entry(ledger, entry)
+        }) else {
+            return Err(write_conflict(path));
+        };
+        if matches!(entry.mark, Mark::Rewritten) {
+            let Some(mark) = prove_legacy()?.filter(Mark::is_full_content) else {
+                return Err(write_conflict(path));
+            };
+            return Ok(TemplatePreflight {
+                mark: Some(mark),
+                recorded: false,
+            });
+        }
+        if entry.mark.is_full_content()
+            && matches!(check_with_root(root, self, entry), Check::Matches)
+        {
+            return Ok(TemplatePreflight {
+                mark: Some(entry.mark.clone()),
+                recorded: true,
+            });
+        }
+        Err(write_conflict(path))
     }
 
     /// Only the directory prefix changes. In particular, keep the old file
@@ -1281,7 +1320,7 @@ pub fn list_meeting_files(root: &Path, dir: &Path, meeting: &crate::schema::Meet
                 && !keep.contains(&path)
                 && !is_legacy_entry(&ledger, entry)
             {
-                match check(&store, entry) {
+                match check_with_root(&bound, &store, entry) {
                     Check::Missing => {}
                     Check::Matches => {
                         if !bound.remove_file(&path, &entry.mark)? {
@@ -1417,6 +1456,28 @@ pub(crate) fn prove_template_file(
     template_id: &str,
     people: &crate::render::PeopleLookup,
 ) -> Option<Mark> {
+    let window_rev = crate::index::meeting_window_revision(meeting);
+    let attr_rev = crate::ops::attribution_revision(meeting);
+    prove_template_file_with_revisions(
+        store,
+        path,
+        meeting,
+        template_id,
+        people,
+        &window_rev,
+        &attr_rev,
+    )
+}
+
+pub(crate) fn prove_template_file_with_revisions(
+    store: &StoreRoot,
+    path: &Path,
+    meeting: &crate::schema::Meeting,
+    template_id: &str,
+    people: &crate::render::PeopleLookup,
+    window_rev: &str,
+    attr_rev: &str,
+) -> Option<Mark> {
     let result = meeting
         .template_results
         .iter()
@@ -1428,11 +1489,17 @@ pub(crate) fn prove_template_file(
     let Ok(Some((bytes, _))) = store.read_marked_bytes(path) else {
         return None;
     };
-    use crate::render::{NameStyle, render_template_file_as};
+    use crate::render::{NameStyle, render_template_file_as_with_revisions};
     // v0.3.0 used machine-style labels for unnamed speakers in these files.
     [NameStyle::Markdown, NameStyle::JsonMarkdown]
         .into_iter()
-        .any(|style| bytes == render_template_file_as(meeting, result, people, style).as_bytes())
+        .any(|style| {
+            bytes
+                == render_template_file_as_with_revisions(
+                    meeting, result, people, style, window_rev, attr_rev,
+                )
+                .as_bytes()
+        })
         .then(|| full_bytes_mark(&bytes))
 }
 
@@ -1731,21 +1798,33 @@ pub fn capture_mark(dir: &Path) -> Result<Mark> {
     })
 }
 
+/// Result of preflighting an existing or new template output against one
+/// opened [`StoreRoot`] and meeting [`Ledger`].
+pub(crate) struct TemplatePreflight {
+    pub(crate) mark: Option<Mark>,
+    pub(crate) recorded: bool,
+}
+
 /// How `entry` of `store` compares with what is there now.
 pub fn check(store: &Store, entry: &Entry) -> Check {
+    match StoreRoot::open(&store.base) {
+        Ok(Some(root)) => check_with_root(&root, store, entry),
+        Ok(None) => Check::Missing,
+        Err(e) => Check::Unreadable(e),
+    }
+}
+
+fn check_with_root(root: &StoreRoot, store: &Store, entry: &Entry) -> Check {
     let listed = store.resolve(entry);
     // Reached from the store root without following a link: a link on the
     // way, or at the entry itself, is not what BroScribe made.
-    let path = match StoreRoot::open(&store.base)
-        .map(|root| root.map(|r| r.check(&listed, |_| true)))
-    {
-        Ok(Some(Ok(Some(path)))) => path,
-        Ok(None | Some(Ok(None))) => return Check::Missing,
-        Ok(Some(Err((at, crate::cleanup::Doubt::Unreadable)))) => {
+    let path = match root.check(&listed, |_| true) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Check::Missing,
+        Err((at, crate::cleanup::Doubt::Unreadable)) => {
             return Check::Unreadable(Error::Schema(format!("{}: cannot be read", at.display())));
         }
-        Ok(Some(Err(_))) => return Check::Changed,
-        Err(e) => return Check::Unreadable(e),
+        Err(_) => return Check::Changed,
     };
     let found = match fs::symlink_metadata(&path) {
         Ok(meta) => meta.file_type(),
