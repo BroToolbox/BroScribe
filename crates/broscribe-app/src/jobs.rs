@@ -2153,6 +2153,9 @@ pub(crate) type FakeCliHandler = dyn Fn(
     + Send
     + Sync;
 
+#[cfg(test)]
+type TestCliGate = dyn Fn(&[OsString]) -> Option<oneshot::Receiver<()>> + Send + Sync;
+
 /// Runs one-shot `broscribe --library <lib> --json …` commands.
 #[derive(Clone)]
 pub struct CliRunner {
@@ -2165,6 +2168,8 @@ pub struct CliRunner {
     max_output: usize,
     #[cfg(test)]
     fake: Option<Arc<FakeCliHandler>>,
+    #[cfg(test)]
+    test_gate: Option<Arc<TestCliGate>>,
 }
 
 impl CliRunner {
@@ -2194,6 +2199,8 @@ impl CliRunner {
             max_output: MAX_CLI_OUTPUT,
             #[cfg(test)]
             fake: None,
+            #[cfg(test)]
+            test_gate: None,
         })
     }
 
@@ -2202,6 +2209,25 @@ impl CliRunner {
     pub(crate) fn with_fake(mut self, handler: impl FakeCliFn) -> Self {
         self.fake = Some(Arc::new(handler));
         self
+    }
+
+    /// Hold matching `CliRunner::run` calls on a test-controlled oneshot channel
+    /// so GPUI tests can deterministically interleave in-flight CLI commands.
+    #[cfg(test)]
+    pub(crate) fn with_test_gate(
+        mut self,
+        gate: impl Fn(&[OsString]) -> Option<oneshot::Receiver<()>> + Send + Sync + 'static,
+    ) -> Self {
+        self.test_gate = Some(Arc::new(gate));
+        self
+    }
+
+    #[cfg(test)]
+    async fn await_test_gate(&self, args: &[OsString]) {
+        let rx = self.test_gate.as_ref().and_then(|gate| gate(args));
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
     }
 
     fn profile_command(&self) -> Command {
@@ -2302,7 +2328,11 @@ impl CliRunner {
         executor: &BackgroundExecutor,
     ) -> Task<std::result::Result<serde_json::Value, CliError>> {
         let this = self.clone();
-        executor.spawn(async move { this.run_blocking(&args, kind) })
+        executor.spawn(async move {
+            #[cfg(test)]
+            this.await_test_gate(&args).await;
+            this.run_blocking(&args, kind)
+        })
     }
 
     /// Sends sensitive input through a pipe, never through argv or logs.

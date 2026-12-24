@@ -188,43 +188,62 @@ pub(super) fn add(
         .flatten()
         .map(str::to_owned);
     let (address, model) = parse_http_target(base_url, model)?;
-    let (config, id) = Config::update(ctx.data_dir(), |config| {
+    let (_, (id, shown), sync_warning) = Config::update_tracked(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
-        let reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
-        let id = next_custom_http_provider_id(|candidate| {
-            config.providers.contains_key(candidate)
-                || reg.get(candidate).is_some()
-                || config.profile.llm.iter().any(|x| x == candidate)
-        });
-        config.providers.insert(
-            id.clone(),
-            ProviderConfig {
-                custom: true,
-                name: name.clone(),
-                base_url: Some(address.clone()),
-                model: Some(model.clone()),
-                ..Default::default()
-            },
+        let mut reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
+        let id = next_custom_http_provider_id(
+            config
+                .providers
+                .keys()
+                .map(String::as_str)
+                .chain(reg.providers.iter().map(|e| e.id.as_str()))
+                .chain(config.profile.llm.iter().map(String::as_str)),
         );
-        Ok(id)
+        let pc = ProviderConfig {
+            custom: true,
+            name: name.clone(),
+            base_url: Some(address.clone()),
+            model: Some(model.clone()),
+            ..Default::default()
+        };
+        reg.insert_custom_http(&id, &pc)?;
+        config.providers.insert(id.clone(), pc);
+        let shown = reg.display_name(config, &id);
+        Ok((id, shown))
     })?;
-    let shown =
-        ProviderRegistry::load_with_config(ctx.data_dir(), &config)?.display_name(&config, &id);
-    ctx.emit(
-        json!({"id": id, "name": shown, "base_url": address, "model": model, "enabled": false}),
-        |out| writeln!(out, "Added provider {id} ({shown})."),
-    )
+    let warning = sync_warning.map(|e| e.to_string());
+    let mut body = json!({
+        "id": id,
+        "name": shown,
+        "base_url": address,
+        "model": model,
+        "enabled": false,
+    });
+    if let Some(w) = &warning {
+        body["warning"] = json!(w);
+    }
+    ctx.emit(body, |out| {
+        writeln!(out, "Added provider {id} ({shown}).")?;
+        if let Some(w) = &warning {
+            writeln!(out, "Warning: {w}")?;
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+    remove_with_hook(ctx, id, || {})
+}
+
+fn remove_with_hook(ctx: &mut Ctx<'_>, id: &str, between_phases: impl FnOnce()) -> Result<()> {
     let secrets = &ctx.deps.secrets;
     // Phase 1: verify removable and durably revoke consent before touching
     // secrets so a later failure can never leave live consent without its key.
-    let (_, mut unload) = Config::update(ctx.data_dir(), |config| {
+    let (_, unload, phase1_sync) = Config::update_tracked(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         let reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
         let entry = reg.require(id)?;
-        if !entry.custom || !config.provider(id).is_some_and(|p| p.custom) {
+        if !entry.custom {
             return Err(Error::InvalidInput(format!(
                 "provider {id} cannot be removed"
             )));
@@ -233,30 +252,37 @@ pub(super) fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         withdraw_consent(config, id);
         Ok(was_dictation)
     })?;
-    // Phase 2: always call idempotent delete so interrupted chunked cleanups
-    // complete; `key_deleted` reflects whether a readable key existed.
-    let key_deleted = match delete_stored_key(secrets.as_ref(), id) {
-        Ok(deleted) => deleted,
-        Err(err) => {
-            if unload {
-                let _ = super::dictate::unload_for_model_change(ctx.data_dir());
-            }
-            return Err(err);
+    if let Some(err) = phase1_sync {
+        if unload {
+            let _ = super::dictate::unload_for_model_change(ctx.data_dir());
         }
-    };
-    // Phase 3: remove the config entry and prune profile.llm without widening
-    // automatic sending to any remaining consented provider (even if its
-    // models.toml entry is temporarily absent).
-    let phase3 = Config::update(ctx.data_dir(), |config| {
+        return Err(err);
+    }
+    between_phases();
+    // Phase 2: under the config lock (serializing against `set-key` and
+    // `enable`), fail closed if consent was re-enabled, run idempotent secret
+    // deletion, then delete the config entry and guard `profile.llm`.
+    let phase2 = Config::update_tracked(ctx.data_dir(), |config| {
         ctx.check_request_cancelled()?;
         let reg = ProviderRegistry::load_with_config(ctx.data_dir(), config)?;
         let entry = reg.require(id)?;
-        if !entry.custom || !config.provider(id).is_some_and(|p| p.custom) {
+        if !entry.custom {
             return Err(Error::InvalidInput(format!(
                 "provider {id} cannot be removed"
             )));
         }
-        unload |= dictation_consented(config, entry);
+        if config
+            .provider(id)
+            .is_some_and(|p| p.enabled || p.is_consented() || p.consented_at.is_some())
+        {
+            return Err(Error::Service {
+                code: broscribe_core::config::CONFIG_STALE,
+                message: format!(
+                    "provider {id} was enabled while being removed; disable it and try again"
+                ),
+            });
+        }
+        let key_deleted = delete_stored_key(secrets.as_ref(), id)?;
         let other_consented_llm = config.providers.iter().any(|(other_id, pc)| {
             other_id != id
                 && pc.is_consented()
@@ -283,21 +309,29 @@ pub(super) fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         if !remaining.is_empty() || !other_consented_llm {
             config.profile.llm = remaining;
         }
-        Ok(())
+        Ok(key_deleted)
     });
-    if let Err(err) = phase3 {
-        if unload {
-            let _ = super::dictate::unload_for_model_change(ctx.data_dir());
+    let (_, key_deleted, phase2_sync) = match phase2 {
+        Ok(done) => done,
+        Err(err) => {
+            if unload {
+                let _ = super::dictate::unload_for_model_change(ctx.data_dir());
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
-    let warning = if unload {
+    };
+    let unload_warning = if unload {
         super::dictate::unload_for_model_change(ctx.data_dir())
             .err()
             .map(|e| e.to_string())
     } else {
         None
     };
+    let warnings: Vec<String> = [phase2_sync.map(|e| e.to_string()), unload_warning]
+        .into_iter()
+        .flatten()
+        .collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     let mut body = json!({"id": id, "removed": true, "key_deleted": key_deleted});
     if let Some(w) = &warning {
         body["warning"] = json!(w);
@@ -1714,7 +1748,7 @@ mod tests {
         );
         assert_eq!(code, 0, "{readded}");
         let readded_id = readded["id"].as_str().unwrap().to_owned();
-        assert!(readded_id > cloud_id);
+        assert!(readded_id > ollama_id);
 
         // With empty profile.llm, enabling older Ollama then newer Cloud API keeps [Ollama, Cloud].
         assert_eq!(
@@ -1877,8 +1911,10 @@ mod tests {
                     }
                     #[cfg(not(unix))]
                     {
-                        std::fs::write(self.data_dir.join("models.toml"), "not valid toml = [")
-                            .unwrap();
+                        let cfg_path = Config::path(&self.data_dir);
+                        let mut perms = std::fs::metadata(&cfg_path).unwrap().permissions();
+                        perms.set_readonly(true);
+                        std::fs::set_permissions(&cfg_path, perms).unwrap();
                     }
                 }
                 Ok(())
@@ -1961,7 +1997,12 @@ mod tests {
             std::fs::set_permissions(&data2, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         #[cfg(not(unix))]
-        let _ = std::fs::remove_file(data2.join("models.toml"));
+        {
+            let cfg_path = Config::path(&data2);
+            let mut perms = std::fs::metadata(&cfg_path).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&cfg_path, perms).unwrap();
+        }
         assert!(
             sabotage.consent_was_already_revoked.load(Ordering::SeqCst),
             "Phase 1 must commit consent revocation before Phase 2 deletes the secret"
@@ -1989,5 +2030,226 @@ mod tests {
                 .provider(&durable_id)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn custom_remove_serializes_delete_key_against_set_key_and_fails_closed_if_reenabled() {
+        use std::sync::{Mutex, mpsc};
+
+        // Part A: `delete_stored_key` runs inside Phase 2's config lock so a
+        // concurrent `providers set-key` cannot slip in after delete and strand a key.
+        struct RacingDeleteStore {
+            inner: FakeSecretStore,
+            on_delete: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl SecretStore for RacingDeleteStore {
+            fn set(&self, k: &str, v: &str) -> Result<()> {
+                self.inner.set(k, v)
+            }
+            fn get(&self, k: &str) -> Result<Option<String>> {
+                self.inner.get(k)
+            }
+            fn delete(&self, k: &str) -> Result<()> {
+                self.inner.delete(k)?;
+                if let Some(tx) = self.on_delete.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    // Give a concurrent `set-key` plenty of time to race if
+                    // `ConfigLock` were not held across delete + config removal.
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let store = Arc::new(RacingDeleteStore {
+            inner: FakeSecretStore::default(),
+            on_delete: Mutex::new(Some(entered_tx)),
+        });
+        let mut d = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
+        d.secrets = store.clone();
+        let data = resolve_paths(d.paths.as_ref()).unwrap().data_dir;
+
+        let (code, added) = run_json(
+            &d,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Race Server",
+                "--base-url",
+                "https://race.example.invalid/v1",
+                "--model",
+                "m",
+            ],
+        );
+        assert_eq!(code, 0, "{added}");
+        let race_id = added["id"].as_str().unwrap().to_owned();
+        store.set(&api_key_secret(&race_id), KEY).unwrap();
+
+        let tmp_path = tmp.path().to_path_buf();
+        let store_for_set = store.clone();
+        let id_for_set = race_id.clone();
+        let setter = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            let mut set_deps = deps(&tmp_path, Arc::new(FakeSecretStore::default()));
+            set_deps.secrets = store_for_set;
+            set_key_json_with_origin(
+                &set_deps,
+                &id_for_set,
+                Some("https://race.example.invalid"),
+                "sk-stranded-candidate\n",
+                false,
+            )
+            .0
+        });
+
+        let (rm_code, rm_out) = run_json(&d, &["providers", "remove", &race_id]);
+        let set_result = setter.join().unwrap();
+        assert_eq!(rm_code, 0, "{rm_out}");
+        assert!(
+            set_result.is_err(),
+            "concurrent set-key must fail once Phase 2 holds ConfigLock and removes the server"
+        );
+        assert!(
+            store.get(&api_key_secret(&race_id)).unwrap().is_none(),
+            "remove + concurrent set-key must never strand an API key"
+        );
+        assert!(Config::load(&data).unwrap().provider(&race_id).is_none());
+
+        // Part B: If another process re-enables consent between Phase 1 and
+        // Phase 2, Phase 2 fails closed without deleting the key or config entry.
+        let (code, added2) = run_json(
+            &d,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Reenable Server",
+                "--base-url",
+                "https://reenable.example.invalid/v1",
+                "--model",
+                "m",
+            ],
+        );
+        assert_eq!(code, 0, "{added2}");
+        let reenable_id = added2["id"].as_str().unwrap().to_owned();
+        store.set(&api_key_secret(&reenable_id), KEY).unwrap();
+        assert_eq!(
+            run_json(&d, &["providers", "enable", &reenable_id, "--accept"]).0,
+            0
+        );
+
+        let paths = resolve_paths(d.paths.as_ref()).unwrap();
+        let (mut out, mut err_buf) = (Vec::new(), Vec::new());
+        let err = Ctx::scoped(&d, true, None, paths, None, &mut out, &mut err_buf, |ctx| {
+            remove_with_hook(ctx, &reenable_id, || {
+                assert_eq!(
+                    run_json(&d, &["providers", "enable", &reenable_id, "--accept"]).0,
+                    0
+                );
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), broscribe_core::config::CONFIG_STALE);
+        assert_eq!(
+            store.get(&api_key_secret(&reenable_id)).unwrap().as_deref(),
+            Some(KEY),
+            "re-enabled server's API key must not be deleted"
+        );
+        assert!(
+            Config::load(&data)
+                .unwrap()
+                .provider(&reenable_id)
+                .unwrap()
+                .is_consented(),
+            "re-enabled server must stay intact in config"
+        );
+    }
+
+    #[test]
+    fn custom_add_and_remove_surface_post_rename_sync_dir_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let d = deps(tmp.path(), secrets.clone());
+        let data = resolve_paths(d.paths.as_ref()).unwrap().data_dir;
+
+        // Post-rename `sync_dir` failure on `providers add`: returns Ok with
+        // the created ID and a warning, so the UI never retries Add and duplicates.
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::config::CONFIG_FILE));
+        let (code, added) = run_json(
+            &d,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Sync Warn Server",
+                "--base-url",
+                "https://syncwarn.example.invalid/v1",
+                "--model",
+                "synthetic-chat",
+            ],
+        );
+        assert_eq!(code, 0, "{added}");
+        let id = added["id"].as_str().unwrap().to_owned();
+        assert_eq!(added["name"], "Sync Warn Server");
+        assert_eq!(added["enabled"], false);
+        assert!(
+            added["warning"].as_str().is_some_and(|w| !w.is_empty()),
+            "add must report post-rename sync_dir warning: {added}"
+        );
+        let cfg = Config::load(&data).unwrap();
+        assert_eq!(cfg.providers.values().filter(|p| p.custom).count(), 1);
+        assert!(cfg.provider(&id).is_some());
+
+        // Post-rename `sync_dir` failure on disabled `providers remove`:
+        // Phase 1 is a no-op write; Phase 2 publishes the removal and returns Ok + warning.
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::config::CONFIG_FILE));
+        let (rm_code, rm_out) = run_json(&d, &["providers", "remove", &id]);
+        assert_eq!(rm_code, 0, "{rm_out}");
+        assert_eq!(rm_out["id"], id);
+        assert_eq!(rm_out["removed"], true);
+        assert_eq!(rm_out["key_deleted"], false);
+        assert!(
+            rm_out["warning"].as_str().is_some_and(|w| !w.is_empty()),
+            "disabled remove must report post-rename sync_dir warning: {rm_out}"
+        );
+        assert!(Config::load(&data).unwrap().provider(&id).is_none());
+
+        // Post-rename `sync_dir` failure on enabled `providers remove` fails
+        // Phase 1 before touching the stored key; retrying then completes cleanly.
+        let (code, added2) = run_json(
+            &d,
+            &[
+                "providers",
+                "add",
+                "--name",
+                "Enabled Sync Warn",
+                "--base-url",
+                "https://syncwarn2.example.invalid/v1",
+                "--model",
+                "synthetic-chat",
+            ],
+        );
+        assert_eq!(code, 0, "{added2}");
+        let id2 = added2["id"].as_str().unwrap().to_owned();
+        secrets.set(&api_key_secret(&id2), KEY).unwrap();
+        assert_eq!(
+            run_json(&d, &["providers", "enable", &id2, "--accept"]).0,
+            0
+        );
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::config::CONFIG_FILE));
+        assert_ne!(run_json(&d, &["providers", "remove", &id2]).0, 0);
+        assert_eq!(
+            secrets.get(&api_key_secret(&id2)).unwrap().as_deref(),
+            Some(KEY),
+            "Phase 1 sync_dir failure must not delete the stored key"
+        );
+        let (retry_code, retry_out) = run_json(&d, &["providers", "remove", &id2]);
+        assert_eq!(retry_code, 0, "{retry_out}");
+        assert_eq!(retry_out["removed"], true);
+        assert_eq!(retry_out["key_deleted"], true);
+        assert!(secrets.get(&api_key_secret(&id2)).unwrap().is_none());
     }
 }

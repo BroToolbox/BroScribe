@@ -2180,14 +2180,6 @@ impl AppState {
         self.provider_key_revision
     }
 
-    pub fn invalidate_model_lists_for_provider(
-        &mut self,
-        provider: &str,
-        cx: &mut Context<Self>,
-    ) -> u64 {
-        self.invalidate_model_lists_for_provider_if(provider, true, cx)
-    }
-
     pub fn invalidate_model_lists_for_provider_if(
         &mut self,
         provider: &str,

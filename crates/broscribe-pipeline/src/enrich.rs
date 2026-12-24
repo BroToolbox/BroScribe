@@ -600,7 +600,7 @@ pub fn run_enrich_interactive(
     let what = format!("enrichment of {meeting_id}");
     let ran = claim_and_run(env, &job, None, ENRICH_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
-        let registry = ProviderRegistry::load(data_dir)?;
+        let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
         run_with_providers(
             env,
             data_dir,

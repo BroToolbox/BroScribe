@@ -9576,7 +9576,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reads(cx), before, "a change that ends after closing");
         state.update(cx, |state, cx| {
-            state.invalidate_model_lists_for_provider("remote", cx);
+            state.invalidate_model_lists_for_provider_if("remote", true, cx);
         });
         cx.run_until_parked();
         assert_eq!(reads(cx), before, "a saved key");
@@ -9589,7 +9589,7 @@ mod tests {
             })
             .unwrap();
         state.update(cx, |state, cx| {
-            state.invalidate_model_lists_for_provider("remote", cx);
+            state.invalidate_model_lists_for_provider_if("remote", true, cx);
         });
         cx.run_until_parked();
         assert_eq!(reads(cx).0, before.0 + 1, "a key saved during the list");

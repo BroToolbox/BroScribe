@@ -1218,16 +1218,33 @@ pub fn is_custom_http_provider_id(id: &str) -> bool {
         .is_some_and(|h| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+fn custom_http_provider_ms(id: &str) -> Option<u64> {
+    is_custom_http_provider_id(id)
+        .then(|| u64::from_str_radix(&id[id.len() - 12..], 16).ok())
+        .flatten()
+}
+
 /// Allocates a chronological 48-bit millisecond custom HTTP provider ID
-/// (`openai-http-<12 hex>`), advancing by `+1 ms` while `taken` reports a collision.
-pub fn next_custom_http_provider_id(mut taken: impl FnMut(&str) -> bool) -> String {
-    let mut ms = (crate::schema::now().timestamp_millis().max(0) as u64) & 0xffff_ffff_ffff;
+/// (`openai-http-<12 hex>`) strictly greater than any existing custom ID in
+/// `existing` (protecting against system clock rollbacks) and distinct from
+/// every ID in `existing`.
+pub fn next_custom_http_provider_id<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
+    const MASK: u64 = 0xffff_ffff_ffff;
+    let taken: HashSet<&'a str> = existing.into_iter().collect();
+    let now_ms = (crate::schema::now().timestamp_millis().max(0) as u64) & MASK;
+    let floor_ms = taken
+        .iter()
+        .filter_map(|id| custom_http_provider_ms(id))
+        .filter(|&ms| ms < MASK)
+        .max()
+        .map_or(0, |max_ms| max_ms + 1);
+    let mut ms = now_ms.max(floor_ms);
     loop {
         let id = format!("openai-http-{ms:012x}");
-        if !taken(&id) {
+        if !taken.contains(id.as_str()) {
             return id;
         }
-        ms = ms.wrapping_add(1) & 0xffff_ffff_ffff;
+        ms = ms.wrapping_add(1) & MASK;
     }
 }
 
@@ -2123,14 +2140,30 @@ impl Config {
         data_dir: &Path,
         edit: impl FnOnce(&mut Config) -> Result<T>,
     ) -> Result<(Config, T)> {
+        let (edited, value, sync_err) = Self::update_tracked(data_dir, edit)?;
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+        Ok((edited, value))
+    }
+
+    /// Like [`Config::update`], but distinguishes a post-rename directory-sync
+    /// failure (`Ok((edited, value, Some(sync_err)))`) from a failure before
+    /// `config.toml` was published (`Err`).
+    pub fn update_tracked<T>(
+        data_dir: &Path,
+        edit: impl FnOnce(&mut Config) -> Result<T>,
+    ) -> Result<(Config, T, Option<Error>)> {
         let _lock = ConfigLock::acquire(data_dir)?;
         let fresh = Self::load(data_dir)?;
         let mut edited = fresh.clone();
         let value = edit(&mut edited)?;
-        if edited != fresh {
-            edited.write_locked(data_dir)?;
-        }
-        Ok((edited, value))
+        let sync_err = if edited != fresh {
+            edited.write_locked_tracked(data_dir)?
+        } else {
+            None
+        };
+        Ok((edited, value, sync_err))
     }
 
     /// Hold the config stable during an edit that already owns the library
@@ -2221,6 +2254,19 @@ impl Config {
     /// Writes `self` as the next revision; the caller holds the config lock
     /// and has checked the file's revision.
     pub(crate) fn write_locked(&mut self, data_dir: &Path) -> Result<()> {
+        let mut next = self.clone();
+        match next.write_locked_tracked(data_dir)? {
+            Some(sync_err) => Err(sync_err),
+            None => {
+                *self = next;
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes `self` as the next revision, returning `Ok(Some(err))` when
+    /// `config.toml` was atomically renamed into place before `sync_dir` failed.
+    pub(crate) fn write_locked_tracked(&mut self, data_dir: &Path) -> Result<Option<Error>> {
         let path = Self::path(data_dir);
         let mut next = self.clone();
         next.strip_named_naming_values();
@@ -2231,9 +2277,18 @@ impl Config {
             .ok_or_else(|| Error::Internal("config revision overflow".into()))?;
         let text = toml::to_string(&next)
             .map_err(|e| Error::Internal(format!("serialising config: {e}")))?;
-        fsutil::write_atomic(&path, text.as_bytes())?;
-        *self = next;
-        Ok(())
+        let mut published = false;
+        match fsutil::write_atomic_tracked(&path, text.as_bytes(), &mut published) {
+            Ok(()) => {
+                *self = next;
+                Ok(None)
+            }
+            Err(err) if published => {
+                *self = next;
+                Ok(Some(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Effective thresholds for a speaker model, including shipped naming defaults.
@@ -3368,6 +3423,49 @@ mod tests {
             "invalid_input"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn update_tracked_reports_sync_dir_warning_after_publish_and_custom_ids_stay_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        fsutil::fail_next_dir_sync_for(Some(CONFIG_FILE));
+        let (edited, value, sync_err) = Config::update_tracked(dir.path(), |c| {
+            c.hotwords.push("published".into());
+            Ok(42_u8)
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(edited.revision(), 1);
+        assert!(
+            sync_err.is_some(),
+            "post-rename sync_dir error must surface"
+        );
+        assert_eq!(
+            Config::load(dir.path()).unwrap(),
+            edited,
+            "published config must already be readable on disk"
+        );
+
+        // Plain Config::update keeps failing on post-rename sync_dir error.
+        fsutil::fail_next_dir_sync_for(Some(CONFIG_FILE));
+        assert!(
+            Config::update(dir.path(), |c| {
+                c.hotwords.push("second".into());
+                Ok(())
+            })
+            .is_err()
+        );
+
+        // Backwards clock rollback: an existing future-dated custom ID forces the
+        // next allocation to advance strictly past it, while 0xffffffffffff wraps safely.
+        let future = "openai-http-030000000000";
+        let next = next_custom_http_provider_id(["openai-http", future]);
+        assert_eq!(next, "openai-http-030000000001");
+        assert!(next.as_str() > future);
+
+        let wrapped = next_custom_http_provider_id(["openai-http-ffffffffffff"]);
+        assert!(is_custom_http_provider_id(&wrapped), "{wrapped}");
+        assert_ne!(wrapped, "openai-http-ffffffffffff");
     }
 
     #[test]

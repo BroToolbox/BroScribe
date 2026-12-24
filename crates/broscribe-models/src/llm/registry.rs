@@ -238,9 +238,9 @@ impl ProviderEntry {
         self.consent_text_named(&self.name)
     }
 
-    /// Consent text using `display_name` (used to include a stable suffix when
+    /// Consent text using `display_name` (used to include a stable prefix when
     /// multiple custom servers collide on `(name, origin)`).
-    pub fn consent_text_named(&self, display_name: &str) -> String {
+    fn consent_text_named(&self, display_name: &str) -> String {
         let mut text = format!(
             "Enabling {} sends meeting transcript text (speaker labels, timestamps and what was said) to {}",
             display_name, self.vendor
@@ -441,38 +441,78 @@ impl ProviderRegistry {
             if !pc.custom {
                 continue;
             }
-            if !is_custom_http_provider_id(id) {
-                return Err(Error::InvalidInput(format!(
-                    "custom provider {id} has an invalid ID"
-                )));
-            }
-            if reg.get(id).is_some() {
-                return Err(Error::InvalidInput(format!(
-                    "custom provider {id} conflicts with a built-in or models.toml provider"
-                )));
-            }
-            let label = pc
-                .name
-                .as_deref()
-                .and_then(|s| normalize_provider_name(s).ok().flatten());
-            reg.providers.push(ProviderEntry {
-                id: id.clone(),
-                name: label.map_or_else(|| tpl.name.clone(), str::to_owned),
-                custom: true,
-                ..tpl.clone()
-            });
+            reg.push_custom_http_with_template(&tpl, id, pc)?;
         }
         Ok(reg)
     }
 
-    /// Stable 6-hex-char suffix for a user-added HTTP provider ID.
-    pub fn short_custom_tag(id: &str) -> Option<&str> {
-        is_custom_http_provider_id(id).then(|| &id[id.len() - 6..])
+    /// Appends one custom HTTP provider entry to this registry using the
+    /// built-in `openai-http` template without re-reading `models.toml`.
+    pub fn insert_custom_http(
+        &mut self,
+        id: &str,
+        pc: &broscribe_core::config::ProviderConfig,
+    ) -> Result<()> {
+        let Some(tpl) = Self::builtin()?.get("openai-http").cloned() else {
+            return Ok(());
+        };
+        self.push_custom_http_with_template(&tpl, id, pc)
+    }
+
+    fn push_custom_http_with_template(
+        &mut self,
+        tpl: &ProviderEntry,
+        id: &str,
+        pc: &broscribe_core::config::ProviderConfig,
+    ) -> Result<()> {
+        if !is_custom_http_provider_id(id) {
+            return Err(Error::InvalidInput(format!(
+                "custom provider {id} has an invalid ID"
+            )));
+        }
+        if self.get(id).is_some() {
+            return Err(Error::InvalidInput(format!(
+                "custom provider {id} conflicts with a built-in or models.toml provider"
+            )));
+        }
+        let label = pc
+            .name
+            .as_deref()
+            .and_then(|s| normalize_provider_name(s).ok().flatten());
+        self.providers.push(ProviderEntry {
+            id: id.to_owned(),
+            name: label.map_or_else(|| tpl.name.clone(), str::to_owned),
+            custom: true,
+            ..tpl.clone()
+        });
+        Ok(())
+    }
+
+    fn custom_hex_tail(id: &str) -> Option<&str> {
+        is_custom_http_provider_id(id).then(|| &id[id.len() - 12..])
+    }
+
+    /// Shortest trailing hex tag (6..=12 chars) that distinguishes `id` from
+    /// every custom provider ID in `colliding_ids`.
+    fn short_custom_tag<'a>(id: &'a str, colliding_ids: &[&str]) -> Option<&'a str> {
+        let tail = Self::custom_hex_tail(id)?;
+        let peer_tails: Vec<&str> = colliding_ids
+            .iter()
+            .filter_map(|peer| Self::custom_hex_tail(peer))
+            .collect();
+        let len = (6..=12)
+            .find(|&n| {
+                let suffix = &tail[12 - n..];
+                peer_tails.iter().all(|peer| &peer[12 - n..] != suffix)
+            })
+            .unwrap_or(12);
+        Some(&tail[12 - len..])
     }
 
     /// Display label for `id` under `config`. When another provider in this
-    /// registry shares the same `(name, normalized_origin)`, appends
-    /// `(#<last 6 hex>)` to custom providers without exposing URL paths.
+    /// registry shares the same `(name, normalized_origin)`, prefixes `#<tag> · `
+    /// to custom providers so right-truncating pickers keep them distinct
+    /// without exposing URL paths.
     pub fn display_name(&self, config: &Config, id: &str) -> String {
         let Some(entry) = self.get(id) else {
             return id.to_owned();
@@ -481,13 +521,9 @@ impl ProviderRegistry {
             "" => entry.id.as_str(),
             name => name,
         };
-        let Some(tag) = entry
-            .custom
-            .then(|| Self::short_custom_tag(&entry.id))
-            .flatten()
-        else {
+        if !entry.custom {
             return base.to_owned();
-        };
+        }
         let origin_of = |e: &ProviderEntry| {
             (e.runtime == ProviderRuntime::OpenaiCompatibleHttp)
                 .then(|| {
@@ -499,13 +535,20 @@ impl ProviderRegistry {
                 .flatten()
         };
         let my_origin = origin_of(entry);
-        let collides = self.providers.iter().any(|other| {
-            other.id != entry.id && other.name.trim() == base && origin_of(other) == my_origin
-        });
-        if collides {
-            format!("{base} (#{tag})")
-        } else {
-            base.to_owned()
+        let colliding: Vec<&str> = self
+            .providers
+            .iter()
+            .filter(|other| {
+                other.id != entry.id && other.name.trim() == base && origin_of(other) == my_origin
+            })
+            .map(|other| other.id.as_str())
+            .collect();
+        if colliding.is_empty() {
+            return base.to_owned();
+        }
+        match Self::short_custom_tag(&entry.id, &colliding) {
+            Some(tag) => format!("#{tag} · {base}"),
+            None => base.to_owned(),
         }
     }
 
@@ -901,7 +944,7 @@ custom = true
         assert!(unnamed.custom);
         assert_eq!(unnamed.name, builtin.require("openai-http").unwrap().name);
 
-        // Two unnamed servers sharing an origin disambiguate via short ID suffix
+        // Two unnamed servers sharing an origin disambiguate with a leading tag
         // without exposing URL paths, while keeping ProviderEntry::name stable.
         let gw_a = "openai-http-000000aaaaaa";
         let gw_b = "openai-http-000000bbbbbb";
@@ -927,11 +970,61 @@ custom = true
         let label_a = reg_gw.display_name(&cfg, gw_a);
         let label_b = reg_gw.display_name(&cfg, gw_b);
         assert_ne!(label_a, label_b);
-        assert!(label_a.contains("#aaaaaa"), "{label_a}");
-        assert!(label_b.contains("#bbbbbb"), "{label_b}");
+        assert!(label_a.starts_with("#aaaaaa · "), "{label_a}");
+        assert!(label_b.starts_with("#bbbbbb · "), "{label_b}");
         assert!(!label_a.contains("team-a") && !label_b.contains("team-b"));
         // Non-colliding custom server keeps its clean label.
         assert_eq!(reg_gw.display_name(&cfg, custom_id), "Local Ollama");
+
+        // Two colliding custom IDs 16,777,216 ms (0x100_0000) apart share the
+        // last 6 hex digits and widen until distinct; an 80-char shared name
+        // still starts with distinct prefixes so right-truncation never hides them.
+        let long_name = "L".repeat(80);
+        let wide_a = "openai-http-000001aaaaaa";
+        let wide_b = "openai-http-000002aaaaaa";
+        for (id, team) in [(wide_a, "alpha"), (wide_b, "beta")] {
+            cfg.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    name: Some(long_name.clone()),
+                    base_url: Some(format!("https://wide.example/{team}/v1")),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let reg_wide = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
+        let wide_label_a = reg_wide.display_name(&cfg, wide_a);
+        let wide_label_b = reg_wide.display_name(&cfg, wide_b);
+        assert!(wide_label_a.starts_with("#1aaaaaa · "), "{wide_label_a}");
+        assert!(wide_label_b.starts_with("#2aaaaaa · "), "{wide_label_b}");
+        assert_ne!(&wide_label_a[..20], &wide_label_b[..20]);
+
+        // Full 12-hex widening when only the most significant hex digit differs.
+        let top_a = "openai-http-100000cccccc";
+        let top_b = "openai-http-200000cccccc";
+        for id in [top_a, top_b] {
+            cfg.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    name: Some("Top Collision".into()),
+                    base_url: Some("https://top.example/v1".into()),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let reg_top = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
+        assert_eq!(
+            reg_top.display_name(&cfg, top_a),
+            "#100000cccccc · Top Collision"
+        );
+        assert_eq!(
+            reg_top.display_name(&cfg, top_b),
+            "#200000cccccc · Top Collision"
+        );
 
         // A custom=true ID also claimed by models.toml must fail closed so neither
         // side can use the other's grant.

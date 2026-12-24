@@ -6145,7 +6145,7 @@ mod tests {
         )
         .unwrap();
         f.app.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("agent-a", cx);
+            s.invalidate_model_lists_for_provider_if("agent-a", true, cx);
         });
         cx.run_until_parked();
         f.panel.read_with(cx, |p, cx| {
@@ -6177,7 +6177,7 @@ mod tests {
         )
         .unwrap();
         f.app.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("agent-a", cx);
+            s.invalidate_model_lists_for_provider_if("agent-a", true, cx);
         });
         f.panel.read_with(cx, |p, _| {
             assert!(p.models.previous.is_none());

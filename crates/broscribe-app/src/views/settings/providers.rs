@@ -254,8 +254,8 @@ struct HttpForm {
     /// Monotonic token so a cancelled Add task never closes or mutates a later dialog.
     generation: u64,
     /// Once `providers add` created a server and the follow-up `set-key` failed,
-    /// binds Save retries to `(created_id, expected_origin)` instead of adding a duplicate.
-    created: Option<(String, Option<String>)>,
+    /// binds Save retries to `(created_id, expected_origin, add_warning)` instead of adding a duplicate.
+    created: Option<(String, Option<String>, bool)>,
     name: Option<Entity<InputState>>,
     address: Entity<InputState>,
     model: Entity<InputState>,
@@ -1724,14 +1724,19 @@ impl ProvidersView {
             return;
         }
         let primary_cmd = if adding {
-            if pre_created.is_some() {
+            if let Some((_, _, add_warning)) = &pre_created {
                 if key.is_none() {
+                    let saved_key = if *add_warning {
+                        Key::SettingsProvidersAddSavedWarning
+                    } else {
+                        Key::SettingsProvidersAddSaved
+                    };
                     self.reset_drafts(cx);
                     window.close_dialog(cx);
                     self.tell(
                         String::new(),
                         ProviderControl::Key,
-                        Ok(ProviderText::Label(Key::SettingsProvidersAddSaved)),
+                        Ok(ProviderText::Label(saved_key)),
                     );
                     cx.notify();
                     return;
@@ -1821,14 +1826,12 @@ impl ProvidersView {
             window.close_dialog(cx);
             self.results.remove(&(id.clone(), ProviderControl::Key));
         }
-        let key_changed = key.is_some();
         let expected_origin = pre_created
             .as_ref()
-            .map(|(_, o)| o.clone())
+            .map(|(_, o, _)| o.clone())
             .unwrap_or_else(|| normalized_origin(&address).ok());
         let state = self.state.clone();
         let cli = state.read(cx).cli().clone();
-        let rev_before = state.read(cx).provider_key_revision();
         let primary_task =
             primary_cmd.map(|cmd| state.read(cx).run_cli(cmd, ChildKind::Command, cx));
         cx.spawn(async move |this, cx| {
@@ -1836,8 +1839,14 @@ impl ProvidersView {
                 Some(task) => task.await,
                 None => Ok(serde_json::Value::Null),
             };
+            let add_warning = adding
+                && (pre_created.as_ref().is_some_and(|(_, _, w)| *w)
+                    || result
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|v| v["warning"].as_str().is_some_and(|w| !w.is_empty())));
             let created_id = if adding {
-                if let Some((cid, _)) = &pre_created {
+                if let Some((cid, _, _)) = &pre_created {
                     Some(cid.clone())
                 } else if result.is_ok() {
                     let parsed = result
@@ -1861,15 +1870,30 @@ impl ProvidersView {
                 None
             };
             let target = created_id.clone().unwrap_or_else(|| id.clone());
+            // If the user dismissed the Add dialog while `providers add` was in
+            // flight, skip `set-key` and drop the key immediately while still
+            // reconciling the newly created server row.
+            let allow_set_key = !adding
+                || this
+                    .read_with(cx, |this, _| {
+                        this.http_form
+                            .as_ref()
+                            .is_some_and(|f| f.generation == form_gen)
+                    })
+                    .unwrap_or(false);
+            let mut key_changed = false;
             if let Some(key) = key
+                && allow_set_key
                 && result.is_ok()
                 && !target.is_empty()
             {
+                key_changed = true;
                 let args = provider_args(VERB_SET_KEY, &target, expected_origin.as_deref(), None);
                 result = cli
                     .run_with_stdin(args, ChildKind::Command, key, cx.background_executor())
                     .await;
             }
+            let rev_before = cx.update(|cx| state.read(cx).provider_key_revision());
             let persisted = !adding || result.is_ok() || created_id.is_some();
             if persisted {
                 cx.update(|cx| reload_config(&state, cx)).await;
@@ -1903,10 +1927,15 @@ impl ProvidersView {
                                 let _ = window_handle
                                     .update(cx, |_, window, cx| window.close_dialog(cx));
                             }
+                            let saved_key = if add_warning {
+                                Key::SettingsProvidersAddSavedWarning
+                            } else {
+                                Key::SettingsProvidersAddSaved
+                            };
                             this.tell(
                                 String::new(),
                                 ProviderControl::Key,
-                                Ok(ProviderText::Label(Key::SettingsProvidersAddSaved)),
+                                Ok(ProviderText::Label(saved_key)),
                             );
                         }
                         Err(e) => {
@@ -1919,7 +1948,7 @@ impl ProvidersView {
                             if same_dialog {
                                 if let Some(form) = &mut this.http_form {
                                     if let Some(cid) = created_id.clone() {
-                                        form.created = Some((cid, expected_origin));
+                                        form.created = Some((cid, expected_origin, add_warning));
                                     }
                                     form.error = Some(err_text);
                                 }
@@ -2115,9 +2144,9 @@ impl ProvidersView {
         cx.notify();
         let task = self.state.read(cx).run_cli(command, ChildKind::Command, cx);
         let state = self.state.clone();
-        let rev_before = state.read(cx).provider_key_revision();
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let rev_before = cx.update(|cx| state.read(cx).provider_key_revision());
             // The child may have changed `config.toml`: the app takes it in
             // even when this view (or the assistant showing it) is gone.
             cx.update(|cx| reload_config(&state, cx)).await;
@@ -2595,7 +2624,7 @@ fn provider_summary(op: ProviderOp, tested: &Tested<'_>, v: &Value) -> ProviderR
         }
         ProviderOp::DeleteKey => Key::SettingsProvidersKeyRemovedOk,
         ProviderOp::Remove if v["warning"].as_str().is_some_and(|w| !w.is_empty()) => {
-            Key::SettingsProvidersRemovedUnloadWarning
+            Key::SettingsProvidersRemovedWarning
         }
         ProviderOp::Remove => Key::SettingsProvidersRemovedOk,
         ProviderOp::Test => match v["ok"].as_bool() {
@@ -6135,7 +6164,7 @@ pub(crate) mod tests {
             serde_json::json!({"source": "api", "models": [{"id": "post-key-fresh"}]}),
         );
         state.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("http-b", cx);
+            s.invalidate_model_lists_for_provider_if("http-b", true, cx);
         });
         visual.run_until_parked();
         settings_view.read_with(cx, |this, cx| {
@@ -7158,7 +7187,7 @@ pub(crate) mod tests {
             this.reload(cx);
         });
         state.update(cx, |s, cx| {
-            s.invalidate_model_lists_for_provider("http-b", cx);
+            s.invalidate_model_lists_for_provider_if("http-b", true, cx);
         });
         cx.run_until_parked();
         assert!(list_calls.load(Ordering::Relaxed) >= 2);
@@ -7481,7 +7510,7 @@ pub(crate) mod tests {
                 this.result("", ProviderControl::Key),
                 Some(Ok(i18n::t_in(
                     Locale::EnUs,
-                    Key::SettingsProvidersRemovedUnloadWarning
+                    Key::SettingsProvidersRemovedWarning
                 )
                 .into()))
             );
@@ -7651,7 +7680,8 @@ pub(crate) mod tests {
                 form.created,
                 Some((
                     added_id.to_owned(),
-                    Some("https://api.example.invalid".to_owned())
+                    Some("https://api.example.invalid".to_owned()),
+                    false,
                 ))
             );
             assert_eq!(form.key.read(cx).value(), "sk-synthetic-retry");
@@ -7691,8 +7721,9 @@ pub(crate) mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let id_a = "openai-http-000000aaaaaa";
-        let id_b = "openai-http-000000bbbbbb";
+        let id_a = "openai-http-000001aaaaaa";
+        let id_b = "openai-http-000002aaaaaa";
+        let long_name = "L".repeat(80);
         let consented_at = Some("2026-12-01T10:00:00+00:00".parse().unwrap());
         let mut config = Config::default();
         for (id, team) in [(id_a, "team-a"), (id_b, "team-b")] {
@@ -7703,9 +7734,9 @@ pub(crate) mod tests {
                     enabled: true,
                     consented_at,
                     word_list: true,
+                    name: Some(long_name.clone()),
                     base_url: Some(format!("https://gateway.example/{team}/v1")),
                     model: Some("synthetic-chat".into()),
-                    ..Default::default()
                 },
             );
         }
@@ -7754,7 +7785,7 @@ pub(crate) mod tests {
             if argv.iter().any(|a| a == "models") {
                 return crate::test_support::cli_result_raw(
                     0,
-                    br#"{"provider":"openai-http-000000aaaaaa","source":"http","models":[],"default_resolved":null}"#,
+                    br#"{"provider":"openai-http-000001aaaaaa","source":"http","models":[],"default_resolved":null}"#,
                 );
             }
             crate::test_support::cli_result_raw(0, list_payload.to_string().as_bytes())
@@ -7773,18 +7804,22 @@ pub(crate) mod tests {
         view.update(cx, |this, cx| this.reload(cx));
         cx.run_until_parked();
 
-        // Both rows, translated consent texts, and Generate options are distinct and omit URL paths.
+        // Both rows, translated consent texts, Settings default picker, and Generate
+        // picker start with widened distinguishing prefixes (`#1aaaaaa ·` vs `#2aaaaaa ·`)
+        // so right-truncating narrow pickers never hide the difference, and never leak paths.
         view.read_with(cx, |this, cx| {
             let row_a = this.rows.iter().find(|r| r.id == id_a).unwrap();
             let row_b = this.rows.iter().find(|r| r.id == id_b).unwrap();
             assert_ne!(row_a.name, row_b.name);
-            assert!(row_a.name.contains("#aaaaaa") && row_b.name.contains("#bbbbbb"));
+            assert!(row_a.name.starts_with("#1aaaaaa · "), "{}", row_a.name);
+            assert!(row_b.name.starts_with("#2aaaaaa · "), "{}", row_b.name);
+            assert_ne!(&row_a.name[..20], &row_b.name[..20]);
             assert!(!row_a.name.contains("team-a") && !row_b.name.contains("team-b"));
             for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
                 let ca = consent_words_in(locale, row_a, &terms_a);
                 let cb = consent_words_in(locale, row_b, &terms_b);
                 assert_ne!(ca, cb);
-                assert!(ca.contains("#aaaaaa") && cb.contains("#bbbbbb"));
+                assert!(ca.contains("#1aaaaaa · ") && cb.contains("#2aaaaaa · "));
                 assert!(!ca.contains("team-a") && !cb.contains("team-b"));
             }
             let opts: Vec<_> = this
@@ -7793,18 +7828,19 @@ pub(crate) mod tests {
                 .map(|r| (r.name.clone(), effective_origin(r, state.read(cx).config())))
                 .collect();
             assert_eq!(opts.len(), 2);
-            assert_ne!(opts[0], opts[1]);
-            // Generate picker options and destination disclosure also distinguish both servers
-            // without exposing `/team-a` or `/team-b`.
+            assert_ne!(&opts[0].0[..20], &opts[1].0[..20]);
+            // Generate picker options and destination disclosure also preserve leading tags
+            // under narrow truncation without exposing `/team-a` or `/team-b`.
             let gen_opt_a = crate::views::generate::provider_option(Locale::EnUs, row_a);
             let gen_opt_b = crate::views::generate::provider_option(Locale::EnUs, row_b);
-            assert_ne!(gen_opt_a.label, gen_opt_b.label);
-            assert!(gen_opt_a.label.contains("#aaaaaa") && gen_opt_b.label.contains("#bbbbbb"));
+            assert!(gen_opt_a.label.starts_with("#1aaaaaa · "));
+            assert!(gen_opt_b.label.starts_with("#2aaaaaa · "));
+            assert_ne!(&gen_opt_a.label[..20], &gen_opt_b.label[..20]);
             assert!(!gen_opt_a.label.contains("team-a") && !gen_opt_b.label.contains("team-b"));
             let gen_dest_a = crate::views::generate::destination_summary(Locale::EnUs, row_a);
             let gen_dest_b = crate::views::generate::destination_summary(Locale::EnUs, row_b);
             assert_ne!(gen_dest_a, gen_dest_b);
-            assert!(gen_dest_a.contains("#aaaaaa") && gen_dest_b.contains("#bbbbbb"));
+            assert!(gen_dest_a.contains("#1aaaaaa · ") && gen_dest_b.contains("#2aaaaaa · "));
             assert!(!gen_dest_a.contains("team-a") && !gen_dest_b.contains("team-b"));
         });
 
@@ -7812,6 +7848,21 @@ pub(crate) mod tests {
         // and renders server B's disambiguated name and origin without leaking `/team-b`.
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         draw(&mut visual);
+        visual.update(|window, _| {
+            let picker_value = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "provider-default-provider")
+                })
+                .and_then(|n| n.value().map(str::to_owned))
+                .expect("provider-default-provider value");
+            assert!(
+                picker_value.starts_with("#1aaaaaa · "),
+                "narrow Settings default picker must preserve leading prefix: {picker_value}"
+            );
+        });
         view.update_in(&mut visual, |this, window, cx| {
             this.open_other_model(id_a.to_owned(), window, cx);
             this.other_model
@@ -7831,7 +7882,7 @@ pub(crate) mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let title = &tree.nodes[tree.find("provider-remove-title")].name;
             let body = &tree.nodes[tree.find("provider-remove-consequence")].name;
-            assert!(title.contains("#bbbbbb"), "{title}");
+            assert!(title.contains("#2aaaaaa · "), "{title}");
             assert!(body.contains("https://gateway.example"), "{body}");
             assert!(!title.contains("team-b") && !body.contains("team-b"));
         });
@@ -7843,6 +7894,423 @@ pub(crate) mod tests {
                 .as_ref()
                 .expect("cancelling Remove must not clear unrelated Other model draft");
             assert_eq!(draft.input.read(cx).value(), "unsaved-model");
+        });
+    }
+
+    #[gpui::test]
+    fn dismissed_add_in_flight_skips_set_key_and_add_sync_warning_surfaces(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::draw;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let data_dir = paths.data_dir.clone();
+        let mut config = Config::default();
+        config.save(&data_dir).unwrap();
+
+        let (release_add, add_gate) = futures::channel::oneshot::channel::<()>();
+        let add_gate = Arc::new(Mutex::new(Some(add_gate)));
+        let set_key_calls = Arc::new(AtomicUsize::new(0));
+        let add_calls = Arc::new(AtomicUsize::new(0));
+        let first_added = Arc::new(AtomicBool::new(false));
+        let second_added = Arc::new(AtomicBool::new(false));
+        let first_id = "openai-http-000000111111";
+        let second_id = "openai-http-000000222222";
+
+        let set_key_c = set_key_calls.clone();
+        let add_c = add_calls.clone();
+        let first_c = first_added.clone();
+        let second_c = second_added.clone();
+        let data_c = data_dir.clone();
+        let cli = super::super::tests::TestCli::fake(move |req, _| {
+            let argv: Vec<String> = req.words().into_iter().map(|w| w.into_owned()).collect();
+            if argv.iter().any(|a| a == "add") {
+                let n = add_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    first_c.store(true, Ordering::SeqCst);
+                    Config::update(&data_c, |c| {
+                        c.providers.insert(
+                            first_id.into(),
+                            ProviderConfig {
+                                custom: true,
+                                name: Some("Dismissed Server".into()),
+                                base_url: Some("https://dismissed.example.invalid/v1".into()),
+                                model: Some("m".into()),
+                                ..Default::default()
+                            },
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                    return crate::test_support::cli_result_raw(
+                        0,
+                        serde_json::json!({
+                            "id": first_id,
+                            "name": "Dismissed Server",
+                            "enabled": false
+                        })
+                        .to_string()
+                        .as_bytes(),
+                    );
+                }
+                second_c.store(true, Ordering::SeqCst);
+                Config::update(&data_c, |c| {
+                    c.providers.insert(
+                        second_id.into(),
+                        ProviderConfig {
+                            custom: true,
+                            name: Some("Warn Server".into()),
+                            base_url: Some("https://warn.example.invalid/v1".into()),
+                            model: Some("m".into()),
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                })
+                .unwrap();
+                return crate::test_support::cli_result_raw(
+                    0,
+                    serde_json::json!({
+                        "id": second_id,
+                        "name": "Warn Server",
+                        "enabled": false,
+                        "warning": "/private/data/dir: injected dir sync error"
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
+            }
+            if argv.iter().any(|a| a == "set-key") {
+                let k = set_key_c.fetch_add(1, Ordering::SeqCst);
+                if k == 0 {
+                    return crate::test_support::cli_result_raw(
+                        1,
+                        br#"{"error":{"code":"internal","message":"keychain locked"}}"#,
+                    );
+                }
+                return crate::test_support::cli_result_raw(
+                    0,
+                    serde_json::json!({"provider": second_id, "stored": true})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+            let mut rows = Vec::new();
+            if first_c.load(Ordering::SeqCst) {
+                rows.push(serde_json::json!({
+                    "id": first_id,
+                    "name": "Dismissed Server",
+                    "vendor": "the server at the configured base URL",
+                    "runtime": "openai-compatible-http",
+                    "purpose": "llm",
+                    "location": "cloud",
+                    "origin": "https://dismissed.example.invalid",
+                    "enabled": false,
+                    "has_key": false,
+                    "custom": true
+                }));
+            }
+            if second_c.load(Ordering::SeqCst) {
+                rows.push(serde_json::json!({
+                    "id": second_id,
+                    "name": "Warn Server",
+                    "vendor": "the server at the configured base URL",
+                    "runtime": "openai-compatible-http",
+                    "purpose": "llm",
+                    "location": "cloud",
+                    "origin": "https://warn.example.invalid",
+                    "enabled": false,
+                    "has_key": true,
+                    "custom": true
+                }));
+            }
+            crate::test_support::cli_result_raw(
+                0,
+                serde_json::json!({"providers": rows})
+                    .to_string()
+                    .as_bytes(),
+            )
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let mut init = cli.into_init(paths, config, library);
+        let gate_c = add_gate.clone();
+        init.cli = init.cli.with_test_gate(move |args| {
+            if args.iter().any(|a| a == "add") {
+                gate_c.lock().unwrap().take()
+            } else {
+                None
+            }
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
+        let mut entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
+            entity = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        view.update(cx, |this, cx| this.reload(cx));
+        cx.run_until_parked();
+
+        // Part A: Open Add dialog with an API key, start Save, press Escape
+        // while `providers add` is in flight, then release `providers add`.
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        view.update_in(&mut visual, |this, window, cx| {
+            let opener = this.add_server_focus.clone();
+            this.open_http_form(None, opener, window, cx);
+            let form = this.http_form.as_ref().unwrap();
+            form.name
+                .as_ref()
+                .unwrap()
+                .update(cx, |i, cx| i.set_value("Dismissed Server", window, cx));
+            form.address.update(cx, |i, cx| {
+                i.set_value("https://dismissed.example.invalid/v1", window, cx)
+            });
+            form.model.update(cx, |i, cx| i.set_value("m", window, cx));
+            form.key.update(cx, |i, cx| {
+                i.set_value("sk-must-not-be-stored-after-cancel", window, cx)
+            });
+            this.save_http_form(window, cx);
+        });
+        cx.run_until_parked();
+        draw(&mut visual);
+        // `providers add` is genuinely in flight; dismiss the Add dialog via Escape.
+        view.read_with(cx, |this, _| {
+            assert!(this.is_configuring(""));
+            assert!(this.http_form.is_some());
+        });
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        view.read_with(cx, |this, _| {
+            assert!(this.http_form.is_none());
+            assert!(this.is_configuring(""));
+        });
+        // Release successful `providers add` reply.
+        release_add.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            set_key_calls.load(Ordering::SeqCst),
+            0,
+            "dismissed Add dialog must skip `providers set-key`"
+        );
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.rows.iter().any(|r| r.id == first_id),
+                "newly created server must still reconcile in the list"
+            );
+            assert_eq!(
+                this.result("", ProviderControl::Key),
+                Some(Ok(
+                    i18n::t_in(Locale::EnUs, Key::SettingsProvidersAddSaved).into()
+                ))
+            );
+        });
+
+        // Part B: Committed `providers add` with `"warning"` preserves the
+        // warning across a `set-key` retry without calling `add` a second time,
+        // and never leaks raw paths in UI copy.
+        view.update_in(&mut visual, |this, window, cx| {
+            let opener = this.add_server_focus.clone();
+            this.open_http_form(None, opener, window, cx);
+            let form = this.http_form.as_ref().unwrap();
+            form.name
+                .as_ref()
+                .unwrap()
+                .update(cx, |i, cx| i.set_value("Warn Server", window, cx));
+            form.address.update(cx, |i, cx| {
+                i.set_value("https://warn.example.invalid/v1", window, cx)
+            });
+            form.model.update(cx, |i, cx| i.set_value("m", window, cx));
+            form.key
+                .update(cx, |i, cx| i.set_value("sk-warn-retry", window, cx));
+            this.save_http_form(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(add_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(set_key_calls.load(Ordering::SeqCst), 1);
+        view.update_in(&mut visual, |this, window, cx| {
+            this.save_http_form(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            add_calls.load(Ordering::SeqCst),
+            2,
+            "retrying set-key after add warning must never duplicate the server"
+        );
+        assert_eq!(set_key_calls.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |this, _| {
+            let notice = this.result("", ProviderControl::Key).unwrap().unwrap();
+            assert_eq!(
+                notice,
+                i18n::t_in(Locale::EnUs, Key::SettingsProvidersAddSavedWarning)
+            );
+            assert!(!notice.contains("/private/data/dir"));
+        });
+    }
+
+    #[gpui::test]
+    fn overlapping_delete_key_reloads_later_provider_after_earlier_list_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::kit::dialog_gate::draw;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let mut config = Config::default();
+        for (id, port) in [("http-a", 11434), ("http-b", 11435)] {
+            config.providers.insert(
+                id.into(),
+                ProviderConfig {
+                    base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save(&paths.data_dir).unwrap();
+
+        let (release_b, b_gate) = futures::channel::oneshot::channel::<()>();
+        let b_gate = Arc::new(Mutex::new(Some(b_gate)));
+        let a_has_key = Arc::new(AtomicBool::new(true));
+        let b_has_key = Arc::new(AtomicBool::new(true));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+
+        let a_c = a_has_key.clone();
+        let b_c = b_has_key.clone();
+        let lists_c = list_calls.clone();
+        let cli = super::super::tests::TestCli::fake(move |req, _| {
+            let argv: Vec<String> = req.words().into_iter().map(|w| w.into_owned()).collect();
+            if argv.iter().any(|a| a == "delete-key") {
+                if argv.iter().any(|a| a == "http-a") {
+                    a_c.store(false, Ordering::SeqCst);
+                    return crate::test_support::cli_result_raw(
+                        0,
+                        br#"{"provider":"http-a","deleted":true}"#,
+                    );
+                }
+                if argv.iter().any(|a| a == "http-b") {
+                    b_c.store(false, Ordering::SeqCst);
+                    return crate::test_support::cli_result_raw(
+                        0,
+                        br#"{"provider":"http-b","deleted":true}"#,
+                    );
+                }
+            }
+            lists_c.fetch_add(1, Ordering::SeqCst);
+            let payload = serde_json::json!({
+                "providers": [
+                    {
+                        "id": "http-a",
+                        "name": "Server A",
+                        "vendor": "the server at the configured base URL",
+                        "runtime": "openai-compatible-http",
+                        "purpose": "llm",
+                        "location": "local",
+                        "origin": "http://127.0.0.1:11434",
+                        "enabled": false,
+                        "has_key": a_c.load(Ordering::SeqCst),
+                        "custom": false
+                    },
+                    {
+                        "id": "http-b",
+                        "name": "Server B",
+                        "vendor": "the server at the configured base URL",
+                        "runtime": "openai-compatible-http",
+                        "purpose": "llm",
+                        "location": "local",
+                        "origin": "http://127.0.0.1:11435",
+                        "enabled": false,
+                        "has_key": b_c.load(Ordering::SeqCst),
+                        "custom": false
+                    }
+                ]
+            });
+            crate::test_support::cli_result_raw(0, payload.to_string().as_bytes())
+        });
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let mut init = cli.into_init(paths, config, library);
+        let gate_c = b_gate.clone();
+        init.cli = init.cli.with_test_gate(move |args| {
+            if args.iter().any(|a| a == "delete-key") && args.iter().any(|a| a == "http-b") {
+                gate_c.lock().unwrap().take()
+            } else {
+                None
+            }
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        let mut entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
+            entity = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        view.update(cx, |this, cx| this.reload(cx));
+        cx.run_until_parked();
+
+        // Start overlapping DeleteKey on both A and B; A finishes and refreshes
+        // the provider list while B is still in flight with its key stored.
+        view.update(cx, |this, cx| {
+            this.remove_api_key("http-a".into(), cx);
+            this.remove_api_key("http-b".into(), cx);
+            assert_eq!(this.running("http-a"), [ProviderOp::DeleteKey]);
+            assert_eq!(this.running("http-b"), [ProviderOp::DeleteKey]);
+        });
+        cx.run_until_parked();
+        let lists_after_a = list_calls.load(Ordering::SeqCst);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        draw(&mut visual);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.rows.iter().find(|r| r.id == "http-a").unwrap().has_key,
+                Some(false)
+            );
+            assert_eq!(
+                this.rows.iter().find(|r| r.id == "http-b").unwrap().has_key,
+                Some(true)
+            );
+            assert_eq!(this.running("http-b"), [ProviderOp::DeleteKey]);
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let stored = i18n::t_in(Locale::EnUs, Key::SettingsProvidersKeyStored);
+            assert!(
+                tree.nodes.iter().any(|n| n.name.contains(stored)),
+                "Server B should still show API key stored before its delete completes"
+            );
+        });
+
+        // Now complete B's DeleteKey; snapshotting `rev_before` after CLI completion
+        // guarantees B triggers a fresh list reload and clears "API key stored".
+        release_b.send(()).unwrap();
+        cx.run_until_parked();
+        draw(&mut visual);
+        assert!(
+            list_calls.load(Ordering::SeqCst) > lists_after_a,
+            "completing overlapping DeleteKey B must trigger a fresh providers list reload"
+        );
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.rows.iter().find(|r| r.id == "http-b").unwrap().has_key,
+                Some(false)
+            );
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let stored = i18n::t_in(Locale::EnUs, Key::SettingsProvidersKeyStored);
+            assert!(
+                !tree.nodes.iter().any(|n| n.name.contains(stored)),
+                "Server B must no longer show API key stored after its delete finishes"
+            );
         });
     }
 }
