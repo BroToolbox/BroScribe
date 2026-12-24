@@ -5953,6 +5953,7 @@ fn parity_watch_streams_state_meters_and_job_progress() {
             phase: "progress".into(),
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         }),
         Event::Notification(NotificationRequest {
             id: "synthetic-notice".into(),

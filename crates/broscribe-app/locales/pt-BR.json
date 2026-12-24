@@ -2868,7 +2868,7 @@
   "feedback.settings.repair_deletions": "Exclusões pendentes",
   "feedback.settings.repair_full": "Agora é necessário reconstruir todo o índice de pesquisa.",
   "feedback.settings.repair_identity": "Amostras de voz ilegíveis",
-  "feedback.settings.repair_imports": "Agora é necessário reparar o índice das gravações importadas.",
+  "feedback.settings.repair_imports": "Agora é necessário reparar o índice das reuniões salvas.",
   "feedback.settings.repair_meetings_changed": "Arquivos de reuniões mudaram desde a prévia.",
   "feedback.settings.repair_more": "Desde a prévia, mais reuniões ou pessoas precisam de reparo no índice.",
   "feedback.settings.repair_partial": "A biblioteca foi reparada parcialmente.",

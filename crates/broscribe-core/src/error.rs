@@ -54,6 +54,8 @@ pub enum Error {
         person_id: crate::PersonId,
         person_name: Option<String>,
     },
+    #[error("{}", .0.english())]
+    RepairPreviewChanged(crate::confirmation::RepairPreviewReason),
     /// A known service failure whose stable code must survive CLI/IPC translation.
     #[error("{message}")]
     Service { code: &'static str, message: String },
@@ -83,7 +85,9 @@ impl Error {
             Error::Decode(_) => "decode",
             Error::Inference(_) => "inference",
             Error::LeaseLost(_) => "lease_lost",
-            Error::IdentityRepairPreviewChanged { .. } => crate::confirmation::CHANGED_CODE,
+            Error::IdentityRepairPreviewChanged { .. } | Error::RepairPreviewChanged(_) => {
+                crate::confirmation::CHANGED_CODE
+            }
             Error::Service { code, .. } => code,
             Error::Internal(_) => "internal",
         }
@@ -137,6 +141,7 @@ impl Error {
                 person_id: person_id.clone(),
                 person_name: person_name.clone(),
             },
+            Error::RepairPreviewChanged(reason) => Error::RepairPreviewChanged(*reason),
             Error::Service { code, message } => Error::Service {
                 code,
                 message: message.clone(),
@@ -218,6 +223,19 @@ mod tests {
             copied_preview,
             Error::IdentityRepairPreviewChanged { ref person_id, ref person_name }
                 if person_id.as_str() == "p-000001" && person_name.as_deref() == Some("Alex")
+        ));
+
+        let reason = Error::RepairPreviewChanged(
+            crate::confirmation::RepairPreviewReason::SavedMeetingsNeedRepair,
+        );
+        let copied_reason = reason.copy_for_lookup();
+        assert_eq!(copied_reason.code(), crate::confirmation::CHANGED_CODE);
+        assert_eq!(copied_reason.to_string(), reason.to_string());
+        assert!(matches!(
+            copied_reason,
+            Error::RepairPreviewChanged(
+                crate::confirmation::RepairPreviewReason::SavedMeetingsNeedRepair
+            )
         ));
     }
 }

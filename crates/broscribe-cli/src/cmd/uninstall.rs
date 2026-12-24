@@ -10,6 +10,7 @@ use broscribe_core::{
     lock::DaemonStartupLock,
     maintenance::{ModeChange, profile_id},
     queue::Queue,
+    uninstall::{UninstallAction, UninstallDetail, UninstallManualStep},
 };
 use broscribe_integrations::{IntegrationId, Integrations, IntegrationsConfig, RevocationOutcome};
 use broscribe_ipc::{Call, DaemonState};
@@ -32,41 +33,149 @@ const UNINSTALL_RETRY_DETAIL: &str = "Kept so you can correct the failed steps a
 
 #[derive(Serialize)]
 struct Step {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<UninstallAction>,
     action: String,
     path: Option<String>,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail_id: Option<UninstallDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail_path: Option<String>,
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
+}
+
+enum StepAction<'a> {
+    Known(UninstallAction),
+    Custom(&'a str),
+}
+
+impl From<UninstallAction> for StepAction<'static> {
+    fn from(action: UninstallAction) -> Self {
+        Self::Known(action)
+    }
+}
+
+impl<'a> From<&'a str> for StepAction<'a> {
+    fn from(action: &'a str) -> Self {
+        Self::Custom(action)
+    }
+}
+
+impl<'a> From<&'a String> for StepAction<'a> {
+    fn from(action: &'a String) -> Self {
+        Self::Custom(action.as_str())
+    }
+}
+
+#[derive(Debug)]
+struct StepError {
+    error: Error,
+    detail: Option<(UninstallDetail, Option<PathBuf>)>,
+}
+
+type StepResult<T> = std::result::Result<T, StepError>;
+
+impl StepError {
+    fn known(detail: UninstallDetail, path: Option<PathBuf>) -> Self {
+        let message = detail.english(path.as_deref());
+        Self {
+            error: Error::InvalidInput(message),
+            detail: Some((detail, path)),
+        }
+    }
+
+    fn service(code: &'static str, detail: UninstallDetail) -> Self {
+        Self {
+            error: Error::Service {
+                code,
+                message: detail.english(None),
+            },
+            detail: Some((detail, None)),
+        }
+    }
+
+    fn into_error(self) -> Error {
+        self.error
+    }
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl From<Error> for StepError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            detail: None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Report(Vec<Step>, Option<String>, Option<PathBuf>);
 
 impl Report {
-    fn add(
+    fn add<'a>(
         &mut self,
-        action: &str,
+        action: impl Into<StepAction<'a>>,
         path: Option<&Path>,
         status: &'static str,
         detail: Option<String>,
     ) {
+        let (action_id, action) = match action.into() {
+            StepAction::Known(id) => (Some(id), id.english().into()),
+            StepAction::Custom(text) => (None, text.into()),
+        };
         self.0.push(Step {
-            action: action.into(),
+            action_id,
+            action,
             path: path.map(|path| path.display().to_string()),
             status,
+            detail_id: None,
+            detail_path: None,
             detail,
             code: None,
         });
     }
 
-    fn outcome(&mut self, action: &str, path: Option<&Path>, result: Result<bool>) {
+    fn add_detail<'a>(
+        &mut self,
+        action: impl Into<StepAction<'a>>,
+        path: Option<&Path>,
+        status: &'static str,
+        detail: UninstallDetail,
+        detail_path: Option<&Path>,
+    ) {
+        self.add(action, path, status, Some(detail.english(detail_path)));
+        let step = self.0.last_mut().expect("added step");
+        step.detail_id = Some(detail);
+        step.detail_path = detail_path.map(|path| path.display().to_string());
+    }
+
+    fn outcome<'a, E: Into<StepError>>(
+        &mut self,
+        action: impl Into<StepAction<'a>>,
+        path: Option<&Path>,
+        result: std::result::Result<bool, E>,
+    ) {
         match result {
             Ok(true) => self.add(action, path, "done", None),
             Ok(false) => self.add(action, path, "skipped", Some("Nothing to remove.".into())),
             Err(error) => {
-                self.add(action, path, "failed", Some(error.to_string()));
-                self.0.last_mut().expect("failed step").code = Some(error.code());
+                let error = error.into();
+                self.add(action, path, "failed", Some(error.error.to_string()));
+                let step = self.0.last_mut().expect("failed step");
+                step.code = Some(error.error.code());
+                if let Some((detail, detail_path)) = error.detail {
+                    step.detail_id = Some(detail);
+                    step.detail_path = detail_path.map(|path| path.display().to_string());
+                }
             }
         }
     }
@@ -80,22 +189,20 @@ impl Report {
                 .any(|step| step.status == "kept" && step.path.as_deref() == path.to_str())
             {
                 let admission = path == &root.join(broscribe_core::maintenance::LOCK_FILE);
-                self.add(
+                self.add_detail(
                     if admission {
-                        "Keep profile admission lock"
+                        UninstallAction::KeepLock
                     } else {
-                        "Keep unrecognized entry"
+                        UninstallAction::KeepOther
                     },
                     Some(path),
                     "kept",
-                    Some(
-                        if admission {
-                            "Kept to coordinate future profile access."
-                        } else {
-                            "not created by BroScribe"
-                        }
-                        .into(),
-                    ),
+                    if admission {
+                        UninstallDetail::LockNote
+                    } else {
+                        UninstallDetail::Foreign
+                    },
+                    None,
                 );
             }
             parents.extend(
@@ -106,9 +213,10 @@ impl Report {
         }
         for path in parents {
             if !self.0.iter().any(|step| {
-                step.action == "Keep nonempty directory" && step.path.as_deref() == path.to_str()
+                step.action_id == Some(UninstallAction::KeepDirectory)
+                    && step.path.as_deref() == path.to_str()
             }) {
-                self.add("Keep nonempty directory", Some(path), "kept", None);
+                self.add(UninstallAction::KeepDirectory, Some(path), "kept", None);
             }
         }
     }
@@ -116,7 +224,7 @@ impl Report {
     fn warn_update_state(&mut self, path: &Path, error: Error) {
         if !self.update_state_unusable(path) {
             self.add(
-                "Read secondary update state",
+                UninstallAction::SecondaryUpdate,
                 Some(path),
                 "warning",
                 Some(error.to_string()),
@@ -126,7 +234,8 @@ impl Report {
 
     fn update_state_unusable(&self, path: &Path) -> bool {
         self.0.iter().any(|step| {
-            step.action == "Read secondary update state" && step.path.as_deref() == path.to_str()
+            step.action_id == Some(UninstallAction::SecondaryUpdate)
+                && step.path.as_deref() == path.to_str()
         })
     }
 
@@ -320,7 +429,7 @@ fn paths_for(
                 paths.entry(path).or_insert(false);
             }
         }
-        Err(error) => report.outcome("Discover login profiles", None, Err(error)),
+        Err(error) => report.outcome(UninstallAction::DiscoverLogin, None, Err(error)),
     }
     match platform.shortcut_profiles() {
         Ok(discovered) => {
@@ -328,7 +437,7 @@ fn paths_for(
                 paths.entry(stable_path(&path)).or_insert(false);
             }
         }
-        Err(error) => report.outcome("Discover shortcut profiles", None, Err(error)),
+        Err(error) => report.outcome(UninstallAction::DiscoverShortcuts, None, Err(error)),
     }
     let pending: BTreeMap<_, _> = state.profiles.iter().map(|p| (p.data.clone(), p)).collect();
     for path in pending.keys() {
@@ -343,11 +452,9 @@ fn paths_for(
         let retry = pending.get(&data).copied();
         if retry.is_none() && protected_user_root(ctx, &data) {
             report.outcome(
-                "Inspect profile",
+                UninstallAction::InspectProfile,
                 Some(&data),
-                Err(error(
-                    "The profile path contains a protected user location.",
-                )),
+                Err(StepError::known(UninstallDetail::ProtectedProfile, None)),
             );
             continue;
         }
@@ -365,7 +472,7 @@ fn paths_for(
         };
         match profile(ctx, data.clone(), &default, &current, options, report) {
             Ok(profile) => profiles.push(profile),
-            Err(error) => report.outcome("Inspect profile", Some(&data), Err(error)),
+            Err(error) => report.outcome(UninstallAction::InspectProfile, Some(&data), Err(error)),
         }
     }
     // Stop the live shared job first. The guarded stop otherwise refuses to
@@ -474,11 +581,12 @@ fn inspect_previous_helper(
         ))
     })?;
     if !present(run).map_err(|e| check_reference(&e.to_string()))? {
-        report.add(
-            "Inspect previous after-exit helper",
+        report.add_detail(
+            UninstallAction::Helper,
             Some(reference),
             "warning",
-            Some(format!("The helper folder {} is missing. Applying this plan clears the obsolete reference.", run.display())),
+            UninstallDetail::MissingHelper,
+            Some(run),
         );
         return Ok(Some(PreviousHelper::Obsolete(receipt)));
     }
@@ -517,11 +625,12 @@ fn inspect_helper_receipt(receipt: &Path, report: &mut Report) -> Result<Receipt
         )));
     }
     if !report.0.iter().any(|step| {
-        step.action == "Read after-exit cleanup details" && step.path.as_deref() == receipt.to_str()
+        step.action_id == Some(UninstallAction::ReadHelper)
+            && step.path.as_deref() == receipt.to_str()
     }) && let Ok(Some(detail)) = bounded_file(&receipt_details_path(receipt), 64 * 1024)
     {
         report.add(
-            "Read after-exit cleanup details",
+            UninstallAction::ReadHelper,
             Some(receipt),
             "done",
             Some(String::from_utf8_lossy(&detail).into_owned()),
@@ -535,7 +644,7 @@ fn regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && !broscribe_platform::release_layout::is_reparse(&meta))
 }
 
-fn profile_evidence(data: &Path) -> Result<bool> {
+fn profile_evidence(data: &Path) -> StepResult<bool> {
     let config = Config::path(data);
     let written_config = if let Some(bytes) = bounded_file(&config, 1024 * 1024)? {
         let keys = std::str::from_utf8(&bytes)
@@ -583,7 +692,7 @@ fn profile(
     current: &Path,
     options: ProfileOptions<'_>,
     report: &mut Report,
-) -> Result<Profile> {
+) -> StepResult<Profile> {
     let platform = ctx.deps.agents.uninstall.as_ref();
     let config_base = if case_insensitive(ctx) {
         super::maintenance_config_base()
@@ -629,7 +738,7 @@ fn profile(
     if options.retry.is_some() {
         if let Some(receipt) = &pending.receipt {
             if matches!(inspect_helper_receipt(receipt, report)?, Receipt::Done) {
-                skip = Some("The after-exit helper finished profile cleanup.");
+                skip = Some(UninstallDetail::ProfileDone);
             }
             settled_receipt = pending.receipt.take();
         }
@@ -639,24 +748,20 @@ fn profile(
                 || marker != pending.marker
                 || protected_user_root(ctx, &data))
         {
-            skip = Some("The recorded profile directory or marker is missing or has changed.");
+            skip = Some(UninstallDetail::ProfileChanged);
         }
     } else {
         if identity.is_none() && present(&data)? {
-            return Err(error("The profile path is not a regular directory."));
+            return Err(StepError::known(UninstallDetail::ProfileDirectory, None));
         }
         pending.identity = identity;
         pending.marker = marker.clone();
     }
     if skip.is_none() && exists && marker.is_none() {
         if !options.explicit {
-            skip = Some(
-                "No BroScribe profile marker was found. Only credentials are eligible for cleanup.",
-            );
+            skip = Some(UninstallDetail::NoProfile);
         } else if data != default && !profile_evidence(&data)? {
-            return Err(error(
-                "This folder has no BroScribe configuration or profile files.",
-            ));
+            return Err(StepError::known(UninstallDetail::NoConfig, None));
         }
     }
     if let Some(detail) = skip {
@@ -674,11 +779,12 @@ fn profile(
         if let Some(library) = &config_library {
             pending.libraries.push(stable_path(&config_path(library)));
         }
-        report.add(
-            "Clean up profile files",
+        report.add_detail(
+            UninstallAction::Profile,
             Some(&data),
             "skipped",
-            Some(detail.into()),
+            detail,
+            None,
         );
         return Ok(Profile {
             skip_disk: true,
@@ -700,7 +806,7 @@ fn profile(
     let cfg = if exists {
         let config = Config::path(&data);
         if present(&config)? && !regular_file(&config) {
-            return Err(error("The profile configuration is not a regular file."));
+            return Err(StepError::known(UninstallDetail::ProfileConfig, None));
         }
         Config::load(&data)?
     } else {
@@ -723,7 +829,8 @@ fn profile(
         return Err(error(format!(
             "The default library path ({}) is relative. Correct the platform's home folder or select an absolute library path before removing data or libraries and preview again with --dry-run.",
             library.display(),
-        )));
+        ))
+        .into());
     }
     let relative_config_library = cfg.library.as_ref().is_some_and(|path| !path.is_absolute());
     let library = config_path(&library);
@@ -732,9 +839,7 @@ fn profile(
         .transpose()
         .map_err(|_| error("BroScribe Agent returned an unreadable status"))?;
     if agent.is_none() && daemon::agent_instance_held(&data, ctx.deps.agent_instance.as_ref())? {
-        return Err(error(
-            "BroScribe Agent holds this profile and did not answer",
-        ));
+        return Err(error("BroScribe Agent holds this profile and did not answer").into());
     }
     let mut libraries = vec![library.clone()];
     libraries.extend(cfg.library.as_deref().map(config_path));
@@ -742,9 +847,7 @@ fn profile(
     if let Some(state) = &agent {
         let live = Path::new(&state.library);
         if !live.is_absolute() {
-            return Err(error(
-                "BroScribe Agent did not report an absolute library path",
-            ));
+            return Err(error("BroScribe Agent did not report an absolute library path").into());
         }
         libraries.push(live.to_path_buf());
     }
@@ -784,18 +887,18 @@ fn profile(
     })
 }
 
-fn journal_entries(path: &Path) -> Result<Option<std::fs::ReadDir>> {
+fn journal_entries(path: &Path) -> StepResult<Option<std::fs::ReadDir>> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if broscribe_platform::release_layout::is_reparse(&meta) => Err(error(format!(
-            "Cannot verify journals at {} because the path is a link.",
-            path.display()
-        ))),
+        Ok(meta) if broscribe_platform::release_layout::is_reparse(&meta) => Err(StepError::known(
+            UninstallDetail::JournalLink,
+            Some(path.to_path_buf()),
+        )),
         Ok(meta) if meta.is_dir() => std::fs::read_dir(path)
             .map(Some)
-            .map_err(|e| Error::io_at(path, e)),
+            .map_err(|e| Error::io_at(path, e).into()),
         Ok(_) => Ok(None),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io_at(path, e)),
+        Err(e) => Err(Error::io_at(path, e).into()),
     }
 }
 
@@ -819,7 +922,11 @@ impl JournalWork {
     }
 }
 
-fn journal_work(data: &Path, library: Option<&Path>, inspect_chunks: bool) -> Result<JournalWork> {
+fn journal_work(
+    data: &Path,
+    library: Option<&Path>,
+    inspect_chunks: bool,
+) -> StepResult<JournalWork> {
     use broscribe_core::lifecycle;
     if !inspect_chunks {
         return journal_work_at(&lifecycle::journal_root(data), library, false);
@@ -851,7 +958,7 @@ fn journal_work(data: &Path, library: Option<&Path>, inspect_chunks: bool) -> Re
     Ok(work)
 }
 
-fn saved_journal_has_audio(session: &Path) -> Result<bool> {
+fn saved_journal_has_audio(session: &Path) -> StepResult<bool> {
     #[derive(Deserialize)]
     struct Chunk {
         seq: u64,
@@ -888,7 +995,7 @@ fn saved_journal_has_audio(session: &Path) -> Result<bool> {
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::io_at(&path, e)),
+                Err(e) => return Err(Error::io_at(&path, e).into()),
             };
             if seq.is_some_and(|seq| listed.contains(&seq))
                 && metadata.is_file()
@@ -896,10 +1003,7 @@ fn saved_journal_has_audio(session: &Path) -> Result<bool> {
             {
                 return Ok(true);
             }
-            return Err(error(format!(
-                "Cannot verify the recording audio at {}. Move this file away before removing BroScribe data.",
-                path.display()
-            )));
+            return Err(StepError::known(UninstallDetail::VerifyAudio, Some(path)));
         }
     }
     Ok(false)
@@ -909,7 +1013,7 @@ fn journal_work_at(
     root: &Path,
     library: Option<&Path>,
     inspect_chunks: bool,
-) -> Result<JournalWork> {
+) -> StepResult<JournalWork> {
     use broscribe_core::lifecycle;
     let Some(sessions) = journal_entries(root)? else {
         return Ok(JournalWork::default());
@@ -971,7 +1075,7 @@ fn journal_work_at(
     })
 }
 
-fn check_journals(profile: &Profile, args: &UninstallArgs) -> Result<()> {
+fn check_journals(profile: &Profile, args: &UninstallArgs) -> StepResult<()> {
     let work = journal_work(
         &profile.data,
         Some(&profile.library),
@@ -980,25 +1084,17 @@ fn check_journals(profile: &Profile, args: &UninstallArgs) -> Result<()> {
     if args.discard_unsaved {
         return Ok(());
     }
-    if let (true, Some(folder)) = (args.remove_data, &work.saved) {
-        return Err(error(format!(
-            "A saved recording's original audio is kept at {}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it.",
-            folder.display()
-        )));
+    if let (true, Some(folder)) = (args.remove_data, work.saved) {
+        return Err(StepError::known(UninstallDetail::SavedAudio, Some(folder)));
     }
     let JournalWork {
         pending, orphan, ..
     } = work;
     if let Some(folder) = orphan {
-        return Err(error(format!(
-            "Unsaved or processing recordings may remain at {}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files.",
-            folder.display()
-        )));
+        return Err(StepError::known(UninstallDetail::OrphanAudio, Some(folder)));
     }
     if pending {
-        return Err(error(
-            "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals.",
-        ));
+        return Err(StepError::known(UninstallDetail::Unsaved, None));
     }
     Ok(())
 }
@@ -1011,7 +1107,11 @@ pub(super) fn clean_journal_files(
     let root = data.join("journal");
     let mut roots = vec![root.clone()];
     let profiles = root.join(".profiles");
-    for entry in journal_entries(&profiles)?.into_iter().flatten() {
+    for entry in journal_entries(&profiles)
+        .map_err(StepError::into_error)?
+        .into_iter()
+        .flatten()
+    {
         let entry = entry.map_err(|e| Error::io_at(&profiles, e))?;
         if entry
             .file_name()
@@ -1023,9 +1123,17 @@ pub(super) fn clean_journal_files(
     }
     let mut verified = BTreeSet::new();
     for root in roots {
-        for entry in journal_entries(&root)?.into_iter().flatten() {
+        for entry in journal_entries(&root)
+            .map_err(StepError::into_error)?
+            .into_iter()
+            .flatten()
+        {
             let session = entry.map_err(|e| Error::io_at(&root, e))?.path();
-            if journal_entries(&session)?.is_some() && session != profiles {
+            if journal_entries(&session)
+                .map_err(StepError::into_error)?
+                .is_some()
+                && session != profiles
+            {
                 verified.extend(broscribe_capture::journal::clean_offline_files(
                     &session,
                     discard_unsaved,
@@ -1037,7 +1145,7 @@ pub(super) fn clean_journal_files(
     Ok(verified)
 }
 
-fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> Result<()> {
+fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> StepResult<()> {
     use broscribe_platform::LoginJob;
     if matches!(
         profile.job,
@@ -1049,17 +1157,15 @@ fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> Resu
                 serves_profile: None
             }
     ) {
-        return Err(Error::Service {
-            code: "login_job_unverified",
-            message: "The BroScribe Agent login registration could not be verified.".into(),
-        });
+        return Err(StepError::service(
+            "login_job_unverified",
+            UninstallDetail::AgentUnknown,
+        ));
     }
     if let Some(state) = &profile.agent
         && (state.recording.is_some() || state.jobs.running.is_some() || state.install.is_some())
     {
-        return Err(error(
-            "Recording, processing or update work is active. Let it finish before uninstalling.",
-        ));
+        return Err(StepError::known(UninstallDetail::Active, None));
     }
     check_journals(profile, args)?;
     if let Some(queue) = Queue::open_existing(&profile.library)?
@@ -1069,9 +1175,7 @@ fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> Resu
             .iter()
             .any(|job| queue.is_held(job, ctx.deps.process.as_ref()))
     {
-        return Err(error(
-            "The library has a running job. Let it finish before uninstalling.",
-        ));
+        return Err(StepError::known(UninstallDetail::Job, None));
     }
     Ok(())
 }
@@ -1189,20 +1293,19 @@ impl Removal<'_> {
         args: &UninstallArgs,
         profiles: &[Profile],
         target: &Path,
-    ) -> Result<()> {
+    ) -> StepResult<()> {
         if protected_user_root(ctx, &stable_path(target))
             || self
                 .protection(ctx, args, profiles, target)
                 .conflicts(target, case_insensitive(ctx))
         {
-            return Err(error(match self {
-                Self::Library(_) => {
-                    "Another profile uses this library, or removal overlaps a protected BroScribe or user location."
-                }
-                _ => {
-                    "The removal path overlaps BroScribe data, a library, a cache or a protected user location."
-                }
-            }));
+            return Err(StepError::known(
+                match self {
+                    Self::Library(_) => UninstallDetail::ProtectedLibrary,
+                    _ => UninstallDetail::ProtectedTarget,
+                },
+                None,
+            ));
         }
         Ok(())
     }
@@ -1222,11 +1325,11 @@ const DATA_WITH_STATE: &[&str] = &[
     "libraries.json",
 ];
 
-fn cleanup_report(
+fn cleanup_report<'a, E: Into<StepError>>(
     report: &mut Report,
-    action: &str,
+    action: impl Into<StepAction<'a>>,
     path: &Path,
-    result: Result<profile_cleanup::Cleanup>,
+    result: std::result::Result<profile_cleanup::Cleanup, E>,
 ) {
     match result {
         Ok(cleanup) => {
@@ -1239,7 +1342,7 @@ fn cleanup_report(
                     Some("Entries remain at this path.".into()),
                 );
             } else {
-                report.outcome(action, Some(path), Ok(cleanup.changed));
+                report.outcome::<StepError>(action, Some(path), Ok(cleanup.changed));
             }
         }
         Err(error) => report.outcome(action, Some(path), Err(error)),
@@ -1283,7 +1386,7 @@ fn clean_data(
     profiles: &[Profile],
     profile: &Profile,
     retain_state: bool,
-) -> Result<profile_cleanup::Cleanup> {
+) -> StepResult<profile_cleanup::Cleanup> {
     Removal::Data(profile).validate(ctx, args, profiles, &profile.data)?;
     recheck_profile(ctx, profile)?;
     check_journals(profile, args)?;
@@ -1319,7 +1422,7 @@ fn validate_installation(
     profiles: &[Profile],
     root: &Path,
     inventory: Option<&RemovalInventory>,
-) -> Result<()> {
+) -> StepResult<()> {
     Removal::Installation.validate(ctx, args, profiles, root)?;
     if let Some(inventory) = inventory {
         inventory.validate(root, ctx.deps.updates.platform.as_ref())?;
@@ -1327,7 +1430,8 @@ fn validate_installation(
     ctx.deps
         .agents
         .uninstall
-        .validate_installation(root, inventory.is_some())
+        .validate_installation(root, inventory.is_some())?;
+    Ok(())
 }
 
 fn update_state_dirs(profiles: &[Profile]) -> Vec<PathBuf> {
@@ -1412,19 +1516,17 @@ fn check_targets(
         let kind = Removal::ProfileClaims;
         match kind
             .validate(ctx, args, profiles, &path)
-            .and_then(|()| clean_runtime(kind, &path, false, case_insensitive(ctx)))
+            .and_then(|()| Ok(clean_runtime(kind, &path, false, case_insensitive(ctx))?))
         {
             Ok(cleanup) if args.dry_run || !args.yes => report.list_kept(&path, &cleanup.kept),
             Ok(_) => {}
-            Err(error) => {
-                report.outcome("Validate profile claims removal", Some(&path), Err(error))
-            }
+            Err(error) => report.outcome(UninstallAction::ValidateClaims, Some(&path), Err(error)),
         }
     }
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
         if args.remove_data && profile.exists {
             clean_profile_receipts(profile, false, report);
-            let result = Removal::Data(profile)
+            let result: StepResult<_> = Removal::Data(profile)
                 .validate(ctx, args, profiles, &profile.data)
                 .and_then(|()| {
                     let mut cleanup = profile_cleanup::clean(
@@ -1446,9 +1548,11 @@ fn check_targets(
                     report.list_kept(&profile.data, &cleanup.kept);
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    report.outcome("Validate data removal", Some(&profile.data), Err(error))
-                }
+                Err(error) => report.outcome(
+                    UninstallAction::ValidateData,
+                    Some(&profile.data),
+                    Err(error),
+                ),
             }
         }
         if args.remove_library && profile.select_library {
@@ -1461,7 +1565,7 @@ fn check_targets(
                 }
                 Ok(_) => {}
                 Err(error) => report.outcome(
-                    "Validate library removal",
+                    UninstallAction::ValidateLibrary,
                     Some(&profile.library),
                     Err(error),
                 ),
@@ -1474,17 +1578,15 @@ fn check_targets(
         {
             let result = kind
                 .validate(ctx, args, profiles, &target)
-                .and_then(|()| clean_runtime(kind, &target, false, case_insensitive(ctx)));
+                .and_then(|()| Ok(clean_runtime(kind, &target, false, case_insensitive(ctx))?));
             match result {
                 Ok(cleanup) if args.dry_run || !args.yes => {
                     report.list_kept(&target, &cleanup.kept)
                 }
                 Ok(_) => {}
-                Err(error) => report.outcome(
-                    "Validate cache and runtime removal",
-                    Some(&target),
-                    Err(error),
-                ),
+                Err(error) => {
+                    report.outcome(UninstallAction::ValidateCache, Some(&target), Err(error))
+                }
             }
         }
     }
@@ -1492,7 +1594,7 @@ fn check_targets(
         && !args.keep_app
         && let Err(error) = validate_installation(ctx, args, profiles, root, inventory)
     {
-        report.outcome("Validate app removal", Some(root), Err(error));
+        report.outcome(UninstallAction::ValidateApp, Some(root), Err(error));
     }
 }
 
@@ -1526,8 +1628,8 @@ fn confirmation(
 fn release_refusal(step: &Step) -> bool {
     step.status == "failed"
         && matches!(
-            step.action.as_str(),
-            "Validate app removal" | "Read release inventory"
+            step.action_id,
+            Some(UninstallAction::ValidateApp | UninstallAction::Inventory)
         )
         && matches!(
             step.code,
@@ -1668,19 +1770,29 @@ fn remove_installation_launchers(ctx: &Ctx<'_>, layout: &Layout, root: &Path, re
     }
 }
 
-fn clean_library(root: &Path, apply: bool, ignore_case: bool) -> Result<profile_cleanup::Cleanup> {
+fn clean_library(
+    root: &Path,
+    apply: bool,
+    ignore_case: bool,
+) -> StepResult<profile_cleanup::Cleanup> {
     if !present(root)? {
         return Ok(profile_cleanup::Cleanup::default());
     }
     if !profile_cleanup::library_evidence(root, true)?
         && !profile_cleanup::empty_library_skeleton(root)?
     {
-        return Err(error(format!(
-            "BroScribe could not verify a meeting library at {}. Check the library path before retrying.",
-            root.display()
-        )));
+        return Err(StepError::known(
+            UninstallDetail::VerifyLibrary,
+            Some(root.to_path_buf()),
+        ));
     }
-    profile_cleanup::clean(root, "library", apply, &[], ignore_case)
+    Ok(profile_cleanup::clean(
+        root,
+        "library",
+        apply,
+        &[],
+        ignore_case,
+    )?)
 }
 
 fn cleanup_paths(profile: &Profile) -> impl Iterator<Item = (Removal<'_>, PathBuf)> {
@@ -1710,10 +1822,10 @@ fn clean_profile_receipts(profile: &Profile, apply: bool, report: &mut Report) -
         .collect();
     let mut ok = true;
     for library in libraries {
-        let action = "Remove profile Activity receipts";
+        let action = UninstallAction::Receipts;
         match profile_cleanup::clean_profile_receipts(&library, &hash, apply) {
             Ok(cleanup) if apply && (cleanup.changed || !cleanup.kept.is_empty()) => {
-                cleanup_report(report, action, &library, Ok(cleanup));
+                cleanup_report(report, action, &library, Ok::<_, StepError>(cleanup));
             }
             Ok(cleanup) if cleanup.changed => report.add(action, Some(&library), "planned", None),
             Ok(_) => {}
@@ -1794,22 +1906,17 @@ fn plan(
 ) {
     if args.remove_data {
         report.add(
-            "Retire claims for removed profiles",
+            UninstallAction::Retire,
             Some(&ctx.deps.paths.profile_claims()),
             "planned",
             None,
         );
     }
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
-        report.add(
-            "Stop BroScribe Agent and remove its login registration",
-            Some(&profile.data),
-            "planned",
-            None,
-        );
+        report.add(UninstallAction::Stop, Some(&profile.data), "planned", None);
     }
     report.add(
-        "Sign out of integrations and remove BroScribe credentials",
+        UninstallAction::Credentials,
         None,
         if args.skip_credentials {
             "skipped"
@@ -1825,30 +1932,20 @@ fn plan(
     );
     if args.revoke_at_google {
         report.add(
-            "Revoke Google access",
+            UninstallAction::Google,
             None,
             "planned",
             Some("Google revokes the entire OAuth project grant across all its clients.".into()),
         );
     }
-    report.add(
-        "Remove AI tool registrations, CLI link and skills",
-        None,
-        "planned",
-        None,
-    );
-    report.add(
-        "Remove desktop registrations and runtime files",
-        None,
-        "planned",
-        None,
-    );
+    report.add(UninstallAction::Tools, None, "planned", None);
+    report.add(UninstallAction::Desktop, None, "planned", None);
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
         for cache in &profile.caches {
-            report.add("Remove cache", Some(cache), "planned", None);
+            report.add(UninstallAction::Cache, Some(cache), "planned", None);
         }
         report.add(
-            "Remove data folder",
+            UninstallAction::Folder,
             Some(&profile.data),
             if args.remove_data {
                 "planned"
@@ -1861,7 +1958,7 @@ fn plan(
             }),
         );
         report.add(
-            "Remove library",
+            UninstallAction::RemoveLibrary,
             Some(&profile.library),
             if args.remove_library && profile.select_library {
                 "planned"
@@ -1872,7 +1969,7 @@ fn plan(
         );
     }
     report.add(
-        "Remove BroScribe app",
+        UninstallAction::App,
         layout.installation.as_deref(),
         if !args.keep_app && layout.installation.is_some() {
             "planned"
@@ -1974,10 +2071,10 @@ fn sign_out(ctx: &Ctx<'_>, profile: &Profile, revoke: bool, report: &mut Report)
                             "Google revocation failed ({code}). Review the grant at https://myaccount.google.com/permissions."
                         ))),
                     };
-                    report.outcome("Revoke Google access", Some(&profile.data), outcome);
+                    report.outcome(UninstallAction::Google, Some(&profile.data), outcome);
                 }
                 Err(error) => report.outcome(
-                    "Revoke Google access",
+                    UninstallAction::Google,
                     Some(&profile.data),
                     Err(integrations::core(error)),
                 ),
@@ -2199,7 +2296,7 @@ fn apply(
         return;
     }
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
-        let reserve = (|| {
+        let reserve: StepResult<bool> = (|| {
             if !profile.exists {
                 return Ok(false);
             }
@@ -2208,9 +2305,9 @@ fn apply(
             let lock = DaemonStartupLock::try_acquire(&profile.data)?
                 .ok_or_else(|| error("BroScribe Agent is starting. Try again after it stops."))?;
             if daemon::agent_instance_held(&profile.data, ctx.deps.agent_instance.as_ref())? {
-                return Err(error(
-                    "An agent started again. Try uninstalling after it stops.",
-                ));
+                return Err(
+                    error("An agent started again. Try uninstalling after it stops.").into(),
+                );
             }
             check_journals(profile, args)?;
             reservations.push(lock);
@@ -2245,7 +2342,11 @@ fn apply(
         .filter(|profile| !profile.skip_disk && profile.exists)
     {
         if let Err(error) = recheck_profile(ctx, profile) {
-            report.outcome("Check profile identity", Some(&profile.data), Err(error));
+            report.outcome(
+                UninstallAction::CheckProfile,
+                Some(&profile.data),
+                Err(error),
+            );
             continue;
         }
         if !args.skip_credentials
@@ -2303,7 +2404,7 @@ fn apply(
     }
     if report.blocked() {
         report.add(
-            "Remove BroScribe app",
+            UninstallAction::App,
             layout.installation.as_deref(),
             "skipped",
             Some(UNINSTALL_RETRY_DETAIL.into()),
@@ -2371,7 +2472,11 @@ fn apply(
         if profile.exists
             && let Err(error) = recheck_profile(ctx, profile)
         {
-            report.outcome("Check profile identity", Some(&profile.data), Err(error));
+            report.outcome(
+                UninstallAction::CheckProfile,
+                Some(&profile.data),
+                Err(error),
+            );
             continue;
         }
         if args.remove_data && !clean_profile_receipts(profile, true, report) {
@@ -2384,7 +2489,13 @@ fn apply(
             && let Err(error) = Removal::Data(profile)
                 .validate(ctx, args, profiles, &profile.data)
                 .and_then(|()| check_journals(profile, args))
-                .and_then(|()| clean_journal_files(&profile.data, args.discard_unsaved, true))
+                .and_then(|()| {
+                    Ok(clean_journal_files(
+                        &profile.data,
+                        args.discard_unsaved,
+                        true,
+                    )?)
+                })
         {
             report.outcome(
                 "Remove verified journal files",
@@ -2417,9 +2528,9 @@ fn apply(
                 continue;
             }
             let action = if matches!(kind, Removal::Cache(_)) {
-                "Remove cache"
+                StepAction::Known(UninstallAction::Cache)
             } else {
-                "Remove profile runtime files"
+                StepAction::Custom("Remove profile runtime files")
             };
             if let Err(error) = kind.validate(ctx, args, profiles, &path) {
                 report.outcome(action, Some(&path), Err(error));
@@ -2463,7 +2574,7 @@ fn apply(
             } else {
                 cleanup_report(
                     report,
-                    "Remove data folder",
+                    UninstallAction::Folder,
                     &profile.data,
                     clean_data(
                         ctx,
@@ -2477,7 +2588,7 @@ fn apply(
         }
         if !args.remove_data {
             report.add(
-                "Remove data folder",
+                UninstallAction::Folder,
                 Some(&profile.data),
                 "skipped",
                 Some("Kept by request.".into()),
@@ -2486,7 +2597,7 @@ fn apply(
         if args.remove_library && profile.select_library {
             cleanup_report(
                 report,
-                "Remove library",
+                UninstallAction::RemoveLibrary,
                 &profile.library,
                 Removal::Library(profile)
                     .validate(ctx, args, profiles, &profile.library)
@@ -2495,7 +2606,9 @@ fn apply(
                             && platform.directory_identity(&profile.library)?
                                 != profile.library_identity
                         {
-                            return Err(error("The library changed. Preview the uninstall again."));
+                            return Err(
+                                error("The library changed. Preview the uninstall again.").into()
+                            );
                         }
                         Ok(())
                     })
@@ -2528,7 +2641,7 @@ fn apply(
         .as_ref()
         .is_some_and(|profile| profile.data_dir != default);
     if !report.blocked() && deferred_secondary {
-        let prepare = || {
+        let prepare = || -> StepResult<DeferredDefault> {
             let owner = pending_owner
                 .as_ref()
                 .expect("secondary profiles have a pending list");
@@ -2567,7 +2680,7 @@ fn apply(
         if let Some(profile) = remove_default {
             cleanup_report(
                 report,
-                "Remove data folder",
+                UninstallAction::Folder,
                 &default,
                 clean_data(
                     ctx,
@@ -2602,14 +2715,14 @@ fn apply(
             {
                 let result = Removal::Runtime(profile)
                     .validate(ctx, args, profiles, &updates)
-                    .and_then(|()| recheck_profile(ctx, profile))
+                    .and_then(|()| Ok(recheck_profile(ctx, profile)?))
                     .and_then(|()| {
-                        clean_runtime(
+                        Ok(clean_runtime(
                             Removal::Runtime(profile),
                             &updates,
                             false,
                             case_insensitive(ctx),
-                        )
+                        )?)
                     });
                 match result {
                     Ok(_) => update_cleanup.push(DeferredUpdateCleanup {
@@ -2653,7 +2766,10 @@ fn apply(
     let reference = helper_reference(ctx);
     let record_helper = |receipt: &Path| save_helper_reference(&reference, receipt);
     let check = ReleaseRemovalCheck {
-        validate: &|root| validate_installation(ctx, args, profiles, root, inventory),
+        validate: &|root| {
+            validate_installation(ctx, args, profiles, root, inventory)
+                .map_err(StepError::into_error)
+        },
         windows_inventory: windows_plan.as_deref(),
         windows_update_cleanup: &update_cleanup,
         windows_before_launch: &record_helper,
@@ -2666,7 +2782,7 @@ fn apply(
         match validate_installation(ctx, args, profiles, root, inventory) {
             Ok(()) => true,
             Err(error) => {
-                report.outcome("Validate app removal", Some(root), Err(error));
+                report.outcome(UninstallAction::ValidateApp, Some(root), Err(error));
                 false
             }
         }
@@ -2775,7 +2891,7 @@ fn apply(
             }
 
             Ok(None) => {
-                report.outcome("Remove BroScribe app", Some(root), Ok(true));
+                report.outcome::<StepError>(UninstallAction::App, Some(root), Ok(true));
                 for cleanup in update_cleanup {
                     let profile = profiles
                         .iter()
@@ -2805,7 +2921,7 @@ fn apply(
                     }
                 }
             }
-            Err(error) => report.outcome("Remove BroScribe app", Some(root), Err(error)),
+            Err(error) => report.outcome(UninstallAction::App, Some(root), Err(error)),
         }
         return;
     }
@@ -2819,7 +2935,7 @@ fn apply(
         "No verified app installation was found.".into()
     };
     report.add(
-        "Remove BroScribe app",
+        UninstallAction::App,
         layout.installation.as_deref(),
         "skipped",
         Some(detail),
@@ -3051,13 +3167,13 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         return finish_report(ctx, dry_run, &report, &[]);
     }
     if let Err(error) = check_profile_selectors(ctx, &args) {
-        report.outcome("Validate removal selectors", None, Err(error));
+        report.outcome(UninstallAction::ValidateOptions, None, Err(error));
         return finish_report(ctx, dry_run, &report, &[]);
     }
     let layout = match ctx.deps.agents.uninstall.layout(&ctx.deps.agents.cli) {
         Ok(layout) => layout,
         Err(error) => {
-            report.outcome("Inspect installation and launchers", None, Err(error));
+            report.outcome(UninstallAction::Installation, None, Err(error));
             Layout::default()
         }
     };
@@ -3065,11 +3181,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         match kept_update_stages(root) {
             Ok(paths) => {
                 for path in paths {
-                    report.add("Keep quarantined update staging", Some(&path), "kept", None);
+                    report.add(UninstallAction::KeepQuarantine, Some(&path), "kept", None);
                 }
             }
             Err(error) => report.add(
-                "List quarantined update staging",
+                UninstallAction::ListQuarantine,
                 Some(root),
                 "warning",
                 Some(error.to_string()),
@@ -3082,7 +3198,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         Ok(state) => state,
         Err(error) => {
             report.outcome(
-                "Read pending uninstall profiles",
+                UninstallAction::Profiles,
                 Some(&default.join(PENDING_PROFILES)),
                 Err(error),
             );
@@ -3094,11 +3210,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         let reference = helper_reference(ctx);
         match inspect_previous_helper(&std::env::temp_dir(), &reference, &mut report) {
             Ok(receipt) => previous_helper = receipt,
-            Err(error) => report.outcome(
-                "Inspect previous after-exit helper",
-                Some(&reference),
-                Err(error),
-            ),
+            Err(error) => report.outcome(UninstallAction::Helper, Some(&reference), Err(error)),
         }
     }
     let mut profiles = paths_for(ctx, &args, &state, &mut report);
@@ -3107,19 +3219,19 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
             Ok(token) if dry_run => report.1 = Some(token),
             Ok(token) if Some(token.as_str()) == args.confirmation.as_deref() => {}
             Ok(_) => report.outcome(
-                "Check previewed removal targets",
+                UninstallAction::Targets,
                 None,
                 Err(error(
                     "The removal targets changed. Preview the uninstall again.",
                 )),
             ),
-            Err(error) => report.outcome("Check previewed removal targets", None, Err(error)),
+            Err(error) => report.outcome(UninstallAction::Targets, None, Err(error)),
         }
     }
     let selectors = check_removal_selectors(ctx, &args, &profiles);
     let selectors_valid = selectors.is_ok();
     if let Err(error) = selectors {
-        report.outcome("Validate removal selectors", None, Err(error));
+        report.outcome(UninstallAction::ValidateOptions, None, Err(error));
     }
     if let Some(root) = &layout.installation
         && !args.keep_app
@@ -3149,16 +3261,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
             guidance
         })
     {
-        report.outcome(
-            "Check the terminal's current folder",
-            Some(root),
-            Err(error),
-        );
+        report.outcome(UninstallAction::Terminal, Some(root), Err(error));
     }
     let current_state = broscribe_update_runner::state_dir(&stable_path(ctx.data_dir()));
     if let Err(error) = broscribe_updates::inspect_update_directory(&current_state) {
         report.outcome(
-            "Read current update state",
+            UninstallAction::ReadUpdate,
             Some(&current_state),
             Err(error),
         );
@@ -3172,35 +3280,25 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
                     .is_some_and(|pid| ctx.deps.process.is_alive(pid)) =>
             {
                 report.outcome(
-                    "Check for an active update runner",
+                    UninstallAction::Runner,
                     Some(&updates),
-                    Err(error(
-                        "An update runner is active. Let it finish before uninstalling.",
-                    )),
+                    Err(StepError::known(UninstallDetail::Updating, None)),
                 );
             }
             Err(error) if same_path(&updates, &current_state) => {
-                report.outcome(
-                    "Check for an active update runner",
-                    Some(&updates),
-                    Err(error),
-                );
+                report.outcome(UninstallAction::Runner, Some(&updates), Err(error));
             }
             Err(error) => report.warn_update_state(&updates, error),
             Ok(_) => {}
         }
         if let Err(error) = check_profile(ctx, &args, profile) {
-            report.outcome(
-                "Check for recording and processing work",
-                Some(&profile.data),
-                Err(error),
-            );
+            report.outcome(UninstallAction::Recording, Some(&profile.data), Err(error));
         }
         if profile.exists
             && !(args.from_settings && stable_path(ctx.data_dir()) == profile.data)
             && let Err(error) = check_app(&profile.data)
         {
-            report.outcome("Check desktop app", Some(&profile.data), Err(error));
+            report.outcome(UninstallAction::CheckApp, Some(&profile.data), Err(error));
         }
     }
     let update_lock = layout.installation.as_ref().and_then(|root| {
@@ -3209,7 +3307,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         match lock_existing(lock) {
             Ok(lock) => lock,
             Err(error) => {
-                report.outcome("Check for an update in progress", Some(lock), Err(error));
+                report.outcome(UninstallAction::CheckUpdate, Some(lock), Err(error));
                 None
             }
         }
@@ -3231,7 +3329,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         match inventory {
             Ok(inventory) => inventory,
             Err(error) => {
-                report.outcome("Read release inventory", Some(root), Err(error));
+                report.outcome(UninstallAction::Inventory, Some(root), Err(error));
                 None
             }
         }
@@ -3357,7 +3455,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
                 }
             }
             for step in &mut report.0 {
-                if step.action == "Remove data folder"
+                if step.action_id == Some(UninstallAction::Folder)
                     && step.path.as_deref() == profile.data.to_str()
                     && (matches!(step.status, "done" | "partial")
                         || step.status == "skipped"
@@ -3376,17 +3474,19 @@ fn finish_report(
     ctx: &mut Ctx<'_>,
     dry_run: bool,
     report: &Report,
-    manual_steps: &[&str],
+    manual_steps: &[UninstallManualStep],
 ) -> Result<()> {
     if report.blocked() {
         ctx.exit_code = Some(if dry_run { 2 } else { 1 });
     }
+    let manual_step_text: Vec<&str> = manual_steps.iter().map(|step| step.english()).collect();
     let value = json!({
         "uninstall_report": true,
         "dry_run": dry_run,
         "ready": !report.blocked(),
         "steps": report.0,
-        "manual_steps": manual_steps,
+        "manual_steps": manual_step_text,
+        "manual_step_ids": manual_steps,
         "confirmation": report.1,
     });
     if let Some(path) = &report.2 {
@@ -3405,7 +3505,7 @@ fn finish_report(
             }
             writeln!(out)?;
         }
-        for line in manual_steps {
+        for line in &manual_step_text {
             writeln!(out, "{line}")?;
         }
         if dry_run {
@@ -3419,19 +3519,19 @@ fn finish_report(
 }
 
 /// Observe an existing instance lock without creating any files.
-fn check_app(data_dir: &Path) -> Result<()> {
+fn check_app(data_dir: &Path) -> StepResult<()> {
     let path = data_dir.join("run/app.lock");
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io_at(&path, e)),
+        Err(e) => return Err(Error::io_at(&path, e).into()),
     };
     match file.try_lock_shared() {
         Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => Err(error(
-            "Quit the BroScribe window for this profile before uninstalling.",
-        )),
-        Err(std::fs::TryLockError::Error(e)) => Err(Error::io_at(&path, e)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(StepError::known(UninstallDetail::ProfileOpen, None))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::io_at(&path, e).into()),
     }
 }
 
@@ -3655,5 +3755,41 @@ mod journal_tests {
         std::fs::create_dir(&runtime).unwrap();
         remove_empty_runtime_dir(&runtime, true);
         assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn uninstall_report_steps_emit_structured_ids_and_paths() {
+        let mut report = Report::default();
+        let folder = PathBuf::from("/synthetic/journal/s-1");
+        report.outcome(
+            UninstallAction::Recording,
+            Some(Path::new("/synthetic/data")),
+            Err(StepError::known(
+                UninstallDetail::SavedAudio,
+                Some(folder.clone()),
+            )),
+        );
+        report.add_detail(
+            UninstallAction::Helper,
+            Some(Path::new("/synthetic/ref")),
+            "warning",
+            UninstallDetail::MissingHelper,
+            Some(Path::new("/synthetic/helper")),
+        );
+        let steps = serde_json::to_value(&report.0).unwrap();
+        assert_eq!(steps[0]["action_id"], "recording");
+        assert_eq!(steps[0]["action"], UninstallAction::Recording.english());
+        assert_eq!(steps[0]["detail_id"], "saved_audio");
+        assert_eq!(steps[0]["detail_path"], "/synthetic/journal/s-1");
+        assert_eq!(steps[0]["code"], "invalid_input");
+        assert!(
+            steps[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&UninstallDetail::SavedAudio.english(Some(&folder)))
+        );
+        assert_eq!(steps[1]["action_id"], "helper");
+        assert_eq!(steps[1]["detail_id"], "missing_helper");
+        assert_eq!(steps[1]["detail_path"], "/synthetic/helper");
     }
 }

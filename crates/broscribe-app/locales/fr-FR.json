@@ -2868,7 +2868,7 @@
   "feedback.settings.repair_deletions": "Suppressions inachevées",
   "feedback.settings.repair_full": "L’index de recherche doit maintenant être entièrement reconstruit.",
   "feedback.settings.repair_identity": "Échantillons de voix illisibles",
-  "feedback.settings.repair_imports": "L’index des enregistrements importés doit maintenant être réparé.",
+  "feedback.settings.repair_imports": "L’index des réunions enregistrées doit maintenant être réparé.",
   "feedback.settings.repair_meetings_changed": "Des fichiers de réunions ont changé depuis l’aperçu.",
   "feedback.settings.repair_more": "Depuis l’aperçu, d’autres réunions ou personnes nécessitent une réparation de l’index.",
   "feedback.settings.repair_partial": "La bibliothèque a été partiellement réparée.",

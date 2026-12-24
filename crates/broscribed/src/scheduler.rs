@@ -520,6 +520,7 @@ fn job_progress(job: &Job, phase: &str, message: Option<String>) -> JobProgress 
         phase: phase.into(),
         fraction: None,
         message,
+        retention_stop: None,
     }
 }
 
@@ -527,6 +528,7 @@ fn job_progress(job: &Job, phase: &str, message: Option<String>) -> JobProgress 
 /// and phases, never transcript text or names). `local_session` is resolved
 /// once on a blocking thread for `RECORD_FINAL_KIND` jobs so per-line progress
 /// delivery never re-canonicalizes journal paths.
+#[allow(clippy::too_many_arguments)]
 fn progress_with_session(
     s: &Shared,
     job: &Job,
@@ -535,9 +537,11 @@ fn progress_with_session(
     fraction: Option<f64>,
     message: Option<String>,
     failure_attempt: Option<String>,
+    retention_stop: Option<broscribe_core::retention::StopReason>,
 ) {
     let mut event = job_progress(job, phase, message);
     event.failure_attempt = failure_attempt;
+    event.retention_stop = retention_stop;
     // Without the percent: the state reads that from the job's current lease.
     lock(&s.jobs).running = Some(event.clone());
     if job.kind == RECORD_FINAL_KIND
@@ -674,6 +678,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                 None,
                 None,
                 None,
+                None,
             );
             s.publish_state();
             clear.disarm();
@@ -770,6 +775,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                             line.fraction,
                             line.message,
                             failure_attempt,
+                            line.retention_stop,
                         );
                     })
                     .await;
@@ -908,6 +914,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
             done.then_some(1.0),
             message,
             failure_attempt,
+            None,
         );
         lock(&s2.jobs).running = None;
         if done
@@ -1338,6 +1345,7 @@ pub(crate) mod tests {
             Some(0.4),
             None,
             None,
+            None,
         );
         let expected = StoppedRecordingState::Running {
             fraction: Some(0.05),
@@ -1355,7 +1363,16 @@ pub(crate) mod tests {
             assert_eq!(state.stopped[0].state, expected);
         }
         let done = Some(1.0);
-        progress_with_session(&d.shared, &job, Some(session), "done", done, None, None);
+        progress_with_session(
+            &d.shared,
+            &job,
+            Some(session),
+            "done",
+            done,
+            None,
+            None,
+            None,
+        );
         let state = |event| matches!(event, Event::State(_));
         assert!(!std::iter::from_fn(|| events.try_next()).any(state));
 
@@ -1515,7 +1532,7 @@ pub(crate) mod tests {
             .unwrap();
         for phase in ["started", "progress", "failed"] {
             let job = queue.get(&id).unwrap();
-            progress_with_session(&daemon.shared, &job, None, phase, None, None, None);
+            progress_with_session(&daemon.shared, &job, None, phase, None, None, None, None);
             let event = events.try_next().unwrap();
             let Event::JobProgress(job) = event else {
                 panic!("expected job progress")
@@ -2568,6 +2585,7 @@ pub(crate) mod tests {
                 fraction: None,
                 failure_attempt: None,
                 message: None,
+                retention_stop: None,
             });
         }
         let (changed, _) = rerank_queued_stopped(&d.shared);

@@ -52,6 +52,8 @@ pub struct WorkerLine {
     pub fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_stop: Option<broscribe_core::retention::StopReason>,
 }
 
 impl WorkerLine {

@@ -394,6 +394,18 @@ fn job_meeting(state: &AppState, id: Option<&MeetingId>) -> Option<ActivityMeeti
     })
 }
 
+fn retention_stop_key(reason: &broscribe_core::retention::StopReason) -> Key {
+    use broscribe_core::retention::StopReason;
+    match reason {
+        StopReason::TargetChanged => Key::MaintenanceStopRecording,
+        StopReason::PolicyChanged => Key::MaintenanceStopPolicy,
+        StopReason::PendingWriteFailed => Key::MaintenanceStopPending,
+        StopReason::ProgressWriteFailed => Key::MaintenanceStopProgress,
+        StopReason::Failed { code, .. } if code == "library_busy" => Key::MaintenanceStopBusy,
+        StopReason::Failed { .. } => Key::MaintenanceStopFailed,
+    }
+}
+
 fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
     let mut seen = HashSet::new();
     state
@@ -408,13 +420,20 @@ fn running_jobs(state: &AppState, include_daemon: bool) -> Vec<JobLine> {
             kind: job.kind.clone(),
             label: job_label(state, &job.job_id, job.kind.as_deref()),
             meeting: job_meeting(state, job.meeting_id.as_ref()),
-            phase: job
-                .message
-                .as_deref()
-                .filter(|_| job.kind.as_deref() != Some(REIDENTIFY_KIND))
-                .map(str::trim)
-                .filter(|words| !words.is_empty())
-                .map(worker_phase),
+            phase: (job.kind.as_deref() != Some(REIDENTIFY_KIND))
+                .then(|| {
+                    job.retention_stop
+                        .as_ref()
+                        .map(|reason| SemanticText::Static(retention_stop_key(reason)))
+                        .or_else(|| {
+                            job.message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|words| !words.is_empty())
+                                .map(worker_phase)
+                        })
+                })
+                .flatten(),
         })
         .collect()
 }
@@ -434,19 +453,7 @@ fn worker_phase(words: &str) -> SemanticText {
         _ if words.starts_with("retention after completion failed: ") => {
             Key::ActivityPhaseRetentionFailed
         }
-        _ => {
-            return [
-                Key::MaintenanceStopRecording,
-                Key::MaintenanceStopPolicy,
-                Key::MaintenanceStopPending,
-                Key::MaintenanceStopProgress,
-                Key::MaintenanceStopBusy,
-                Key::MaintenanceStopFailed,
-            ]
-            .into_iter()
-            .find(|key| words == i18n::t_in(Locale::EnUs, *key))
-            .map_or_else(|| SemanticText::Raw(words.to_owned()), SemanticText::Static);
-        }
+        _ => return SemanticText::Raw(words.to_owned()),
     };
     SemanticText::Static(key)
 }
@@ -3669,6 +3676,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: Some(0.43),
                         message: None,
+                        retention_stop: None,
                     },
                     JobSource::LocalWorker,
                 );
@@ -3913,26 +3921,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retention_progress_recognizes_worker_sentences_and_hides_diagnostics() {
+    #[gpui::test]
+    fn retention_progress_uses_structured_stop_reason_and_hides_diagnostics(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use broscribe_core::retention::StopReason;
+        let (_dir, state) = activity_state(cx);
         let failure = |code: &str| StopReason::Failed {
             code: code.into(),
             message: String::new(),
         };
-        for reason in [
-            StopReason::TargetChanged,
-            StopReason::PolicyChanged,
-            StopReason::PendingWriteFailed,
-            StopReason::ProgressWriteFailed,
-            failure("library_busy"),
-            failure("io"),
+        for (reason, expected) in [
+            (StopReason::TargetChanged, Key::MaintenanceStopRecording),
+            (StopReason::PolicyChanged, Key::MaintenanceStopPolicy),
+            (StopReason::PendingWriteFailed, Key::MaintenanceStopPending),
+            (
+                StopReason::ProgressWriteFailed,
+                Key::MaintenanceStopProgress,
+            ),
+            (failure("library_busy"), Key::MaintenanceStopBusy),
+            (failure("io"), Key::MaintenanceStopFailed),
         ] {
-            let note = reason.summary(None, []);
-            assert!(
-                matches!(worker_phase(&note), SemanticText::Static(_)),
-                "{note}"
-            );
+            let wire = serde_json::json!({
+                "event": "progress",
+                "job_id": "j-retention",
+                "kind": "import",
+                "message": "reworded retention prose",
+                "retention_stop": reason,
+            })
+            .to_string();
+            let event = crate::jobs::parse_progress_line(&wire).unwrap();
+            assert_eq!(event.retention_stop, Some(reason));
+            state.update(cx, |s, _| {
+                s.jobs_mut().apply(event, JobSource::LocalWorker);
+            });
+            let phase = state.read_with(cx, |s, _| {
+                running_jobs(s, true)
+                    .into_iter()
+                    .find(|j| j.id == "j-retention")
+                    .and_then(|j| j.phase)
+                    .unwrap()
+            });
+            for locale in Locale::ALL {
+                assert_eq!(phase.resolve(locale), i18n::t_in(locale, expected));
+            }
         }
         let failure = worker_phase("retention after completion failed: /private/synthetic");
         for locale in Locale::ALL {
@@ -3986,6 +4018,7 @@ mod tests {
                     failure_attempt: None,
                     fraction: None,
                     message: Some("retention after completion failed: /private/synthetic".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -3998,6 +4031,7 @@ mod tests {
                     failure_attempt: None,
                     fraction: Some(0.5),
                     message: Some("decoding".into()),
+                    retention_stop: None,
                 },
                 JobSource::LocalWorker,
             );
@@ -4221,6 +4255,7 @@ mod tests {
                         failure_attempt: None,
                         fraction: Some(0.5),
                         message: Some("Transcribing".into()),
+                        retention_stop: None,
                     },
                     JobSource::Daemon,
                 );
@@ -4234,6 +4269,7 @@ mod tests {
                     failure_attempt: Some("queue:1".into()),
                     fraction: None,
                     message: Some("stale failure".into()),
+                    retention_stop: None,
                 },
                 JobSource::Daemon,
             );

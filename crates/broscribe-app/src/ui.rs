@@ -8534,6 +8534,7 @@ mod tests {
                     fraction: Some(0.42),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -10094,6 +10095,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             )
@@ -10811,6 +10813,7 @@ mod tests {
                         fraction: Some(0.42),
                         failure_attempt: None,
                         message: None,
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -11396,6 +11399,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: queue.get(&job).unwrap().failure_attempt(),
                         message: Some(TRANSCRIPT_CHANGED.into()),
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -11415,6 +11419,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: Some("synthetic-transient-attempt".into()),
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -11471,6 +11476,7 @@ mod tests {
                             message: Some(
                                 broscribe_core::learning::LearningReport::default().summary(),
                             ),
+                            retention_stop: None,
                         },
                         cx,
                     );
@@ -12947,6 +12953,7 @@ mod tests {
                             fraction,
                             failure_attempt: None,
                             message: message.map(str::to_owned),
+                            retention_stop: None,
                         },
                         cx,
                     );
@@ -12985,6 +12992,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13014,6 +13022,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: Some("inference error: /synthetic/private/response".into()),
+            retention_stop: None,
         };
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
@@ -13126,6 +13135,7 @@ mod tests {
                 fraction: None,
                 failure_attempt,
                 message: Some("synthetic failure".into()),
+                retention_stop: None,
             }
         };
         let publish = |visual: &mut gpui::VisualTestContext, event: &broscribe_ipc::JobProgress| {
@@ -13510,6 +13520,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: draft_attempt.clone(),
                     message: Some("worker exited without completing the job".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13562,6 +13573,7 @@ mod tests {
                     fraction: Some(1.0),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13601,6 +13613,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: import_attempt.clone(),
                     message: Some("worker crashed".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -13680,6 +13693,7 @@ mod tests {
                     fraction: None,
                     failure_attempt: Some(kept_attempt.clone()),
                     message: Some("decode error: bad audio".into()),
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -14610,6 +14624,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: None,
                         message: message.map(Into::into),
+                        retention_stop: None,
                     },
                     cx,
                 )
@@ -15304,6 +15319,7 @@ mod tests {
                         fraction: None,
                         failure_attempt: None,
                         message: Some(message.into()),
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -15419,6 +15435,7 @@ mod tests {
                         fraction: Some(fraction),
                         failure_attempt: None,
                         message: Some(message.into()),
+                        retention_stop: None,
                     },
                     cx,
                 )
@@ -17020,6 +17037,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                     fraction: Some(0.1),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );
@@ -17062,6 +17080,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                         fraction: Some(fraction),
                         failure_attempt: None,
                         message: None,
+                        retention_stop: None,
                     },
                     cx,
                 );
@@ -17083,6 +17102,7 @@ fn late() -> String { format!(\"{error}\") }\n";
                     fraction: None,
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
                 cx,
             );

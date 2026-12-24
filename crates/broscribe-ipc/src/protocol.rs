@@ -1238,6 +1238,8 @@ pub struct JobProgress {
     pub fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_stop: Option<broscribe_core::retention::StopReason>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2137,6 +2139,7 @@ mod tests {
                 fraction: Some(0.5),
                 failure_attempt: None,
                 message: None,
+                retention_stop: None,
             }),
             Event::Preview {
                 session_id: "s-1".into(),

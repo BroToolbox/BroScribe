@@ -2925,7 +2925,7 @@
   "feedback.settings.repair_deletions": "Unfinished deletions",
   "feedback.settings.repair_full": "The search index now needs a full rebuild.",
   "feedback.settings.repair_identity": "Unreadable voice samples",
-  "feedback.settings.repair_imports": "Imported recordings now need index repair.",
+  "feedback.settings.repair_imports": "Saved meetings now need index repair.",
   "feedback.settings.repair_meetings_changed": "Meeting files changed since the preview.",
   "feedback.settings.repair_more": "More meetings or people need index repair since the preview.",
   "feedback.settings.repair_partial": "Library repair partly done.",

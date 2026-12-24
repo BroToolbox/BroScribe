@@ -2411,10 +2411,12 @@ fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
     assert!(!meeting_only.health.backfill_pending());
     downgrade_to_v13(&clean_lib);
     let now_backfill = Index::repair_scope(&clean_lib).unwrap();
-    assert_eq!(
-        meeting_only.check(&now_backfill).unwrap_err().code(),
-        crate::confirmation::CHANGED_CODE
-    );
+    assert!(matches!(
+        meeting_only.check(&now_backfill),
+        Err(Error::RepairPreviewChanged(
+            crate::confirmation::RepairPreviewReason::UpgradeBackfillNeeded
+        ))
+    ));
 
     // Editing a person.md between backfill preview and confirmation fails closed.
     let mut edited = lib.load_person(&pid(ANA)).unwrap();
@@ -2426,10 +2428,12 @@ fn repair_scope_handles_crm_backfill_narrowing_and_drift() {
     .unwrap();
     let after_edit = Index::repair_scope(&lib).unwrap();
     assert_eq!(backfill_scope.health.people, after_edit.health.people);
-    assert_eq!(
-        backfill_scope.check(&after_edit).unwrap_err().code(),
-        crate::confirmation::CHANGED_CODE
-    );
+    assert!(matches!(
+        backfill_scope.check(&after_edit),
+        Err(Error::RepairPreviewChanged(
+            crate::confirmation::RepairPreviewReason::PeopleChanged
+        ))
+    ));
 
     // Narrowing backfill -> clean succeeds once repair finishes.
     lib.write(Index::repair_pending).unwrap();

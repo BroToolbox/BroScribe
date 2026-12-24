@@ -2329,6 +2329,7 @@ impl AppState {
                     fraction: progress.fraction,
                     failure_attempt: progress.failure_attempt.clone(),
                     message: progress.message.clone(),
+                    retention_stop: progress.retention_stop.clone(),
                 },
                 JobSource::Daemon,
             )
@@ -4501,6 +4502,7 @@ mod tests {
             fraction: Some(0.5),
             failure_attempt: None,
             message: Some("Transcribing".into()),
+            retention_stop: None,
         };
         let deliver = |cx: &mut TestAppContext, progress: &broscribe_ipc::JobProgress| {
             state.update(cx, |s, cx| s.daemon_progress(progress, cx));

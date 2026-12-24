@@ -4716,6 +4716,7 @@ mod tests {
                     fraction: Some(1.0),
                     failure_attempt: None,
                     message: Some(message),
+                    retention_stop: None,
                 },
                 cx,
             )

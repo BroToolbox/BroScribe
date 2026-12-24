@@ -13264,6 +13264,7 @@ mod tests {
                 fraction: Some(0.5),
                 message: None,
                 failure_attempt: None,
+                retention_stop: None,
             });
         }
         assert!(model.apply(&state_with_job, now));
@@ -13435,6 +13436,7 @@ mod tests {
                 fraction: Some(0.25),
                 message: None,
                 source: crate::jobs::JobSource::LocalWorker,
+                retention_stop: None,
             });
             cx.notify();
         });

@@ -836,6 +836,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
         cx.run_until_parked();
@@ -860,6 +861,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: message.map(str::to_owned),
+            retention_stop: None,
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
         cx.run_until_parked();

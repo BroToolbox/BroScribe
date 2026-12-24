@@ -103,6 +103,7 @@ fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
                 fraction: None,
                 failure_attempt: None,
                 message: None,
+                retention_stop: None,
             },
             cx,
         )

@@ -115,7 +115,9 @@ gpui::actions!(
 
 // ---- shared sample playback ----
 
-pub use broscribe_core::ops::{Clip, ClipFiles, ClipSource, PlaybackCache, clip_of, locate_clip};
+pub use broscribe_core::ops::{
+    Clip, ClipFiles, ClipSource, ClipUnavailableReason, PlaybackCache, clip_of, locate_clip,
+};
 
 /// What to do to play a clip.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,18 +146,13 @@ pub fn plan_clip(files: ClipFiles, clip: &Clip, natively: impl Fn(&Path) -> bool
         end_s: clip.end_s,
     };
     match files {
-        // Core supplies prose, not a reason code. Translate it once at this
-        // boundary and never display an unknown response or use it as state.
-        ClipFiles::Unavailable(message) => ClipPlan::Unavailable(match message.as_str() {
-            "The voice reading was deleted." => Key::PeopleStateReadingDeleted,
-            "The meeting was deleted." => Key::PeopleStateMeetingDeleted,
-            "This meeting has no recording." => Key::PeopleStateNoRecording,
-            "The recording this sample came from is no longer in the meeting." => {
-                Key::PeopleStateSampleReplaced
-            }
-            "The recording was deleted." => Key::PeopleStateRecordingDeleted,
-            "The recording file is missing." => Key::PeopleStateRecordingMissing,
-            _ => Key::PeopleStatePlaybackUnavailable,
+        ClipFiles::Unavailable(reason) => ClipPlan::Unavailable(match reason {
+            ClipUnavailableReason::VoiceReadingDeleted => Key::PeopleStateReadingDeleted,
+            ClipUnavailableReason::MeetingDeleted => Key::PeopleStateMeetingDeleted,
+            ClipUnavailableReason::NoRecording => Key::PeopleStateNoRecording,
+            ClipUnavailableReason::SampleRecordingReplaced => Key::PeopleStateSampleReplaced,
+            ClipUnavailableReason::RecordingDeleted => Key::PeopleStateRecordingDeleted,
+            ClipUnavailableReason::RecordingMissing => Key::PeopleStateRecordingMissing,
         }),
         ClipFiles::Found {
             audio,
@@ -5389,11 +5386,43 @@ mod tests {
                 sha256: "x".into(),
             }
         );
-        assert_eq!(
-            plan_clip(ClipFiles::Unavailable("gone".into()), &clip, |p| player
-                .can_play_natively(p)),
-            ClipPlan::Unavailable(Key::PeopleStatePlaybackUnavailable)
-        );
+        for (reason, expected) in [
+            (
+                ClipUnavailableReason::VoiceReadingDeleted,
+                Key::PeopleStateReadingDeleted,
+            ),
+            (
+                ClipUnavailableReason::MeetingDeleted,
+                Key::PeopleStateMeetingDeleted,
+            ),
+            (
+                ClipUnavailableReason::NoRecording,
+                Key::PeopleStateNoRecording,
+            ),
+            (
+                ClipUnavailableReason::SampleRecordingReplaced,
+                Key::PeopleStateSampleReplaced,
+            ),
+            (
+                ClipUnavailableReason::RecordingDeleted,
+                Key::PeopleStateRecordingDeleted,
+            ),
+            (
+                ClipUnavailableReason::RecordingMissing,
+                Key::PeopleStateRecordingMissing,
+            ),
+        ] {
+            assert_eq!(
+                plan_clip(ClipFiles::Unavailable(reason), &clip, |p| {
+                    player.can_play_natively(p)
+                }),
+                ClipPlan::Unavailable(expected)
+            );
+            for locale in i18n::Locale::ALL {
+                assert!(!i18n::t_in(locale, expected).is_empty());
+            }
+        }
+        assert_eq!(ClipUnavailableReason::ALL.len(), 6);
     }
 
     #[test]

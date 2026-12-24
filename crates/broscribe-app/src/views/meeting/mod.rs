@@ -15657,6 +15657,7 @@ mod tests {
                     fraction: Some(told),
                     failure_attempt: None,
                     message: None,
+                    retention_stop: None,
                 },
             ));
             app.update(&mut visual, |app, cx| app.apply_worker_batch(batch, cx));
@@ -16176,6 +16177,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         };
         app.update(&mut visual, |app, cx| app.daemon_progress(&progress, cx));
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);

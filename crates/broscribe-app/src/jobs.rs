@@ -154,6 +154,8 @@ pub struct ProgressEvent {
     pub fraction: Option<f64>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub retention_stop: Option<broscribe_core::retention::StopReason>,
 }
 
 /// Parses one stdout line; `None` for blank lines and anything that is not a
@@ -236,6 +238,8 @@ impl WorkerBatch {
                             last.kind = new.kind.clone().or(last.kind.take());
                             last.fraction = new.fraction.or(last.fraction);
                             last.message = new.message.clone().or(last.message.take());
+                            last.retention_stop =
+                                new.retention_stop.clone().or(last.retention_stop.take());
                             return;
                         }
                     }
@@ -458,6 +462,7 @@ pub struct ActiveJob {
     pub meeting_id: Option<broscribe_core::MeetingId>,
     pub fraction: Option<f64>,
     pub message: Option<String>,
+    pub retention_stop: Option<broscribe_core::retention::StopReason>,
     pub source: JobSource,
 }
 
@@ -687,11 +692,16 @@ impl JobsStatus {
                         if ev.message.is_some() || ev.event == ProgressEventKind::JobStarted {
                             job.message = ev.message;
                         }
+                        if ev.retention_stop.is_some() || ev.event == ProgressEventKind::JobStarted
+                        {
+                            job.retention_stop = ev.retention_stop;
+                        }
                         if *job != before {
                             if ev.event == ProgressEventKind::Progress
                                 && job.kind == before.kind
                                 && job.meeting_id == before.meeting_id
                                 && job.message == before.message
+                                && job.retention_stop == before.retention_stop
                             {
                                 ApplyOutcome::ProgressOnly
                             } else {
@@ -708,6 +718,7 @@ impl JobsStatus {
                             meeting_id: ev.meeting_id,
                             fraction,
                             message: ev.message,
+                            retention_stop: ev.retention_stop,
                             source,
                         });
                         ApplyOutcome::Changed
@@ -3894,6 +3905,7 @@ mod tests {
             fraction: Some(fraction),
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         })
     }
 
@@ -3933,6 +3945,7 @@ mod tests {
                 fraction: Some(1.0),
                 failure_attempt: None,
                 message: Some("decoding".into()),
+                retention_stop: None,
             })
         );
         assert!(
@@ -4011,6 +4024,7 @@ mod tests {
                 fraction: None,
                 failure_attempt: None,
                 message: None,
+                retention_stop: None,
             })
         };
         let extra = 10;
@@ -4823,6 +4837,7 @@ exit 3
                 failure_attempt: Some("queue:1".into()),
                 fraction: None,
                 message: Some("local error".into()),
+                retention_stop: None,
             },
             JobSource::LocalWorker,
         );
@@ -4835,6 +4850,7 @@ exit 3
                 failure_attempt: Some("queue:1".into()),
                 fraction: None,
                 message: Some("draft 1 failed".into()),
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4847,6 +4863,7 @@ exit 3
                 failure_attempt: Some("queue:1".into()),
                 fraction: None,
                 message: Some("draft 2 failed".into()),
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4861,6 +4878,7 @@ exit 3
                 failure_attempt: None,
                 fraction: Some(1.0),
                 message: None,
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4881,6 +4899,7 @@ exit 3
                 failure_attempt: None,
                 fraction: Some(1.0),
                 message: None,
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4902,6 +4921,7 @@ exit 3
                 failure_attempt: Some("queue:1".into()),
                 fraction: None,
                 message: Some("other session draft failed".into()),
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4914,6 +4934,7 @@ exit 3
                 failure_attempt: None,
                 fraction: Some(1.0),
                 message: None,
+                retention_stop: None,
             },
             JobSource::Daemon,
         );
@@ -4953,6 +4974,7 @@ exit 3
                     failure_attempt: None,
                     fraction: Some(0.25),
                     message: Some("running attempt 2".into()),
+                    retention_stop: None,
                 },
                 JobSource::Daemon,
             ),
@@ -4970,6 +4992,7 @@ exit 3
                     failure_attempt: None,
                     fraction: None,
                     message: Some("transient".into()),
+                    retention_stop: None,
                 },
                 JobSource::Daemon,
             ),

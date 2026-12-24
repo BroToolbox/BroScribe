@@ -4,8 +4,9 @@ use super::*;
 use crate::i18n::{self, Key};
 use crate::ui::kit::Checkbox;
 use crate::ui::kit::DialogBody as _;
+use broscribe_core::uninstall::{UninstallAction, UninstallDetail, UninstallManualStep};
 use gpui::component::WindowExt as _;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Selection {
@@ -29,106 +30,146 @@ impl Selection {
     }
 }
 
+fn deserialize_known<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(Option::<serde_json::Value>::deserialize(deserializer)?
+        .and_then(|value| serde_json::from_value(value).ok()))
+}
+
+fn deserialize_known_vec<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Vec<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| serde_json::from_value(value).ok())
+        .collect())
+}
+
 #[derive(Clone, Deserialize)]
 struct Report {
     ready: bool,
     confirmation: Option<String>,
     steps: Vec<Step>,
     manual_steps: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_known_vec")]
+    manual_step_ids: Vec<Option<UninstallManualStep>>,
 }
 
 #[derive(Clone, Deserialize)]
 struct Step {
-    action: String,
+    #[serde(default, deserialize_with = "deserialize_known")]
+    action_id: Option<UninstallAction>,
     path: Option<String>,
     status: String,
+    #[serde(default, deserialize_with = "deserialize_known")]
+    detail_id: Option<UninstallDetail>,
+    #[serde(default)]
+    detail_path: Option<String>,
     detail: Option<String>,
     code: Option<String>,
 }
 
-// The CLI sends English action names, including on earlier releases. Use
-// only its fixed vocabulary for display. In particular, a failed step's
-// detail can contain an OS error, a command line or a previous helper log.
-fn plan_key(value: &str, known: &[Key]) -> Option<Key> {
-    known
-        .iter()
-        .copied()
-        .find(|&key| i18n::t_in(Locale::EnUs, key) == value)
+fn manual_step_key(step: UninstallManualStep) -> Key {
+    match step {
+        UninstallManualStep::ReviewPermissions => Key::UninstallPermissions,
+        UninstallManualStep::ReviewLoginItems => Key::UninstallLogin,
+    }
 }
 
-fn manual_step_in(locale: Locale, value: &str) -> &'static str {
-    let key = plan_key(value, &[Key::UninstallPermissions, Key::UninstallLogin])
-        .unwrap_or(Key::UninstallManual);
+fn manual_step_in(locale: Locale, step: Option<UninstallManualStep>) -> &'static str {
+    let key = step.map_or(Key::UninstallManual, manual_step_key);
     i18n::t_in(locale, key)
 }
 
-// These three CLI remedies use terminal flags. In Settings, show the
-// actual checkbox for keeping audio and identify terminal-only choices.
-const SAVED_AUDIO: &str = "A saved recording's original audio is kept at {path}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it.";
-const ORPHAN_AUDIO: &str = "Unsaved or processing recordings may remain at {path}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files.";
-const UNSAVED_AUDIO: &str = "This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved to permanently delete those journals.";
+fn action_key(action: UninstallAction) -> Key {
+    match action {
+        UninstallAction::DiscoverLogin => Key::UninstallDiscoverLogin,
+        UninstallAction::DiscoverShortcuts => Key::UninstallDiscoverShortcuts,
+        UninstallAction::InspectProfile => Key::UninstallInspectProfile,
+        UninstallAction::CheckProfile => Key::UninstallCheckProfile,
+        UninstallAction::Retire => Key::UninstallRetire,
+        UninstallAction::Stop => Key::UninstallStop,
+        UninstallAction::Credentials => Key::UninstallCredentials,
+        UninstallAction::Google => Key::UninstallGoogle,
+        UninstallAction::Tools => Key::UninstallTools,
+        UninstallAction::Desktop => Key::UninstallDesktop,
+        UninstallAction::Cache => Key::UninstallCache,
+        UninstallAction::Folder => Key::UninstallFolder,
+        UninstallAction::RemoveLibrary => Key::UninstallRemoveLibrary,
+        UninstallAction::App => Key::UninstallApp,
+        UninstallAction::Profile => Key::UninstallProfile,
+        UninstallAction::Receipts => Key::UninstallReceipts,
+        UninstallAction::KeepLock => Key::UninstallKeepLock,
+        UninstallAction::KeepOther => Key::UninstallKeepOther,
+        UninstallAction::KeepDirectory => Key::UninstallKeepDirectory,
+        UninstallAction::KeepQuarantine => Key::UninstallKeepQuarantine,
+        UninstallAction::ListQuarantine => Key::UninstallListQuarantine,
+        UninstallAction::CheckApp => Key::UninstallCheckApp,
+        UninstallAction::Runner => Key::UninstallRunner,
+        UninstallAction::CheckUpdate => Key::UninstallCheckUpdate,
+        UninstallAction::Recording => Key::UninstallRecording,
+        UninstallAction::Targets => Key::UninstallTargets,
+        UninstallAction::Terminal => Key::UninstallTerminal,
+        UninstallAction::Installation => Key::UninstallInstallation,
+        UninstallAction::Helper => Key::UninstallHelper,
+        UninstallAction::ReadHelper => Key::UninstallReadHelper,
+        UninstallAction::ReadUpdate => Key::UninstallReadUpdate,
+        UninstallAction::Profiles => Key::UninstallProfiles,
+        UninstallAction::Inventory => Key::UninstallInventory,
+        UninstallAction::SecondaryUpdate => Key::UninstallSecondaryUpdate,
+        UninstallAction::ValidateApp => Key::UninstallValidateApp,
+        UninstallAction::ValidateCache => Key::UninstallValidateCache,
+        UninstallAction::ValidateData => Key::UninstallValidateData,
+        UninstallAction::ValidateLibrary => Key::UninstallValidateLibrary,
+        UninstallAction::ValidateClaims => Key::UninstallValidateClaims,
+        UninstallAction::ValidateOptions => Key::UninstallValidateOptions,
+    }
+}
+
+fn detail_key(detail: UninstallDetail) -> Key {
+    match detail {
+        UninstallDetail::ProfileDone => Key::UninstallProfileDone,
+        UninstallDetail::ProfileChanged => Key::UninstallProfileChanged,
+        UninstallDetail::NoProfile => Key::UninstallNoProfile,
+        UninstallDetail::LockNote => Key::UninstallLockNote,
+        UninstallDetail::Foreign => Key::UninstallForeign,
+        UninstallDetail::Updating => Key::UninstallUpdating,
+        UninstallDetail::AgentUnknown => Key::UninstallAgentUnknown,
+        UninstallDetail::ProtectedProfile => Key::UninstallProtectedProfile,
+        UninstallDetail::ProtectedLibrary => Key::UninstallProtectedLibrary,
+        UninstallDetail::ProtectedTarget => Key::UninstallProtectedTarget,
+        UninstallDetail::ProfileOpen => Key::UninstallProfileOpen,
+        UninstallDetail::ProfileDirectory => Key::UninstallProfileDirectory,
+        UninstallDetail::ProfileConfig => Key::UninstallProfileConfig,
+        UninstallDetail::NoConfig => Key::UninstallNoConfig,
+        UninstallDetail::Active => Key::UninstallActive,
+        UninstallDetail::Job => Key::UninstallJob,
+        UninstallDetail::Unsaved => Key::UninstallUnsaved,
+        UninstallDetail::SavedAudio => Key::UninstallSavedAudio,
+        UninstallDetail::OrphanAudio => Key::UninstallOrphan,
+        UninstallDetail::MissingHelper => Key::UninstallMissingHelper,
+        UninstallDetail::JournalLink => Key::UninstallJournalLink,
+        UninstallDetail::VerifyAudio => Key::UninstallVerifyAudio,
+        UninstallDetail::VerifyLibrary => Key::UninstallVerifyLibrary,
+    }
+}
 
 impl Step {
     fn detail_in(&self, locale: Locale) -> Option<String> {
-        let detail = self.detail.as_deref().filter(|s| !s.is_empty())?;
-        // Report::outcome uses Error::Display, including the error category.
-        let detail = if self.code.as_deref() == Some("invalid_input") {
-            detail.strip_prefix("invalid input: ").unwrap_or(detail)
-        } else {
-            detail
-        };
-        if detail == UNSAVED_AUDIO {
-            return Some(i18n::t_in(locale, Key::UninstallUnsaved).into());
-        }
-        if let Some(key) = plan_key(
-            detail,
-            &[
-                Key::UninstallProfileDone,
-                Key::UninstallProfileChanged,
-                Key::UninstallNoProfile,
-                Key::UninstallLockNote,
-                Key::UninstallForeign,
-                Key::UninstallUpdating,
-                Key::UninstallAgentUnknown,
-                Key::UninstallProtectedProfile,
-                Key::UninstallProtectedLibrary,
-                Key::UninstallProtectedTarget,
-                Key::UninstallProfileOpen,
-                Key::UninstallProfileDirectory,
-                Key::UninstallProfileConfig,
-                Key::UninstallNoConfig,
-                Key::UninstallActive,
-                Key::UninstallJob,
-            ],
-        ) {
-            return Some(i18n::t_in(locale, key).into());
-        }
-        // Only these plan templates include another path the user needs to
-        // identify before choosing what to remove. Do not parse error prose.
-        for key in [
-            Key::UninstallSavedAudio,
-            Key::UninstallOrphan,
-            Key::UninstallMissingHelper,
-            Key::UninstallJournalLink,
-            Key::UninstallVerifyAudio,
-            Key::UninstallVerifyLibrary,
-        ] {
-            let template = match key {
-                Key::UninstallSavedAudio => SAVED_AUDIO,
-                Key::UninstallOrphan => ORPHAN_AUDIO,
-                Key::UninstallMissingHelper => {
-                    "The helper folder {path} is missing. Applying this plan clears the obsolete reference."
-                }
-                _ => i18n::t_in(Locale::EnUs, key),
-            };
-            let Some((before, after)) = template.split_once("{path}") else {
-                continue;
-            };
-            if let Some(path) = detail
-                .strip_prefix(before)
-                .and_then(|s| s.strip_suffix(after))
-            {
-                return Some(if key == Key::UninstallSavedAudio {
+        if let Some(detail) = self.detail_id {
+            let key = detail_key(detail);
+            if !detail.needs_path() {
+                return Some(i18n::t_in(locale, key).into());
+            }
+            if let Some(path) = self.detail_path.as_deref().filter(|s| !s.is_empty()) {
+                return Some(if detail == UninstallDetail::SavedAudio {
                     i18n::fmt_in(
                         locale,
                         key,
@@ -142,6 +183,7 @@ impl Step {
                 });
             }
         }
+        let _ = self.detail.as_deref().filter(|s| !s.is_empty())?;
         match self.status.as_str() {
             "failed" => Some(
                 self.code
@@ -155,52 +197,7 @@ impl Step {
     }
 
     fn text_in(&self, locale: Locale) -> String {
-        let action_key = plan_key(
-            &self.action,
-            &[
-                Key::UninstallDiscoverLogin,
-                Key::UninstallDiscoverShortcuts,
-                Key::UninstallInspectProfile,
-                Key::UninstallCheckProfile,
-                Key::UninstallRetire,
-                Key::UninstallStop,
-                Key::UninstallCredentials,
-                Key::UninstallGoogle,
-                Key::UninstallTools,
-                Key::UninstallDesktop,
-                Key::UninstallCache,
-                Key::UninstallFolder,
-                Key::UninstallRemoveLibrary,
-                Key::UninstallApp,
-                Key::UninstallProfile,
-                Key::UninstallReceipts,
-                Key::UninstallKeepLock,
-                Key::UninstallKeepOther,
-                Key::UninstallKeepDirectory,
-                Key::UninstallKeepQuarantine,
-                Key::UninstallListQuarantine,
-                Key::UninstallCheckApp,
-                Key::UninstallRunner,
-                Key::UninstallCheckUpdate,
-                Key::UninstallRecording,
-                Key::UninstallTargets,
-                Key::UninstallTerminal,
-                Key::UninstallInstallation,
-                Key::UninstallHelper,
-                Key::UninstallReadHelper,
-                Key::UninstallReadUpdate,
-                Key::UninstallProfiles,
-                Key::UninstallInventory,
-                Key::UninstallSecondaryUpdate,
-                Key::UninstallValidateApp,
-                Key::UninstallValidateCache,
-                Key::UninstallValidateData,
-                Key::UninstallValidateLibrary,
-                Key::UninstallValidateClaims,
-                Key::UninstallValidateOptions,
-            ],
-        )
-        .unwrap_or(Key::UninstallOther);
+        let action_key = self.action_id.map_or(Key::UninstallOther, action_key);
         // A skipped removal in the preview means this item will stay.
         // Say so directly, without following "skipped" with a delete command.
         let kept = match (self.status.as_str(), action_key) {
@@ -381,11 +378,15 @@ impl SettingsView {
                         ));
                     }
                     body = body.child(steps);
-                    for (i, line) in report.manual_steps.iter().enumerate() {
+                    let manual_count = report.manual_step_ids.len().max(report.manual_steps.len());
+                    for i in 0..manual_count {
                         body = body.child(text_line(
                             ("uninstall-manual", i),
                             Role::Label,
-                            manual_step_in(locale, line),
+                            manual_step_in(
+                                locale,
+                                report.manual_step_ids.get(i).copied().flatten(),
+                            ),
                         ));
                     }
                 }
@@ -635,22 +636,29 @@ mod tests {
     #[test]
     fn failed_recording_checks_keep_the_remedy_but_hide_unknown_diagnostics() {
         let path = "/synthetic/{path}";
-        let failed = |message| {
-            let error = broscribe_core::Error::InvalidInput(message);
+        let failed = |detail: Option<UninstallDetail>, detail_path: Option<&str>, message: &str| {
+            let error = broscribe_core::Error::InvalidInput(message.into());
             serde_json::from_value::<Step>(serde_json::json!({
-                "status": "failed", "action": "Check for recording and processing work",
-                "code": error.code(), "detail": error.to_string(),
+                "status": "failed",
+                "action_id": UninstallAction::Recording,
+                "action": "reworded prose",
+                "code": error.code(),
+                "detail_id": detail,
+                "detail_path": detail_path,
+                "detail": error.to_string(),
             }))
             .unwrap()
         };
-        // Use the journal check's actual wording, independently of the
-        // English display catalogue, including the InvalidInput prefix.
-        let audio = failed(format!(
-            "Cannot verify the recording audio at {path}. Move this file away before removing BroScribe data."
-        ));
-        let link = failed(format!(
-            "Cannot verify journals at {path} because the path is a link."
-        ));
+        let audio = failed(
+            Some(UninstallDetail::VerifyAudio),
+            Some(path),
+            "reworded prose",
+        );
+        let link = failed(
+            Some(UninstallDetail::JournalLink),
+            Some(path),
+            "reworded prose",
+        );
         for locale in Locale::ALL {
             for (step, key) in [
                 (&audio, Key::UninstallVerifyAudio),
@@ -662,9 +670,17 @@ mod tests {
                 );
             }
         }
-        let saved = failed(SAVED_AUDIO.replace("{path}", path));
-        let orphan = failed(ORPHAN_AUDIO.replace("{path}", path));
-        let unsaved = failed(UNSAVED_AUDIO.into());
+        let saved = failed(
+            Some(UninstallDetail::SavedAudio),
+            Some(path),
+            "reworded prose",
+        );
+        let orphan = failed(
+            Some(UninstallDetail::OrphanAudio),
+            Some(path),
+            "reworded prose",
+        );
+        let unsaved = failed(Some(UninstallDetail::Unsaved), None, "reworded prose");
         for locale in Locale::ALL {
             let remedy = saved.text_in(locale);
             assert!(remedy.contains(path));
@@ -677,33 +693,108 @@ mod tests {
                         .contains("--remove-data --discard-unsaved")
                 );
             }
-            for key in [Key::UninstallActive, Key::UninstallJob] {
-                let step = failed(i18n::t_in(Locale::EnUs, key).into());
+            for (detail, key) in [
+                (UninstallDetail::Active, Key::UninstallActive),
+                (UninstallDetail::Job, Key::UninstallJob),
+            ] {
+                let step = failed(Some(detail), None, "reworded prose");
                 assert!(step.text_in(locale).contains(i18n::t_in(locale, key)));
             }
         }
-        let unknown = failed("unrecognized failure /synthetic/private".into());
+        let unknown = failed(None, None, "unrecognized failure /synthetic/private");
         for locale in Locale::ALL {
             assert!(!unknown.text_in(locale).contains("/synthetic"));
         }
     }
 
     #[test]
+    fn every_uninstall_id_localizes_and_unknown_ids_deserialize_safely() {
+        let path = "/synthetic/folder";
+        for action in UninstallAction::ALL {
+            let step: Step = serde_json::from_value(serde_json::json!({
+                "status": "planned",
+                "action_id": action,
+                "action": "reworded prose",
+            }))
+            .unwrap();
+            for locale in Locale::ALL {
+                assert_eq!(step.text_in(locale), i18n::t_in(locale, action_key(action)));
+            }
+        }
+        for detail in UninstallDetail::ALL {
+            let step: Step = serde_json::from_value(serde_json::json!({
+                "status": "failed",
+                "action_id": UninstallAction::Recording,
+                "action": "reworded prose",
+                "detail_id": detail,
+                "detail_path": detail.needs_path().then_some(path),
+                "detail": detail.english(detail.needs_path().then_some(std::path::Path::new(path))),
+            }))
+            .unwrap();
+            for locale in Locale::ALL {
+                let text = step.text_in(locale);
+                assert!(!text.is_empty());
+                if detail.needs_path() {
+                    assert!(text.contains(path), "{detail:?} in {locale:?}: {text}");
+                } else {
+                    assert!(
+                        text.contains(i18n::t_in(locale, detail_key(detail))),
+                        "{detail:?} in {locale:?}: {text}"
+                    );
+                }
+            }
+        }
+        for manual in UninstallManualStep::ALL {
+            for locale in Locale::ALL {
+                assert_eq!(
+                    manual_step_in(locale, Some(manual)),
+                    i18n::t_in(locale, manual_step_key(manual))
+                );
+            }
+        }
+        // Forward compatibility: unknown future enum IDs fall back cleanly without failing parse.
+        let future: Report = serde_json::from_value(serde_json::json!({
+            "ready": true,
+            "manual_steps": ["New manual step"],
+            "manual_step_ids": ["future_manual_step"],
+            "steps": [{
+                "status": "failed",
+                "action_id": "future_action",
+                "action": "Future action",
+                "detail_id": "future_detail",
+                "detail": "/synthetic/private",
+            }]
+        }))
+        .unwrap();
+        for locale in Locale::ALL {
+            let line = future.steps[0].text_in(locale);
+            assert!(line.contains(i18n::t_in(locale, Key::UninstallOther)));
+            assert!(!line.contains("/synthetic"));
+            assert_eq!(
+                manual_step_in(locale, future.manual_step_ids[0]),
+                i18n::t_in(locale, Key::UninstallManual)
+            );
+        }
+    }
+
+    #[test]
     fn profile_failures_identify_the_check_without_showing_os_errors() {
-        for key in [
-            Key::UninstallDiscoverLogin,
-            Key::UninstallDiscoverShortcuts,
-            Key::UninstallInspectProfile,
-            Key::UninstallCheckProfile,
+        for action in [
+            UninstallAction::DiscoverLogin,
+            UninstallAction::DiscoverShortcuts,
+            UninstallAction::InspectProfile,
+            UninstallAction::CheckProfile,
         ] {
             let step: Step = serde_json::from_value(serde_json::json!({
-                "status": "failed", "action": i18n::t_in(Locale::EnUs, key),
+                "status": "failed",
+                "action_id": action,
+                "action": action.english(),
                 "detail": "/synthetic/private"
             }))
             .unwrap();
             for locale in Locale::ALL {
                 let text = step.text_in(locale);
-                assert!(text.contains(i18n::t_in(locale, key)));
+                assert!(text.contains(i18n::t_in(locale, action_key(action))));
                 assert!(!text.contains("/synthetic"));
             }
         }
@@ -713,8 +804,17 @@ mod tests {
     fn only_a_scheduled_uninstall_requires_quit() {
         for status in ["failed", "skipped", "done", "pending"] {
             let report: Report = serde_json::from_value(serde_json::json!({
-                "ready":false, "manual_steps":[], "steps":[{"status":status, "action":"Remove library", "path":"/synthetic/library", "detail":"/synthetic/private-error"}]
-            })).unwrap();
+                "ready": false,
+                "manual_steps": [],
+                "steps": [{
+                    "status": status,
+                    "action_id": UninstallAction::RemoveLibrary,
+                    "action": "Remove library",
+                    "path": "/synthetic/library",
+                    "detail": "/synthetic/private-error"
+                }]
+            }))
+            .unwrap();
             for locale in Locale::ALL {
                 let line = report.steps[0].text_in(locale);
                 let key = if status == "skipped" {
@@ -753,5 +853,85 @@ mod tests {
         .command(true);
         assert!(command.contains(&"--remove-library".into()));
         assert!(!command.contains(&"--remove-data".into()));
+    }
+
+    #[test]
+    fn real_cli_uninstall_dry_run_emits_localized_ids_for_every_step() {
+        use broscribe_cli::{AgentEnv, Deps, UpdateDeps, run, system_clock};
+        use broscribe_models::{ExecutionContext, fakes::FakeModelProvider};
+        use broscribe_platform::fakes::{
+            FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
+            FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
+        };
+        use broscribe_platform::{DecoderChain, update::FakeUpdatePlatform};
+        use broscribe_updates::FakeTransport;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let data_dir = root.join("data");
+        let install = root.join("install");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        let mut agents = AgentEnv::isolated(&root);
+        agents.uninstall = Arc::new(broscribe_platform::uninstall::FakeDesktopUninstall {
+            installation: Some(install.clone()),
+            ..Default::default()
+        });
+        let deps = Deps {
+            clock: system_clock(),
+            paths: Box::new(FakePaths::new(&root)),
+            updates: UpdateDeps::with_transport(
+                Arc::new(FakeUpdatePlatform::new(install, "synthetic-test-target")),
+                Arc::new(FakeTransport::default()),
+            ),
+            models: Box::new(FakeModelProvider::default()),
+            decoder: DecoderChain::new(Vec::new()),
+            process: Box::new(FakeProcessProbe::new(1)),
+            mic: Box::new(FakeMicCapture::new(16_000)),
+            secrets: Arc::new(FakeSecretStore::default()),
+            browser: Arc::new(FakeBrowserLauncher::default()),
+            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+            autostart: Box::new(FakeAutostart::default()),
+            agents,
+            execution: ExecutionContext::new(
+                Arc::new(FakeProcessTreeControl::default()),
+                Arc::new(FakeTrustStore::default()),
+            ),
+            daemon_stop_wait: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv = [
+            "broscribe",
+            "--json",
+            "uninstall",
+            "--dry-run",
+            "--from-settings",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let code = run(argv, &deps, &mut out, &mut err);
+        assert_eq!(
+            code,
+            0,
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        let report: Report = serde_json::from_slice(&out).unwrap();
+        assert!(report.ready);
+        assert!(!report.steps.is_empty());
+        for step in &report.steps {
+            assert!(step.action_id.is_some(), "missing action_id on step");
+            for locale in Locale::ALL {
+                let text = step.text_in(locale);
+                assert!(
+                    !text.contains(i18n::t_in(locale, Key::UninstallOther)),
+                    "fell back to generic action in {locale:?}: {text}"
+                );
+            }
+        }
     }
 }

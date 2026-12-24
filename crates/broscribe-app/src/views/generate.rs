@@ -4209,6 +4209,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: None,
+            retention_stop: None,
         }));
         batch
     }
@@ -4434,6 +4435,7 @@ mod tests {
             fraction: None,
             failure_attempt: None,
             message: Some("synthetic provider error".into()),
+            retention_stop: None,
         }));
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();
@@ -4532,6 +4534,7 @@ mod tests {
             message: Some(format!(
                 "inference error: synthetic-zq8 returned {PRIVATE}/reply.json (exit status: 9)"
             )),
+            retention_stop: None,
         }));
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();

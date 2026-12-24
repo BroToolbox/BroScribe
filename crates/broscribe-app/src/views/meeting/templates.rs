@@ -3794,6 +3794,7 @@ mod tests {
                 fraction: None,
                 failure_attempt: None,
                 message: None,
+                retention_stop: None,
             }));
             app.apply_worker_batch(batch, cx);
         });

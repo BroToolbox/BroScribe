@@ -8345,9 +8345,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
         let preview = serde_json::json!({
-            "ready": true, "confirmation": "synthetic-preview", "manual_steps": [
+            "ready": true, "confirmation": "synthetic-preview",
+            "manual_steps": [
                 "Review BroScribe’s permissions in System Settings › Privacy & Security."
-            ], "steps": [{
+            ],
+            "manual_step_ids": ["review_permissions"],
+            "steps": [{
+                "action_id": "remove_library",
                 "action": "Remove library", "path": "/synthetic/library", "status": "skipped"
             }]
         });

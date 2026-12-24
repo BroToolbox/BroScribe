@@ -1070,10 +1070,9 @@ pub(super) fn library_repair(
                             if let Some(expected) = bound.as_deref() {
                                 admit_search(&ctx.config()?, data_dir, Some(expected)).map_err(|error| {
                                     if error.code() == confirmation::CHANGED_CODE {
-                                        Error::Service {
-                                            code: confirmation::CHANGED_CODE,
-                                            message: "The Search destination for speaker rechecks changed since the preview.".into(),
-                                        }
+                                        Error::RepairPreviewChanged(
+                                            confirmation::RepairPreviewReason::SearchDestinationChanged,
+                                        )
                                     } else {
                                         error
                                     }
@@ -1156,6 +1155,8 @@ pub(super) fn library_repair(
                 {
                     value["person_id"] = json!(person_id);
                     value["person_name"] = json!(person_name);
+                } else if let Error::RepairPreviewChanged(reason) = error {
+                    value["reason"] = json!(reason);
                 }
             } else {
                 finished_any = true;
