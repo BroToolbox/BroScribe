@@ -120,7 +120,10 @@ impl KnownMeetings {
         if now == *known {
             return Ok(Some(meeting));
         }
-        self.meetings[place] = now;
+        self.meetings[place] = KnownMeeting {
+            version: None,
+            ..now
+        };
         Ok(None)
     }
 
@@ -1526,6 +1529,7 @@ pub(crate) mod unreadable_lookup_tests {
         known.meetings[0].sha256 = Some("a".repeat(64));
         let found = known.find_by_sha(&fixture.lib, &"a".repeat(64), 1);
         assert_eq!(found.unwrap(), None);
+        assert!(known.meetings[0].version.is_none(), "it is read again");
     }
 
     #[test]

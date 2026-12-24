@@ -3953,6 +3953,15 @@ fn read_review_entries(
     } else {
         Index::open_unmigrated(lib.root())?.review_queue(None)?
     };
+    review_entries(lib, items, min_speech_s, files)
+}
+
+fn review_entries(
+    lib: &Library,
+    items: Vec<crate::index::ReviewItem>,
+    min_speech_s: f64,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<ReviewEntry>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }

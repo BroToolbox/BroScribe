@@ -1071,7 +1071,6 @@ fn re_resolve_remaining(
                     &mut kept,
                     &active_jobs,
                 )?;
-                kept_captions.extend(kept);
                 if let Some(approved) = &approved {
                     bindings.retain(|_, bound| {
                         lib.load_person(&bound.profile.id)
@@ -1089,6 +1088,7 @@ fn re_resolve_remaining(
                         continue;
                     }
                 }
+                let planned = matches!(visit, Visit::Planned(_));
                 match visit {
                     Visit::Skipped | Visit::Unchanged => {}
                     Visit::Busy => out.push(MeetingPlan::busy(id)),
@@ -1102,6 +1102,7 @@ fn re_resolve_remaining(
                             {
                                 Ok(()) => {}
                                 Err(Error::LibraryBusy(_)) => {
+                                    kept = None;
                                     return Ok(MeetingPlan::busy(id.clone()));
                                 }
                                 Err(e) => return Err(e),
@@ -1153,9 +1154,12 @@ fn re_resolve_remaining(
                             Ok(summary)
                         })?;
                         out.push(done);
-                        // The queue and the evidence are no longer those read.
-                        break;
                     }
+                }
+                kept_captions.extend(kept);
+                if planned {
+                    // The queue and the evidence are no longer those read.
+                    break;
                 }
             }
             Ok(())
@@ -1199,9 +1203,24 @@ mod tests {
         }
     }
 
-    /// `n` meetings, and what each sweep's write does once it read the queue.
-    /// With `stale`, no sample supports their automatic name any more.
-    fn sweep(n: u32, stale: bool, on_write: impl FnMut() + 'static) -> Fixture {
+    /// What each write of a sweep does once it read the queue, until dropped.
+    struct OnWrite;
+
+    impl OnWrite {
+        fn set(hook: impl FnMut() + 'static) -> Self {
+            super::ON_EVIDENCE_CHECK.set(Some(Box::new(hook)));
+            Self
+        }
+    }
+
+    impl Drop for OnWrite {
+        fn drop(&mut self) {
+            super::ON_EVIDENCE_CHECK.set(None);
+        }
+    }
+
+    /// `n` meetings. With `stale`, no sample supports their automatic name.
+    fn sweep(n: u32, stale: bool) -> Fixture {
         let fx = Fixture::new();
         crate::testutil::add_other_meetings(&fx.lib, n);
         let ana = Person::new(fx.lib.new_person_id(), "Ana Example");
@@ -1217,15 +1236,15 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        super::ON_EVIDENCE_CHECK.set(Some(Box::new(on_write)));
         fx
     }
 
     #[test]
     fn meetings_that_need_no_change_share_one_check_of_the_voice_evidence() {
+        let fx = sweep(12, false);
         let writes = Rc::new(Cell::new(0));
         let count = writes.clone();
-        let fx = sweep(12, false, move || count.set(count.get() + 1));
+        let _hook = OnWrite::set(move || count.set(count.get() + 1));
         let plans = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
         assert!(plans.is_empty());
         // A slow machine may need more than one write.
@@ -1235,7 +1254,7 @@ mod tests {
     #[test]
     fn a_job_claimed_during_the_sweep_keeps_its_meeting() {
         use broscribe_core::queue::Queue;
-        let fx = sweep(1, true, || ());
+        let fx = sweep(1, true);
         let id = fx.lib.list_meeting_ids().unwrap().remove(0);
         let queue = Queue::open(fx.lib.root()).unwrap();
         let input = serde_json::json!({ "meeting_id": &id });
@@ -1253,9 +1272,9 @@ mod tests {
         lease.release(&fx.lib).unwrap();
         let before = fx.lib.load_meeting(&id).unwrap();
         let (lib, mut retry) = (fx.lib.clone(), None);
-        super::ON_EVIDENCE_CHECK.set(Some(Box::new(move || {
+        let _hook = OnWrite::set(move || {
             retry.get_or_insert_with(|| claim(&lib));
-        })));
+        });
         let real = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
         assert_eq!(ReresolveCounts::total(&real).skipped_busy, 1);
         assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
@@ -1263,20 +1282,18 @@ mod tests {
 
     #[test]
     fn a_waiting_writer_gets_its_turn_between_two_writes() {
+        let fx = sweep(3, true);
         let writes = Arc::new(AtomicUsize::new(0));
-        let (count, (lib_for, library)) = (writes.clone(), mpsc::channel());
+        let (lib, count) = (fx.lib.clone(), writes.clone());
         let (turn_for, turn) = mpsc::channel();
-        let fx = sweep(3, true, move || {
+        let _hook = OnWrite::set(move || {
             if count.fetch_add(1, SeqCst) == 0 {
-                let (lib, seen): (broscribe_core::Library, _) =
-                    (library.recv().unwrap(), count.clone());
-                let root = lib.root().to_owned();
+                let (lib, seen, root) = (lib.clone(), count.clone(), lib.root().to_owned());
                 let writer = std::thread::spawn(move || lib.write(|_| Ok(seen.load(SeqCst))));
                 broscribe_platform::fakes::wait_for_queued_writer(&root);
                 turn_for.send(writer).unwrap();
             }
         });
-        lib_for.send(fx.lib.clone()).unwrap();
         let changed = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
         assert_eq!(changed.len(), 3);
         assert_eq!(turn.recv().unwrap().join().unwrap().unwrap(), 1);

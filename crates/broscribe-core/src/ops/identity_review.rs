@@ -415,9 +415,9 @@ fn group_candidates(
 
 /// Whether one of Review's groups, as the library is now, passes `check`. The
 /// `shown` meetings are read from their files. The rest of the queue decides
-/// how they group: it comes from the index only when that is complete and no
-/// profile waits for repair. Whenever the index cannot confirm the group, the
-/// files of the whole queue decide.
+/// how they group: it comes from the index only when that is complete and
+/// nothing waits for repair. Whenever the index cannot confirm the group, the
+/// library's files alone decide, also about who waits.
 pub fn any_review_group<'a>(
     files: &mut ReviewFiles<'_>,
     index: &Index,
@@ -429,19 +429,21 @@ pub fn any_review_group<'a>(
     let lib = files.lib;
     let indexed = (|| {
         let pending = Index::pending_review_state(lib.root())?;
-        if pending.rebuild || !pending.people.is_empty() || !index.review_evidence_ready()? {
+        if pending != Default::default() || !index.review_evidence_ready()? {
             return Ok(Vec::new());
         }
-        let mut from_files = pending.meetings;
-        from_files.extend(shown.cloned());
+        let shown = shown.cloned().collect();
         let (_, evidence) =
-            super::indexed_review_entries(lib, index, 0.0, &from_files, files, &mut false)?;
+            super::indexed_review_entries(lib, index, 0.0, &shown, files, &mut false)?;
         indexed_groups(evidence, model, thresholds)
     })();
-    if indexed.is_ok_and(|groups| groups.iter().any(&check)) {
-        return Ok(true);
+    match indexed {
+        Ok(groups) if groups.iter().any(&check) => return Ok(true),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(code = e.code(), "grouping voices from the library's files"),
     }
-    let entries = super::read_review_entries(lib, 0.0, files)?;
+    let items = super::canonical_review_items(lib, files)?;
+    let entries = super::review_entries(lib, items, 0.0, files)?;
     let groups = identity_groups_using(lib, &entries, model, thresholds, files)?;
     Ok(groups.iter().any(check))
 }

@@ -145,105 +145,123 @@ fn naming_a_recurring_voice_reads_no_other_waiting_meeting() {
     assert_eq!(reads(6), reads(0));
 }
 
-#[test]
-fn a_settled_profile_regroups_the_voices_before_the_index_knows() {
-    // Each voice matches only its neighbours, and the first group wins.
-    let voices = [(MC, 0.0_f32), (MD, 20.0), (MA, 40.0), (MB, 60.0)];
-    let mut bia = Person::new(pid(BIA), "Bia Example");
-    bia.needs_review = true;
-    let meetings = voices.iter().zip([40.0, 30.0, 20.0, 10.0]);
-    let (_tmp, lib) = setup(
-        vec![
-            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
-            (bia.clone(), Vec::new()),
-        ],
-        meetings
-            .map(|(&(id, degrees), talk_s)| {
-                let angle = degrees.to_radians();
-                let mut voice = spk(1, Some(vec![angle.cos(), angle.sin()]));
-                voice.talk_s = talk_s;
-                if id == MC {
-                    voice.assignment = Assignment::Auto;
-                    voice.person_id = Some(pid(BIA));
-                }
-                meeting(id, 1, vec![voice])
-            })
-            .collect(),
-    );
-    let batch = |of: &str| IdentifyBatch {
+/// One voice, which only matches those within 25 degrees of it.
+fn voice_at(id: &str, degrees: f32, talk_s: f64) -> Meeting {
+    let angle = degrees.to_radians();
+    let mut voice = spk(1, Some(vec![angle.cos(), angle.sin()]));
+    voice.talk_s = talk_s;
+    meeting(id, 1, vec![voice])
+}
+
+/// Names Review's group with MA's voice, which holds exactly `voices`.
+fn batch_with_ma(lib: &Library, voices: [&str; 2]) -> IdentifyBatch {
+    let occurrences = groups(lib)
+        .into_iter()
+        .map(|group| group.occurrences)
+        .find(|group| group.iter().any(|voice| voice.meeting_id == mid(MA)))
+        .unwrap();
+    let ids: Vec<_> = occurrences.iter().map(|o| o.meeting_id.clone()).collect();
+    assert_eq!(ids, voices.map(mid));
+    IdentifyBatch {
         person: ANA.into(),
-        occurrences: groups(&lib)
-            .into_iter()
-            .map(|group| group.occurrences)
-            .find(|voices| voices.iter().any(|voice| voice.meeting_id == mid(of)))
-            .unwrap(),
+        occurrences,
+    }
+}
+
+fn name_batch(lib: &Library, batch: &IdentifyBatch) -> Result<IdentifyOutcome> {
+    with_index(lib, |tx, index| {
+        identify_batch(tx, index, batch, MODEL, None)
+    })
+}
+
+/// Naming `old` is refused and saves nothing; naming `now` works.
+fn assert_regrouped(lib: &Library, old: &IdentifyBatch, now: &IdentifyBatch) {
+    let saved = || {
+        let voices = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len();
+        (
+            [MA, MB].map(|id| lib.load_meeting(&mid(id)).unwrap()),
+            voices,
+        )
     };
-    let name = |batch: &IdentifyBatch| {
-        with_index(&lib, |tx, index| {
-            identify_batch(tx, index, batch, MODEL, None)
-        })
-    };
-    let ids = |batch: &IdentifyBatch| {
-        let shown = batch.occurrences.iter();
-        shown.map(|o| o.meeting_id.clone()).collect::<Vec<_>>()
-    };
-    let shown = batch(MA);
-    assert_eq!(ids(&shown), [mid(MA), mid(MB)]);
-    // The profile is settled, so its voice leaves Review and frees MD.
-    bia.needs_review = false;
-    lib.write(|tx| tx.save_person(&bia)).unwrap();
-    let before = lib.load_meeting(&mid(MA)).unwrap();
-    assert!(name(&shown).is_err());
-    assert_eq!(lib.load_meeting(&mid(MA)).unwrap(), before);
-    let now = batch(MA);
-    assert_eq!(ids(&now), [mid(MD), mid(MA)]);
-    assert_eq!(name(&now).unwrap().named.len(), 2);
+    let before = saved();
+    assert_eq!(name_batch(lib, old).unwrap_err().code(), "invalid_input");
+    assert_eq!(saved(), before);
+    assert_eq!(name_batch(lib, now).unwrap().named.len(), 2);
 }
 
 #[test]
-fn an_index_that_cannot_answer_leaves_the_group_to_the_files() {
-    let library = || {
-        let same = |id, day| meeting(id, day, vec![spk(1, Some(basis(0)))]);
-        let (tmp, lib) = setup(
+fn a_settled_profile_regroups_the_voices_before_the_index_knows() {
+    let mut bia = Person::new(pid(BIA), "Bia Example");
+    bia.needs_review = true;
+    let mut c = voice_at(MC, 0.0, 40.0);
+    c.speakers[0].assignment = Assignment::Auto;
+    c.speakers[0].person_id = Some(pid(BIA));
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(
+        vec![(ana, Vec::new()), (bia.clone(), Vec::new())],
+        vec![
+            c,
+            voice_at(MD, 20.0, 30.0),
+            voice_at(MA, 40.0, 20.0),
+            voice_at(MB, 60.0, 10.0),
+        ],
+    );
+    let old = batch_with_ma(&lib, [MA, MB]);
+    // The profile is settled, so its voice leaves Review and frees MD.
+    bia.needs_review = false;
+    lib.write(|tx| tx.save_person(&bia)).unwrap();
+    assert_regrouped(&lib, &old, &batch_with_ma(&lib, [MD, MA]));
+}
+
+#[test]
+fn a_meeting_the_index_does_not_list_still_groups_its_voice() {
+    let library = |meetings: &[&Meeting]| {
+        setup(
             vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
-            vec![same(MA, 1), same(MB, 2), same(MC, 3)],
-        );
-        let mut occurrences = groups(&lib).remove(0).occurrences;
-        occurrences.retain(|voice| voice.meeting_id != mid(MC));
-        let batch = IdentifyBatch {
-            person: ANA.into(),
-            occurrences,
-        };
-        (tmp, lib, batch)
+            meetings.iter().map(|m| (*m).clone()).collect(),
+        )
     };
-    // Evidence of another voice that cannot be read.
-    let (_tmp, lib, batch) = library();
+    let d = voice_at(MD, 20.0, 30.0);
+    let [a, b] = [voice_at(MA, 40.0, 20.0), voice_at(MB, 60.0, 10.0)];
+    let (_tmp, whole) = library(&[&d, &a, &b]);
+    let now = batch_with_ma(&whole, [MD, MA]);
+    for remade in [false, true] {
+        let (_tmp, lib) = library(&[&a, &b]);
+        let old = batch_with_ma(&lib, [MA, MB]);
+        // Its save was cut short, or the index was made again since.
+        lib.write(|tx| {
+            tx.create_meeting_dir(&d)?;
+            tx.save_meeting(&d)
+        })
+        .unwrap();
+        if remade {
+            std::fs::remove_dir_all(lib.root().join(".index")).unwrap();
+            with_index(&lib, |tx, index| {
+                index.upsert_meeting(tx, &a)?;
+                index.upsert_meeting(tx, &b)
+            })
+            .unwrap();
+        }
+        assert_regrouped(&lib, &old, &now);
+    }
+}
+
+#[test]
+fn index_evidence_that_cannot_be_read_leaves_the_group_to_the_files() {
+    let same = |id, day| meeting(id, day, vec![spk(1, Some(basis(0)))]);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+        vec![same(MA, 1), same(MB, 2)],
+    );
+    let batch = IdentifyBatch {
+        person: ANA.into(),
+        occurrences: groups(&lib).remove(0).occurrences,
+    };
     rusqlite::Connection::open(Index::path(lib.root()))
         .unwrap()
-        .execute(
-            "UPDATE speakers SET review_evidence = '1' WHERE meeting_id = ?1",
-            [MC],
-        )
+        .execute("UPDATE speakers SET review_evidence = '1'", [])
         .unwrap();
-    let out = with_index(&lib, |tx, index| {
-        identify_batch(tx, index, &batch, MODEL, None)
-    });
-    assert_eq!(out.unwrap().named.len(), 2);
-    // An index made again that knows only the two meetings.
-    let (_tmp, lib, batch) = library();
-    std::fs::remove_dir_all(lib.root().join(".index")).unwrap();
-    let error = with_index(&lib, |tx, index| {
-        for id in [MA, MB] {
-            index.upsert_meeting(tx, &lib.load_meeting(&mid(id))?)?;
-        }
-        identify_batch(tx, index, &batch, MODEL, None)
-    })
-    .unwrap_err();
-    assert_eq!(error.code(), "not_found");
-    assert_eq!(
-        lib.load_meeting(&mid(MA)).unwrap().speakers[0].assignment,
-        Assignment::None
-    );
+    assert_eq!(name_batch(&lib, &batch).unwrap().named.len(), 2);
 }
 
 #[test]
