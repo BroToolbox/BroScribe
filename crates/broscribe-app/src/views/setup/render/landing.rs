@@ -150,7 +150,6 @@ impl SetupAssistant {
         use kit::StatusKind::{Attention, Done, Pending};
         let config = self.state.read(cx).config().clone();
         let running = self.agent_status(cx).is_none();
-        let voice = Step::Voice.completed(&config);
         let download = self.render_download(DownloadTarget::SpeechProfile, cx);
         let catalog = self.state.read(cx).model_catalog().read(cx);
         let fallback_models = if download.is_none() {
@@ -180,6 +179,38 @@ impl SetupAssistant {
         } else {
             None
         };
+        let voice_row = match (self.voice_saved, self.voice_read_failed) {
+            (Some(true), _) => row().child(kit::status_line(
+                "setup-ready-voice",
+                Done,
+                i18n::t(Key::SetupFrameVoiceSaved, cx),
+                cx,
+            )),
+            (Some(false), _) => row()
+                .child(kit::status_line(
+                    "setup-ready-voice",
+                    Attention,
+                    i18n::t(Key::SetupFrameVoiceMissing, cx),
+                    cx,
+                ))
+                .child(kit::focus_target(self.step_link(
+                    Step::Voice,
+                    Key::SetupFrameSetUp,
+                    cx,
+                ))),
+            (None, true) => kit::retry_line(
+                "setup-ready-voice",
+                i18n::t(Key::SetupFrameVoiceUnavailable, cx),
+                cx,
+                |this, _, cx| this.load_me_exists(cx),
+            ),
+            (None, false) => row().child(kit::status_without_wait_clock(
+                "setup-ready-voice",
+                Pending,
+                i18n::t(Key::SetupFrameVoiceChecking, cx),
+                cx,
+            )),
+        };
         let mut status = kit::stack()
                 .children(download.or(fallback_models))
                 .child(kit::status_line(
@@ -192,22 +223,7 @@ impl SetupAssistant {
                     },
                     cx,
                 ))
-                .child(
-                    row()
-                        .child(kit::status_line(
-                            "setup-ready-voice",
-                            if voice { Done } else { Attention },
-                            if voice {
-                                i18n::t(Key::SetupFrameVoiceSaved, cx)
-                            } else {
-                                i18n::t(Key::SetupFrameVoiceMissing, cx)
-                            },
-                            cx,
-                        ))
-                        .when(!voice, |el| {
-                            el.child(kit::focus_target(self.step_link(Step::Voice, Key::SetupFrameSetUp, cx)))
-                        }),
-                )
+                .child(voice_row)
                 .when(Step::TryIt.completed(&config), |el| {
                     el.child(kit::status_line(
                         "setup-ready-test",
@@ -220,12 +236,43 @@ impl SetupAssistant {
                         cx,
                     ))
                 });
-        if !running || !self.recording_audio_answered() {
+        if !running {
             status = status.child(kit::focus_target(self.step_link(
                 Step::Permissions,
                 Key::SetupSetUpAccess,
                 cx,
             )));
+        } else {
+            match &self.permissions {
+                None => {
+                    status = status.child(kit::status_without_wait_clock(
+                        "setup-ready-permissions",
+                        Pending,
+                        i18n::t(Key::SetupFrameAccessChecking, cx),
+                        cx,
+                    ));
+                }
+                Some(Err(error)) => {
+                    status = status.child(kit::retry_line(
+                        "setup-ready-permissions-error",
+                        error.text_in(i18n::locale(cx)),
+                        cx,
+                        |this, _, cx| {
+                            if !this.permission_request_pending {
+                                this.refresh_permissions(None, cx);
+                            }
+                        },
+                    ));
+                }
+                Some(Ok(_)) if !self.recording_audio_answered() => {
+                    status = status.child(kit::focus_target(self.step_link(
+                        Step::Permissions,
+                        Key::SetupSetUpAccess,
+                        cx,
+                    )));
+                }
+                Some(Ok(_)) => {}
+            }
         }
         if !self.models_ready(CapturePurpose::TryIt, cx)
             && !self

@@ -2217,6 +2217,18 @@ enum HelperRoute {
     Stopped,
 }
 
+/// Reads the active library's `Me` person and whether they have at least one
+/// saved voiceprint embedding (even if the original reading audio was removed).
+pub(crate) fn read_me_voice_state(
+    library: &broscribe_core::Library,
+) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+    let Some(me) = library.self_person()? else {
+        return Ok(None);
+    };
+    let saved = library.voiceprint_count(&me.id)? > 0;
+    Ok(Some((me.id, saved)))
+}
+
 fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
     let socket = Endpoint::new(data_dir);
     let method = Call::Ping.method();
@@ -2798,6 +2810,9 @@ pub struct SetupAssistant {
     /// Only the newest permission read is shown.
     permissions_generation: u64,
     permission_request_pending: bool,
+    #[cfg(test)]
+    permissions_reader:
+        Option<Arc<dyn Fn(Option<&'static str>) -> Result<Value, SetupCause> + Send + Sync>>,
     notifier: Arc<dyn broscribe_platform::Notifier>,
     notification_authorization: Option<NotificationAuthorization>,
     notifications_generation: u64,
@@ -2823,6 +2838,10 @@ pub struct SetupAssistant {
     identity_error: Option<IdentityError>,
     identity_save_error: Option<Outcome>,
     voice_saved: Option<bool>,
+    voice_read_failed: bool,
+    voice_generation: u64,
+    voice_library: PathBuf,
+    people_revision: u64,
     voice_details: bool,
     passage: Option<std::result::Result<Passage, CliError>>,
     /// An explicit reading-language choice is local to this assistant.
@@ -2891,6 +2910,8 @@ impl SetupAssistant {
         let config = state.read(cx).config().clone();
         let initial_asr = config.profile.asr.clone();
         let initial_passage_lang = effective_default_passage_language(&config);
+        let initial_voice_library = state.read(cx).library().root().to_path_buf();
+        let initial_people_revision = state.read(cx).people_revision();
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupNameHint, cx))
@@ -2946,6 +2967,28 @@ impl SetupAssistant {
                 this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
+                let (library_root, people_revision) = {
+                    let s = this.state.read(cx);
+                    (s.library().root().to_path_buf(), s.people_revision())
+                };
+                let library_changed = library_root != this.voice_library;
+                let people_changed = people_revision != this.people_revision;
+                if library_changed || people_changed {
+                    this.voice_library = library_root;
+                    this.people_revision = people_revision;
+                    if library_changed {
+                        this.voice_generation = this.voice_generation.wrapping_add(1);
+                        this.me_exists = None;
+                        this.voice_saved = None;
+                        this.voice_read_failed = false;
+                    }
+                    if matches!(
+                        this.step,
+                        Step::Ready | Step::Overview | Step::Voice | Step::TryIt
+                    ) {
+                        this.load_me_exists(cx);
+                    }
+                }
                 let saved = retention_days_text(this.state.read(cx).config());
                 this.retention.follow_days(saved, window, cx);
                 cx.notify();
@@ -3025,7 +3068,7 @@ impl SetupAssistant {
         }
         if let Some(agent) = state.read(cx).agent_starter() {
             subscriptions.push(cx.observe(&agent, |this: &mut Self, _, cx| {
-                if this.step == Step::Permissions {
+                if matches!(this.step, Step::Permissions | Step::Ready) {
                     this.load_devices(cx);
                     if !this.permission_request_pending {
                         this.refresh_permissions(None, cx);
@@ -3137,6 +3180,8 @@ impl SetupAssistant {
             permissions: None,
             permissions_generation: 0,
             permission_request_pending: false,
+            #[cfg(test)]
+            permissions_reader: None,
             notifier,
             notification_authorization: None,
             notifications_generation: 0,
@@ -3160,6 +3205,10 @@ impl SetupAssistant {
             identity_error: None,
             identity_save_error: None,
             voice_saved: None,
+            voice_read_failed: false,
+            voice_generation: 0,
+            voice_library: initial_voice_library,
+            people_revision: initial_people_revision,
             voice_details: false,
             passage: None,
             passage_language: None,
@@ -3287,6 +3336,9 @@ impl SetupAssistant {
                 self.load_devices(cx);
                 self.load_me_exists(cx);
                 self.load_meeting_apps(cx);
+                if self.step == Step::Ready && !self.permission_request_pending {
+                    self.refresh_permissions(None, cx);
+                }
             }
             Step::Models => {
                 self.load_machine(cx);
@@ -3656,18 +3708,20 @@ impl SetupAssistant {
     }
 
     fn refresh_recording_access(&mut self, cx: &mut Context<Self>) {
-        if self.step != Step::Permissions {
+        if !matches!(self.step, Step::Permissions | Step::Ready) {
             return;
         }
         if let Some(agent) = self.state.read(cx).agent_starter() {
             agent.update(cx, |agent, cx| agent.refresh_service(cx));
         }
         self.load_devices(cx);
-        self.recheck_accessibility(cx);
         if !self.permission_request_pending {
             self.refresh_permissions(None, cx);
         }
-        self.read_notification_authorization(false, cx);
+        if self.step == Step::Permissions {
+            self.recheck_accessibility(cx);
+            self.read_notification_authorization(false, cx);
+        }
     }
 
     fn read_notification_authorization(&mut self, request: bool, cx: &mut Context<Self>) {
@@ -3695,6 +3749,9 @@ impl SetupAssistant {
                 }
                 if request {
                     this.permission_request_pending = false;
+                    if this.step == Step::Ready {
+                        this.refresh_permissions(None, cx);
+                    }
                 }
                 if request || this.notification_authorization != Some(status) {
                     this.notification_authorization = Some(status);
@@ -3804,11 +3861,17 @@ impl SetupAssistant {
         self.permissions_generation += 1;
         let generation = self.permissions_generation;
         let data_dir = self.state.read(cx).paths().data_dir.clone();
+        #[cfg(test)]
+        let reader = self.permissions_reader.clone();
         let task = self
             .state
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
+                #[cfg(test)]
+                if let Some(reader) = reader {
+                    return reader(permission);
+                }
                 match helper_route(&data_dir)? {
                     HelperRoute::Running => {
                         let (call, timeout) = permission_call(permission);
@@ -4155,7 +4218,8 @@ impl SetupAssistant {
         self.devices_generation += 1;
         let generation = self.devices_generation;
         let recording_access = self.step == Step::Permissions;
-        let known = (!recording_access).then(|| self.helper.clone()).flatten();
+        let recheck_helper = matches!(self.step, Step::Permissions | Step::Ready);
+        let known = (!recheck_helper).then(|| self.helper.clone()).flatten();
         let device_list = recording_access.then(|| {
             self.state
                 .read(cx)
@@ -4949,33 +5013,63 @@ impl SetupAssistant {
         Ok((name, emails))
     }
 
-    /// Reads whether a Me person exists on the background executor.
+    /// Reads whether a Me person and any saved voiceprint exist in the active
+    /// library on the background executor.
     fn load_me_exists(&mut self, cx: &mut Context<Self>) {
+        self.voice_generation = self.voice_generation.wrapping_add(1);
+        let generation = self.voice_generation;
         let library = self.state.read(cx).library().clone();
-        let task = cx.background_executor().spawn(async move {
-            let me = library.self_person()?;
-            let saved = if let Some(person) = &me {
-                !library.load_voiceprints(&person.id)?.embeddings.is_empty()
-            } else {
-                false
-            };
-            Ok::<_, broscribe_core::Error>((me.is_some(), saved))
-        });
+        let expected_root = library.root().to_path_buf();
+        self.voice_library = expected_root.clone();
+        self.people_revision = self.state.read(cx).people_revision();
+        self.me_exists = None;
+        self.voice_saved = None;
+        self.voice_read_failed = false;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { read_me_voice_state(&library) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok((exists, saved)) => {
-                        this.me_exists = Some(exists);
-                        this.voice_saved = Some(saved);
-                    }
-                    Err(e) => tracing::warn!(code = e.code(), "checking for Me"),
-                }
-                cx.notify();
+                this.apply_me_exists_result(generation, &expected_root, result, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    fn apply_me_exists_result(
+        &mut self,
+        generation: u64,
+        expected_root: &Path,
+        result: broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_generation != generation
+            || self.state.read(cx).library().root() != expected_root
+        {
+            return;
+        }
+        match result {
+            Ok(Some((_, saved))) => {
+                self.me_exists = Some(true);
+                self.voice_saved = Some(saved);
+                self.voice_read_failed = false;
+            }
+            Ok(None) => {
+                self.me_exists = Some(false);
+                self.voice_saved = Some(false);
+                self.voice_read_failed = false;
+            }
+            Err(e) => {
+                tracing::warn!(code = e.code(), "checking for Me");
+                self.me_exists = None;
+                self.voice_saved = None;
+                self.voice_read_failed = true;
+            }
+        }
+        cx.notify();
     }
 
     fn identity_inputs(&self, cx: &App) -> (String, String) {
@@ -5484,7 +5578,6 @@ impl SetupAssistant {
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
             self.state.update(cx, crate::state::AppState::kick_jobs);
             self.saved_identity = self.identity_inputs(cx);
-            self.voice_saved = Some(true);
             let task = mark_step(&self.state, Step::Voice.id(), cx);
             self.report(task, cx);
             self.load_me_exists(cx);
@@ -5616,9 +5709,9 @@ impl SetupAssistant {
                 this.voice_outcome = Some(match committed {
                     Ok(true) => {
                         this.saved_identity = inputs;
-                        this.voice_saved = Some(true);
                         let task = mark_step(&this.state, Step::Voice.id(), cx);
                         this.report(task, cx);
+                        this.load_me_exists(cx);
                         VoiceOutcome::CompletedBeforeCancel
                     }
                     Ok(false) => VoiceOutcome::Cancelled,
@@ -14591,6 +14684,328 @@ mod tests {
         visual.run_until_parked();
         view.read_with(visual, |this, _| {
             assert_eq!(this.try_state, TryState::Unverified);
+        });
+    }
+
+    #[gpui::test]
+    fn ready_refreshes_recording_access_without_prompting_across_states(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let models_reply = serde_json::json!({
+            "active_speech_profile": { "speech_profile_fingerprint": fp },
+            "profile_models": ["m1", "m2"],
+            "models": [
+                {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
+                {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
+            ]
+        });
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                Ok(models_reply.clone())
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        cx.update(gpui::init);
+        let calls: Arc<Mutex<Vec<Option<&'static str>>>> = Default::default();
+        let reply: Arc<Mutex<Result<Value, SetupCause>>> = Arc::new(Mutex::new(Ok(
+            serde_json::json!({"microphone": "granted", "system_audio": "granted"}),
+        )));
+        let calls_hook = calls.clone();
+        let reply_hook = reply.clone();
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |permission| {
+                calls_hook.lock().unwrap().push(permission);
+                reply_hook.lock().unwrap().clone()
+            }));
+            view
+        });
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+        // Jumping directly to Ready starts a read-only refresh; before it resolves,
+        // Ready shows "Almost ready" and "Recording access · checking…" without "Set up access".
+        view.update(visual, |this, cx| {
+            this.go_to(Step::Ready, cx);
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            assert_eq!(
+                tree.read(tree.find("setup-ready-permissions")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAccessChecking)
+            );
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Granted + granted -> Ready heading, no "Set up access", zero prompts.
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+            assert!(tree.all("setup-ready-permissions").is_empty());
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Granted + unsupported -> Ready heading on reactivation.
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "granted", "system_audio": "unsupported"}));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Not determined -> Almost ready + "Set up access" link (zero prompts).
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "not_determined", "system_audio": "granted"}));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            tree.find("setup-open-step-permissions");
+            assert!(tree.all("setup-ready-microphone").is_empty());
+        });
+
+        // Denied -> Almost ready + denied notice (distinct from unavailable).
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "denied", "system_audio": "granted"}));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            tree.find("setup-ready-microphone");
+            assert!(tree.all("setup-ready-permissions-error").is_empty());
+        });
+
+        // Unavailable read -> Almost ready + retry line (not denied, not "Set up access").
+        *reply.lock().unwrap() = Err(SetupCause::Label(Key::FeedbackAgentStartPermissions));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            tree.find("setup-ready-permissions-error");
+            tree.find("setup-ready-permissions-error-retry");
+            assert!(tree.all("setup-ready-microphone").is_empty());
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Returning from System Settings with a pending request skips refreshing;
+        // once cleared, reactivation loads the newly granted state.
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "granted", "system_audio": "granted"}));
+        let count_before = calls.lock().unwrap().len();
+        view.update(visual, |this, _| this.permission_request_pending = true);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert_eq!(calls.lock().unwrap().len(), count_before);
+
+        view.update(visual, |this, _| this.permission_request_pending = false);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+        });
+
+        // Every single read initiated from Ready was read-only (zero prompts).
+        let recorded = calls.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(Option::is_none),
+            "Ready must never request permissions: {recorded:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn ready_reports_current_library_voice_status_not_completed_steps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        // Mismatch 1: Voice is marked completed in config, but the current library has no voiceprint.
+        Config::update(&data_dir, |c| {
+            c.setup.completed_steps = vec![Step::Voice.id().to_owned()];
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |s, cx| {
+            let cfg = Config::load(&data_dir).unwrap().into_effective(&data_dir);
+            s.apply_saved_config(cfg, cx);
+        });
+        cx.update(gpui::init);
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            SetupAssistant::new(state.clone(), fake_deps(), window, cx)
+        });
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+        // Stale true value resets to checking on entry, then resolves to missing + Set up link.
+        view.update(visual, |this, cx| {
+            this.voice_saved = Some(true);
+            this.go_to(Step::Ready, cx);
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceChecking)
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceMissing)
+            );
+            tree.find("setup-open-step-voice");
+            assert!(Step::Voice.completed(state.read(cx).config()));
+        });
+
+        // Mismatch 2: Voice is NOT in completed_steps, but Me has a saved embedding
+        // with no enrollment audio files left on disk -> saved, no Set up link.
+        Config::update(&data_dir, |c| {
+            c.setup.completed_steps.clear();
+            Ok(())
+        })
+        .unwrap();
+        state.update(visual, |s, cx| {
+            let cfg = Config::load(&data_dir).unwrap().into_effective(&data_dir);
+            s.apply_saved_config(cfg, cx);
+        });
+        let me_id = lib.new_person_id();
+        let mut me = broscribe_core::schema::Person::new(me_id.clone(), "Synthetic Me");
+        me.is_self = true;
+        let mut vp = broscribe_core::schema::Voiceprints::empty(me_id.clone());
+        vp.embeddings.push(broscribe_core::schema::Voiceprint {
+            id: "vp-synthetic".into(),
+            model: "synthetic-speaker".into(),
+            dim: 4,
+            vector_b64: broscribe_core::schema::encode_vector(&[0.5, 0.5, 0.5, 0.5]),
+            source: broscribe_core::schema::VoiceprintSource {
+                kind: broscribe_core::schema::VoiceprintKind::Enrollment,
+                meeting_id: None,
+                sha256: None,
+                start: 0.0,
+                end: 1.0,
+                ranges: Vec::new(),
+                speaker_id: None,
+                speaker_track: None,
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&me)?;
+            tx.save_voiceprints(&vp)
+        })
+        .unwrap();
+        let valid_vp_bytes =
+            std::fs::read(lib.person_dir(&me_id).join("voiceprints.json")).unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
+            assert!(tree.all("setup-open-step-voice").is_empty());
+            assert!(!Step::Voice.completed(state.read(cx).config()));
+        });
+
+        // Out-of-order generation or wrong library root replies are ignored.
+        view.update(visual, |this, cx| {
+            let stale_gen = this.voice_generation.wrapping_sub(1);
+            let current_gen = this.voice_generation;
+            let root = this.state.read(cx).library().root().to_path_buf();
+            this.apply_me_exists_result(stale_gen, &root, Ok(None), cx);
+            this.apply_me_exists_result(current_gen, Path::new("/other-library"), Ok(None), cx);
+            assert_eq!(this.voice_saved, Some(true));
+        });
+
+        // Corrupt voiceprints.json -> unavailable + Retry (never missing or saved).
+        std::fs::write(lib.person_dir(&me_id).join("voiceprints.json"), b"{corrupt").unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceUnavailable)
+            );
+            tree.find("setup-ready-voice-retry");
+            assert!(tree.all("setup-open-step-voice").is_empty());
+        });
+
+        // Restoring voiceprints.json and retrying recovers cleanly to saved.
+        std::fs::write(
+            lib.person_dir(&me_id).join("voiceprints.json"),
+            valid_vp_bytes,
+        )
+        .unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
         });
     }
 }

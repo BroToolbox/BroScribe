@@ -4186,11 +4186,10 @@ impl SettingsView {
         self.people_revision = self.state.read(cx).people_revision();
         let library = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
-            let Some(me) = library.self_person()? else {
+            let Some((me_id, saved)) = setup::read_me_voice_state(&library)? else {
                 return Ok((false, Vec::new()));
             };
-            let saved = !library.load_voiceprints(&me.id)?.embeddings.is_empty();
-            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library, &me.id)?))
+            Ok::<_, broscribe_core::Error>((saved, enrollment_files(&library, &me_id)?))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -14947,8 +14946,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             gpui::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|node| {
-                    node.role() == Some(gpui::Role::ComboBox)
-                        && node.value() == Some("English")
+                    node.role() == Some(gpui::Role::ComboBox) && node.value() == Some("English")
                 })
                 .expect("settings-language-picker ComboBox")
                 .bounds()
@@ -15059,7 +15057,10 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 .bounds()
         });
         visual.simulate_click(
-            gpui::point(trigger_after.center().x, trigger_after.top() + gpui::px(12.)),
+            gpui::point(
+                trigger_after.center().x,
+                trigger_after.top() + gpui::px(12.),
+            ),
             Default::default(),
         );
         visual.run_until_parked();
