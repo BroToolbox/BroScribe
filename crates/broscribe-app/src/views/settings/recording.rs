@@ -392,16 +392,37 @@ impl SettingsView {
                     cx,
                 ))
             })
-            .when_some(m.error.clone(), |el, e| {
+            .when_some(m.error.as_ref(), |el, e| {
                 el.child(kit::retry_line(
                     "settings-mic-error",
-                    e,
+                    failure_text(
+                        i18n::t_in(locale, Key::FeedbackSettingsListMics),
+                        &e.user_text_in(locale),
+                        "",
+                    ),
                     cx,
                     |this, _, cx| this.load_mics(cx),
                 ))
             })
-            .when_some(m.result.clone(), |el, result| {
-                let (kind, text) = outcome(result);
+            .when_some(m.result.as_ref(), |el, result| {
+                let (kind, text) = match result {
+                    MicResult::Pinned(name) => (
+                        StatusKind::Done,
+                        i18n::fmt_in(locale, Key::SettingsRecordingMicPinned, &[("name", name)]),
+                    ),
+                    MicResult::DefaultSaved => (
+                        StatusKind::Done,
+                        i18n::t_in(locale, Key::SettingsRecordingMicDefaultSaved).to_owned(),
+                    ),
+                    MicResult::Failed(e) => (
+                        StatusKind::Failed,
+                        failure_text(
+                            i18n::t_in(locale, Key::SettingsRecordingMicChangeFailed),
+                            &e.user_text_in(locale),
+                            "",
+                        ),
+                    ),
+                };
                 el.child(kit::status_line("settings-mic-result", kind, text, cx))
             })
     }
@@ -894,6 +915,99 @@ mod tests {
                     ("Label", "Not allowed")
                 );
             }
+        });
+    }
+
+    #[gpui::test]
+    fn retained_mic_error_and_result_follow_language_changes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = crate::views::settings::tests::TestCli::fake(|req, _| {
+            let joined = req.full_joined();
+            if joined.contains("audio devices") {
+                Err(CliError::answered("io", "Synthetic mic failure."))
+            } else if joined.contains("audio pin") {
+                Err(CliError::answered("io", "Synthetic pin failure."))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        visual.update(|window, cx| {
+            let _ = i18n::apply_locale(Locale::EnUs, cx);
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Recording, window, cx);
+                this.pin_mic(None, cx);
+            });
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.read(tree.find("settings-mic-error"))
+                    .1
+                    .starts_with(i18n::t_in(Locale::EnUs, Key::FeedbackSettingsListMics))
+            );
+            assert!(
+                tree.read(tree.find("settings-mic-result"))
+                    .1
+                    .starts_with(i18n::t_in(
+                        Locale::EnUs,
+                        Key::SettingsRecordingMicChangeFailed,
+                    ))
+            );
+        });
+
+        for locale in [Locale::PtBr, Locale::FrFr] {
+            visual.update(|window, cx| {
+                let _ = i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let list_err = tree.read(tree.find("settings-mic-error")).1;
+                let pin_err = tree.read(tree.find("settings-mic-result")).1;
+                assert!(
+                    list_err.starts_with(i18n::t_in(locale, Key::FeedbackSettingsListMics)),
+                    "{locale:?}: expected localized list error, got {list_err:?}"
+                );
+                assert!(
+                    list_err.ends_with(i18n::t_in(locale, Key::FeedbackCauseFile)),
+                    "{locale:?}: expected localized list cause, got {list_err:?}"
+                );
+                assert!(
+                    pin_err.starts_with(i18n::t_in(locale, Key::SettingsRecordingMicChangeFailed)),
+                    "{locale:?}: expected localized pin error, got {pin_err:?}"
+                );
+                assert!(
+                    pin_err.ends_with(i18n::t_in(locale, Key::FeedbackCauseFile)),
+                    "{locale:?}: expected localized pin cause, got {pin_err:?}"
+                );
+            });
+        }
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.mics.result = Some(MicResult::Pinned("Synthetic USB Mic".into()));
+                cx.notify();
+            });
+            let _ = i18n::apply_locale(Locale::PtBr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-mic-result")).1,
+                i18n::fmt_in(
+                    Locale::PtBr,
+                    Key::SettingsRecordingMicPinned,
+                    &[("name", "Synthetic USB Mic")]
+                )
+            );
+            let _ = i18n::apply_locale(Locale::FrFr, cx);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("settings-mic-result")).1,
+                i18n::fmt_in(
+                    Locale::FrFr,
+                    Key::SettingsRecordingMicPinned,
+                    &[("name", "Synthetic USB Mic")]
+                )
+            );
+            let _ = i18n::apply_locale(Locale::EnUs, cx);
         });
     }
 }

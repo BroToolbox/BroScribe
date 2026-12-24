@@ -3,7 +3,7 @@ use broscribe_core::{Error, Result};
 use broscribe_dsp::{
     AudioCheckReport, AudioCheckThresholds, TestSignalSpec, analyze_audio_check, test_signal,
 };
-use broscribe_platform::{AudioPlayer, MicCapture, MicChunk, PlayerState};
+use broscribe_platform::{AudioPlayer, MicCapture, PlayerState};
 use std::{
     io::Write,
     path::Path,
@@ -21,12 +21,15 @@ pub trait AudioCheck: Send + Sync {
     /// `levels(heard, played)` receives, while the check runs, the mic
     /// samples and test-sound samples since its previous call; it never
     /// blocks. `mic_device` is the microphone recording would open (a
-    /// connected pinned one); `None`: the default input.
+    /// connected pinned one); `None`: the default input. `stopping` reports
+    /// whether the daemon began shutting down so preparation never opens
+    /// devices after shutdown starts.
     fn run(
         &self,
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
     ) -> Result<AudioCheckReport>;
 }
@@ -78,6 +81,7 @@ pub(crate) fn run(
             seconds,
             &shared.cfg.cache_dir,
             mic_device.as_deref(),
+            &|| shared.is_shutting_down(),
             &mut |heard, played| {
                 meter.others(played);
                 meter.me(heard);
@@ -122,6 +126,7 @@ impl AudioCheck for DeviceAudioCheck {
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
     ) -> Result<AudioCheckReport> {
         const RATE: u32 = 16_000;
@@ -139,6 +144,18 @@ impl AudioCheck for DeviceAudioCheck {
             .tempfile_in(cache_dir)
             .map_err(|e| Error::io_at(cache_dir, e))?;
         write_wav(wav.as_file_mut(), &played, RATE)?;
+        let mut player = (self.player)();
+        let prepared = player
+            .prepare(wav.path())
+            .and_then(|prep| prep.run())
+            .map_err(|e| Error::Internal(format!("test playback: {e}")))?;
+        if stopping() {
+            player.stop();
+            return Err(Error::Service {
+                code: broscribe_ipc::IpcError::SHUTTING_DOWN,
+                message: "the daemon is stopping".into(),
+            });
+        }
         let (send, receive) = mpsc::sync_channel(256);
         let overflow = Arc::new(AtomicBool::new(false));
         let dropped = overflow.clone();
@@ -153,9 +170,8 @@ impl AudioCheck for DeviceAudioCheck {
                 }),
             )
             .map_err(|e| Error::Internal(format!("microphone: {e}")))?;
-        let mut player = (self.player)();
         let played_at = Instant::now();
-        if let Err(e) = player.play(wav.path(), 0.0, Some(seconds)) {
+        if let Err(e) = player.play_prepared(prepared, 0.0, Some(seconds)) {
             let _ = session.stop();
             return Err(Error::Internal(format!("test playback: {e}")));
         }
@@ -211,7 +227,8 @@ impl AudioCheck for DeviceAudioCheck {
         if chunks.is_empty() {
             return Err(Error::Internal("microphone returned no audio".into()));
         }
-        let recorded = place_chunks(chunks, played_at, played.len(), RATE)?;
+        let recorded =
+            broscribe_capture::resample::place_chunks(chunks, played_at, played.len(), RATE)?;
         let output_rate = self
             .devices
             .default_output()
@@ -234,59 +251,6 @@ impl AudioCheck for DeviceAudioCheck {
             &AudioCheckThresholds::default(),
         ))
     }
-}
-
-pub(crate) fn place_chunks(
-    chunks: Vec<MicChunk>,
-    epoch: Instant,
-    length: usize,
-    rate: u32,
-) -> Result<Vec<f32>> {
-    let mut recorded = vec![0.0; length];
-    let mut cursor = 0usize;
-    let mut cached: Option<(u32, broscribe_capture::resample::Resampler)> = None;
-    let mut samples = Vec::new();
-    for chunk in chunks {
-        if !(8_000..=384_000).contains(&chunk.sample_rate) {
-            return Err(Error::InvalidInput(
-                "unsupported audio check capture rate".into(),
-            ));
-        }
-        let resampler = match &mut cached {
-            Some((r, resampler)) if *r == chunk.sample_rate => resampler,
-            slot => {
-                &mut slot
-                    .insert((
-                        chunk.sample_rate,
-                        broscribe_capture::resample::Resampler::new(
-                            f64::from(chunk.sample_rate),
-                            f64::from(rate),
-                        ),
-                    ))
-                    .1
-            }
-        };
-        resampler.process(&chunk.samples_mono_f32, &mut samples);
-        let n = samples.len();
-        let offset = chunk.host_time.map(|at| {
-            if at >= epoch {
-                at.duration_since(epoch).as_secs_f64()
-            } else {
-                -epoch.duration_since(at).as_secs_f64()
-            }
-        });
-        let signed_start = offset
-            .map(|seconds| (seconds * f64::from(rate)).round() as i64)
-            .unwrap_or(cursor as i64);
-        let skip = (-signed_start).max(0) as usize;
-        let start = signed_start.max(0) as usize;
-        if start < length && skip < n {
-            let take = (n - skip).min(length - start);
-            recorded[start..start + take].copy_from_slice(&samples[skip..skip + take]);
-            cursor = start + take;
-        }
-    }
-    Ok(recorded)
 }
 
 pub(crate) fn write_wav(file: &mut std::fs::File, samples: &[f32], rate: u32) -> Result<()> {
@@ -316,7 +280,7 @@ pub(crate) fn write_wav(file: &mut std::fs::File, samples: &[f32], rate: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_platform::{AudioDevice, CaptureSession, MicSink};
+    use broscribe_platform::{AudioDevice, CaptureSession, MicChunk, MicSink};
     use std::sync::atomic::AtomicUsize;
     /// Captured PCM, and the device each start asked for.
     struct Mic(Vec<f32>, std::sync::Mutex<Vec<Option<String>>>);
@@ -348,10 +312,11 @@ mod tests {
     }
     /// Plays nothing, but prepares through the real request bookkeeping: its
     /// probe checks that the signal written is a WAV file.
-    struct Player(
-        Arc<AtomicUsize>,
-        broscribe_platform::player::PlaybackRequests,
-    );
+    struct Player {
+        plays: Arc<AtomicUsize>,
+        requests: broscribe_platform::player::PlaybackRequests,
+        on_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
     impl AudioPlayer for Player {
         fn can_play_natively(&self, _: &Path) -> bool {
             true
@@ -360,10 +325,14 @@ mod tests {
             &mut self,
             path: &Path,
         ) -> broscribe_platform::Result<broscribe_platform::player::PlaybackPreparation> {
-            Ok(self.1.begin(
+            let on_probe = self.on_probe.clone();
+            Ok(self.requests.begin(
                 path,
                 broscribe_platform::player::PREPARE_TIMEOUT,
-                Box::new(|path: &Path, _: &std::sync::atomic::AtomicBool| {
+                Box::new(move |path: &Path, _: &std::sync::atomic::AtomicBool| {
+                    if let Some(hook) = &on_probe {
+                        hook();
+                    }
                     let bytes = std::fs::read(path)?;
                     let wav = bytes.get(..4) == Some(&b"RIFF"[..])
                         && bytes.get(8..12) == Some(&b"WAVE"[..]);
@@ -383,8 +352,8 @@ mod tests {
             _: f64,
             _: Option<f64>,
         ) -> broscribe_platform::Result<()> {
-            self.1.accept(&prepared)?;
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.requests.accept(&prepared)?;
+            self.plays.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
@@ -395,7 +364,7 @@ mod tests {
             Ok(())
         }
         fn stop(&mut self) {
-            self.1.supersede();
+            self.requests.supersede();
         }
         fn position_s(&self) -> Option<f64> {
             Some(0.0)
@@ -423,20 +392,27 @@ mod tests {
             mic: mic.clone(),
             devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
             player: Arc::new(move || {
-                Box::new(Player(
-                    player.clone(),
-                    broscribe_platform::player::PlaybackRequests::new(),
-                ))
+                Box::new(Player {
+                    plays: player.clone(),
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    on_probe: None,
+                })
             }),
         };
         let tmp = tempfile::tempdir().unwrap();
         let mut heard = 0usize;
         let mut played = 0usize;
         let report = devices
-            .run(seconds, tmp.path(), Some("usb-mic"), &mut |h, p| {
-                heard += h.len();
-                played += p.len();
-            })
+            .run(
+                seconds,
+                tmp.path(),
+                Some("usb-mic"),
+                &|| false,
+                &mut |h, p| {
+                    heard += h.len();
+                    played += p.len();
+                },
+            )
             .unwrap();
         // The pinned microphone recording would open, never the default.
         assert_eq!(*mic.1.lock().unwrap(), [Some("usb-mic".to_owned())]);
@@ -449,5 +425,239 @@ mod tests {
         assert!(report.correlation_peak > 0.5);
         assert!((-35.0..-33.0).contains(&report.leakage_db.unwrap()));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn place_chunks_keeps_fractional_block_timing_without_host_times() {
+        let mut spec = TestSignalSpec::new(16_000);
+        spec.lead_silence_s = 0.4;
+        spec.chirp_s = 1.8;
+        spec.noise_s = 1.2;
+        spec.tail_silence_s = 0.6;
+        let played = test_signal(&spec);
+        // Generate the exact delayed echo at 48 kHz (25 ms delay, -20 dB)
+        // and slice it into 512-sample untimed blocks (512 / 3 = 170.667).
+        let at_48k = broscribe_capture::resample::resample(&played, 16_000.0, 48_000.0);
+        let delay_samples_48k = 1_200; // 25.0 ms at 48 kHz
+        let mut delayed = vec![0.0f32; delay_samples_48k];
+        delayed.extend(at_48k.iter().map(|s| s * 0.1));
+        let chunks: Vec<MicChunk> = delayed
+            .chunks(512)
+            .map(|block| MicChunk::new(block.to_vec(), 48_000))
+            .collect();
+        let placed =
+            broscribe_capture::resample::place_chunks(chunks, Instant::now(), played.len(), 16_000)
+                .unwrap();
+        let report = analyze_audio_check(
+            &played,
+            &placed,
+            16_000,
+            None,
+            &AudioCheckThresholds::default(),
+        );
+        let delay = report.delay_ms.expect("measurable delay");
+        assert!(
+            (delay - 25.0).abs() < 1.0,
+            "expected ~25.0 ms without fractional drift, got {delay:.2} ms ({report:?})"
+        );
+    }
+
+    #[test]
+    fn daemon_audio_check_prepares_player_before_starting_mic() {
+        let seconds = 0.25;
+        let mut spec = TestSignalSpec::new(16_000);
+        spec.lead_silence_s = seconds * 0.1;
+        spec.chirp_s = seconds * 0.45;
+        spec.noise_s = seconds * 0.3;
+        spec.tail_silence_s = seconds * 0.15;
+        let played = test_signal(&spec);
+        let delay_samples = 400usize; // 25.0 ms at 16 kHz
+        let mut echo = vec![0.0f32; delay_samples];
+        echo.extend(played.iter().map(|s| s * 0.1));
+
+        let sink_slot: Arc<std::sync::Mutex<Option<MicSink>>> = Default::default();
+        let mic_early = Arc::new(AtomicBool::new(false));
+
+        struct DelayedMic(Arc<std::sync::Mutex<Option<MicSink>>>);
+        impl MicCapture for DelayedMic {
+            fn devices(&self) -> broscribe_platform::Result<Vec<AudioDevice>> {
+                Ok(Vec::new())
+            }
+            fn start(
+                &self,
+                _: Option<&str>,
+                sink: MicSink,
+            ) -> broscribe_platform::Result<Box<dyn CaptureSession>> {
+                *self.0.lock().unwrap() = Some(sink);
+                Ok(Box::new(Capture))
+            }
+        }
+        struct SlowPreparePlayer {
+            requests: broscribe_platform::player::PlaybackRequests,
+            sink: Arc<std::sync::Mutex<Option<MicSink>>>,
+            mic_early: Arc<AtomicBool>,
+            echo: Vec<f32>,
+        }
+        impl AudioPlayer for SlowPreparePlayer {
+            fn can_play_natively(&self, _: &Path) -> bool {
+                true
+            }
+            fn prepare(
+                &mut self,
+                path: &Path,
+            ) -> broscribe_platform::Result<broscribe_platform::player::PlaybackPreparation>
+            {
+                let sink = self.sink.clone();
+                let mic_early = self.mic_early.clone();
+                Ok(self.requests.begin(
+                    path,
+                    broscribe_platform::player::PREPARE_TIMEOUT,
+                    Box::new(move |_, _| {
+                        std::thread::sleep(Duration::from_millis(40));
+                        if sink.lock().unwrap().is_some() {
+                            mic_early.store(true, Ordering::SeqCst);
+                        }
+                        Ok(broscribe_platform::player::ProbedPlayback {
+                            tracks: vec![0],
+                            duration_s: None,
+                        })
+                    }),
+                ))
+            }
+            fn play_prepared(
+                &mut self,
+                prepared: broscribe_platform::player::PreparedPlayback,
+                _: f64,
+                _: Option<f64>,
+            ) -> broscribe_platform::Result<()> {
+                self.requests.accept(&prepared)?;
+                let start = Instant::now();
+                let mut guard = self.sink.lock().unwrap();
+                let sink = guard.as_mut().expect("mic sink registered");
+                for (i, block) in self.echo.chunks(256).enumerate() {
+                    let mut chunk = MicChunk::new(block.to_vec(), 16_000);
+                    chunk.host_time =
+                        Some(start + Duration::from_secs_f64((i * 256) as f64 / 16_000.0));
+                    sink(chunk);
+                }
+                Ok(())
+            }
+            fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
+                broscribe_platform::player::check_rate(rate)
+            }
+            fn pause(&mut self) {}
+            fn resume(&mut self) -> broscribe_platform::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.requests.supersede();
+            }
+            fn position_s(&self) -> Option<f64> {
+                Some(0.0)
+            }
+            fn is_playing(&self) -> bool {
+                true
+            }
+            fn poll(&mut self) -> PlayerState {
+                PlayerState::Playing { position_s: 0.0 }
+            }
+        }
+
+        let sink_for_player = sink_slot.clone();
+        let early_for_player = mic_early.clone();
+        let devices = DeviceAudioCheck {
+            mic: Arc::new(DelayedMic(sink_slot)),
+            devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+            player: Arc::new(move || {
+                Box::new(SlowPreparePlayer {
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    sink: sink_for_player.clone(),
+                    mic_early: early_for_player.clone(),
+                    echo: echo.clone(),
+                })
+            }),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let report = devices
+            .run(seconds, tmp.path(), None, &|| false, &mut |_, _| {})
+            .unwrap();
+        assert!(
+            !mic_early.load(Ordering::SeqCst),
+            "daemon audio check must not start mic before prepare finishes"
+        );
+        let delay = report.delay_ms.expect("measurable delay");
+        assert!(
+            (delay - 25.0).abs() < 5.0,
+            "40 ms prepare must not shift measured delay (got {delay:.2} ms): {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_audio_check_aborts_before_mic_when_shutdown_begins_during_prepare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = crate::sample::tests::daemon(tmp.path());
+        let plays = Arc::new(AtomicUsize::new(0));
+        let mic = Arc::new(Mic(vec![0.0; 160], Default::default()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let on_probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let player_plays = plays.clone();
+        d.set_audio_check(Arc::new(DeviceAudioCheck {
+            mic: mic.clone(),
+            devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+            player: Arc::new(move || {
+                Box::new(Player {
+                    plays: player_plays.clone(),
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    on_probe: Some(on_probe.clone()),
+                })
+            }),
+        }));
+
+        let daemon_req = d.clone();
+        let handle = tokio::spawn(async move {
+            daemon_req
+                .handle(broscribe_ipc::Request::new(
+                    broscribe_ipc::Call::AudioCheck { seconds: 0.25 },
+                ))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("audio check should enter player preparation")
+            .unwrap();
+        d.trigger_shutdown();
+        release_tx.send(()).unwrap();
+
+        let response = handle.await.unwrap();
+        let err = response
+            .outcome
+            .expect_err("audio check must fail when shutdown begins during prepare");
+        assert_eq!(err.code, broscribe_ipc::IpcError::SHUTTING_DOWN);
+        assert!(
+            mic.1.lock().unwrap().is_empty(),
+            "microphone must not start once shutdown has begun"
+        );
+        assert_eq!(
+            plays.load(Ordering::SeqCst),
+            0,
+            "play_prepared must not run once shutdown has begun"
+        );
+        assert_eq!(
+            std::fs::read_dir(&d.shared.cfg.cache_dir).unwrap().count(),
+            0
+        );
+        assert!(!d.shared.checking_audio.load(Ordering::SeqCst));
+        d.finish().await;
     }
 }

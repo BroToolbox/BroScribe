@@ -456,6 +456,7 @@ impl broscribed::audio_check::AudioCheck for Check {
         _: f64,
         _: &Path,
         _: Option<&str>,
+        _: &dyn Fn() -> bool,
         _: &mut dyn FnMut(&[f32], &[f32]),
     ) -> Result<broscribe_dsp::AudioCheckReport> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

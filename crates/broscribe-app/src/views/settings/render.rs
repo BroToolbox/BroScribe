@@ -49,6 +49,7 @@ impl SettingsView {
         let config = self.state.read(cx).config();
         let preferred_languages = config.effective_preferred_languages();
         let language = self.language.read(cx).value();
+        let saving = self.saving.contains("language");
         crate::ui::select::Picker::languages(
             "settings-language-picker",
             label,
@@ -56,12 +57,16 @@ impl SettingsView {
             &language,
             cx,
             |this, value, window, cx| {
+                if this.saving.contains("language") {
+                    return;
+                }
                 this.language.update(cx, |input, cx| {
                     input.set_value(value.to_owned(), window, cx)
                 });
                 this.save_language(window, cx);
             },
         )
+        .disabled(saving)
     }
 
     pub(super) fn use_vertical_fields(&self, cx: &App) -> bool {

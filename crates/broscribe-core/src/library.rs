@@ -679,11 +679,24 @@ impl Library {
 
     /// Keep readable branches available for scoped lookups and retention.
     pub fn scan_meeting_folders(&self, skipped: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+        self.scan_meeting_folders_since(None, skipped)
+    }
+
+    /// Meeting folders from `(year, month)` onward, recording any unreadable
+    /// year or month directory in `skipped` without touching older branches.
+    pub fn scan_meeting_folders_since(
+        &self,
+        since: Option<(i32, u32)>,
+        skipped: &mut Vec<Error>,
+    ) -> Result<Vec<PathBuf>> {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
         SCAN_MEETING_FOLDERS.set(SCAN_MEETING_FOLDERS.get() + 1);
         let mut out = Vec::new();
         for year in subdirs(&self.root)? {
-            if !is_digits(&year, 4) {
+            let Some(year_num) = dir_digits(&year, 4) else {
+                continue;
+            };
+            if since.is_some_and(|(y, _)| (year_num as i32) < y) {
                 continue;
             }
             let months = match subdirs(&year) {
@@ -694,7 +707,10 @@ impl Library {
                 }
             };
             for month in months {
-                if !is_digits(&month, 2) {
+                let Some(month_num) = dir_digits(&month, 2) else {
+                    continue;
+                };
+                if since.is_some_and(|(y, m)| (year_num as i32, month_num) < (y, m)) {
                     continue;
                 }
                 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -2869,10 +2885,15 @@ pub fn is_meeting_home(dir: &Path, id: &MeetingId) -> bool {
     home
 }
 
+fn dir_digits(path: &Path, len: usize) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    (name.len() == len && name.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| name.parse().ok())
+        .flatten()
+}
+
 fn is_digits(path: &Path, len: usize) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.len() == len && n.bytes().all(|b| b.is_ascii_digit()))
+    dir_digits(path, len).is_some()
 }
 
 fn has_library_ledgers(root: &Path) -> Result<bool> {

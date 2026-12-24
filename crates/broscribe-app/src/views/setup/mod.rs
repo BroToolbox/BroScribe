@@ -2217,6 +2217,26 @@ enum HelperRoute {
     Stopped,
 }
 
+/// Reads the active library's `Me` person and whether they have at least one
+/// saved voiceprint embedding owned by `Me` (even if the original reading audio
+/// was removed). If no readable `Me` exists while some profiles could not be
+/// read, returns an error so callers show unavailable instead of "not set up".
+pub(crate) fn read_me_voice_state(
+    library: &broscribe_core::Library,
+) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+    let (people, skipped) = library.list_people_with_skipped()?;
+    let Some(me) = people.into_iter().find(|person| person.is_self) else {
+        if !skipped.is_empty() {
+            return Err(broscribe_core::Error::Schema(
+                "person profile could not be read".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let (owner, count, _) = library.voiceprint_summary(&me.id)?;
+    Ok(Some((me.id.clone(), owner == me.id && count > 0)))
+}
+
 fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
     let socket = Endpoint::new(data_dir);
     let method = Call::Ping.method();
@@ -2729,6 +2749,13 @@ struct RecordingFingerprint {
     bytes: u64,
 }
 
+#[cfg(test)]
+type PermissionsReader = Arc<
+    dyn Fn(Option<&'static str>) -> futures::future::BoxFuture<'static, Result<Value, SetupCause>>
+        + Send
+        + Sync,
+>;
+
 pub struct SetupAssistant {
     state: Entity<AppState>,
     deps: SetupDeps,
@@ -2798,6 +2825,8 @@ pub struct SetupAssistant {
     /// Only the newest permission read is shown.
     permissions_generation: u64,
     permission_request_pending: bool,
+    #[cfg(test)]
+    permissions_reader: Option<PermissionsReader>,
     notifier: Arc<dyn broscribe_platform::Notifier>,
     notification_authorization: Option<NotificationAuthorization>,
     notifications_generation: u64,
@@ -2823,6 +2852,9 @@ pub struct SetupAssistant {
     identity_error: Option<IdentityError>,
     identity_save_error: Option<Outcome>,
     voice_saved: Option<bool>,
+    voice_read_failed: bool,
+    voice_generation: u64,
+    people_revision: u64,
     voice_details: bool,
     passage: Option<std::result::Result<Passage, CliError>>,
     /// An explicit reading-language choice is local to this assistant.
@@ -2890,6 +2922,7 @@ impl SetupAssistant {
         let config = state.read(cx).config().clone();
         let initial_asr = config.profile.asr.clone();
         let initial_passage_lang = effective_default_passage_language(&config);
+        let initial_people_revision = state.read(cx).people_revision();
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(Key::SetupNameHint, cx))
@@ -2945,6 +2978,16 @@ impl SetupAssistant {
                 this.observe_asr_change(cx);
                 this.sync_passage_language_from_config(cx);
                 this.maybe_preselect_best_speech_model(cx);
+                let people_revision = this.state.read(cx).people_revision();
+                if people_revision != this.people_revision {
+                    this.people_revision = people_revision;
+                    if matches!(
+                        this.step,
+                        Step::Ready | Step::Overview | Step::Voice | Step::TryIt
+                    ) {
+                        this.refresh_me_exists(false, cx);
+                    }
+                }
                 let saved = retention_days_text(this.state.read(cx).config());
                 this.retention.follow_days(saved, window, cx);
                 cx.notify();
@@ -3024,7 +3067,7 @@ impl SetupAssistant {
         }
         if let Some(agent) = state.read(cx).agent_starter() {
             subscriptions.push(cx.observe(&agent, |this: &mut Self, _, cx| {
-                if this.step == Step::Permissions {
+                if matches!(this.step, Step::Permissions | Step::Ready) {
                     this.load_devices(cx);
                     if !this.permission_request_pending {
                         this.refresh_permissions(None, cx);
@@ -3136,6 +3179,8 @@ impl SetupAssistant {
             permissions: None,
             permissions_generation: 0,
             permission_request_pending: false,
+            #[cfg(test)]
+            permissions_reader: None,
             notifier,
             notification_authorization: None,
             notifications_generation: 0,
@@ -3159,6 +3204,9 @@ impl SetupAssistant {
             identity_error: None,
             identity_save_error: None,
             voice_saved: None,
+            voice_read_failed: false,
+            voice_generation: 0,
+            people_revision: initial_people_revision,
             voice_details: false,
             passage: None,
             passage_language: None,
@@ -3285,6 +3333,9 @@ impl SetupAssistant {
                 self.load_devices(cx);
                 self.load_me_exists(cx);
                 self.load_meeting_apps(cx);
+                if self.step == Step::Ready && !self.permission_request_pending {
+                    self.refresh_permissions(None, cx);
+                }
             }
             Step::Models => {
                 self.load_machine(cx);
@@ -3654,18 +3705,22 @@ impl SetupAssistant {
     }
 
     fn refresh_recording_access(&mut self, cx: &mut Context<Self>) {
-        if self.step != Step::Permissions {
+        if !matches!(self.step, Step::Permissions | Step::Ready) {
             return;
         }
         if let Some(agent) = self.state.read(cx).agent_starter() {
             agent.update(cx, |agent, cx| agent.refresh_service(cx));
         }
         self.load_devices(cx);
-        self.recheck_accessibility(cx);
         if !self.permission_request_pending {
             self.refresh_permissions(None, cx);
         }
-        self.read_notification_authorization(false, cx);
+        if self.step == Step::Permissions {
+            self.recheck_accessibility(cx);
+            self.read_notification_authorization(false, cx);
+        } else if !self.state.read(cx).library_watched() {
+            self.refresh_me_exists(false, cx);
+        }
     }
 
     fn read_notification_authorization(&mut self, request: bool, cx: &mut Context<Self>) {
@@ -3693,6 +3748,9 @@ impl SetupAssistant {
                 }
                 if request {
                     this.permission_request_pending = false;
+                    if this.step == Step::Ready {
+                        this.refresh_permissions(None, cx);
+                    }
                 }
                 if request || this.notification_authorization != Some(status) {
                     this.notification_authorization = Some(status);
@@ -3798,15 +3856,24 @@ impl SetupAssistant {
         if permission.is_some() {
             self.permission_request_pending = true;
             cx.notify();
+        } else if self.step == Step::Ready {
+            self.permissions = None;
+            cx.notify();
         }
         self.permissions_generation += 1;
         let generation = self.permissions_generation;
         let data_dir = self.state.read(cx).paths().data_dir.clone();
+        #[cfg(test)]
+        let reader = self.permissions_reader.clone();
         let task = self
             .state
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
+                #[cfg(test)]
+                if let Some(reader) = reader {
+                    return reader(permission).await;
+                }
                 match helper_route(&data_dir)? {
                     HelperRoute::Running => {
                         let (call, timeout) = permission_call(permission);
@@ -4153,7 +4220,8 @@ impl SetupAssistant {
         self.devices_generation += 1;
         let generation = self.devices_generation;
         let recording_access = self.step == Step::Permissions;
-        let known = (!recording_access).then(|| self.helper.clone()).flatten();
+        let recheck_helper = matches!(self.step, Step::Permissions | Step::Ready);
+        let known = (!recheck_helper).then(|| self.helper.clone()).flatten();
         let device_list = recording_access.then(|| {
             self.state
                 .read(cx)
@@ -4947,33 +5015,64 @@ impl SetupAssistant {
         Ok((name, emails))
     }
 
-    /// Reads whether a Me person exists on the background executor.
+    /// Reads whether a Me person and any saved voiceprint exist in the active
+    /// library on the background executor, clearing any stale status first.
     fn load_me_exists(&mut self, cx: &mut Context<Self>) {
+        self.refresh_me_exists(true, cx);
+    }
+
+    fn refresh_me_exists(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.voice_generation = self.voice_generation.wrapping_add(1);
+        let generation = self.voice_generation;
         let library = self.state.read(cx).library().clone();
-        let task = cx.background_executor().spawn(async move {
-            let me = library.self_person()?;
-            let saved = if let Some(person) = &me {
-                !library.load_voiceprints(&person.id)?.embeddings.is_empty()
-            } else {
-                false
-            };
-            Ok::<_, broscribe_core::Error>((me.is_some(), saved))
-        });
+        self.people_revision = self.state.read(cx).people_revision();
+        if reset {
+            self.me_exists = None;
+            self.voice_saved = None;
+            self.voice_read_failed = false;
+            cx.notify();
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { read_me_voice_state(&library) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok((exists, saved)) => {
-                        this.me_exists = Some(exists);
-                        this.voice_saved = Some(saved);
-                    }
-                    Err(e) => tracing::warn!(code = e.code(), "checking for Me"),
-                }
-                cx.notify();
+                this.apply_me_exists_result(generation, result, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    fn apply_me_exists_result(
+        &mut self,
+        generation: u64,
+        result: broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_generation != generation {
+            return;
+        }
+        match result {
+            Ok(Some((_, saved))) => {
+                self.me_exists = Some(true);
+                self.voice_saved = Some(saved);
+                self.voice_read_failed = false;
+            }
+            Ok(None) => {
+                self.me_exists = Some(false);
+                self.voice_saved = Some(false);
+                self.voice_read_failed = false;
+            }
+            Err(e) => {
+                tracing::warn!(code = e.code(), "checking for Me");
+                self.me_exists = None;
+                self.voice_saved = None;
+                self.voice_read_failed = true;
+            }
+        }
+        cx.notify();
     }
 
     fn identity_inputs(&self, cx: &App) -> (String, String) {
@@ -5482,7 +5581,6 @@ impl SetupAssistant {
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
             self.state.update(cx, crate::state::AppState::kick_jobs);
             self.saved_identity = self.identity_inputs(cx);
-            self.voice_saved = Some(true);
             let task = mark_step(&self.state, Step::Voice.id(), cx);
             self.report(task, cx);
             self.load_me_exists(cx);
@@ -5614,9 +5712,9 @@ impl SetupAssistant {
                 this.voice_outcome = Some(match committed {
                     Ok(true) => {
                         this.saved_identity = inputs;
-                        this.voice_saved = Some(true);
                         let task = mark_step(&this.state, Step::Voice.id(), cx);
                         this.report(task, cx);
+                        this.load_me_exists(cx);
                         VoiceOutcome::CompletedBeforeCancel
                     }
                     Ok(false) => VoiceOutcome::Cancelled,
@@ -5790,16 +5888,11 @@ impl SetupAssistant {
             let Some(fingerprint) = recording.as_ref().and_then(|recording| recording.get()) else {
                 return Ok(None);
             };
-            for directory in library.list_meeting_dirs()? {
-                let meeting = library.load_meeting_at(&directory)?;
-                if meeting
-                    .recording
-                    .is_some_and(|r| r.sha256 == fingerprint.sha256 && r.bytes == fingerprint.bytes)
-                {
-                    return Ok(Some(meeting.id));
-                }
-            }
-            Ok(None)
+            find_published_try_meeting(
+                &library,
+                fingerprint,
+                broscribe_core::schema::now().date_naive(),
+            )
         });
         Some(task)
     }
@@ -6273,6 +6366,56 @@ fn permission_words_in(locale: Locale, state: Option<&str>) -> &'static str {
         _ => Key::SettingsRecordingPermUnknown,
     };
     i18n::t_in(locale, key)
+}
+
+fn find_published_try_meeting(
+    library: &broscribe_core::Library,
+    fingerprint: &RecordingFingerprint,
+    today: chrono::NaiveDate,
+) -> broscribe_core::Result<Option<MeetingId>> {
+    use chrono::Datelike as _;
+    let cutoff = today.pred_opt().unwrap_or(today);
+    let mut skipped = Vec::new();
+    let folders =
+        library.scan_meeting_folders_since(Some((cutoff.year(), cutoff.month())), &mut skipped)?;
+    let mut load_error = skipped.into_iter().next();
+    for directory in folders.into_iter().rev() {
+        if meeting_folder_older_than(&directory, cutoff) {
+            continue;
+        }
+        match library.load_meeting_candidate_without_segments(&directory) {
+            Ok(Some(meeting)) => {
+                if meeting
+                    .recording
+                    .is_some_and(|r| r.sha256 == fingerprint.sha256 && r.bytes == fingerprint.bytes)
+                {
+                    return Ok(Some(meeting.id));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "skipping unreadable meeting while verifying cancelled Try it"
+                );
+                if load_error.is_none() {
+                    load_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = load_error {
+        return Err(error);
+    }
+    Ok(None)
+}
+
+fn meeting_folder_older_than(dir: &Path, cutoff: chrono::NaiveDate) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.get(..10))
+        .and_then(|prefix| chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok())
+        .is_some_and(|date| date < cutoff)
 }
 
 fn audio_permission_answered(state: Option<&str>) -> bool {
@@ -14437,5 +14580,694 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn cancel_try_survives_unrelated_corrupt_meeting_and_finds_saved_try(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        // Seed an unrelated corrupt meeting in an older year.
+        let old_corrupt = lib.root().join("2025/01/2025-01-10_09-00_m-old001");
+        std::fs::create_dir_all(&old_corrupt).unwrap();
+        std::fs::write(old_corrupt.join("meeting.json"), b"{corrupt").unwrap();
+
+        cx.update(gpui::init);
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.step = Step::TryIt;
+            view
+        });
+        let make_pending_job = |view: &mut SetupAssistant, fp: RecordingFingerprint| {
+            let lock = Arc::new(OnceLock::new());
+            let _ = lock.set(fp);
+            view.try_recording = Some(lock);
+            let (over, ended) = run_end();
+            drop(over);
+            view.try_job = Some(VoiceJob {
+                generation: view.capture_generation,
+                session: unique_name("try", view.capture_generation),
+                dir: PathBuf::new(),
+                before: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+                ended: Some(ended),
+                reading: None,
+            });
+            view.try_state = TryState::Running;
+        };
+
+        // 1. No Try-it meeting saved; old unrelated corrupt meeting must not yield Unverified.
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "a".repeat(64),
+                    bytes: 4096,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| {
+            assert_eq!(this.try_state, TryState::Cancelled);
+        });
+
+        // 2. Today's folder has both a corrupt meeting and the published Try-it meeting.
+        let now = broscribe_core::schema::now();
+        let today_corrupt = lib.root().join(format!(
+            "{}/{}/{}_00-00_m-bad002",
+            now.format("%Y"),
+            now.format("%m"),
+            now.format("%Y-%m-%d"),
+        ));
+        std::fs::create_dir_all(&today_corrupt).unwrap();
+        std::fs::write(today_corrupt.join("meeting.json"), b"{corrupt").unwrap();
+        let id = lib.new_meeting_id().unwrap();
+        let saved_id = lib
+            .write(|tx| {
+                let mut m = broscribe_core::schema::Meeting::new(
+                    id.clone(),
+                    broscribe_core::schema::Source::Import,
+                    now,
+                );
+                m.recording = Some(broscribe_core::schema::Recording {
+                    path: "audio.wav".into(),
+                    sha256: "b".repeat(64),
+                    bytes: 8192,
+                    handling: broscribe_core::schema::Handling::Copy,
+                    state: broscribe_core::schema::RecordingState::Available,
+                    original_path: None,
+                    source_sha256: None,
+                    sources: Vec::new(),
+                    retention_override: None,
+                    delete_after: None,
+                });
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(id)
+            })
+            .unwrap();
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "b".repeat(64),
+                    bytes: 8192,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| match &this.try_state {
+            TryState::Done(Ok(result)) => {
+                assert_eq!(result.meeting.as_ref(), Some(&saved_id));
+                assert!(result.saved_before_cancel);
+            }
+            other => panic!("expected saved Try-it meeting, got {other:?}"),
+        });
+
+        // 3. Today's folder still has a corrupt meeting and NO matching Try-it -> Unverified.
+        view.update(visual, |this, cx| {
+            make_pending_job(
+                this,
+                RecordingFingerprint {
+                    sha256: "c".repeat(64),
+                    bytes: 1024,
+                },
+            );
+            this.stop_try_transcription(cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |this, _| {
+            assert_eq!(this.try_state, TryState::Unverified);
+        });
+    }
+
+    #[test]
+    fn find_published_try_meeting_handles_unreadable_dirs_misplaced_leaf_and_month_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+        let fp = RecordingFingerprint {
+            sha256: "d".repeat(64),
+            bytes: 2048,
+        };
+        let dec31 = chrono::NaiveDate::from_ymd_opt(2026, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 59, 0)
+            .unwrap()
+            .and_utc()
+            .fixed_offset();
+        let id = lib.new_meeting_id().unwrap();
+        let saved_id = lib
+            .write(|tx| {
+                let mut m = broscribe_core::schema::Meeting::new(
+                    id.clone(),
+                    broscribe_core::schema::Source::Import,
+                    dec31,
+                );
+                m.recording = Some(broscribe_core::schema::Recording {
+                    path: "audio.wav".into(),
+                    sha256: fp.sha256.clone(),
+                    bytes: fp.bytes,
+                    handling: broscribe_core::schema::Handling::Copy,
+                    state: broscribe_core::schema::RecordingState::Available,
+                    original_path: None,
+                    source_sha256: None,
+                    sources: Vec::new(),
+                    retention_override: None,
+                    delete_after: None,
+                });
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(id)
+            })
+            .unwrap();
+
+        // Misplaced older leaf sorting ahead of 2026/12 in reverse order must NOT break the scan.
+        let misplaced = lib.root().join("2027/01/2025-01-10_09-00_m-old999");
+        std::fs::create_dir_all(&misplaced).unwrap();
+        std::fs::write(misplaced.join("meeting.json"), b"{corrupt").unwrap();
+
+        // Unpublished sibling folder (no meeting.json) in the window is skipped cleanly.
+        let unpublished = lib.root().join("2027/01/2027-01-01_00-01_m-draft1");
+        std::fs::create_dir_all(&unpublished).unwrap();
+
+        // Unreadable old branch (2025/01) is never walked.
+        let old_dir = lib.root().join("2025/01/2025-01-10_09-00_m-locked");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        #[cfg(unix)]
+        let _restore_old = {
+            use std::os::unix::fs::PermissionsExt as _;
+            struct Restore(PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let month = lib.root().join("2025/01");
+            std::fs::set_permissions(&month, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Restore(month)
+        };
+
+        // Run spanning two months (today = 2027-01-01, cutoff = 2026-12-31) finds Dec 31 hit.
+        let jan1 = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        assert_eq!(
+            find_published_try_meeting(&lib, &fp, jan1).unwrap(),
+            Some(saved_id.clone())
+        );
+
+        // Unreadable sibling in the active window: exact match STILL succeeds, miss returns Err.
+        let sibling_corrupt = lib.root().join("2027/01/2027-01-01_00-02_m-bad001");
+        std::fs::create_dir_all(&sibling_corrupt).unwrap();
+        std::fs::write(sibling_corrupt.join("meeting.json"), b"{corrupt").unwrap();
+        assert_eq!(
+            find_published_try_meeting(&lib, &fp, jan1).unwrap(),
+            Some(saved_id)
+        );
+        let miss = RecordingFingerprint {
+            sha256: "e".repeat(64),
+            bytes: 512,
+        };
+        assert!(find_published_try_meeting(&lib, &miss, jan1).is_err());
+
+        // Removing the in-window corrupt sibling leaves only the locked old branch -> clean miss.
+        std::fs::remove_dir_all(&sibling_corrupt).unwrap();
+        assert_eq!(find_published_try_meeting(&lib, &miss, jan1).unwrap(), None);
+    }
+
+    #[gpui::test]
+    fn ready_refreshes_recording_access_without_prompting_across_states(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = Config::default().profile.speech_profile_fingerprint();
+        let models_reply = serde_json::json!({
+            "active_speech_profile": { "speech_profile_fingerprint": fp },
+            "profile_models": ["m1", "m2"],
+            "models": [
+                {"id": "m1", "display_name": "M1", "roles": ["asr"], "state": "installed", "bytes": 100_000, "license_verified": true},
+                {"id": "m2", "display_name": "M2", "roles": ["vad"], "state": "installed", "bytes": 200_000, "license_verified": true}
+            ]
+        });
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            if req.full_joined().contains("models list") {
+                Ok(models_reply.clone())
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
+        cx.update(gpui::init);
+        let calls: Arc<Mutex<Vec<Option<&'static str>>>> = Default::default();
+        let reply: Arc<Mutex<Result<Value, SetupCause>>> = Arc::new(Mutex::new(Ok(
+            serde_json::json!({"microphone": "granted", "system_audio": "granted"}),
+        )));
+        type PendingPermissionReply =
+            futures::channel::oneshot::Receiver<Result<Value, SetupCause>>;
+        let held: Arc<Mutex<std::collections::VecDeque<PendingPermissionReply>>> =
+            Default::default();
+        let calls_hook = calls.clone();
+        let reply_hook = reply.clone();
+        let held_hook = held.clone();
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |permission| {
+                calls_hook.lock().unwrap().push(permission);
+                if let Some(rx) = held_hook.lock().unwrap().pop_front() {
+                    Box::pin(async move { rx.await.unwrap() })
+                } else {
+                    let answer = reply_hook.lock().unwrap().clone();
+                    Box::pin(futures::future::ready(answer))
+                }
+            }));
+            view
+        });
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+        // Jumping directly to Ready starts a read-only refresh; before it resolves,
+        // Ready shows "Almost ready" and "Recording access · checking…" without "Set up access".
+        view.update(visual, |this, cx| {
+            this.go_to(Step::Ready, cx);
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            assert_eq!(
+                tree.read(tree.find("setup-ready-permissions")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAccessChecking)
+            );
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Granted + granted -> Ready heading, no "Set up access", zero prompts.
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+            assert!(tree.all("setup-ready-permissions").is_empty());
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Hold the next reactivation response: Ready clears stale granted state immediately
+        // to "Almost ready" + "Recording access · checking…" (no stale Ready heading, denial, or retry).
+        let (tx_stale, rx_stale) = futures::channel::oneshot::channel();
+        let (tx_newer, rx_newer) = futures::channel::oneshot::channel();
+        {
+            let mut queue = held.lock().unwrap();
+            queue.push_back(rx_stale);
+            queue.push_back(rx_newer);
+        }
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            assert_eq!(
+                tree.read(tree.find("setup-ready-permissions")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAccessChecking)
+            );
+            assert!(tree.all("setup-ready-microphone").is_empty());
+            assert!(tree.all("setup-ready-permissions-error").is_empty());
+        });
+
+        // A second refresh supersedes the first; deliver denial for the newer refresh,
+        // then deliver an older out-of-order granted response -> denial must win.
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        tx_newer
+            .send(Ok(
+                serde_json::json!({"microphone": "denied", "system_audio": "granted"}),
+            ))
+            .unwrap();
+        visual.run_until_parked();
+        tx_stale
+            .send(Ok(
+                serde_json::json!({"microphone": "granted", "system_audio": "granted"}),
+            ))
+            .unwrap();
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            tree.find("setup-ready-microphone");
+            assert!(tree.all("setup-ready-permissions-error").is_empty());
+        });
+
+        // Granted + unsupported -> Ready heading on reactivation.
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "granted", "system_audio": "unsupported"}));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+            assert!(tree.all("setup-open-step-permissions").is_empty());
+        });
+
+        // Not determined -> Almost ready + "Set up access" link (zero prompts).
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "not_determined", "system_audio": "granted"}));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+            );
+            tree.find("setup-open-step-permissions");
+            assert!(tree.all("setup-ready-microphone").is_empty());
+        });
+
+        // Stale Start/Install/Stopped agent cause while agent is running -> localized unavailable
+        // copy (never contradicts "BroScribe Agent · running") + Retry.
+        for cause in [Key::FeedbackAgentStartPermissions, Key::AgentStatusStopped] {
+            *reply.lock().unwrap() = Err(SetupCause::Label(cause));
+            visual.deactivate_window();
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+            view.update(visual, |this, _| {
+                this.helper = Some(Ok(HelperRoute::Running));
+            });
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("setup-step-title")).1,
+                    i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+                );
+                assert_eq!(
+                    tree.read(tree.find("setup-ready-permissions-error")).1,
+                    i18n::t_in(Locale::EnUs, Key::SetupFrameAccessUnavailable)
+                );
+                tree.find("setup-ready-permissions-error-retry");
+                assert!(tree.all("setup-ready-microphone").is_empty());
+                assert!(tree.all("setup-open-step-permissions").is_empty());
+            });
+        }
+
+        // Returning from System Settings with a pending request skips refreshing;
+        // once cleared, reactivation loads the newly granted state.
+        *reply.lock().unwrap() =
+            Ok(serde_json::json!({"microphone": "granted", "system_audio": "granted"}));
+        let count_before = calls.lock().unwrap().len();
+        view.update(visual, |this, _| this.permission_request_pending = true);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert_eq!(calls.lock().unwrap().len(), count_before);
+
+        view.update(visual, |this, _| this.permission_request_pending = false);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        view.update(visual, |this, _| {
+            this.helper = Some(Ok(HelperRoute::Running));
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-step-title")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupStepReady)
+            );
+        });
+
+        // Every single read initiated from Ready was read-only (zero prompts).
+        let recorded = calls.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(Option::is_none),
+            "Ready must never request permissions: {recorded:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn ready_reports_current_library_voice_status_not_completed_steps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        // Mismatch 1: Voice is marked completed in config, but the current library is truly empty.
+        Config::update(&data_dir, |c| {
+            c.setup.completed_steps = vec![Step::Voice.id().to_owned()];
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |s, cx| {
+            let cfg = Config::load(&data_dir).unwrap().into_effective(&data_dir);
+            s.apply_saved_config(cfg, cx);
+        });
+        cx.update(gpui::init);
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            SetupAssistant::new(state.clone(), fake_deps(), window, cx)
+        });
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+        // Stale true value resets to checking on entry, then resolves to missing + Set up link.
+        view.update(visual, |this, cx| {
+            this.voice_saved = Some(true);
+            this.go_to(Step::Ready, cx);
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceChecking)
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceMissing)
+            );
+            tree.find("setup-open-step-voice");
+            assert!(Step::Voice.completed(state.read(cx).config()));
+        });
+
+        // Mismatch 2: Voice is NOT in completed_steps, but Me has a saved embedding
+        // with no enrollment audio files left on disk -> saved, no Set up link.
+        Config::update(&data_dir, |c| {
+            c.setup.completed_steps.clear();
+            Ok(())
+        })
+        .unwrap();
+        state.update(visual, |s, cx| {
+            let cfg = Config::load(&data_dir).unwrap().into_effective(&data_dir);
+            s.apply_saved_config(cfg, cx);
+        });
+        let me_id = lib.new_person_id();
+        let mut me = broscribe_core::schema::Person::new(me_id.clone(), "Synthetic Me");
+        me.is_self = true;
+        let make_vp = |owner: broscribe_core::PersonId| {
+            let mut vp = broscribe_core::schema::Voiceprints::empty(owner);
+            vp.embeddings.push(broscribe_core::schema::Voiceprint {
+                id: "vp-synthetic".into(),
+                model: "synthetic-speaker".into(),
+                dim: 4,
+                vector_b64: broscribe_core::schema::encode_vector(&[0.5, 0.5, 0.5, 0.5]),
+                source: broscribe_core::schema::VoiceprintSource {
+                    kind: broscribe_core::schema::VoiceprintKind::Enrollment,
+                    meeting_id: None,
+                    sha256: None,
+                    start: 0.0,
+                    end: 1.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_track: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: broscribe_core::schema::Strength::Confirmed,
+                created_at: broscribe_core::schema::now(),
+            });
+            vp
+        };
+        let vp = make_vp(me_id.clone());
+        lib.write(|tx| {
+            tx.save_person(&me)?;
+            tx.save_voiceprints(&vp)
+        })
+        .unwrap();
+        let valid_me_md = std::fs::read(lib.person_dir(&me_id).join("person.md")).unwrap();
+        let valid_vp_bytes =
+            std::fs::read(lib.person_dir(&me_id).join("voiceprints.json")).unwrap();
+
+        // people_revision observer reload on Ready: updates without blanking synchronously.
+        state.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    people: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        view.read_with(visual, |this, _| {
+            assert_eq!(
+                this.voice_saved,
+                Some(false),
+                "background observer reload must not blank existing voice status"
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
+            assert!(tree.all("setup-open-step-voice").is_empty());
+            assert!(!Step::Voice.completed(state.read(cx).config()));
+        });
+
+        // Readable Me beside an unrelated corrupt sibling profile STILL reports saved.
+        let other_id = lib.new_person_id();
+        std::fs::create_dir_all(lib.person_dir(&other_id)).unwrap();
+        std::fs::write(
+            lib.person_dir(&other_id).join("person.md"),
+            b"---\n: bad yaml\n---\n",
+        )
+        .unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
+        });
+        std::fs::remove_dir_all(lib.person_dir(&other_id)).unwrap();
+
+        // Unreadable Me profile -> unavailable + Retry (never "not set up").
+        std::fs::write(
+            lib.person_dir(&me_id).join("person.md"),
+            b"---\n: bad yaml\n---\n",
+        )
+        .unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceUnavailable)
+            );
+            tree.find("setup-ready-voice-retry");
+            assert!(tree.all("setup-open-step-voice").is_empty());
+        });
+        std::fs::write(lib.person_dir(&me_id).join("person.md"), &valid_me_md).unwrap();
+
+        // Mismatched voiceprint owner stored under Me's folder -> NOT saved.
+        let wrong_owner = lib.new_person_id();
+        let foreign_vp = serde_json::to_vec_pretty(&make_vp(wrong_owner)).unwrap();
+        std::fs::write(lib.person_dir(&me_id).join("voiceprints.json"), foreign_vp).unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceMissing)
+            );
+            tree.find("setup-open-step-voice");
+        });
+
+        // Watcher-unavailable Ready activation picks up external voice changes without blanking.
+        std::fs::write(
+            lib.person_dir(&me_id).join("voiceprints.json"),
+            &valid_vp_bytes,
+        )
+        .unwrap();
+        assert!(!state.read_with(visual, |s, _| s.library_watched()));
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        view.read_with(visual, |this, _| {
+            assert_eq!(
+                this.voice_saved,
+                Some(false),
+                "activation fallback reload must not blank existing voice status"
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
+        });
+
+        // Out-of-order generation reply is ignored.
+        view.update(visual, |this, cx| {
+            let stale_gen = this.voice_generation.wrapping_sub(1);
+            this.apply_me_exists_result(stale_gen, Ok(None), cx);
+            assert_eq!(this.voice_saved, Some(true));
+        });
+
+        // Corrupt voiceprints.json -> unavailable + Retry (never missing or saved).
+        std::fs::write(lib.person_dir(&me_id).join("voiceprints.json"), b"{corrupt").unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceUnavailable)
+            );
+            tree.find("setup-ready-voice-retry");
+            assert!(tree.all("setup-open-step-voice").is_empty());
+        });
+
+        // Restoring voiceprints.json and retrying recovers cleanly to saved.
+        std::fs::write(
+            lib.person_dir(&me_id).join("voiceprints.json"),
+            valid_vp_bytes,
+        )
+        .unwrap();
+        view.update(visual, |this, cx| this.load_me_exists(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("setup-ready-voice")).1,
+                i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
+            );
+        });
     }
 }

@@ -952,6 +952,10 @@ impl AppState {
         &self.model_catalog
     }
 
+    pub(crate) fn library_watched(&self) -> bool {
+        self.watch.is_some()
+    }
+
     pub(crate) fn data_dir_watched(&self) -> bool {
         self.watch
             .as_ref()
