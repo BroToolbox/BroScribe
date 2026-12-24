@@ -281,6 +281,18 @@ pub fn outside_library_parent(library: &Path, file: &Path) -> Option<PathBuf> {
     (parent.is_dir() && !parent.starts_with(library)).then_some(parent)
 }
 
+/// Canonical parent folder of `file` when it exists outside both `library` and `data_dir`.
+pub fn outside_profile_parent(
+    data_dir: &Path,
+    library: &Path,
+    file: &Path,
+) -> Result<Option<PathBuf>> {
+    let data_dir = data_dir
+        .canonicalize()
+        .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;
+    Ok(outside_library_parent(library, file).filter(|parent| !parent.starts_with(&data_dir)))
+}
+
 /// Writes an export to `path` atomically, readable by its owner only (mode
 /// 0600 where the platform has Unix permissions).
 pub fn write_export(path: &Path, text: &str) -> Result<()> {

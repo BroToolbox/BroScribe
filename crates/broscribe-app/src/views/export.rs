@@ -331,7 +331,7 @@ pub fn suggested_file_name(meeting: &Meeting, format: ExportFormat) -> String {
     export_file_name(base, format)
 }
 
-pub(super) fn export_file_name(base: &str, format: ExportFormat) -> String {
+pub(super) fn export_file_name_ext(base: &str, ext: &str) -> String {
     let base: String = base
         .chars()
         .map(|c| match c {
@@ -339,7 +339,11 @@ pub(super) fn export_file_name(base: &str, format: ExportFormat) -> String {
             c => c,
         })
         .collect();
-    format!("{base}.{}", format.extension())
+    format!("{base}.{ext}")
+}
+
+pub(super) fn export_file_name(base: &str, format: ExportFormat) -> String {
+    export_file_name_ext(base, format.extension())
 }
 
 fn save_dir(library: &Path, last_dir: Option<&Path>, paths: &dyn AppPaths) -> Option<PathBuf> {

@@ -11958,7 +11958,10 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         ],
         &spec.to_string(),
     );
-    assert_eq!(saved["path"], out.to_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(saved["path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&out).unwrap()
+    );
     assert!(out.is_file());
 
     // Existing destination is refused with already_exists (no clobber).
@@ -11982,14 +11985,23 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         "already_exists"
     );
 
-    // Library, data-dir, and symlink-alias destinations are refused with invalid_input.
-    let mut bad_paths = vec![f.lib().join("inside.wav"), f.data_dir().join("inside.wav")];
-    #[cfg(unix)]
-    {
-        let alias = f.tmp.path().join("lib-alias");
-        std::os::unix::fs::symlink(f.lib(), &alias).unwrap();
-        bad_paths.push(alias.join("via-alias.wav"));
-    }
+    // Library, data-dir, and symlink-alias destinations are refused with destination_inside_profile.
+    let bad_paths = {
+        #[cfg(unix)]
+        {
+            let alias = f.tmp.path().join("lib-alias");
+            std::os::unix::fs::symlink(f.lib(), &alias).unwrap();
+            vec![
+                f.lib().join("inside.wav"),
+                f.data_dir().join("inside.wav"),
+                alias.join("via-alias.wav"),
+            ]
+        }
+        #[cfg(not(unix))]
+        {
+            vec![f.lib().join("inside.wav"), f.data_dir().join("inside.wav")]
+        }
+    };
     for bad in bad_paths {
         let bad_spec = json!({
             "out": bad,
@@ -12013,7 +12025,7 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         assert_eq!(code, 1);
         assert_eq!(
             serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-            "invalid_input"
+            "destination_inside_profile"
         );
         assert!(!bad.exists());
     }
@@ -12075,6 +12087,630 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         "line_changed"
     );
     assert!(!stale_line_out.exists());
+}
+
+#[test]
+fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
+    use broscribe_core::schema::{Person, Segment, Speaker};
+    use broscribe_core::{Result, SpeakerId};
+    use broscribe_platform::{MediaDecoder, MediaInfo, PcmSink};
+    use serde_json::json;
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    struct HookDecoder {
+        inner: SymphoniaDecoder,
+        on_decode: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    }
+
+    impl MediaDecoder for HookDecoder {
+        fn name(&self) -> &str {
+            "hook-decoder"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn probe(&self, path: &Path) -> Result<MediaInfo> {
+            self.inner.probe(path)
+        }
+        fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+            if let Some(hook) = self.on_decode.lock().unwrap().take() {
+                hook();
+            }
+            self.inner.decode(path, sink)
+        }
+        fn decode_track(
+            &self,
+            path: &Path,
+            index: usize,
+            sink: &mut dyn PcmSink,
+        ) -> Result<MediaInfo> {
+            if let Some(hook) = self.on_decode.lock().unwrap().take() {
+                hook();
+            }
+            self.inner.decode_track(path, index, sink)
+        }
+    }
+
+    let mut f = Fixture::new();
+    let decode_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+    f.deps.decoder = DecoderChain::new(vec![Box::new(HookDecoder {
+        inner: SymphoniaDecoder::new(),
+        on_decode: Arc::clone(&decode_hook),
+    })]);
+
+    // 1. Owned/copied recording (1.0s WAV) + trailing +0.08s ASR padding clamp.
+    let short_wav = f.tmp.path().join("in/one-second.wav");
+    write_wav(&short_wav, &sine(220.0, 1.0, 0.5));
+    let other_wav = f.tmp.path().join("in/other-audio.wav");
+    write_wav(&other_wav, &sine(660.0, 1.0, 0.5));
+    let copied = f.json(&["import", short_wav.to_str().unwrap(), "--handling", "copy"]);
+    let copy_id = copied["meeting_id"].as_str().unwrap();
+    let copy_mid = MeetingId::parse(copy_id).unwrap();
+    let lib = Library::open(f.lib()).unwrap();
+    let copy_dir = lib.meeting_dir(&copy_mid).unwrap();
+    let mut m_copy = lib.load_meeting(&copy_mid).unwrap();
+    let copy_sha = m_copy.recording.as_ref().unwrap().sha256.clone();
+    let owned_audio = copy_dir.join(&m_copy.recording.as_ref().unwrap().path);
+    let owned_backup = std::fs::read(&owned_audio).unwrap();
+    let s1 = SpeakerId::new(1).unwrap();
+    m_copy.speakers = vec![Speaker::new(s1, "mixed")];
+    m_copy.segments = vec![
+        Segment {
+            id: 7,
+            track: "mixed".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 0.5,
+            text: "First half.".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        },
+        Segment {
+            id: 8,
+            track: "mixed".into(),
+            speaker: Some(s1),
+            start: 0.5,
+            end: 1.08,
+            text: "Trailing padded word.".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        },
+    ];
+    let fp7 = broscribe_core::ops::segment_fingerprint(&m_copy.segments[0]);
+    let fp8 = broscribe_core::ops::segment_fingerprint(&m_copy.segments[1]);
+    lib.write(|tx| tx.save_meeting(&m_copy)).unwrap();
+
+    let out_dir = f.tmp.path().join("exports");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Checked line clip clamps +0.08s trailing token padding cleanly.
+    let padded_out = out_dir.join("padded.wav");
+    let padded_spec = json!({
+        "out": padded_out,
+        "recording_sha256": copy_sha,
+        "expect_segments": [
+            {"id": 7, "fingerprint": fp7},
+            {"id": 8, "fingerprint": fp8},
+        ],
+    });
+    let saved = f.json_stdin(
+        &[
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &padded_spec.to_string(),
+    );
+    assert_eq!(
+        std::fs::canonicalize(saved["path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&padded_out).unwrap()
+    );
+    assert!(padded_out.is_file());
+
+    // Truly out-of-range clip (start >= duration) returns invalid_input (never destination_inside_profile).
+    let oor_out = out_dir.join("oor.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "5",
+            "--to",
+            "6",
+            "--spec-stdin",
+        ],
+        &json!({ "out": oor_out, "recording_sha256": copy_sha }).to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "invalid_input"
+    );
+    assert!(!oor_out.exists());
+
+    // Duplicate IDs in expect_segments are refused with line_changed.
+    let dup_in_out = out_dir.join("dup-in.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": dup_in_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 7, "fingerprint": fp7},
+            ],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "line_changed"
+    );
+    assert!(!dup_in_out.exists());
+
+    // Line split/regrouping without text/time change (line-person on segment 8) -> line_changed.
+    let person = Person::new(PersonId::random(), "Alex Rivera");
+    let mut split_m = m_copy.clone();
+    split_m
+        .utterance_people
+        .push(broscribe_core::schema::UtterancePerson {
+            track: split_m.segments[1].track.clone(),
+            start: split_m.segments[1].start,
+            end: split_m.segments[1].end,
+            text_sha256: broscribe_core::schema::sha256_hex(split_m.segments[1].text.as_bytes()),
+            person_id: person.id.clone(),
+            at: broscribe_core::schema::now(),
+            live_decision: None,
+        });
+    lib.write(|tx| {
+        tx.save_person(&person)?;
+        tx.save_meeting(&split_m)
+    })
+    .unwrap();
+    let regroup_out = out_dir.join("regrouped.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": regroup_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 8, "fingerprint": fp8},
+            ],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "line_changed"
+    );
+    assert!(!regroup_out.exists());
+
+    // Duplicate segment IDs in meeting.segments -> line_changed.
+    let mut dup_m = m_copy.clone();
+    dup_m.segments[1].id = 7;
+    lib.write(|tx| tx.save_meeting(&dup_m)).unwrap();
+    let dup_stored_out = out_dir.join("dup-stored.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "0.5",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": dup_stored_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [{"id": 7, "fingerprint": fp7}],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "line_changed"
+    );
+    assert!(!dup_stored_out.exists());
+    lib.write(|tx| tx.save_meeting(&m_copy)).unwrap();
+
+    // Replaced owned/copied recording on disk (meeting.json unchanged) -> recording_changed.
+    std::fs::copy(&other_wav, &owned_audio).unwrap();
+    let swapped_owned_out = out_dir.join("swapped-owned.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": swapped_owned_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 8, "fingerprint": fp8},
+            ],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "recording_changed"
+    );
+    assert!(!swapped_owned_out.exists());
+
+    // Owned recording replaced with a symlink to valid audio -> recording_changed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&owned_audio).unwrap();
+        std::os::unix::fs::symlink(&short_wav, &owned_audio).unwrap();
+        let link_owned_out = out_dir.join("link-owned.wav");
+        let (code, stdout, _) = f.run_stdin(
+            &[
+                "--json",
+                "meeting",
+                "clip",
+                copy_id,
+                "--from",
+                "0",
+                "--to",
+                "1.08",
+                "--spec-stdin",
+            ],
+            &json!({
+                "out": link_owned_out,
+                "recording_sha256": copy_sha,
+                "expect_segments": [
+                    {"id": 7, "fingerprint": fp7},
+                    {"id": 8, "fingerprint": fp8},
+                ],
+            })
+            .to_string(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+            "recording_changed"
+        );
+        assert!(!link_owned_out.exists());
+        std::fs::remove_file(&owned_audio).unwrap();
+    }
+    std::fs::write(&owned_audio, &owned_backup).unwrap();
+
+    // Referenced recording overwritten on disk -> recording_changed (not invalid_input).
+    let ref_wav = f.tmp.path().join("in/ref-source.wav");
+    write_wav(&ref_wav, &sine(330.0, 1.0, 0.5));
+    let ref_imp = f.json(&[
+        "import",
+        ref_wav.to_str().unwrap(),
+        "--handling",
+        "reference",
+    ]);
+    let ref_id = ref_imp["meeting_id"].as_str().unwrap();
+    let ref_mid = MeetingId::parse(ref_id).unwrap();
+    let mut m_ref = lib.load_meeting(&ref_mid).unwrap();
+    let ref_sha = m_ref.recording.as_ref().unwrap().sha256.clone();
+    m_ref.segments = vec![Segment {
+        id: 1,
+        track: "mixed".into(),
+        speaker: None,
+        start: 0.0,
+        end: 1.0,
+        text: "Ref quote.".into(),
+        original_text: None,
+        words: vec![],
+        speech_overlap: vec![],
+    }];
+    let ref_fp = broscribe_core::ops::segment_fingerprint(&m_ref.segments[0]);
+    lib.write(|tx| tx.save_meeting(&m_ref)).unwrap();
+    std::fs::copy(&other_wav, &ref_wav).unwrap();
+    let ref_out = out_dir.join("ref-changed.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            ref_id,
+            "--from",
+            "0",
+            "--to",
+            "1",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": ref_out,
+            "recording_sha256": ref_sha,
+            "expect_segments": [{"id": 1, "fingerprint": ref_fp}],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "recording_changed"
+    );
+    assert!(!ref_out.exists());
+
+    // Mid-decode meeting edit is caught by pre-publication revision revalidation -> line_changed.
+    let lib_for_edit = Library::open(f.lib()).unwrap();
+    let mut edited_m = m_copy.clone();
+    edited_m.segments[0].text = "Edited mid-decode.".into();
+    *decode_hook.lock().unwrap() = Some(Box::new(move || {
+        lib_for_edit.write(|tx| tx.save_meeting(&edited_m)).unwrap();
+    }));
+    let mid_edit_out = out_dir.join("mid-edit.wav");
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": mid_edit_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 8, "fingerprint": fp8},
+            ],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "line_changed"
+    );
+    assert!(!mid_edit_out.exists());
+    lib.write(|tx| tx.save_meeting(&m_copy)).unwrap();
+
+    // Mid-decode concurrent target file creation returns already_exists without clobbering.
+    let race_out = out_dir.join("race-exists.wav");
+    let race_target = race_out.clone();
+    *decode_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(&race_target, b"existing-keep").unwrap();
+    }));
+    let (code, stdout, _) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ],
+        &json!({
+            "out": race_out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 8, "fingerprint": fp8},
+            ],
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+        "already_exists"
+    );
+    assert_eq!(std::fs::read(&race_out).unwrap(), b"existing-keep");
+
+    // Mid-decode destination folder swapped with symlink to library -> fails closed, zero files in library.
+    #[cfg(unix)]
+    {
+        let swap_dir = f.tmp.path().join("swap-exports");
+        let moved_dir = f.tmp.path().join("swap-exports-moved");
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        let swap_out = swap_dir.join("toctou.wav");
+        let swap_dir_hook = swap_dir.clone();
+        let moved_dir_hook = moved_dir.clone();
+        let lib_root = f.lib();
+        *decode_hook.lock().unwrap() = Some(Box::new(move || {
+            std::fs::rename(&swap_dir_hook, &moved_dir_hook).unwrap();
+            std::os::unix::fs::symlink(&lib_root, &swap_dir_hook).unwrap();
+        }));
+        let (code, stdout, _) = f.run_stdin(
+            &[
+                "--json",
+                "meeting",
+                "clip",
+                copy_id,
+                "--from",
+                "0",
+                "--to",
+                "1.08",
+                "--spec-stdin",
+            ],
+            &json!({
+                "out": swap_out,
+                "recording_sha256": copy_sha,
+                "expect_segments": [
+                    {"id": 7, "fingerprint": fp7},
+                    {"id": 8, "fingerprint": fp8},
+                ],
+            })
+            .to_string(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
+            "destination_changed"
+        );
+        assert!(!f.lib().join("toctou.wav").exists());
+        let lib_temps: Vec<_> = std::fs::read_dir(f.lib())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("broscribe-copy"))
+            .collect();
+        assert!(
+            lib_temps.is_empty(),
+            "leftover temp in library: {lib_temps:?}"
+        );
+    }
+
+    // Deterministic pre-publication cooperative cancel mid-decode leaves destination empty.
+    let cancel_dir = f.tmp.path().join("cancel-exports");
+    std::fs::create_dir_all(&cancel_dir).unwrap();
+    let cancel_out = cancel_dir.join("cancelled-clip.wav");
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trip_cancel = Arc::clone(&cancel_flag);
+    *decode_hook.lock().unwrap() = Some(Box::new(move || {
+        trip_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+    let code = broscribe_cli::run_with_input_and_cancel(
+        [
+            "broscribe",
+            "--library",
+            f.lib().to_str().unwrap(),
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect(),
+        &f.deps,
+        Some(
+            json!({
+                "out": cancel_out,
+                "recording_sha256": copy_sha,
+                "expect_segments": [
+                    {"id": 7, "fingerprint": fp7},
+                    {"id": 8, "fingerprint": fp8},
+                ],
+            })
+            .to_string(),
+        ),
+        cancel_flag,
+        &mut out_buf,
+        &mut err_buf,
+    );
+    assert_eq!(code, 1);
+    let reply: Value = serde_json::from_slice(&out_buf).unwrap();
+    assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
+    let leftovers: Vec<_> = std::fs::read_dir(&cancel_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "destination folder must have zero WAV or temp files after cancel: {leftovers:?}"
+    );
+
+    // Cooperative stdin-EOF cancellation via the real CLI binary never leaves temp files.
+    let eof_out = cancel_dir.join("eof-cancelled-clip.wav");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_broscribe"))
+        .env("BROSCRIBE_DATA_DIR", f.data_dir())
+        .args([
+            "--library",
+            f.lib().to_str().unwrap(),
+            "--json",
+            "meeting",
+            "clip",
+            copy_id,
+            "--from",
+            "0",
+            "--to",
+            "1.08",
+            "--spec-stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let line = format!(
+            "{}\n",
+            json!({
+                "out": eof_out,
+                "recording_sha256": copy_sha,
+                "expect_segments": [
+                    {"id": 7, "fingerprint": fp7},
+                    {"id": 8, "fingerprint": fp8},
+                ],
+                "cancel_on_stdin_eof": true,
+            })
+        );
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        // Closing stdin immediately signals cooperative cancel before publication.
+    }
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reply: Value = serde_json::from_str(&stdout).unwrap();
+    let temps: Vec<_> = std::fs::read_dir(&cancel_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("broscribe-copy"))
+        .collect();
+    assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+    if output.status.success() {
+        assert!(eof_out.is_file());
+    } else {
+        assert_eq!(reply["error"]["code"], "cancelled", "{stdout}");
+        assert!(!eof_out.exists());
+    }
 }
 
 #[test]

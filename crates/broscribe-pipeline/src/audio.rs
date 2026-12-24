@@ -157,7 +157,39 @@ pub fn decode_meeting_ranges(
 }
 
 /// Reads one stored track, which must be the recording the meeting was made
-/// from both before and after `read`.
+/// from both before and after `read`. When `verify_owned` is true, library-owned
+/// relative tracks are also verified through [`StoreRoot`] without following
+/// symlinks (checking size, SHA-256 digest, and file version across `read`).
+fn read_track_with<T>(
+    lib: &broscribe_core::Library,
+    meeting: &broscribe_core::schema::Meeting,
+    source: &TrackSource,
+    checked: &mut CheckedFiles,
+    verify_owned: bool,
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let path = crate::confirm::resolve_confirmation_track_path(lib, meeting, source)?;
+    let owned_guard = if verify_owned && !source.path.is_absolute() {
+        let root = broscribe_core::cleanup::StoreRoot::open(lib.root())?
+            .ok_or_else(|| ops::recording_changed(&path))?;
+        let version = root
+            .verified_audio_version(&path, &source.sha256, source.bytes)?
+            .ok_or_else(|| ops::recording_changed(&path))?;
+        Some((root, version))
+    } else {
+        None
+    };
+    checked.check_track(source)?;
+    let samples = read(&path)?;
+    checked.check_track(source)?;
+    if let Some((root, version)) = owned_guard
+        && root.file_version(&path) != Some(version)
+    {
+        return Err(ops::recording_changed(&path));
+    }
+    Ok(samples)
+}
+
 fn read_track<T>(
     lib: &broscribe_core::Library,
     meeting: &broscribe_core::schema::Meeting,
@@ -165,11 +197,7 @@ fn read_track<T>(
     checked: &mut CheckedFiles,
     read: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
-    let path = crate::confirm::resolve_confirmation_track_path(lib, meeting, source)?;
-    checked.check_track(source)?;
-    let samples = read(&path)?;
-    checked.check_track(source)?;
-    Ok(samples)
+    read_track_with(lib, meeting, source, checked, false, read)
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -178,11 +206,26 @@ pub fn playback_mix(
     decoders: &DecoderChain,
     meeting: &broscribe_core::schema::Meeting,
 ) -> Result<Vec<f32>> {
+    playback_mix_with(lib, decoders, meeting, false, &|| false)
+}
+
+fn playback_mix_with(
+    lib: &broscribe_core::Library,
+    decoders: &DecoderChain,
+    meeting: &broscribe_core::schema::Meeting,
+    verify_owned: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<f32>> {
     let mut mix = Vec::new();
     let mut checked = CheckedFiles::default();
     for source in meeting_tracks(meeting) {
+        if stop() {
+            return Err(clip_cancelled());
+        }
         let offset = crate::multitrack::offset_frames(source.offset_s)?;
-        let samples = decode_meeting_track(lib, decoders, meeting, &source, &mut checked)?;
+        let samples = read_track_with(lib, meeting, &source, &mut checked, verify_owned, |path| {
+            Ok(decode_whole_with(decoders, path, Some(source.track_index), stop)?.samples)
+        })?;
         let skip = offset.saturating_neg().max(0) as usize;
         let start = offset.max(0) as usize;
         if mix.is_empty() && skip == 0 && start == 0 {
@@ -215,32 +258,68 @@ pub fn playback_clip(
     meeting: &broscribe_core::schema::Meeting,
     clip: Part<usize>,
 ) -> Result<Option<Vec<f32>>> {
+    playback_clip_checked(lib, decoders, meeting, clip, false, false, &|| false)
+}
+
+/// Like [`playback_clip`], with optional owned-recording verification (no-follow
+/// SHA-256 + version checks for relative library tracks), trailing-end clamping
+/// (for ASR token padding on line clips), and cooperative cancellation via `stop`.
+pub fn playback_clip_checked(
+    lib: &broscribe_core::Library,
+    decoders: &DecoderChain,
+    meeting: &broscribe_core::schema::Meeting,
+    clip: Part<usize>,
+    verify_owned: bool,
+    clamp_end: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<f32>>> {
+    if stop() {
+        return Err(clip_cancelled());
+    }
     let tracks = meeting_tracks(meeting);
     let [source] = tracks.as_slice() else {
-        let mix = playback_mix(lib, decoders, meeting)?;
-        return Ok(mix.get(clip).map(<[f32]>::to_vec));
+        let mix = playback_mix_with(lib, decoders, meeting, verify_owned, stop)?;
+        let available = mix.len();
+        if clip.start >= available || (!clamp_end && clip.end > available) {
+            return Ok(None);
+        }
+        let end = clip.end.min(available);
+        return Ok((end > clip.start).then(|| mix[clip.start..end].to_vec()));
     };
     let offset = crate::multitrack::offset_frames(source.offset_s)?;
     let (skip, start) = crate::multitrack::placement(offset, usize::MAX);
     let local = |frame: usize| frame.saturating_sub(start).saturating_add(skip);
     let part = local(clip.start)..local(clip.end);
     let mut checked = CheckedFiles::default();
-    let (mut kept, peak) = read_track(lib, meeting, source, &mut checked, |path| {
-        let parts = std::slice::from_ref(&part);
-        decode_parts(decoders, path, Some(source.track_index), parts, skip)
-    })?;
-    if clip.end > start + kept.total().saturating_sub(skip) {
+    let (mut kept, peak) =
+        read_track_with(lib, meeting, source, &mut checked, verify_owned, |path| {
+            let parts = std::slice::from_ref(&part);
+            decode_parts_with(decoders, path, Some(source.track_index), parts, skip, stop)
+        })?;
+    let available_end = start + kept.total().saturating_sub(skip);
+    if clip.start >= available_end || (!clamp_end && clip.end > available_end) {
         return Ok(None);
     }
+    let effective_end = clip.end.min(available_end);
     let mut samples = kept.parts.remove(0).1;
     // Silence before a track that starts later.
-    samples.splice(..0, std::iter::repeat_n(0.0, clip.len() - part.len()));
+    let lead_silence = start
+        .saturating_sub(clip.start)
+        .min(effective_end.saturating_sub(clip.start));
+    samples.splice(..0, std::iter::repeat_n(0.0, lead_silence));
     if peak > 1.0 {
         for sample in &mut samples {
             *sample /= peak;
         }
     }
     Ok(Some(samples))
+}
+
+fn clip_cancelled() -> Error {
+    Error::Service {
+        code: "cancelled",
+        message: "The clip was canceled.".into(),
+    }
 }
 
 /// 16 kHz mono samples addressed by their place in the whole track.
@@ -426,6 +505,27 @@ pub fn decode_ranges_16k(
     Ok(decode_parts(chain, path, None, &parts_of(ranges, 0.0), usize::MAX)?.0)
 }
 
+struct CancelSink<'a, S> {
+    inner: S,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<S: PcmSink> PcmSink for CancelSink<'_, S> {
+    fn format(&mut self, sample_rate: u32) -> Result<()> {
+        if (self.stop)() {
+            return Err(clip_cancelled());
+        }
+        self.inner.format(sample_rate)
+    }
+
+    fn samples(&mut self, mono: &[f32]) -> Result<()> {
+        if (self.stop)() {
+            return Err(clip_cancelled());
+        }
+        self.inner.samples(mono)
+    }
+}
+
 /// `parts` of a track, and its largest magnitude from sample `peak_from` on.
 fn decode_parts(
     chain: &DecoderChain,
@@ -434,19 +534,46 @@ fn decode_parts(
     parts: &[Part<usize>],
     peak_from: usize,
 ) -> Result<(KeptSamples, f32)> {
-    let new = || RangeSink::new(parts, peak_from);
+    decode_parts_with(chain, path, index, parts, peak_from, &|| false)
+}
+
+fn decode_parts_with(
+    chain: &DecoderChain,
+    path: &Path,
+    index: Option<usize>,
+    parts: &[Part<usize>],
+    peak_from: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<(KeptSamples, f32)> {
+    let new = || CancelSink {
+        inner: RangeSink::new(parts, peak_from),
+        stop,
+    };
     if parts.is_empty() {
-        return Ok(new().finish());
+        return Ok(new().inner.finish());
     }
-    let (sink, ..) = decode_checked(chain, path, index, new, |s| s.resample.emitted_s())?;
-    Ok(sink.finish())
+    let (sink, ..) = decode_checked(chain, path, index, new, |s| s.inner.resample.emitted_s())?;
+    Ok(sink.inner.finish())
 }
 
 fn decode_whole(chain: &DecoderChain, path: &Path, index: Option<usize>) -> Result<DecodedAudio> {
+    decode_whole_with(chain, path, index, &|| false)
+}
+
+fn decode_whole_with(
+    chain: &DecoderChain,
+    path: &Path,
+    index: Option<usize>,
+    stop: &dyn Fn() -> bool,
+) -> Result<DecodedAudio> {
+    let new = || CancelSink {
+        inner: Resample16k::new(),
+        stop,
+    };
     let (sink, info, redecoded_with_ffmpeg) =
-        decode_checked(chain, path, index, Resample16k::new, Resample16k::emitted_s)?;
+        decode_checked(chain, path, index, new, |s| s.inner.emitted_s())?;
     Ok(DecodedAudio {
-        samples: sink.finish(),
+        samples: sink.inner.finish(),
         info,
         redecoded_with_ffmpeg,
     })

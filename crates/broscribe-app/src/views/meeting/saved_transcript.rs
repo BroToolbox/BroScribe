@@ -2,10 +2,7 @@
 
 use std::ffi::OsString;
 use std::ops::Range;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 use crate::ui::format::integer_in;
 use crate::ui::select::{OptionItem, Picker};
@@ -289,11 +286,41 @@ pub(super) struct LineClipTarget {
     suggested_name: String,
 }
 
-pub(super) struct ClipCancel(pub(super) Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub(super) struct ClipCancel {
+    state: Arc<Mutex<ClipCancelInner>>,
+}
 
-impl Drop for ClipCancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+#[derive(Default)]
+struct ClipCancelInner {
+    requested: bool,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl ClipCancel {
+    pub(super) fn attach(&self, pipe: std::process::ChildStdin) {
+        let mut g = self.state.lock().unwrap();
+        if g.requested {
+            drop(pipe);
+        } else {
+            g.stdin = Some(pipe);
+        }
+    }
+
+    pub(super) fn request(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.requested = true;
+        drop(g.stdin.take());
+    }
+
+    fn finish(&self) {
+        let mut g = self.state.lock().unwrap();
+        drop(g.stdin.take());
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_requested(&self) -> bool {
+        self.state.lock().unwrap().requested
     }
 }
 
@@ -301,11 +328,13 @@ pub(super) enum LineClipState {
     Confirm {
         target: LineClipTarget,
         picking: bool,
+        error: Option<Key>,
     },
     Saving {
         start: f64,
         end: f64,
         cancel: ClipCancel,
+        canceling: bool,
     },
     Saved(PathBuf),
     Notice(StatusKind, Key),
@@ -318,6 +347,34 @@ impl LineClipState {
     }
 }
 
+fn format_clock_tenths(seconds: f64) -> String {
+    let tenths = if seconds.is_finite() {
+        (seconds.max(0.0) * 10.0).round() as u64
+    } else {
+        0
+    };
+    let (whole, frac) = (tenths / 10, tenths % 10);
+    if whole >= 3600 {
+        format!(
+            "{}:{:02}:{:02}.{frac}",
+            whole / 3600,
+            (whole / 60) % 60,
+            whole % 60
+        )
+    } else {
+        format!("{}:{:02}.{frac}", whole / 60, whole % 60)
+    }
+}
+
+fn format_clip_bounds(start: f64, end: f64) -> (String, String) {
+    let (from, to) = (format_clock(start), format_clock(end));
+    if from == to {
+        (format_clock_tenths(start), format_clock_tenths(end))
+    } else {
+        (from, to)
+    }
+}
+
 fn suggested_clip_name(meeting: &Meeting, start: f64) -> String {
     let base = meeting
         .title
@@ -325,19 +382,18 @@ fn suggested_clip_name(meeting: &Meeting, start: f64) -> String {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(meeting.id.as_str());
-    format!("{base}-{}.wav", format_clock(start)).replace(['/', '\\', ':', '\0'], "-")
+    export::export_file_name_ext(&format!("{base}-{}", format_clock(start)), "wav")
 }
 
 fn clip_outside_profile(state: &AppState, path: &Path) -> bool {
-    broscribe_core::export::outside_library_parent(state.library().root(), path).is_some_and(
-        |parent| {
-            state
-                .paths()
-                .data_dir
-                .canonicalize()
-                .is_ok_and(|data_dir| !parent.starts_with(data_dir))
-        },
+    broscribe_core::export::outside_profile_parent(
+        &state.paths().data_dir,
+        state.library().root(),
+        path,
     )
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2312,6 +2368,7 @@ impl MeetingView {
             self.transcript_copy_status = None;
         }
         self.sync_transcript_rows(None, self.timeline.clone(), window, cx);
+        self.prune_hidden_line_clip(cx);
         self.update_find(cx);
         cx.notify();
     }
@@ -2774,12 +2831,39 @@ impl MeetingView {
         }
     }
 
+    pub(super) fn set_line_clip(&mut self, next: Option<LineClipState>, cx: &mut Context<Self>) {
+        self.line_clip_generation += 1;
+        self.line_clip = next;
+        cx.notify();
+    }
+
+    pub(super) fn clear_uncommitted_line_clip(&mut self, cx: &mut Context<Self>) {
+        if self.line_clip.is_some() && !self.is_saving_clip() {
+            self.set_line_clip(None, cx);
+        }
+    }
+
+    pub(super) fn prune_hidden_line_clip(&mut self, cx: &mut Context<Self>) {
+        if let Some(LineClipState::Confirm { target, .. }) = &self.line_clip
+            && !self.clip_target_still_current(target)
+        {
+            self.set_line_clip(None, cx);
+        }
+    }
+
+    fn is_saving_clip(&self) -> bool {
+        matches!(self.line_clip, Some(LineClipState::Saving { .. }))
+    }
+
     pub(super) fn open_line_clip(
         &mut self,
         ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_saving_clip() || self.transcript_row(ix).is_none() {
+            return;
+        }
         let Some((data, sha256, line)) = (!self.translation.active())
             .then_some(self.data.as_ref())
             .flatten()
@@ -2787,29 +2871,33 @@ impl MeetingView {
                 AudioSource::Available { sha256, .. } => d.lines.get(ix).map(|l| (d, sha256, l)),
                 _ => None,
             })
-            .filter(|(_, _, l)| l.start.is_finite() && l.end.is_finite() && l.end > l.start)
+            .filter(|(_, _, l)| {
+                l.start.is_finite() && l.end.is_finite() && l.start >= 0.0 && l.end > l.start
+            })
         else {
             return;
         };
         let Some(fingerprints) = data.unique_line_fingerprints(&line.segment_ids) else {
-            self.line_clip = Some(LineClipState::failed(Key::MeetingClipChanged));
-            cx.notify();
+            self.set_line_clip(Some(LineClipState::failed(Key::MeetingClipChanged)), cx);
             return;
         };
-        self.line_clip_generation += 1;
-        self.line_clip = Some(LineClipState::Confirm {
-            target: LineClipTarget {
-                segment_ids: line.segment_ids.clone(),
-                fingerprints,
-                recording_sha256: sha256.clone(),
-                start: line.start,
-                end: line.end,
-                suggested_name: suggested_clip_name(&data.meeting, line.start),
-            },
-            picking: false,
-        });
+        let target = LineClipTarget {
+            segment_ids: line.segment_ids.clone(),
+            fingerprints,
+            recording_sha256: sha256.clone(),
+            start: line.start,
+            end: line.end,
+            suggested_name: suggested_clip_name(&data.meeting, line.start),
+        };
+        self.set_line_clip(
+            Some(LineClipState::Confirm {
+                target,
+                picking: false,
+                error: None,
+            }),
+            cx,
+        );
         self.clip_focus.focus(window, cx);
-        cx.notify();
     }
 
     fn clip_target_still_current(&self, target: &LineClipTarget) -> bool {
@@ -2818,12 +2906,16 @@ impl MeetingView {
                 matches!(
                     &data.audio,
                     AudioSource::Available { sha256, .. } if sha256 == &target.recording_sha256
-                ) && data.unique_line_fingerprints_match(&target.segment_ids, &target.fingerprints)
+                ) && unchanged_line(data, &target.segment_ids, &target.fingerprints)
+                    .is_some_and(|ix| self.transcript_row(ix).is_some())
             })
     }
 
     pub(super) fn choose_line_clip_path(&mut self, cx: &mut Context<Self>) {
-        let Some(LineClipState::Confirm { target, picking }) = self.line_clip.as_mut() else {
+        let Some(LineClipState::Confirm {
+            target, picking, ..
+        }) = self.line_clip.as_ref()
+        else {
             return;
         };
         if *picking {
@@ -2831,15 +2923,15 @@ impl MeetingView {
         }
         let target = target.clone();
         if !self.clip_target_still_current(&target) {
-            self.line_clip = Some(LineClipState::failed(Key::MeetingClipChanged));
-            cx.notify();
+            self.set_line_clip(Some(LineClipState::failed(Key::MeetingClipChanged)), cx);
             return;
         }
         let picked = export::choose_export_path(self.state.read(cx), &target.suggested_name, cx);
         self.line_clip_generation += 1;
         let generation = self.line_clip_generation;
-        if let Some(LineClipState::Confirm { picking, .. }) = self.line_clip.as_mut() {
+        if let Some(LineClipState::Confirm { picking, error, .. }) = self.line_clip.as_mut() {
             *picking = true;
+            *error = None;
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2853,11 +2945,18 @@ impl MeetingView {
                     Ok(None) => LineClipState::Confirm {
                         target,
                         picking: false,
+                        error: None,
                     },
-                    Err(export::ExportError::NoFolder) => {
-                        LineClipState::failed(Key::ExportNoFolder)
-                    }
-                    Err(_) => LineClipState::failed(Key::ExportSaveDialog),
+                    Err(export::ExportError::NoFolder) => LineClipState::Confirm {
+                        target,
+                        picking: false,
+                        error: Some(Key::ExportNoFolder),
+                    },
+                    Err(_) => LineClipState::Confirm {
+                        target,
+                        picking: false,
+                        error: Some(Key::ExportSaveDialog),
+                    },
                 });
                 cx.notify();
             });
@@ -2865,16 +2964,18 @@ impl MeetingView {
         .detach();
     }
 
-    fn start_line_clip_save(
+    pub(super) fn start_line_clip_save(
         &mut self,
         target: LineClipTarget,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
         let state = self.state.read(cx);
-        let invalid = if !self.clip_target_still_current(&target) {
-            Some(Key::MeetingClipChanged)
-        } else if !clip_outside_profile(state, &path) {
+        if !self.clip_target_still_current(&target) {
+            self.set_line_clip(Some(LineClipState::failed(Key::MeetingClipChanged)), cx);
+            return;
+        }
+        let retry_error = if !clip_outside_profile(state, &path) {
             Some(Key::MeetingClipOutside)
         } else if path.to_str().is_none() {
             Some(Key::ExportInvalidName)
@@ -2883,9 +2984,15 @@ impl MeetingView {
         } else {
             None
         };
-        if let Some(key) = invalid {
-            self.line_clip = Some(LineClipState::failed(key));
-            cx.notify();
+        if let Some(key) = retry_error {
+            self.set_line_clip(
+                Some(LineClipState::Confirm {
+                    target,
+                    picking: false,
+                    error: Some(key),
+                }),
+                cx,
+            );
             return;
         }
         let checks: Vec<_> = target
@@ -2894,14 +3001,20 @@ impl MeetingView {
             .zip(&target.fingerprints)
             .map(|(&id, fp)| json!({ "id": id, "fingerprint": fp }))
             .collect();
-        let spec = json!({
+        let mut spec = json!({
             "out": path.to_str().expect("checked UTF-8"),
             "recording_sha256": target.recording_sha256,
             "expect_segments": checks,
+            "cancel_on_stdin_eof": true,
         })
-        .to_string()
-        .into_bytes();
-        let (from_arg, to_arg) = (target.start.to_string(), target.end.to_string());
+        .to_string();
+        spec.push('\n');
+        let start = if target.start == 0.0 {
+            0.0
+        } else {
+            target.start
+        };
+        let (from_arg, to_arg) = (start.to_string(), target.end.to_string());
         let args = [
             "meeting",
             "clip",
@@ -2917,35 +3030,38 @@ impl MeetingView {
         let cli = state.cli().clone();
         let data_dir = state.paths().data_dir.clone();
         let library = state.library().root().to_path_buf();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.line_clip_generation += 1;
+        let cancel = ClipCancel::default();
+        self.set_line_clip(
+            Some(LineClipState::Saving {
+                start,
+                end: target.end,
+                cancel: cancel.clone(),
+                canceling: false,
+            }),
+            cx,
+        );
         let generation = self.line_clip_generation;
-        self.line_clip = Some(LineClipState::Saving {
-            start: target.start,
-            end: target.end,
-            cancel: ClipCancel(cancel.clone()),
-        });
-        cx.notify();
         let work = cx.background_executor().spawn(async move {
-            cli.run_blocking_cancellable_stdin(&args, ChildKind::Command, spec, cancel)
+            let res = cli.run_blocking_cooperative_stdin(&args, spec.as_bytes(), |pipe| {
+                cancel.attach(pipe);
+            });
+            cancel.finish();
+            res
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let remembered = if result.is_ok() {
-                let bg = cx.background_executor().clone();
-                export::remember_export_dir(data_dir, library, path.clone(), bg).await
-            } else {
-                None
-            };
+            let saved_path = result.as_ref().ok().map(|val| {
+                val["path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| path.clone())
+            });
             let _ = this.update(cx, |this, cx| {
-                if let Some(config) = remembered {
-                    this.state.update(cx, |s, cx| s.set_config(config, cx));
-                }
                 if this.line_clip_generation != generation {
                     return;
                 }
                 this.line_clip = Some(match result {
-                    Ok(_) => LineClipState::Saved(path),
+                    Ok(_) => LineClipState::Saved(saved_path.clone().expect("ok result")),
                     Err(e) => match e.code.as_str() {
                         "cancelled" => {
                             LineClipState::Notice(StatusKind::Attention, Key::MeetingClipCanceled)
@@ -2953,59 +3069,78 @@ impl MeetingView {
                         "recording_changed" | "line_changed" | "not_found" => {
                             LineClipState::failed(Key::MeetingClipChanged)
                         }
-                        "already_exists" => LineClipState::failed(Key::MeetingClipExists),
-                        "invalid_input" => LineClipState::failed(Key::MeetingClipOutside),
+                        "already_exists" => LineClipState::Confirm {
+                            target,
+                            picking: false,
+                            error: Some(Key::MeetingClipExists),
+                        },
+                        "destination_inside_profile" => LineClipState::Confirm {
+                            target,
+                            picking: false,
+                            error: Some(Key::MeetingClipOutside),
+                        },
                         _ => LineClipState::FailedCli(e),
                     },
                 });
                 cx.notify();
             });
+            if let Some(saved_path) = saved_path {
+                let bg = cx.background_executor().clone();
+                if let Some(config) =
+                    export::remember_export_dir(data_dir, library, saved_path, bg).await
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| s.set_config(config, cx));
+                    });
+                }
+            }
         })
         .detach();
     }
 
     pub(super) fn cancel_line_clip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.line_clip_generation += 1;
-        match self.line_clip.take() {
-            Some(LineClipState::Saving { cancel, .. }) => {
-                drop(cancel);
-                self.line_clip = Some(LineClipState::Notice(
-                    StatusKind::Attention,
-                    Key::MeetingClipCanceled,
-                ));
+        if let Some(LineClipState::Saving {
+            cancel, canceling, ..
+        }) = self.line_clip.as_mut()
+        {
+            if !*canceling {
+                *canceling = true;
+                cancel.request();
+                cx.notify();
             }
-            Some(_) => {}
-            None => return,
+            return;
         }
+        if self.line_clip.is_none() {
+            return;
+        }
+        self.set_line_clip(None, cx);
         if let Some(row) = self.active_transcript_row() {
             self.select_entry(row, window, cx);
         } else {
             self.detail_focus.focus(window, cx);
         }
-        cx.notify();
     }
 
     pub(super) fn line_clip_panel(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let state = self.line_clip.as_ref()?;
         let locale = i18n::locale(cx);
         let range = |k, s, e| {
-            i18n::fmt_in(
-                locale,
-                k,
-                &[("from", &format_clock(s)), ("to", &format_clock(e))],
-            )
+            let (from, to) = format_clip_bounds(s, e);
+            i18n::fmt_in(locale, k, &[("from", &from), ("to", &to)])
         };
-        let active = matches!(
-            state,
-            LineClipState::Confirm { .. } | LineClipState::Saving { .. }
-        );
-        let (dismiss_id, dismiss_key) = if active {
-            ("line-clip-cancel", Key::CommonCancel)
-        } else {
-            ("line-clip-dismiss", Key::CommonDismiss)
+        let (dismiss_id, dismiss_key, dismiss_enabled) = match state {
+            LineClipState::Saving { canceling, .. } => {
+                ("line-clip-cancel", Key::CommonCancel, !*canceling)
+            }
+            LineClipState::Confirm { .. } => ("line-clip-cancel", Key::CommonCancel, true),
+            _ => ("line-clip-dismiss", Key::CommonDismiss, true),
         };
         let (kind, text, action) = match state {
-            LineClipState::Confirm { target, picking } => {
+            LineClipState::Confirm {
+                target,
+                picking,
+                error,
+            } => {
                 let label = i18n::t_in(locale, Key::MeetingClipChoose);
                 let btn = kit::button("line-clip-choose", label, !*picking, cx, |this, _, cx| {
                     this.choose_line_clip_path(cx)
@@ -3013,11 +3148,14 @@ impl MeetingView {
                 .map(|b| kit::primary(b, *picking, cx))
                 .small()
                 .into_any_element();
-                (
-                    StatusKind::Info,
-                    range(Key::MeetingClipConfirm, target.start, target.end),
-                    Some(btn),
-                )
+                let (kind, text) = match error {
+                    Some(key) => (StatusKind::Failed, i18n::t_in(locale, *key).to_owned()),
+                    None => (
+                        StatusKind::Info,
+                        range(Key::MeetingClipConfirm, target.start, target.end),
+                    ),
+                };
+                (kind, text, Some(btn))
             }
             LineClipState::Saving { start, end, .. } => (
                 StatusKind::Pending,
@@ -3053,13 +3191,15 @@ impl MeetingView {
         let dismiss = button(
             dismiss_id,
             i18n::t_in(locale, dismiss_key),
-            true,
+            dismiss_enabled,
             cx,
             Self::cancel_line_clip,
         );
         Some(
             div()
                 .id("line-clip-panel")
+                .role(Role::Group)
+                .aria_label(i18n::t_in(locale, Key::MeetingLineSaveClip))
                 .track_focus(&self.clip_focus)
                 .flex()
                 .flex_wrap()
@@ -3073,21 +3213,14 @@ impl MeetingView {
         )
     }
 
-    pub(crate) fn copy_visible_lines(&mut self, cx: &mut Context<Self>) {
-        if self.transcript_speaker.is_empty() {
-            return;
-        }
-        let Some(data) = self.data.as_ref() else {
-            return;
-        };
-        let locale = i18n::locale(cx);
-        let text = self
-            .transcript_entries
-            .iter()
-            .filter_map(|entry| match *entry {
-                Entry::Line(ix) => data.lines.get(ix).map(|line| (ix, line)),
-                Entry::Marker(_) => None,
-            })
+    fn format_transcript_lines(
+        &self,
+        data: &MeetingData,
+        indices: impl Iterator<Item = usize>,
+        locale: Locale,
+    ) -> String {
+        indices
+            .filter_map(|ix| data.lines.get(ix).map(|line| (ix, line)))
             .map(|(ix, line)| {
                 transcript::format_line(
                     line.start,
@@ -3097,7 +3230,26 @@ impl MeetingView {
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    }
+
+    pub(crate) fn copy_visible_lines(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_speaker.is_empty() {
+            return;
+        }
+        let Some(data) = self.data.as_ref() else {
+            return;
+        };
+        let text = self.format_transcript_lines(
+            data,
+            self.transcript_entries
+                .iter()
+                .filter_map(|entry| match *entry {
+                    Entry::Line(ix) => Some(ix),
+                    Entry::Marker(_) => None,
+                }),
+            i18n::locale(cx),
+        );
         if text.is_empty() {
             return;
         }
@@ -3109,20 +3261,8 @@ impl MeetingView {
     pub(crate) fn copy_transcript(&mut self, cx: &mut Context<Self>) {
         if let Some(data) = self.data.as_ref().filter(|data| !data.lines.is_empty()) {
             if self.translation.active() {
-                let text = data
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, line)| {
-                        transcript::format_line(
-                            line.start,
-                            &qualified_label_in(i18n::locale(cx), data, line),
-                            self.translation.text(ix, &line.text),
-                            NameStyle::Raw,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text =
+                    self.format_transcript_lines(data, 0..data.lines.len(), i18n::locale(cx));
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.transcript_copy_status = Some(CopyStatus::Transcript);
                 cx.notify();
@@ -3544,7 +3684,9 @@ impl MeetingView {
         let can_save_clip = matches!(data.audio, AudioSource::Available { .. })
             && line.start.is_finite()
             && line.end.is_finite()
+            && line.start >= 0.0
             && line.end > line.start;
+        let saving_clip = self.is_saving_clip();
         let can_edit_meeting = self.finished();
         let has_speakers = data.meeting.import_kind.is_meeting();
         let can_split = has_speakers
@@ -3749,7 +3891,11 @@ impl MeetingView {
                                 i18n::t_in(locale, Key::MeetingLineSaveClip).into(),
                                 Self::open_line_clip,
                             )
-                            .icon(IconName::Download),
+                            .icon(IconName::Download)
+                            .disabled(saving_clip)
+                            .when(saving_clip, |item| {
+                                item.detail(i18n::t_in(locale, Key::ActionsMeetingBusy))
+                            }),
                         )
                     })
             },

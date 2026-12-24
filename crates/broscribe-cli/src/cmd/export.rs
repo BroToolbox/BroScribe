@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use broscribe_core::export::{ExportFormat, outside_library_parent, write_export};
+use broscribe_core::export::{ExportFormat, write_export};
 use broscribe_core::{Error, Result};
 use serde_json::json;
 
@@ -16,16 +16,7 @@ use crate::Ctx;
 use crate::cli::ExportArgs;
 use crate::query::export_doc_with_notes_options;
 
-pub(super) fn outside_profile_parent(
-    data_dir: &Path,
-    library: &Path,
-    path: &Path,
-) -> Result<Option<PathBuf>> {
-    let data_dir = data_dir
-        .canonicalize()
-        .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;
-    Ok(outside_library_parent(library, path).filter(|parent| !parent.starts_with(data_dir)))
-}
+pub(super) use broscribe_core::export::outside_profile_parent;
 
 pub(super) fn export_path_text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| {

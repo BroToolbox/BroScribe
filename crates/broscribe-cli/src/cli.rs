@@ -1119,6 +1119,10 @@ pub(crate) struct MeetingClipSpec {
     /// Expected segment IDs and fingerprints of the selected line.
     #[serde(default)]
     pub expect_segments: Option<Vec<ClipSegmentCheck>>,
+    /// Keep reading stdin after the JSON line and cancel cooperatively on EOF
+    /// (the desktop app keeps the pipe open and closes it on Cancel).
+    #[serde(default)]
+    pub cancel_on_stdin_eof: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

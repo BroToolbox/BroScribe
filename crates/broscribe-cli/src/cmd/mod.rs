@@ -151,8 +151,13 @@ fn write_new_private_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()
     temp.write_all(bytes)
         .and_then(|()| broscribe_core::fsutil::sync_file(temp.as_file()))
         .map_err(|e| Error::io_at(path, e))?;
-    temp.persist_noclobber(path)
-        .map_err(|e| Error::io_at(path, e.error))?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::AlreadyExists(path.display().to_string())
+        } else {
+            Error::io_at(path, e.error)
+        }
+    })?;
     broscribe_core::fsutil::sync_dir(parent)
 }
 

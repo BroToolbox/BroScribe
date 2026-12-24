@@ -2561,6 +2561,67 @@ fn publish_verified_file(
     Ok(mark)
 }
 
+/// Verified destination folder outside the library and data folder, retained
+/// across decode/export so swapping or symlinking its path mid-operation fails
+/// closed without writing into a protected root.
+pub struct CheckedExportDir {
+    dir: Dir,
+    path: PathBuf,
+    stamp: bound::Stamp,
+}
+
+impl CheckedExportDir {
+    pub fn open(canonical_parent: PathBuf) -> Result<Self> {
+        let io = |e| Error::io_at(&canonical_parent, e);
+        let dir = Dir::open(&canonical_parent).map_err(io)?;
+        let stamp = dir.stamp().map_err(io)?;
+        if stamp.kind != Kind::Folder {
+            return Err(Error::InvalidInput(
+                "choose an existing destination folder".into(),
+            ));
+        }
+        Ok(Self {
+            dir,
+            path: canonical_parent,
+            stamp,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether `name` already exists (including symlinks) in this folder.
+    pub fn entry_exists(&self, name: &std::ffi::OsStr) -> Result<bool> {
+        match self.dir.entry(name) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::io_at(&self.path.join(name), e)),
+        }
+    }
+
+    /// Re-verifies this exact directory still sits at `self.path` without
+    /// following symlinks, then writes and publishes `name` atomically with
+    /// mode 0600, no-clobber, and directory sync.
+    pub fn write_new_private_file(self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
+        let dest = self.path.join(name);
+        let io = |e| Error::io_at(&dest, e);
+        let changed = || Error::Service {
+            code: "destination_changed",
+            message: "The destination folder changed while saving the file.".into(),
+        };
+        let current = Dir::open(&self.path).map_err(|_| changed())?;
+        if current.stamp().map_err(io)?.identity() != self.stamp.identity() {
+            return Err(changed());
+        }
+        publish_verified_file(self.dir, &dest, |file| {
+            file.write_all(bytes).map_err(io)?;
+            Ok(crate::ledger::bytes_mark(bytes))
+        })?;
+        Ok(())
+    }
+}
+
 impl StoreRoot {
     pub fn open(path: &Path) -> Result<Option<Self>> {
         Ok(super::canonical_if_present(path)?.map(|canonical| Self {
@@ -2683,6 +2744,44 @@ impl StoreRoot {
         let dir =
             Dir::open(at.parent().expect("contained parent")).map_err(|e| Error::io_at(path, e))?;
         publish_verified_file(dir, &at, write_verified)
+    }
+
+    /// Checks a regular audio file inside this store without following links:
+    /// rejects symlinks/non-regular files, checks `bytes` (when > 0) and
+    /// `sha256` (when non-empty), and returns its stable [`FileVersion`].
+    pub fn verified_audio_version(
+        &self,
+        path: &Path,
+        sha256: &str,
+        bytes: u64,
+    ) -> Result<Option<FileVersion>> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(checked)) => checked,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf");
+        let (mut file, stamp) = match parent.read_file(name) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io_at(path, e)),
+        };
+        if stamp.kind != Kind::File
+            || (bytes != 0 && file.metadata().map_err(|e| Error::io_at(path, e))?.len() != bytes)
+        {
+            return Ok(None);
+        }
+        if !sha256.is_empty() {
+            let digest = crate::learning::hash_reader(&mut file, path)?;
+            if crate::schema::hex(&digest) != sha256 {
+                return Ok(None);
+            }
+        }
+        if parent.entry(name).map_err(|e| Error::io_at(path, e))? != stamp {
+            return Ok(None);
+        }
+        Ok(Some(FileVersion::from_stamp(stamp)))
     }
 
     /// Checks the canonical recording's full digest through a no-follow file handle.
