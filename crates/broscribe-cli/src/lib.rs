@@ -90,6 +90,16 @@ pub fn system_clock() -> WallClock {
     WallClock::System
 }
 
+/// Environment source offered to vendor agent CLIs; only the allow-listed
+/// subset (`llm::process::child_env`) reaches child processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentVars {
+    /// Read from the current process only when a vendor command runs.
+    Process,
+    /// Explicit environment for tests (an empty list never inherits host vars).
+    Explicit(Vec<(OsString, OsString)>),
+}
+
 /// What `agents …` and `mcp enable|disable|status` work with. Injected so
 /// tests use a temporary home, fake agent executables and an empty
 /// environment, never the user's real registrations.
@@ -106,7 +116,7 @@ pub struct AgentEnv {
     pub search: SearchPaths,
     /// Environment offered to agent CLIs; only the allow-listed part
     /// (`llm::process::child_env`) reaches them.
-    pub vars: Vec<(OsString, OsString)>,
+    pub vars: AgentVars,
     /// Facts of the running installation for About and durable CLI, skill
     /// and MCP registration. Tests inject their own installation facts.
     pub about: std::sync::Arc<dyn broscribe_platform::about::PlatformAboutReader>,
@@ -122,7 +132,7 @@ impl AgentEnv {
     /// The running process: `cli` canonicalized (on Windows without the
     /// `\\?\` prefix when the plain path means the same file:
     /// [`broscribe_platform::plain_verbatim`]), `HOME`, the usual agent
-    /// install folders and this process's environment.
+    /// install folders and lazy process environment access.
     pub fn from_process(cli: PathBuf) -> Self {
         Self {
             cli: std::fs::canonicalize(&cli)
@@ -130,7 +140,7 @@ impl AgentEnv {
                 .unwrap_or(cli),
             home: std::env::home_dir(),
             search: SearchPaths::from_env(),
-            vars: std::env::vars_os().collect(),
+            vars: AgentVars::Process,
             uninstall: std::sync::Arc::new(broscribe_platform_native::uninstall::NativeUninstall),
             links: broscribe_platform_native::NativePlatform::dir_link(),
             handoff_timeout: broscribe_platform::shell::HANDOFF_TIMEOUT,
@@ -152,7 +162,7 @@ impl AgentEnv {
             cli: root.join("bin").join("broscribe"),
             home: Some(root.join("home")),
             search: SearchPaths::default(),
-            vars: Vec::new(),
+            vars: AgentVars::Explicit(Vec::new()),
             uninstall: std::sync::Arc::new(
                 broscribe_platform::uninstall::FakeDesktopUninstall::default(),
             ),
@@ -317,6 +327,53 @@ pub fn run_with_input(
     run_inner(args, deps, input, EnvSelectors::Ignore, out, err)
 }
 
+/// A parsed CLI invocation ready for [`run_parsed`], allowing the binary
+/// entrypoint to finish `--help` / `--version` / usage errors before building
+/// platform adapters.
+pub struct ParsedCli(cli::Cli);
+
+impl ParsedCli {
+    /// Whether `--json` was requested for this command.
+    pub fn json(&self) -> bool {
+        self.0.json
+    }
+}
+
+/// Parses `args`, writing help/version text or usage errors immediately and
+/// returning `Err(exit_code)` when no command needs to run.
+pub fn parse_args(
+    args: Vec<OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> std::result::Result<ParsedCli, i32> {
+    match cli::parse(args) {
+        cli::Parsed::Run(cli) => Ok(ParsedCli(cli)),
+        cli::Parsed::Display(text) => {
+            let _ = write!(out, "{text}");
+            Err(0)
+        }
+        cli::Parsed::Usage(usage) => {
+            if usage.json {
+                write_error(out, err, true, &Error::InvalidInput(usage.message));
+            } else {
+                let _ = write!(err, "{}", usage.rendered);
+            }
+            Err(2)
+        }
+    }
+}
+
+/// Runs a command already parsed by [`parse_args`]; returns the process exit
+/// code.
+pub fn run_parsed(
+    parsed: ParsedCli,
+    deps: &Deps,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    run_parsed_inner(parsed.0, deps, None, EnvSelectors::Process, out, err)
+}
+
 fn run_inner(
     args: Vec<OsString>,
     deps: &Deps,
@@ -325,21 +382,21 @@ fn run_inner(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
-    let cli = match cli::parse(args) {
-        cli::Parsed::Run(cli) => cli,
-        cli::Parsed::Display(text) => {
-            let _ = write!(out, "{text}");
-            return 0;
-        }
-        cli::Parsed::Usage(usage) => {
-            if usage.json {
-                write_error(out, err, true, &Error::InvalidInput(usage.message));
-            } else {
-                let _ = write!(err, "{}", usage.rendered);
-            }
-            return 2;
-        }
+    let cli = match parse_args(args, out, err) {
+        Ok(parsed) => parsed.0,
+        Err(code) => return code,
     };
+    run_parsed_inner(cli, deps, input, env_selectors, out, err)
+}
+
+fn run_parsed_inner(
+    cli: cli::Cli,
+    deps: &Deps,
+    input: Option<String>,
+    env_selectors: EnvSelectors,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
     let json = cli.json;
     // A proposed-policy check names no path, also when it fails before it
     // runs (SET-01).
@@ -1148,5 +1205,39 @@ mod tests {
             out.is_empty(),
             "captured JSON must not serialize into `out`"
         );
+    }
+
+    #[test]
+    fn parse_args_handles_help_and_usage_errors_without_deps() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = parse_args(
+            vec!["broscribe".into(), "--help".into()],
+            &mut out,
+            &mut err,
+        );
+        assert!(matches!(res, Err(0)));
+        assert!(!out.is_empty() && err.is_empty());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = parse_args(
+            vec!["broscribe".into(), "--json".into(), "nope".into()],
+            &mut out,
+            &mut err,
+        );
+        assert!(matches!(res, Err(2)));
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_input");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let parsed = parse_args(
+            vec!["broscribe".into(), "--json".into(), "version".into()],
+            &mut out,
+            &mut err,
+        )
+        .expect("valid command parses");
+        assert!(parsed.json());
     }
 }
