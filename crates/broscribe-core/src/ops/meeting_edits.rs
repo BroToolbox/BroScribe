@@ -310,18 +310,21 @@ pub fn edit_bookmark(
         meeting => meeting?,
     };
     let marks = &mut meeting.bookmarks;
-    let mark = match copies {
-        None if remove => marks[find_bookmark(marks, mark).ok_or_else(changed)?].clone(),
-        _ => mark.clone(),
+    let found = match copies {
+        None if remove => Some(find_bookmark(marks, mark).ok_or_else(changed)?),
+        _ => None,
     };
-    // Saving a time and reading it back can change its last bit.
-    let same = |b: &Bookmark| (b.at_s - mark.at_s).abs() < 1e-9 && b.label == mark.label;
+    let mark = found.map_or(mark, |at| &marks[at]).clone();
+    // Reading a saved time back can give its neighbour, one bit away.
+    let same =
+        |b: &Bookmark| b.at_s.to_bits().abs_diff(mark.at_s.to_bits()) <= 1 && b.label == mark.label;
     let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
     if copies.is_some_and(|copies| copies != like) {
         return Err(changed());
     }
     if remove {
-        marks.remove(marks.iter().position(same).ok_or_else(changed)?);
+        let at = found.or_else(|| marks.iter().position(same));
+        marks.remove(at.ok_or_else(changed)?);
     } else {
         let ends = meeting.segments.iter().map(|s| s.end);
         if !(0.0..=ends.fold(meeting.duration_s, f64::max)).contains(&mark.at_s) {

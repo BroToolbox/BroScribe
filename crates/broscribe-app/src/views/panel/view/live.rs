@@ -1026,7 +1026,6 @@ impl RecordingPanel {
                             div()
                                 .id(("live-bookmark-row", number as usize))
                                 .max_w_full()
-                                .max_w_full()
                                 .role(Role::ListItem)
                                 .child(kit::focus_target(
                                     kit::disable_with_reason(button, gone, reason, cx)

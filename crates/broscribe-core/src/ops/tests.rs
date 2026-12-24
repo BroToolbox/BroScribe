@@ -8438,6 +8438,16 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
     assert_eq!(edit(long, false, Some(1)), Ok(1));
     assert_eq!(edit(long, true, Some(1)), Ok(1));
     assert_eq!(shown(), [1.0, 1.0012]);
+
+    // A nanosecond before is another bookmark, shown one second earlier.
+    let near = 0.999_999_999;
+    assert_eq!(edit(near, false, None), Ok(1));
+    assert_eq!(edit(1.0, true, None), Ok(1));
+    assert_eq!(shown(), [near, 1.0012]);
+    assert_eq!(edit(1.0, false, Some(1)), Ok(1));
+    assert_eq!(shown(), [near, 1.0, 1.0012]);
+    assert_eq!(edit(1.0, true, Some(1)), Ok(1));
+    assert_eq!(shown(), [near, 1.0012]);
 }
 
 // ---- "N speakers to check" ----

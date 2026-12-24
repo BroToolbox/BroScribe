@@ -95,6 +95,20 @@ mod cases {
         visual.run_until_parked();
     }
 
+    /// Presses Enter on the control with this name.
+    fn enter(visual: &mut VisualTestContext, label: &str) {
+        assert!(crate::ui::kit::tab_to(visual, label));
+        // A button acts when the key is released.
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        visual.run_until_parked();
+    }
+
     fn text(visual: &mut VisualTestContext, id: &'static str) -> String {
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
@@ -272,18 +286,7 @@ mod cases {
         let mark = json!({"number": 1, "at_s": 2., "kind": "bookmark", "text": "Synthetic moment"});
         h.event(visual, recording_with_marks("s1", json!([mark])));
 
-        let go = |visual: &mut VisualTestContext| {
-            assert!(crate::ui::kit::tab_to(visual, "Bookmark at 2 seconds"));
-            // A button acts when the key is released.
-            let keystroke = gpui::Keystroke::parse("enter").unwrap();
-            visual.simulate_event(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            });
-            visual.simulate_event(gpui::KeyUpEvent { keystroke });
-            visual.run_until_parked();
-        };
+        let go = |visual: &mut VisualTestContext| enter(visual, "Bookmark at 2 seconds");
         go(visual);
         speak(visual, 60..80);
         visual.update(|window, cx| {
@@ -366,6 +369,42 @@ mod cases {
             }),
             "This part is no longer in the live transcript."
         );
+    }
+
+    #[gpui::test]
+    fn the_end_follows_again_straight_after_a_jump(cx: &mut TestAppContext) {
+        let h = Harness::new(cx);
+        h.event(cx, recording("s1"));
+        let (panel, visual) = live(&h, cx, 1200.);
+        let speak = |visual: &mut VisualTestContext, seconds: std::ops::Range<usize>| {
+            for second in seconds {
+                let id = format!("mic-{}", second * 16_000);
+                h.event(visual, live_event(live_turn(&id, 1, "preview", json!({}))));
+            }
+        };
+        let mark =
+            |number, at_s| json!({"number": number, "at_s": at_s, "kind": "bookmark", "text": ""});
+        let marks = json!([mark(1, 0.), mark(2, 45.)]);
+        h.event(visual, recording_with_marks("s1", marks));
+        let list = panel.read_with(visual, |panel, _| panel.transcript.clone());
+        // Everything fits: Down to the last line asks for the latest.
+        speak(visual, 1..2);
+        click(visual, "live-bookmark-1");
+        assert!(!list.is_following_tail());
+        visual.simulate_keystrokes("down down down");
+        assert!(list.is_following_tail());
+
+        // Less than a page above the end, one Page Down is enough. By keyboard:
+        // a key after a click draws everything again.
+        speak(visual, 2..60);
+        enter(visual, "Bookmark at 45 seconds");
+        let below = list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y;
+        let page = list.viewport_bounds().size.height;
+        assert!(below > px(1.) && below < page, "{below:?} of {page:?}");
+        assert!(!list.is_following_tail());
+        visual.simulate_keystrokes("pagedown");
+        crate::ui::kit::dialog_gate::draw(visual);
+        assert!(list.is_following_tail());
     }
 
     #[gpui::test]

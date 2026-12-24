@@ -1180,7 +1180,7 @@ impl RecordingPanel {
         };
         self.transcript_selected = Some(self.transcript_rows[destination].key.clone());
         self.live_revision += 1;
-        if key == "end" {
+        if key == "end" || (key == "down" && destination == last) {
             self.show_latest(cx);
         } else {
             self.reveal_transcript_row(destination, cx);

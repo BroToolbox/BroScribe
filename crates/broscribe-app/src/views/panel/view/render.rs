@@ -4848,6 +4848,8 @@ impl Render for TranscriptView {
                                     this.refresh_transcript_view(cx);
                                 }
                             }
+                            // Nothing may be drawn before the user goes back.
+                            this.follow_from_end();
                             let following = this.transcript.is_following_tail();
                             if !this.transcript.is_scrollbar_dragging()
                                 && this.following_visible != following

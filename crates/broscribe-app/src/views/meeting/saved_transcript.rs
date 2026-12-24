@@ -3485,19 +3485,21 @@ impl MeetingView {
                     let show = button(("marker-show", index), "", true, cx, move |this, w, cx| {
                         this.show_marker(index, w, cx);
                     });
-                    let mark = ops::bookmark(at, marker.text.as_deref());
-                    let trash = button(
-                        ("marker-remove", index),
-                        "",
-                        true,
-                        cx,
-                        move |this, w, cx| {
-                            this.edit_bookmark(EditTarget::Bookmarks, mark.clone(), w, cx);
-                        },
-                    );
-                    let remove = action(trash, IconName::Trash, Key::PanelControlsRemove);
-                    let reason = i18n::t_in(locale, Key::ActionsMeetingBusy);
-                    let remove = kit::disable_with_reason(remove, busy, reason, cx);
+                    let remove = (!marker.is_note()).then(|| {
+                        let mark = ops::bookmark(at, marker.text.as_deref());
+                        let trash = button(
+                            ("marker-remove", index),
+                            "",
+                            true,
+                            cx,
+                            move |this, w, cx| {
+                                this.edit_bookmark(EditTarget::Bookmarks, mark.clone(), w, cx);
+                            },
+                        );
+                        let remove = action(trash, IconName::Trash, Key::PanelControlsRemove);
+                        let reason = i18n::t_in(locale, Key::ActionsMeetingBusy);
+                        kit::disable_with_reason(remove, busy, reason, cx)
+                    });
                     let time = if matches!(self.playable(), Playable::Nothing) {
                         div()
                             .text_role(TextRole::Caption)
@@ -3564,7 +3566,7 @@ impl MeetingView {
                                     IconName::List,
                                     Key::MeetingVoiceShowTranscript,
                                 ))
-                                .children((!marker.is_note()).then_some(remove)),
+                                .children(remove),
                         )
                         // Its own line: a label can be as long as a sentence.
                         .children(marker.text.as_ref().map(|text| {
