@@ -13,14 +13,14 @@
 //! nothing unless the user enabled it and accepted its consent text — for
 //! document vectors, query vectors and rebuilds alike.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::config::{Config, ProviderConsent, SearchDestination};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::{
-    Index, PendingWindow, QueryVector, RebuildReport, SearchMode, SearchQuery, VectorCache,
+    Index, PendingWindowRef, QueryVector, RebuildReport, SearchMode, SearchQuery, VectorCache,
 };
 use broscribe_core::{Error, Library, MeetingId, Result};
 use broscribe_models::llm::http::api_key_secret;
@@ -304,7 +304,7 @@ pub(crate) fn embed_missing_bound(
 }
 
 struct PendingEmbeddings {
-    windows: Vec<PendingWindow>,
+    refs: Vec<PendingWindowRef>,
     revisions: HashMap<MeetingId, Option<String>>,
     vectors_attached: bool,
 }
@@ -316,16 +316,16 @@ impl PendingEmbeddings {
         // (SQLite disallows ATTACH inside a transaction).
         let vectors_attached = index.vectors_attached();
         index.read_snapshot(|| {
-            let windows = index.pending_windows(model, meeting)?;
+            let refs = index.pending_window_refs(model, meeting)?;
             let mut revisions = HashMap::new();
-            for window in &windows {
-                if !revisions.contains_key(&window.meeting_id) {
-                    let revision = index.window_revision(&window.meeting_id)?;
-                    revisions.insert(window.meeting_id.clone(), revision);
+            for r in &refs {
+                if !revisions.contains_key(&r.meeting_id) {
+                    let revision = index.window_revision(&r.meeting_id)?;
+                    revisions.insert(r.meeting_id.clone(), revision);
                 }
             }
             Ok(Self {
-                windows,
+                refs,
                 revisions,
                 vectors_attached,
             })
@@ -341,35 +341,94 @@ fn embed_pending(
 ) -> Result<VectorReport> {
     let model = embedder.model_key().to_owned();
     let PendingEmbeddings {
-        windows: pending,
+        refs,
         revisions,
         vectors_attached,
     } = snapshot;
-    let mut cache = VectorCache::open(lib.root())?;
-    let missing: Vec<PendingWindow> = if vectors_attached || cache.count(Some(&model))? == 0 {
-        pending
-    } else {
-        let present = cache.present(&model, pending.iter().map(|p| p.text_sha256.as_str()))?;
-        pending
-            .into_iter()
-            .filter(|p| !present.contains(&p.text_sha256))
-            .collect()
-    };
-
     let mut report = VectorReport {
         model: model.clone(),
-        pending: missing.len(),
         ..VectorReport::default()
     };
-    let mut missing_iter = missing.into_iter();
+    if refs.is_empty() {
+        return Ok(report);
+    }
+    let mut cache = VectorCache::open(lib.root())?;
+    let mut seen: HashSet<String> = if vectors_attached || cache.count(Some(&model))? == 0 {
+        HashSet::new()
+    } else {
+        cache.present(&model, refs.iter().map(|p| p.text_sha256.as_str()))?
+    };
+    let mut stale_hashes: HashSet<String> = HashSet::new();
+    let mut refs_iter = refs.into_iter().peekable();
     loop {
-        let batch: Vec<PendingWindow> = missing_iter.by_ref().take(EMBED_BATCH).collect();
-        if batch.is_empty() {
+        while refs_iter
+            .peek()
+            .is_some_and(|r| seen.contains(&r.text_sha256))
+        {
+            refs_iter.next();
+        }
+        if refs_iter.peek().is_none() {
             break;
         }
-        let batch_revisions = batch
+        if approval
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(Error::Service {
+                code: "interrupted",
+                message: "search indexing was interrupted; completed batches were kept".into(),
+            });
+        }
+        // Load utterance texts for at most one EMBED_BATCH in a short read
+        // snapshot outside the library writer lock, verifying each meeting's
+        // window revision and reconstructed text hash before embedding.
+        let index = Index::open_readonly(lib.root())?;
+        let (batch_meta, texts) = index.read_snapshot_without_vectors(|| {
+            let mut rev_ok: HashMap<MeetingId, bool> = HashMap::new();
+            let mut batch_meta: Vec<(MeetingId, String)> = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
+            for r in refs_iter.by_ref() {
+                if seen.contains(&r.text_sha256) {
+                    continue;
+                }
+                let unchanged = match rev_ok.get(&r.meeting_id) {
+                    Some(ok) => *ok,
+                    None => {
+                        let ok = index.window_revision(&r.meeting_id)?
+                            == revisions.get(&r.meeting_id).cloned().flatten();
+                        rev_ok.insert(r.meeting_id.clone(), ok);
+                        ok
+                    }
+                };
+                if !unchanged {
+                    if approval.publication.is_some() {
+                        return Err(Error::ConsentRequired(
+                            "Search approval changed. Review Search settings and try again.".into(),
+                        ));
+                    }
+                    stale_hashes.insert(r.text_sha256);
+                    continue;
+                }
+                if let Some(text) = index.load_window_text(&r.window_id, &r.text_sha256)? {
+                    seen.insert(r.text_sha256.clone());
+                    stale_hashes.remove(&r.text_sha256);
+                    batch_meta.push((r.meeting_id, r.text_sha256));
+                    texts.push(text);
+                    if batch_meta.len() == EMBED_BATCH {
+                        break;
+                    }
+                }
+            }
+            Ok((batch_meta, texts))
+        })?;
+        drop(index);
+        if batch_meta.is_empty() {
+            break;
+        }
+        report.pending += batch_meta.len();
+        let batch_revisions = batch_meta
             .iter()
-            .map(|p| (p.meeting_id.clone(), revisions[&p.meeting_id].clone()))
+            .map(|(meeting_id, _)| (meeting_id.clone(), revisions[meeting_id].clone()))
             .collect();
         let scope = RequestScope::Windows {
             library: lib,
@@ -379,10 +438,6 @@ fn embed_pending(
             approval: approval.approval,
             cancelled: approval.cancelled,
         };
-        let (batch_meta, texts): (Vec<(MeetingId, String)>, Vec<String>) = batch
-            .into_iter()
-            .map(|p| ((p.meeting_id, p.text_sha256), p.text))
-            .unzip();
         let vectors = embedder.embed_scoped(&texts, &scope)?;
         drop(texts);
         if vectors.len() != batch_meta.len() {
@@ -419,6 +474,8 @@ fn embed_pending(
         report.embedded += stored;
         report.stale += stale;
     }
+    report.pending += stale_hashes.len();
+    report.stale += stale_hashes.len();
     Ok(report)
 }
 
@@ -1569,5 +1626,84 @@ mod tests {
             VectorCache::open(lib.root()).unwrap().count(None).unwrap(),
             EMBED_BATCH
         );
+    }
+
+    #[test]
+    fn embed_pending_handles_duplicate_hashes_across_batches_and_mid_run_edits() {
+        const MC: &str = "m-0000c3";
+        struct BatchEditingEmbedder<'a> {
+            lib: &'a Library,
+            batches: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+        impl TextEmbedder for BatchEditingEmbedder<'_> {
+            fn model_key(&self) -> &str {
+                "fake-text"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                let mut batches = self.batches.lock().unwrap();
+                let batch_no = batches.len();
+                batches.push(texts.to_vec());
+                drop(batches);
+                if batch_no == 0 {
+                    // Mutate meeting B after batch 1 starts, before batch 2 loads.
+                    self.lib.write(|tx: &mut WriteTx<'_>| {
+                        let mut m = tx.library().load_meeting(&mid(MB))?;
+                        m.segments[0].text = "beta one rewritten mid-run".into();
+                        tx.save_meeting(&m)?;
+                        Index::open(tx.root())?.upsert_meeting(tx, &m)
+                    })?;
+                }
+                Ok(vec![vec![1.0, 0.0]; texts.len()])
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let mut ma_segments = vec![seg(0, 1, 0.0, "shared cross-batch phrase")];
+        for i in 1..EMBED_BATCH as u32 {
+            ma_segments.push(seg(
+                i,
+                (i % 2) + 1,
+                f64::from(i) * 5.0,
+                &format!("alpha window {i}"),
+            ));
+        }
+        let ma = meeting(MA, "2026-11-10T10:00:00Z", &["sync"], ma_segments);
+        let mb = meeting(
+            MB,
+            "2026-11-11T10:00:00Z",
+            &["sync"],
+            vec![seg(0, 1, 0.0, "beta one"), seg(1, 2, 5.0, "beta two")],
+        );
+        let mc = meeting(
+            MC,
+            "2026-11-12T10:00:00Z",
+            &["sync"],
+            vec![
+                seg(0, 1, 0.0, "shared cross-batch phrase"),
+                seg(1, 2, 5.0, "gamma unique"),
+            ],
+        );
+        lib.write(|tx| {
+            for m in [&ma, &mb, &mc] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+            }
+            Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let embedder = BatchEditingEmbedder {
+            lib: &lib,
+            batches: std::sync::Mutex::new(Vec::new()),
+        };
+        let report = embed_missing(&lib, &embedder, None).unwrap();
+        assert_eq!(report.embedded, EMBED_BATCH + 1);
+        assert_eq!(report.stale, 2);
+        assert_eq!(report.pending, EMBED_BATCH + 3);
+        let batches = embedder.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), EMBED_BATCH);
+        assert_eq!(batches[1], vec!["gamma unique".to_owned()]);
     }
 }

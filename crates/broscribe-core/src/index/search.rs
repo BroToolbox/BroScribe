@@ -273,6 +273,16 @@ pub struct PendingWindow {
     pub text: String,
 }
 
+/// Compact reference to a window whose text still needs a vector, captured
+/// without joining `utterances` so utterance text can be loaded per batch
+/// via [`Index::load_window_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingWindowRef {
+    pub meeting_id: MeetingId,
+    pub window_id: String,
+    pub text_sha256: String,
+}
+
 /// A speaker awaiting confirmation, including named caption-only identities needing review.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReviewItem {
@@ -2123,6 +2133,133 @@ impl Index {
         Ok(Some(dir))
     }
 
+    /// Whether `windows_text` and `vec.vectors_text` both exist so a full-library
+    /// missing-hash diff can run as an ordered covering-index `MERGE (EXCEPT)`.
+    fn can_ordered_vector_diff(&self, has_vectors: bool, meeting: Option<&MeetingId>) -> bool {
+        meeting.is_none()
+            && has_vectors
+            && (|| -> rusqlite::Result<bool> {
+                let has_win: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = 'windows_text')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let has_vec: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vec.sqlite_master WHERE type = 'index' AND name = 'vectors_text')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(has_win && has_vec)
+            })()
+            .unwrap_or(false)
+    }
+
+    /// Compact references to non-empty windows (of one meeting, or all) without
+    /// a vector for `model` in the attached cache, ordered by `(meeting_id,
+    /// window_id)` without joining `utterances`. Duplicate `text_sha256` entries
+    /// are preserved so callers can fall back to the next valid window if an
+    /// earlier window is malformed or concurrently modified.
+    pub fn pending_window_refs(
+        &self,
+        model: &str,
+        meeting: Option<&MeetingId>,
+    ) -> Result<Vec<PendingWindowRef>> {
+        let has_vectors = self.ensure_vectors();
+        let sql = if self.can_ordered_vector_diff(has_vectors, meeting) {
+            let mut sql = Sql::new(
+                "WITH missing AS MATERIALIZED (
+                     SELECT text_sha256
+                     FROM windows INDEXED BY windows_text
+                     WHERE text_sha256 <> ",
+            );
+            let empty = sql.bind(sha256_hex(b""));
+            let m = sql.bind(model.to_owned());
+            sql.push(&format!(
+                "?{empty}
+                     EXCEPT
+                     SELECT text_sha256
+                     FROM vec.vectors INDEXED BY vectors_text
+                     WHERE model = ?{m}
+                     ORDER BY 1
+                 )
+                 SELECT w.meeting_id, w.id, w.text_sha256
+                 FROM missing x
+                 CROSS JOIN windows w ON w.text_sha256 = x.text_sha256
+                 ORDER BY w.meeting_id, w.id"
+            ));
+            sql
+        } else {
+            let mut sql = Sql::new("SELECT w.meeting_id, w.id, w.text_sha256 FROM windows w");
+            let empty = sql.bind(sha256_hex(b""));
+            sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
+            if let Some(id) = meeting {
+                let n = sql.bind(id.as_str().to_owned());
+                sql.push(&format!(" AND w.meeting_id = ?{n}"));
+            }
+            if has_vectors {
+                let n = sql.bind(model.to_owned());
+                sql.push(&format!(
+                    " AND NOT EXISTS (SELECT 1 FROM vec.vectors v
+                                      WHERE v.model = ?{n} AND v.text_sha256 = w.text_sha256)"
+                ));
+            }
+            sql.push(" ORDER BY w.meeting_id, w.id");
+            sql
+        };
+
+        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+        let mut rows = stmt
+            .query(params_from_iter(sql.params.iter()))
+            .map_err(db)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            let mid_ref = row
+                .get_ref(0)
+                .map_err(db)?
+                .as_str()
+                .map_err(|e| bad_row("meeting ID", e))?;
+            out.push(PendingWindowRef {
+                meeting_id: meeting_id(mid_ref)?,
+                window_id: row.get(1).map_err(db)?,
+                text_sha256: row.get(2).map_err(db)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reconstructs one window's text from its utterances via `utterances_meeting`
+    /// (`WINDOW_LINES`) and checks it against `expected_sha256`. Returns `None`
+    /// when the window is absent, empty, or no longer matches `expected_sha256`.
+    pub fn load_window_text(
+        &self,
+        window_id: &str,
+        expected_sha256: &str,
+    ) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT u.text
+                 FROM windows w
+                 CROSS JOIN utterances u ON {WINDOW_LINES}
+                 WHERE w.id = ?1
+                 ORDER BY u.start_s, u.segment_id"
+            ))
+            .map_err(db)?;
+        let texts: Vec<String> = stmt
+            .query_map([window_id], |r| r.get(0))
+            .map_err(db)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db)?;
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let text = window_text(texts.iter().map(String::as_str));
+        if sha256_hex(text.as_bytes()) != expected_sha256 {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+
     /// Distinct non-empty window texts (of one meeting, or all) without a
     /// vector for `model` in the attached cache; every text when the cache
     /// is not attached. Texts are rebuilt from the utterances with
@@ -2138,22 +2275,7 @@ impl Index {
         // the missing hashes first via an ordered `MERGE (EXCEPT)` over those
         // tiny covering indexes rather than probing the inline vector B-tree
         // once per window.
-        let use_ordered_diff = meeting.is_none()
-            && has_vectors
-            && (|| -> rusqlite::Result<bool> {
-                let has_win: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = 'windows_text')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let has_vec: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM vec.sqlite_master WHERE type = 'index' AND name = 'vectors_text')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok(has_win && has_vec)
-            })()
-            .unwrap_or(false);
+        let use_ordered_diff = self.can_ordered_vector_diff(has_vectors, meeting);
 
         let sql = if use_ordered_diff {
             let mut sql = Sql::new(

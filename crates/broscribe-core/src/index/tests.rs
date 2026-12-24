@@ -3446,3 +3446,54 @@ fn open_rw_sets_wal_journal_size_limit() {
         .unwrap();
     assert_eq!(limit, 16 * 1024 * 1024);
 }
+
+#[test]
+fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallback() {
+    let (_tmp, lib) = setup();
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    let mut m2 = lib.load_meeting(&mid(M2)).unwrap();
+    m1.segments[0].text = "shared fallback phrase".into();
+    m2.segments[0].text = "shared fallback phrase".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    let ro = reader(&lib);
+    let refs = ro.pending_window_refs("m-a", None).unwrap();
+    let shared_hash = crate::schema::sha256_hex(b"shared fallback phrase");
+    let shared_refs: Vec<_> = refs
+        .iter()
+        .filter(|r| r.text_sha256 == shared_hash)
+        .collect();
+    assert_eq!(shared_refs.len(), 2);
+    assert!(shared_refs[0].meeting_id < shared_refs[1].meeting_id);
+
+    // Corrupt only the first shared window's utterance text in SQLite so its
+    // reconstructed hash mismatches: load_window_text rejects it while the
+    // second window with the same hash still reconstructs and validates.
+    let first_win = shared_refs[0].window_id.clone();
+    let second_win = shared_refs[1].window_id.clone();
+    drop(ro);
+    let rw = Index::open(lib.root()).unwrap();
+    rw.conn
+        .execute(
+            "UPDATE utterances SET text = 'corrupted text' WHERE window_id = ?1",
+            [&first_win],
+        )
+        .unwrap();
+    drop(rw);
+
+    let ro = reader(&lib);
+    assert_eq!(ro.load_window_text(&first_win, &shared_hash).unwrap(), None);
+    assert_eq!(
+        ro.load_window_text(&second_win, &shared_hash).unwrap(),
+        Some("shared fallback phrase".into())
+    );
+    // Single-meeting refs only return that meeting's windows.
+    let m2_refs = ro.pending_window_refs("m-a", Some(&mid(M2))).unwrap();
+    assert!(!m2_refs.is_empty());
+    assert!(m2_refs.iter().all(|r| r.meeting_id == mid(M2)));
+}
