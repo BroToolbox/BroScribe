@@ -2045,7 +2045,9 @@ fn forget_is_pending_on_an_unreadable_meeting_and_changes_nothing() {
 #[test]
 fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
     let mut bea = Person::new(pid(BIA), "Bea Invented");
+    let long = ["Ab".repeat(30), "Cd".repeat(30)];
     bea.aliases = vec![
+        long.join(" "),
         "Jean-Luc O'Exemple".into(),
         "One Two Three Four Five Six Seven Eight Nine".into(),
         "Sample, Mary-Ann".into(),
@@ -2061,7 +2063,8 @@ fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
     }
     for text in [
         &format!("Bea{}Invented", " ".repeat(190)),
-        &format!("Bea{}Invented", "-".repeat(90)),
+        // Signs do not count towards the length of a name.
+        &long.join(&"-".repeat(90)),
         &format!("Bea{}Invented", "-".repeat(190)),
         // Too much to compare: as if it held one.
         &"x ".repeat(101),

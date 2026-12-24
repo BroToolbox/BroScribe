@@ -494,12 +494,16 @@ impl AskedModels {
     pub(crate) fn new(profile: &broscribe_core::config::Profile, missing: &[&ModelRow]) -> Self {
         Self {
             profile: profile.speech_profile_fingerprint(),
-            missing: missing.iter().map(|row| Self::model(row)).collect(),
+            missing: (missing.iter())
+                .map(|row| (row.id.clone(), row.license.clone(), row.license_verified))
+                .collect(),
         }
     }
 
-    fn model(row: &ModelRow) -> (String, String, bool) {
-        (row.id.clone(), row.license.clone(), row.license_verified)
+    /// Whether the user saw `row` with the licence it has now, and as
+    /// `verified` or not.
+    fn showed(&self, row: &ModelRow, verified: bool) -> bool {
+        (self.missing).contains(&(row.id.clone(), row.license.clone(), verified))
     }
 }
 
@@ -832,8 +836,9 @@ impl ModelDownloads {
             && asked.is_none_or(|a| a.profile == fingerprint && a.missing.len() == missing.len());
         let refused = unknown.or_else(|| {
             missing.iter().find_map(|row| {
+                // An accepted licence may be verified by now.
                 let accepted = asked.map_or(row.license_verified, |asked| {
-                    asked.missing.contains(&AskedModels::model(row))
+                    asked.showed(row, false) || row.license_verified && asked.showed(row, true)
                 });
                 let code = match row.platform_supported {
                     false => "unsupported",
@@ -858,7 +863,8 @@ impl ModelDownloads {
         let purpose = DownloadPurpose::SpeechProfile { fingerprint };
         let models = (rows.iter())
             .map(|row| DownloadModel {
-                accepted_license: (!row.license_verified).then(|| row.license.clone()),
+                accepted_license: (asked.is_some_and(|asked| asked.showed(row, false)))
+                    .then(|| row.license.clone()),
                 ..DownloadModel::new(list, row)
             })
             .collect();

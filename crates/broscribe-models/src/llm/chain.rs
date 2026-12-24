@@ -43,6 +43,9 @@ pub struct ChainOutput<T> {
     pub attempts: Vec<Attempt>,
     /// Issues of a flawed reply that was kept; empty when accepted.
     pub issues: Vec<String>,
+    /// The kept reply's own request may have carried the Word list, whatever
+    /// a later one did ([`LlmProvider::word_list`]).
+    pub word_list: bool,
 }
 
 /// Tries `providers` in order, each at most twice, until `check` accepts a
@@ -123,11 +126,12 @@ fn complete_chain<T>(
     }
     let mut attempts = Vec::new();
     for provider in providers {
-        let mut flawed: Option<(T, Vec<String>, Option<String>)> = None;
+        let mut flawed = None;
         for _ in 0..2 {
             scope.check_cancelled()?;
             let budget = remaining_budget(timeout, deadline)?;
             let reply = provider.complete_scoped(prompt, schema, budget, scope);
+            let word_list = provider.word_list();
             scope.check_cancelled()?;
             let (outcome, permanent) = match reply {
                 Err(e)
@@ -158,11 +162,12 @@ fn complete_chain<T>(
                             reported_model: reply.reported_model,
                             attempts,
                             issues: Vec::new(),
+                            word_list,
                         });
                     }
                     Verdict::Flawed { value, issues } => {
                         let outcome = format!("flawed: {}", issues.join("; "));
-                        flawed = Some((value, issues, reply.reported_model));
+                        flawed = Some((value, issues, reply.reported_model, word_list));
                         (outcome, false)
                     }
                     Verdict::Reject(why) => (format!("rejected: {why}"), false),
@@ -176,7 +181,7 @@ fn complete_chain<T>(
                 break;
             }
         }
-        if let Some((value, issues, reported_model)) = flawed {
+        if let Some((value, issues, reported_model, word_list)) = flawed {
             return Ok(ChainOutput {
                 value,
                 provider: provider.id().to_string(),
@@ -184,6 +189,7 @@ fn complete_chain<T>(
                 reported_model,
                 attempts,
                 issues,
+                word_list,
             });
         }
     }

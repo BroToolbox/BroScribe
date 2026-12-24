@@ -1653,7 +1653,6 @@ pub(crate) fn map_reduce<T>(
     attempts: &mut Vec<Attempt>,
     issues: &mut Vec<String>,
 ) -> Result<ChainOutput<T>> {
-    let has_list = |id: &str| (providers.iter()).any(|p| p.id() == id && p.word_list());
     let mut writers = providers.to_vec();
     // Why the earlier round failed, for an error that ends the next one.
     let mut before = String::new();
@@ -1672,7 +1671,7 @@ pub(crate) fn map_reduce<T>(
                     to_s: chunk.to_s,
                 };
                 let out = complete(&writers, &map_prompt(chunk, part), false, &mut failed)?;
-                listed |= has_list(&out.provider);
+                listed |= out.word_list;
                 attempts.extend(out.attempts);
                 issues.extend(out.issues);
                 parts.push(Spanned {
@@ -1685,7 +1684,7 @@ pub(crate) fn map_reduce<T>(
                 kept = listed;
                 let prompt = reduce_prompt(parts, stage)?;
                 let out = complete(&writers, &prompt, listed, &mut failed)?;
-                listed |= has_list(&out.provider);
+                listed |= out.word_list;
                 Ok(out)
             };
             reduce_levels(parts, &size, reduce, attempts, issues)
@@ -5405,14 +5404,18 @@ endpoint = "chat/completions"
         assert!(other.prompts()[0].contains("Zylophor"));
     }
 
-    /// Both servers may have the Word list when the run starts. The second
-    /// one may not any more when it is its turn to merge the first one's notes.
+    /// The first server has the Word list and stops answering. The second one
+    /// loses the list before it is its turn to merge the first one's notes,
+    /// or never had it: then the first one loses it between a reply that is
+    /// kept and the retry that fails.
     #[test]
     fn a_withdrawn_word_list_takes_the_notes_made_with_it_along() {
         const ENTRY: &str = "[[provider]]\nid = \"local-http\"\nname = \"Second\"\n\
             vendor = \"Nobody\"\nruntime = \"openai-compatible-http\"\n\
             endpoint = \"chat/completions\"\n";
-        for template in [false, true] {
+        let withdrawn = ["local-http", "openai-http"];
+        for (withdrawn, template) in withdrawn.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let retried = withdrawn == "openai-http";
             let fx = Fixture::new();
             let id = add_long_meeting(&fx, 2);
             let data = fx.input.clone();
@@ -5426,7 +5429,7 @@ endpoint = "chat/completions"
                 let data = data.clone();
                 move || {
                     Config::update(&data, |config| {
-                        config.providers.get_mut("local-http").unwrap().word_list = false;
+                        config.providers.get_mut(withdrawn).unwrap().word_list = false;
                         Ok(())
                     })
                     .unwrap();
@@ -5435,8 +5438,12 @@ endpoint = "chat/completions"
             let mut parts = 0;
             let (first, _) = serve_chat_by(move |request| {
                 parts += 1;
-                if parts <= 2 {
+                if parts <= if retried { 1 } else { 2 } {
                     assert!(request.contains("<vocabulary>\\nZylophor"), "{request}");
+                    if retried {
+                        withdraw();
+                        return says("{{S9}} mentioned Zylophor.");
+                    }
                     return says("Zylophor was discussed.");
                 }
                 withdraw();
@@ -5453,7 +5460,7 @@ endpoint = "chat/completions"
                 for (id, base) in [("openai-http", &first), ("local-http", &second)] {
                     let provider = ProviderConfig {
                         base_url: Some(base.clone()),
-                        word_list: true,
+                        word_list: id == "openai-http" || !retried,
                         ..consented_http()
                     };
                     config.providers.insert(id.into(), provider);
@@ -5482,7 +5489,8 @@ endpoint = "chat/completions"
             };
             assert_eq!(by, "local-http");
             let sent: Vec<String> = sent.try_iter().collect();
-            assert_eq!(sent.len(), 3, "it starts again from the transcript");
+            // Both parts and the merge, from the transcript.
+            assert_eq!(sent.len(), if retried { 4 } else { 3 });
             for request in sent {
                 assert!(!request.contains("Zylophor"), "{request}");
             }
@@ -5827,6 +5835,7 @@ endpoint = "chat/completions"
                         outcome: "ok".into(),
                     }],
                     issues: vec![format!("issue {}", calls.len())],
+                    word_list: false,
                 })
             },
             &mut attempts,

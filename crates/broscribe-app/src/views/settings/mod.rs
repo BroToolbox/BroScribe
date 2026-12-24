@@ -7437,21 +7437,24 @@ mod tests {
     fn download_all_asks_once_for_every_unverified_licence(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("download-commands.log");
+        let listed = |clover_verified: bool| {
+            serde_json::json!({
+                "profile_models": ["acorn", "beech", "clover"],
+                "models": [
+                    {"id":"acorn", "display_name":"Acorn", "state":"missing", "license":"A-1", "license_verified":false},
+                    {"id":"beech", "display_name":"Beech", "state":"missing", "license_verified":true},
+                    {"id":"clover", "display_name":"Clover", "state":"missing", "license":"C-1", "license_verified":clover_verified}
+                ]
+            })
+        };
         let cli = {
             let log = log.clone();
             TestCli::fake(move |req, _| {
                 crate::test_support::append_log_line(&log, &req.full_joined());
-                Ok(serde_json::json!({
-                    "profile_models": ["acorn", "beech", "clover"],
-                    "models": [
-                        {"id":"acorn", "display_name":"Acorn", "state":"missing", "license":"A-1", "license_verified":false},
-                        {"id":"beech", "display_name":"Beech", "state":"missing", "license_verified":true},
-                        {"id":"clover", "display_name":"Clover", "state":"missing", "license":"C-1", "license_verified":false}
-                    ]
-                }))
+                Ok(listed(false))
             })
         };
-        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let (state, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         view.update_in(vcx, |this, window, cx| {
             this.set_page(SettingsPage::SpeechModels, window, cx)
         });
@@ -7476,6 +7479,12 @@ mod tests {
                 .contains("models pull")
         );
         crate::ui::kit::dialog_gate::click(vcx, "transcription-download-all", Role::Button);
+        // Clover's licence is verified while the question is open. It is still
+        // the one that was accepted, and the pull still compares it.
+        state.update(vcx, |state, cx| {
+            let list = parse_models_list(&listed(true));
+            (state.model_catalog()).update(cx, |c, cx| c.set_list_for_tests(list, cx));
+        });
         crate::ui::kit::dialog_gate::click(vcx, "license-accept", Role::Button);
         let calls = std::fs::read_to_string(&log).unwrap();
         for (id, flag) in [("acorn", true), ("beech", false), ("clover", true)] {

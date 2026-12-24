@@ -1255,10 +1255,8 @@ impl ProvidersView {
     ) {
         self.reset_drafts(cx);
         let id = provider.id.clone();
-        self.request_consent(id.clone(), cx);
-        let consent_origin = effective_origin(provider, self.state.read(cx).config());
-        self.consent_origin = consent_origin.clone();
-        self.consent_text = provider.consent_text.clone();
+        self.ask_consent(provider, cx);
+        let consent_origin = self.consent_origin.clone();
         let provider = provider.clone();
         let cancel = cx.weak_entity();
         let accept = cancel.clone();
@@ -1804,18 +1802,22 @@ impl ProvidersView {
         cx.notify();
     }
 
-    /// Shows the registry's consent text for `id` (or why it cannot be
-    /// enabled); nothing is enabled until [`Self::accept_consent`].
-    pub fn request_consent(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Asks for consent to what `row` shows (or why it cannot be enabled);
+    /// nothing is enabled until [`Self::accept_consent`].
+    fn ask_consent(&mut self, row: &ProviderRow, cx: &mut Context<Self>) {
         // A new action on the consent control: its last outcome goes, so
         // the dialog never sits above an older line with its own words.
-        self.results.remove(&(id.clone(), ProviderControl::Consent));
-        let row = self.rows.iter().find(|row| row.id == id);
-        self.consent_origin =
-            row.and_then(|row| effective_origin(row, self.state.read(cx).config()));
-        self.consent_text = row.and_then(|row| row.consent_text.clone());
-        self.consent_for = Some(id);
+        (self.results).remove(&(row.id.clone(), ProviderControl::Consent));
+        self.consent_origin = effective_origin(row, self.state.read(cx).config());
+        self.consent_text = row.consent_text.clone();
+        self.consent_for = Some(row.id.clone());
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn request_consent(&mut self, id: String, cx: &mut Context<Self>) {
+        let row = self.rows.iter().find(|row| row.id == id).unwrap().clone();
+        self.ask_consent(&row, cx);
     }
 
     pub fn decline_consent(&mut self, cx: &mut Context<Self>) {
@@ -2263,13 +2265,15 @@ impl ProviderCause {
             let refusal = message
                 .strip_prefix("consent required: ")
                 .unwrap_or(message);
-            return Self::Label(
-                if refusal == "the provider server changed; review its consent again" {
+            return Self::Label(match refusal {
+                "the provider server changed; review its consent again" => {
                     Key::SettingsProvidersReviewConsent
-                } else {
-                    Key::FeedbackCauseConsent
-                },
-            );
+                }
+                "what the provider receives changed; review its consent again" => {
+                    Key::FeedbackCauseProviderChanged
+                }
+                _ => Key::FeedbackCauseConsent,
+            });
         }
         // Keep only the code and origin for the shared, localized causes.
         Self::Command(CliError {
@@ -3961,6 +3965,11 @@ pub(crate) mod tests {
                 (
                     "consent_required",
                     broscribe_core::publication::PROVIDER_APPROVAL_CHANGED,
+                    Key::FeedbackCauseProviderChanged,
+                ),
+                (
+                    "consent_required",
+                    "consent required: what the provider receives changed; review its consent again",
                     Key::FeedbackCauseProviderChanged,
                 ),
             ] {
