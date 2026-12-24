@@ -196,6 +196,7 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
             }
             provider.enabled = false;
             provider.consented_at = None;
+            provider.word_list = false;
         }
         provider.base_url = Some(address.to_owned());
         provider.model = Some(model.to_owned());
@@ -284,11 +285,13 @@ fn can_use_for_dictation(config: &Config, entry: &ProviderEntry) -> bool {
 }
 
 /// Enables `id` with recorded consent, keeping an earlier consent time;
-/// `true` when anything changed.
-fn grant_consent(config: &mut Config, id: &str) -> bool {
+/// `true` when that is new. Only the text for an `llm` provider names the
+/// Word list ([`ProviderEntry::consent_text`]).
+fn grant_consent(config: &mut Config, id: &str, purpose: ProviderPurpose) -> bool {
     let pc = config.providers.entry(id.to_owned()).or_default();
     let changed = !pc.is_consented();
     pc.enabled = true;
+    pc.word_list = purpose == ProviderPurpose::Llm;
     if changed {
         pc.consented_at = Some(schema::now());
     }
@@ -302,6 +305,7 @@ fn withdraw_consent(config: &mut Config, id: &str) -> bool {
         Some(pc) if pc.enabled || pc.consented_at.is_some() => {
             pc.enabled = false;
             pc.consented_at = None;
+            pc.word_list = false;
             true
         }
         _ => false,
@@ -315,6 +319,7 @@ pub(super) fn enable(
     id: &str,
     accept: bool,
     expected_origin: Option<&str>,
+    expected_consent: Option<&str>,
 ) -> Result<()> {
     let reg = registry(ctx)?;
     let entry = reg.require(id)?;
@@ -331,6 +336,11 @@ pub(super) fn enable(
         ));
     }
     let mut consent = entry.consent_text();
+    if expected_consent.is_some_and(|shown| shown != consent) {
+        return Err(Error::ConsentRequired(
+            "what the provider receives changed; review its consent again".into(),
+        ));
+    }
     if let Some(origin) = &consent_origin {
         consent.push_str(&format!(" Server: {origin}."));
     }
@@ -353,7 +363,7 @@ pub(super) fn enable(
         if let Some(origin) = &consent_origin {
             check_http_origin(c, id, origin)?;
         }
-        Ok(grant_consent(c, id))
+        Ok(grant_consent(c, id, entry.purpose))
     })?;
     if changed && can_use_for_dictation(&config, entry) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
@@ -386,12 +396,19 @@ pub(super) fn enable(
 
 pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let registry = registry(ctx)?;
-    let entry = registry.require(id)?;
+    let entry = registry.get(id);
     let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
+        // Consent can outlive its provider: then its whole entry goes.
+        if entry.is_none() {
+            return match c.providers.remove(id) {
+                Some(_) => Ok(true),
+                None => registry.require(id).map(|_| false),
+            };
+        }
         Ok(withdraw_consent(c, id))
     })?;
-    if changed && can_use_for_dictation(&config, entry) {
+    if changed && entry.is_some_and(|entry| can_use_for_dictation(&config, entry)) {
         super::dictate::unload_for_model_change(ctx.data_dir())?;
     }
     ctx.emit(json!({ "id": id, "enabled": false }), |out| {
@@ -938,7 +955,10 @@ mod tests {
         assert!(Config::load(&data).unwrap().provider(id).is_none());
 
         // Older versions could leave consent and a secret without a URL.
-        Config::update(&data, |config| Ok(grant_consent(config, id))).unwrap();
+        Config::update(&data, |config| {
+            Ok(grant_consent(config, id, ProviderPurpose::Llm))
+        })
+        .unwrap();
         secrets.set(&account, KEY).unwrap();
         let configure = [
             "providers",
@@ -982,7 +1002,11 @@ mod tests {
         let typo_arg = typo.to_str().unwrap();
         // What the app saved before these commands ran.
         let mut meanwhile = Config::default();
-        assert!(grant_consent(&mut meanwhile, "codex-cli"));
+        assert!(grant_consent(
+            &mut meanwhile,
+            "codex-cli",
+            ProviderPurpose::Llm
+        ));
         meanwhile.profile.llm = vec!["codex-cli".into()];
         meanwhile.save(&data).unwrap();
 
@@ -1025,6 +1049,65 @@ mod tests {
         assert_eq!(code, 0, "{v}");
         assert_eq!(Config::load(&data).unwrap().revision(), c.revision());
         assert!(!typo.exists(), "a config-only command created the library");
+    }
+
+    /// Turning a provider on accepts a text that names the Word list. Version
+    /// 0.6.0 left no mark, and turning it on again keeps when it was accepted.
+    #[test]
+    fn turning_a_provider_on_accepts_the_word_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+        std::fs::create_dir_all(&data).unwrap();
+        let old =
+            "[providers.claude-cli]\nenabled = true\nconsented_at = \"2026-12-01T10:00:00Z\"\n";
+        std::fs::write(data.join("config.toml"), old).unwrap();
+        let saved = || {
+            Config::load(&data)
+                .unwrap()
+                .provider("claude-cli")
+                .cloned()
+                .unwrap()
+        };
+        let before = saved();
+        assert!(before.is_consented() && !before.word_list);
+        let enable = ["providers", "enable", "claude-cli", "--accept"];
+        let (code, v) = run_json(&deps, &enable);
+        assert_eq!(code, 0, "{v}");
+        assert!(
+            v["consent_text"].as_str().unwrap().contains("word list"),
+            "{v}"
+        );
+        assert!(saved().word_list && saved().consented_at == before.consented_at);
+        assert_eq!(
+            run_json(&deps, &["providers", "disable", "claude-cli"]).0,
+            0
+        );
+        assert!(!saved().word_list);
+    }
+
+    /// Consent given to a provider that is gone from the registry can still
+    /// be withdrawn, so an entry added later under its ID never inherits it.
+    #[test]
+    fn disable_withdraws_consent_from_a_provider_no_longer_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+        Config::update(&data, |config| {
+            Ok(grant_consent(config, "gemini-cli", ProviderPurpose::Llm))
+        })
+        .unwrap();
+        let (code, v) = run_json(&deps, &["providers", "disable", "gemini-cli"]);
+        assert_eq!(code, 0, "{v}");
+        // No row stays behind that could only be turned off.
+        assert!(
+            Config::load(&data)
+                .unwrap()
+                .provider("gemini-cli")
+                .is_none()
+        );
+        let (code, v) = run_json(&deps, &["providers", "disable", "never-listed"]);
+        assert_eq!((code, &v["error"]["code"]), (1, &json!("not_found")));
     }
 
     #[test]

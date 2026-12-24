@@ -106,8 +106,8 @@ pub use live_speaker::{
 };
 pub use meeting_edits::{
     ActionEdit, ActionOwnerExpectation, MeetingStart, NOTES_BODY_MAX_BYTES, NOTES_CHANGED,
-    StartOutcome, dismiss_review_note, edit_action, normalize_notes_body, notes_body_revision,
-    review_note_revision, set_meeting_notes, set_meeting_start,
+    StartOutcome, bookmark, dismiss_review_note, edit_action, edit_bookmark, normalize_notes_body,
+    notes_body_revision, review_note_revision, set_meeting_notes, set_meeting_start,
 };
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
@@ -5054,8 +5054,8 @@ fn forget_subject(
 /// forgotten followed by a random nonce of that forget (so every forget
 /// changes the bytes, even at an equal or earlier clock reading; tombstones
 /// written before the nonce hold the time only). Names and aliases also
-/// leave their [`names::folded_name`] key. Not a person ID, so
-/// [`Library::list_people`] skips it.
+/// leave their [`names::folded_name`] and [`names::run_key`] keys. Not a
+/// person ID, so [`Library::list_people`] skips it.
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
 /// Ends every mark but the ID's when only a voice was forgotten, which says
@@ -5177,8 +5177,8 @@ pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime
     Ok(latest)
 }
 
-/// The literal and normalised keys also match tombstones that predate the
-/// folded name keys.
+/// The keys a forgotten person's name may have been recorded under. The
+/// literal and normalised ones match tombstones that predate the folded one.
 fn name_keys(name: &str) -> [String; 3] {
     [
         fold(name),
@@ -5249,6 +5249,54 @@ fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The keys that find a name whatever stands between its words, as written
+/// and with "Last, First" turned round.
+fn run_keys(name: &str) -> [String; 2] {
+    [name, &names::normalize_name(name)].map(names::run_key)
+}
+
+/// Words and signs of a text that is compared with the forgotten names.
+const MAX_COMPARED_PARTS: usize = 100;
+
+/// The names and aliases of everyone who was forgotten in a library, as the
+/// digests that name their tombstones.
+pub struct ForgottenNames(HashSet<std::ffi::OsString>);
+
+impl ForgottenNames {
+    pub fn read(lib: &Library) -> Result<Self> {
+        let entries = crate::cleanup::entries(&lib.root().join(FORGOTTEN_DIR))?;
+        Ok(Self(entries.iter().map(fs::DirEntry::file_name).collect()))
+    }
+
+    /// Whether `text` holds one of them as whole words, whatever stands
+    /// between and around the words. One with more than
+    /// [`MAX_COMPARED_PARTS`] counts as holding one: nobody compares it.
+    pub fn held_in(&self, text: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let forgotten = |name: &str| {
+            (name_keys(name).into_iter().chain(run_keys(name)))
+                .any(|key| self.0.contains(std::ffi::OsStr::new(&key_digest(&key))))
+        };
+        // Older tombstones know "Bea Invented Jr." and "@bea" only by their
+        // signs. A name has so many letters at most; what stands between
+        // them has no limit.
+        let parts = names::name_parts(text);
+        let letters = |part: &str| part.chars().filter(|c| c.is_alphanumeric()).count();
+        parts.len() > MAX_COMPARED_PARTS
+            || parts.iter().enumerate().any(|(i, first)| {
+                let mut size = 0;
+                (parts[i..].iter())
+                    .take_while(|part| {
+                        size += letters(&text[(*part).clone()]);
+                        size <= names::NAME_MAX_CHARS
+                    })
+                    .any(|last| forgotten(&text[first.start..last.end]))
+            })
+    }
 }
 
 /// Writes the person ID's tombstone before removing the profile and
@@ -7074,7 +7122,9 @@ impl HintKeys {
             .chain(
                 self.names
                     .iter()
-                    .map(|name| names::folded_name(name))
+                    .flat_map(|name| {
+                        std::iter::once(names::folded_name(name)).chain(run_keys(name))
+                    })
                     .filter(|name| !name.is_empty())
                     .map(|name| key_digest(&name)),
             )

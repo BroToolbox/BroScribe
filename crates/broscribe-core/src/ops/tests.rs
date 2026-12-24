@@ -2043,6 +2043,62 @@ fn forget_is_pending_on_an_unreadable_meeting_and_changes_nothing() {
 }
 
 #[test]
+fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
+    let mut bea = Person::new(pid(BIA), "Bea Invented");
+    let long = ["Ab".repeat(30), "Cd".repeat(30)];
+    bea.aliases = vec![
+        long.join(" "),
+        "Jean-Luc O'Exemple".into(),
+        "One Two Three Four Five Six Seven Eight Nine".into(),
+        "Sample, Mary-Ann".into(),
+    ];
+    let (_tmp, lib) = setup(vec![(bea, Vec::new())], Vec::new());
+    let holds = |text: &str| ForgottenNames::read(&lib).unwrap().held_in(text);
+    assert!(!holds("Bea Invented"), "nobody was forgotten yet");
+    with_index(&lib, |tx, idx| forget_person(tx, idx, "Bea Invented")).unwrap();
+    // As versions without the letter key left them.
+    for old in ["ana exemple jr.", "@bea_acorn"] {
+        let old = tombstone_path(lib.root(), old);
+        fs::write(old, schema::now().to_rfc3339()).unwrap();
+    }
+    for text in [
+        &format!("Bea{}Invented", " ".repeat(190)),
+        // Signs do not count towards the length of a name.
+        &long.join(&"-".repeat(90)),
+        &format!("Bea{}Invented", "-".repeat(190)),
+        // Too much to compare: as if it held one.
+        &"x ".repeat(101),
+        &"-".repeat(4_000),
+        "@bea_acorn",
+        "Juniper (@Bea_Acorn)!",
+        "Mary Ann Sample",
+        "Sample Mary Ann",
+        "bea  invented",
+        "Bea Invented's team",
+        "Bea Invented\u{2019}s team",
+        "Acorn/Bea Invented",
+        "Acorn(Bea Invented)",
+        "Bea-Invented\u{2014}CFO",
+        "Invented, Bea",
+        "Jean Luc O\u{2019}Exemple",
+        "the one two three four five six seven eight nine plan",
+        "projet d\u{2019}Ana Exemple Jr.",
+    ] {
+        assert!(holds(text), "{text}");
+    }
+    for text in [
+        "Beatrice Invented",
+        "Bea Inventedly",
+        "Invented Labs",
+        "Ana",
+        "@bea",
+        &format!("Bea{}Sample", "-".repeat(90)),
+    ] {
+        assert!(!holds(text), "{text}");
+    }
+}
+
+#[test]
 fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     let mut ana = Person::new(pid(ANA), "Ana Example");
     ana.emails.push("Ana@Example.com".into());
@@ -8284,6 +8340,294 @@ fn saved_notes_can_be_undone_and_redone() {
     assert_eq!(body(), None);
     clear.unwrap().replay(&lib, false).unwrap();
     assert_eq!(body().as_deref(), Some("typed since"));
+}
+
+// ---- Bookmarks ----
+
+#[test]
+fn bookmark_edits_leave_results_and_jobs_alone_and_their_undo_is_the_opposite() {
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.template_results.push(
+        serde_json::from_value(serde_json::json!({
+            "template_id": "synthetic",
+            "template_name": "Synthetic",
+            "instructions_sha256": "",
+            "markdown": "Synthetic result",
+            "provider": "test",
+            "model": null,
+            "created_at": m.started_at,
+        }))
+        .unwrap(),
+    );
+    let live = schema::Bookmark {
+        at_s: 9.0,
+        label: Some(format!("Live  moment {}", "x".repeat(1000))),
+    };
+    m.bookmarks.push(live.clone());
+    let requested = TranscriptRevision::capture(&m).unwrap();
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    // A summary waits meanwhile.
+    lib.write(|tx| {
+        let input = serde_json::json!({ "meeting_id": MA });
+        crate::queue::Queue::open(tx.root())?.enqueue(tx, crate::queue::ENRICH_KIND, MA, input)?;
+        Ok(())
+    })
+    .unwrap();
+    let edit = |mark: &schema::Bookmark, remove: bool| {
+        with_index(&lib, |tx, index| {
+            edit_bookmark(tx, index, &mid(MA), mark, remove, None)
+                .map(|(mark, _, warnings)| (mark, warnings))
+        })
+    };
+    let shown = || {
+        let meeting = lib.load_meeting(&mid(MA)).unwrap();
+        assert!(!meeting.template_results[0].stale);
+        assert!(requested.matches(&meeting).unwrap());
+        meeting.bookmarks
+    };
+
+    let (second, _) = edit(&bookmark(4.0, Some("  Second\n moment\u{7} ")), false).unwrap();
+    assert_eq!(second.label.as_deref(), Some("Second moment"));
+    // Two at the same time stay apart, and one after the last line is kept.
+    let (blank, _) = edit(&bookmark(4.0, Some(" ")), false).unwrap();
+    let (end, _) = edit(&bookmark(60.0, Some("End")), false).unwrap();
+    let all = [second.clone(), blank.clone(), live.clone(), end.clone()];
+    assert_eq!(shown(), all);
+    assert!(md(&lib, MA).contains("Bookmark: Second moment"));
+
+    // Undo gives back the words of a live bookmark as they were.
+    let (removed, _) = edit(&bookmark(9.0, live.label.as_deref()), true).unwrap();
+    assert_eq!(removed, live);
+    assert_eq!(shown(), [second, blank, end]);
+    edit(&removed, false).unwrap();
+    assert_eq!(shown(), all);
+
+    let code = |at_s, remove| {
+        let refused = edit(&bookmark(at_s, None), remove).err().unwrap();
+        refused.code().to_owned()
+    };
+    assert_eq!(code(9.0, true), "bookmark_changed");
+    for at_s in [-1.0, 60.5, f64::NAN] {
+        assert_eq!(code(at_s, false), "invalid_input");
+    }
+    assert_eq!(shown(), all);
+
+    // The meeting is on disk when a later step fails: the edit still counts.
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let (added, warnings) = edit(&bookmark(5.0, None), false).unwrap();
+    assert_eq!(warnings, ["meeting_save_incomplete"]);
+    edit(&added, true).unwrap();
+    assert_eq!(shown(), all);
+
+    // Until the final pass, the recording journal is their only source.
+    lib.write(|tx| {
+        tx.update_meeting(&mid(MA), |m| {
+            m.processing.status = ProcessingStatus::Provisional;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(code(4.0, true), "library_busy");
+    assert_eq!(code(5.0, false), "library_busy");
+    assert_eq!(shown(), all);
+}
+
+#[test]
+fn the_bookmark_removed_is_the_one_meant_or_none() {
+    let marks = [1.0, 1.001, 1.0012, 2.0, 7.3451234];
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.bookmarks = marks.into_iter().map(|at_s| bookmark(at_s, None)).collect();
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let remove = |at_s: f64| {
+        with_index(&lib, |tx, index| {
+            edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), true, None)
+                .map(|(b, ..)| b.at_s)
+        })
+        .ok()
+    };
+    // Two share a millisecond: only an exact time tells them apart.
+    assert_eq!(remove(1.0011), None);
+    assert_eq!(lib.load_meeting(&mid(MA)).unwrap().bookmarks.len(), 5);
+    assert_eq!(remove(1.001), Some(1.001));
+    assert_eq!(remove(1.001), Some(1.0012));
+    assert_eq!(remove(7.345), Some(7.3451234));
+    assert_eq!(remove(2.001), None);
+}
+
+/// A finished meeting with unlabelled bookmarks at these times.
+fn bookmarked(times: &[f64]) -> (tempfile::TempDir, Library) {
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.duration_s = 2000.0;
+    let mark = |&at_s: &f64| schema::Bookmark { at_s, label: None };
+    m.bookmarks = times.iter().map(mark).collect();
+    setup(Vec::new(), vec![m])
+}
+
+fn bookmark_times(lib: &Library) -> Vec<f64> {
+    let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
+    marks.iter().map(|mark| mark.at_s).collect()
+}
+
+fn edit_mark(
+    lib: &Library,
+    mark: &schema::Bookmark,
+    remove: bool,
+    copies: Option<usize>,
+) -> std::result::Result<(schema::Bookmark, usize), String> {
+    with_index(lib, |tx, index| {
+        edit_bookmark(tx, index, &mid(MA), mark, remove, copies)
+            .map(|(mark, copies, _)| (mark, copies))
+    })
+    .map_err(|e| e.code().to_owned())
+}
+
+fn edit_bookmark_at(
+    lib: &Library,
+    at_s: f64,
+    remove: bool,
+    copies: Option<usize>,
+) -> std::result::Result<usize, String> {
+    edit_mark(lib, &bookmark(at_s, None), remove, copies).map(|(_, copies)| copies)
+}
+
+#[test]
+fn undo_of_a_bookmark_takes_that_very_one_or_none() {
+    let (_tmp, lib) = bookmarked(&[1.0, 1.0012]);
+    let edit = |at_s, remove, copies| edit_bookmark_at(&lib, at_s, remove, copies);
+    let shown = || bookmark_times(&lib);
+    let changed = Err("bookmark_changed".to_owned());
+
+    // Added and removed elsewhere: not the one beside it.
+    assert_eq!(edit(1.001, false, None), Ok(1));
+    edit(1.001, true, None).unwrap();
+    let before = std::fs::read(lib.meeting_dir(&mid(MA)).unwrap().join("meeting.json")).unwrap();
+    assert_eq!(edit(1.001, true, Some(1)), changed);
+    // Removed and restored elsewhere: not a second one.
+    assert_eq!(edit(1.0, false, Some(1)), changed);
+    let after = std::fs::read(lib.meeting_dir(&mid(MA)).unwrap().join("meeting.json")).unwrap();
+    assert_eq!(before, after);
+
+    // One of two alike comes back, and goes again.
+    assert_eq!(edit(1.0, false, None), Ok(2));
+    assert_eq!(edit(1.0, true, None), Ok(2));
+    assert_eq!(edit(1.0, false, Some(2)), Ok(2));
+    assert_eq!(edit(1.0, true, Some(2)), Ok(2));
+    assert_eq!(shown(), [1.0, 1.0012]);
+
+    // A nanosecond before is another bookmark, shown one second earlier.
+    let near = 0.999_999_999;
+    assert_eq!(edit(near, false, None), Ok(1));
+    assert_eq!(edit(1.0, true, None), Ok(1));
+    assert_eq!(shown(), [near, 1.0012]);
+    assert_eq!(edit(1.0, false, Some(1)), Ok(1));
+    assert_eq!(shown(), [near, 1.0, 1.0012]);
+    assert_eq!(edit(1.0, true, Some(1)), Ok(1));
+    assert_eq!(shown(), [near, 1.0012]);
+
+    // So is the very number before.
+    let near = 2.999_999_999_999_999_6;
+    assert_eq!(edit(near, false, None), Ok(1));
+    assert_eq!(edit(3.0, false, None), Ok(1));
+    assert_eq!(edit(3.0, true, Some(1)), Ok(1));
+    assert_eq!(shown()[2..], [near]);
+    assert_eq!(edit(3.0, false, Some(1)), Ok(1));
+    assert_eq!(shown()[2..], [near, 3.0]);
+}
+
+#[test]
+fn a_bookmark_has_the_time_that_the_file_gives_back() {
+    // As they are, these would move on save, some of them every time.
+    let tiny = 1.667_965_492_991_966_6e-9;
+    let moving = [
+        1_234.567_890_123_456_7,
+        tiny,
+        1.000_003e-17,
+        2.563_007_024_525_567_5e-18,
+        1e-24,
+    ];
+    let (_tmp, lib) = bookmarked(&[]);
+    for at_s in moving {
+        let new = schema::Bookmark { at_s, label: None };
+        let (added, like) = edit_mark(&lib, &new, false, None).unwrap();
+        assert_eq!((bookmark_times(&lib), like), (vec![added.at_s], 1));
+        assert_eq!(edit_mark(&lib, &added, true, Some(1)), Ok((added, 1)));
+        assert!(bookmark_times(&lib).is_empty());
+    }
+    let times = (1..20_000).map(|n| f64::from(n) * 0.123_456_789_012_345_6);
+    for at_s in times.chain(moving).chain([f64::MIN_POSITIVE]) {
+        let saved = super::meeting_edits::stable_time(at_s);
+        assert!((saved - at_s).abs() <= at_s * 1e-15, "{at_s}");
+        let text = serde_json::to_string(&saved).unwrap();
+        let read: f64 = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.to_bits(), saved.to_bits(), "{at_s}");
+    }
+
+    // Another tool wrote a zero with a sign: still the same bookmark.
+    let (_tmp, lib) = bookmarked(&[-0.0]);
+    let changed = Err("bookmark_changed".to_owned());
+    assert_eq!(edit_bookmark_at(&lib, 0.0, false, Some(1)), changed);
+    let (removed, like) = edit_mark(&lib, &bookmark(0.0, None), true, None).unwrap();
+    assert_eq!((removed.at_s.to_bits(), like), (0, 1));
+    let signed = schema::Bookmark {
+        at_s: -0.0,
+        label: None,
+    };
+    let (restored, like) = edit_mark(&lib, &signed, false, Some(1)).unwrap();
+    assert_eq!((restored.at_s.to_bits(), like), (0, 1));
+    let bits: Vec<_> = bookmark_times(&lib).into_iter().map(f64::to_bits).collect();
+    assert_eq!(bits, [0]);
+}
+
+#[test]
+fn a_bookmark_that_moves_on_save_is_removed_and_not_the_one_beside_it() {
+    // Another tool wrote it. Undo would not find it again.
+    let tiny = 1.667_965_492_991_966_6e-9;
+    let beside = 1.667_965e-9;
+    let (_tmp, lib) = bookmarked(&[beside, tiny]);
+    let shown = bookmark(bookmark_times(&lib)[1], None);
+    let (removed, like) = edit_mark(&lib, &shown, true, None).unwrap();
+    assert_eq!((&removed, like), (&shown, 1));
+    assert_eq!(
+        edit_mark(&lib, &removed, false, Some(1)).unwrap_err(),
+        "bookmark_changed"
+    );
+    assert_eq!(bookmark_times(&lib), [beside]);
+}
+
+/// Its hashes of queued jobs and kept checks hold times as its reader gave
+/// them, one bit off at times: `float_roundtrip` would make them out of date.
+#[test]
+fn times_are_read_as_version_0_6_0_read_them() {
+    let read: f64 = serde_json::from_str("1234.5678901234567").unwrap();
+    assert_eq!(read.to_bits(), 1_234.567_890_123_457_f64.to_bits());
+}
+
+#[test]
+fn a_bookmark_right_after_zero_is_not_the_one_at_zero() {
+    let near = 0.000_000_5;
+    let (_tmp, lib) = bookmarked(&[0.0, near]);
+    assert_eq!(edit_bookmark_at(&lib, near, true, None), Ok(1));
+    assert_eq!(bookmark_times(&lib), [0.0]);
+    // Moved elsewhere: the one that was at zero is gone.
+    lib.write(|tx| {
+        tx.update_meeting(&mid(MA), |m| {
+            m.bookmarks[0].at_s = near;
+            Ok(())
+        })
+    })
+    .unwrap();
+    let changed = Err("bookmark_changed".to_owned());
+    assert_eq!(edit_bookmark_at(&lib, 0.0, true, Some(1)), changed);
+    assert_eq!(bookmark_times(&lib), [near]);
+}
+
+#[test]
+fn a_bookmark_before_the_start_never_means_zero() {
+    let (_tmp, lib) = bookmarked(&[0.0]);
+    let edits = [false, true].map(|remove| edit_bookmark_at(&lib, -1e-7, remove, None));
+    let refused = ["invalid_input", "bookmark_changed"].map(|code| Err(code.to_owned()));
+    assert_eq!(edits, refused);
+    assert_eq!(bookmark_times(&lib), [0.0]);
 }
 
 // ---- "N speakers to check" ----

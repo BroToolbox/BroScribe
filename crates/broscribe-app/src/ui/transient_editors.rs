@@ -110,6 +110,8 @@ const SURFACES: &[Surface] = &[
     ("views/meeting/overview.rs", "action_controls", Popover, 1, Component),
     ("views/meeting/overview.rs", "overview_actions", Menu, 2, Component),
     ("ui/naming_popover.rs", "open", Popover, 1, Component),
+    ("views/meeting/saved_transcript.rs", "bookmark_line", Dialog, 1, Component),
+    ("views/meeting/saved_transcript.rs", "bookmark_line", Field, 1, In("Bookmark dialog")),
     ("views/meeting/saved_transcript.rs", "open_transcript_menu", Menu, 1, Component),
     ("views/meeting/saved_transcript.rs", "open_transcript_text_edit", Field, 1, In("Transcript text editor")),
     ("views/meeting/speakers.rs", "open_speaker_menu", Menu, 2, Component),
@@ -153,6 +155,8 @@ const SURFACES: &[Surface] = &[
     ("views/settings/mod.rs", "new_embedded", Field, 4, Persistent),
     ("views/settings/mod.rs", "open_retention_confirm_dialog", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "request_model", Confirm, 1, SharedConfirmation),
+    // Escape downloads nothing (download_all_asks_once_for_every_unverified_licence).
+    ("views/settings/mod.rs", "start_batch_download", Confirm, 1, SharedConfirmation),
     ("views/settings/mod.rs", "resolve_exit_draft", AlertDialog, 1, Component),
     ("views/settings/speaker_grouping.rs", "new", Field, 2, In("Custom speaker grouping")),
     ("views/settings/speaker_naming.rs", "new", Field, 3, In("Custom speaker naming")),

@@ -342,6 +342,32 @@ fn markers(m: &broscribe_core::schema::Meeting) -> Vec<Marker<'_>> {
     rows
 }
 
+/// To the millisecond, so that `meeting bookmark --at` finds the same one.
+fn position(at_s: f64) -> String {
+    let ms = (at_s * 1000.0).round();
+    format!("{}.{:03}", format_hms(ms / 1000.0), ms % 1000.0)
+}
+
+pub(super) fn bookmark(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    at: &str,
+    label: Option<&str>,
+    remove: bool,
+) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let id = super::meeting_id(meeting)?;
+    let mark = ops::bookmark(parse_clock(at)?, label);
+    let (mark, _, warnings) = ops::with_index(&lib, |tx, index| {
+        ops::edit_bookmark(tx, index, &id, &mark, remove, None)
+    })?;
+    super::write::note_followups(ctx, "Bookmark", &warnings);
+    ctx.emit(
+        json!({ "meeting_id": id, "bookmark": mark, "removed": remove, "followup_warnings": warnings }),
+        |out| writeln!(out, "Bookmarks saved."),
+    )
+}
+
 pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let id = super::meeting_id(meeting)?;
@@ -360,8 +386,8 @@ pub(super) fn timeline(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                     "Bookmark"
                 };
                 match row.text.filter(|t| !t.trim().is_empty()) {
-                    Some(text) => writeln!(out, "{} · {kind} · {text}", format_hms(row.at_s))?,
-                    None => writeln!(out, "{} · {kind}", format_hms(row.at_s))?,
+                    Some(text) => writeln!(out, "{} · {kind} · {text}", position(row.at_s))?,
+                    None => writeln!(out, "{} · {kind}", position(row.at_s))?,
                 }
             }
             Ok(())

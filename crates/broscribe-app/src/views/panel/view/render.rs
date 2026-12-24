@@ -1605,28 +1605,10 @@ impl RecordingPanel {
                     .map(|mark| {
                         let row_selected = selected(row);
                         let kind = mark_label_in(locale, mark.kind);
-                        let position = crate::ui::format::spoken_position_in(locale, mark.at_s);
-                        let label = if mark.text.is_empty() {
-                            i18n::fmt_in(
-                                locale,
-                                Key::PanelLiveMarkAt,
-                                &[("kind", kind), ("position", &position)],
-                            )
-                        } else {
-                            i18n::fmt_in(
-                                locale,
-                                Key::PanelLiveMarkText,
-                                &[
-                                    ("kind", kind),
-                                    ("position", &position),
-                                    ("text", &mark.text),
-                                ],
-                            )
-                        };
                         let frame = self.transcript_row_frame(
                             ("live-mark", *number),
                             row,
-                            label,
+                            spoken_mark_in(locale, mark),
                             window,
                             cx,
                         );
@@ -1650,11 +1632,13 @@ impl RecordingPanel {
                                             IconName::Bookmark
                                         },
                                     ))
-                                    .child(if mark.text.is_empty() {
-                                        kind.to_owned()
-                                    } else {
-                                        format!("{kind} · {}", mark.text)
-                                    }),
+                                    .child(div().flex_1().min_w_0().child(
+                                        if mark.text.is_empty() {
+                                            kind.to_owned()
+                                        } else {
+                                            format!("{kind} · {}", mark.text)
+                                        },
+                                    )),
                             )
                             .into_any_element()
                     }),
@@ -4845,6 +4829,9 @@ impl Render for TranscriptView {
                 // follow footer updates after release, using the final offset.
                 if panel.upgrade().is_some_and(|p| {
                     let p = p.read(cx);
+                    if !p.reveal_transcript_selection {
+                        p.follow_from_end();
+                    }
                     p.reveal_transcript_selection
                         || (!state_for_scroll.is_scrollbar_dragging()
                             && p.following_visible != state_for_scroll.is_following_tail())
@@ -4864,6 +4851,8 @@ impl Render for TranscriptView {
                                     this.refresh_transcript_view(cx);
                                 }
                             }
+                            // Nothing may be drawn before the user goes back.
+                            this.follow_from_end();
                             let following = this.transcript.is_following_tail();
                             if !this.transcript.is_scrollbar_dragging()
                                 && this.following_visible != following

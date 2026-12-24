@@ -403,3 +403,43 @@ fn file_mark_builder_matches_bytes_mark() {
         }
     }
 }
+
+#[test]
+fn opened_file_mark_matches_bytes_mark_and_rejects_short_read() {
+    use std::io::Seek as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let span = MARK_SPAN as usize;
+    for len in [
+        0,
+        1,
+        span - 1,
+        span,
+        span + 1,
+        2 * span - 1,
+        2 * span,
+        2 * span + 1,
+        3 * span + 137,
+    ] {
+        let data: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+            .collect();
+        let path = tmp.path().join(format!("sample-{len}.bin"));
+        fs::write(&path, &data).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        assert_eq!(
+            opened_file_mark(&path, &mut file).unwrap(),
+            bytes_mark(&data),
+            "opened_file_mark mismatch for len={len}"
+        );
+    }
+
+    // A short read (fewer bytes readable than metadata len) must error rather
+    // than silently hashing a truncated sample under the original length.
+    let path = tmp.path().join("short.bin");
+    fs::write(&path, b"synthetic-bytes").unwrap();
+    let mut file = fs::File::open(&path).unwrap();
+    file.seek(std::io::SeekFrom::Start(4)).unwrap();
+    let err = opened_file_mark(&path, &mut file).unwrap_err();
+    assert_eq!(err.code(), "io");
+}

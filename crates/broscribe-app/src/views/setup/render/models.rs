@@ -233,10 +233,18 @@ impl SetupAssistant {
                 cx,
             ));
         }
-        for model in rows
-            .iter()
-            .filter(|row| !row.installed() && !row.license_verified)
-        {
+        let missing = || rows.iter().filter(|row| !row.installed());
+        for model in missing().filter(|row| !row.platform_supported) {
+            let error = crate::jobs::CliError::answered("unsupported", "");
+            let why = DownloadFailure::new(list.registry_name(&model.id), error);
+            body = body.child(kit::status_line(
+                format!("setup-unsupported-{}", model.id),
+                Failed,
+                why.words_in(i18n::locale(cx)),
+                cx,
+            ));
+        }
+        for model in missing().filter(|row| !row.license_verified) {
             body = body.child(
                 row()
                     .flex_wrap()
@@ -557,7 +565,8 @@ impl SetupAssistant {
                             message.words_in(i18n::locale(cx)),
                             cx,
                         ));
-                        if self.step == Step::Models {
+                        let mut missing = rows.into_iter().filter(|row| !row.installed());
+                        if self.step == Step::Models && missing.all(setup_can_download) {
                             let retry_disabled =
                                 self.busy || downloads.running() || catalog.has_action_in_flight();
                             body = body.child(kit::focus_target(

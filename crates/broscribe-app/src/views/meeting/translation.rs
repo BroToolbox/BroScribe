@@ -566,8 +566,10 @@ mod tests {
             view.open_transcript_text_edit(0, window, cx);
             view.open_transcript_split_edit(0, window, cx);
             view.preview_merge(0, window, cx);
+            view.bookmark_line(0, window, cx);
             assert!(view.transcript_split_edit.is_none() && view.transcript_text_edit.is_none());
             assert!(view.pending_merge.is_none() && view.naming.is_none());
+            assert!(view.bookmark_dialog.is_none());
         });
         kit::dialog_gate::draw(visual);
         assert_eq!(original, visual.debug_bounds("transcript-tools").unwrap());

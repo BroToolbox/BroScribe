@@ -30,9 +30,9 @@ use tokenizers::{
 };
 
 use crate::execution::ExecutionContext;
-use crate::llm::http::{endpoint_url, normalized_origin};
+use crate::llm::http::{JsonEndpoint, normalized_origin};
 use crate::llm::registry::{ProviderEntry, ProviderPurpose, ProviderRuntime};
-use crate::outbound::{OutboundProvider, RequestScope, dispatch, provider_dispatch};
+use crate::outbound::{OutboundProvider, RequestScope, dispatch};
 use crate::registry::{ModelEntry, Role};
 use crate::store::{Health, ModelStore};
 
@@ -598,34 +598,16 @@ impl TextEmbedder for RtenTextEmbedder {
 }
 
 /// `/v1/embeddings` of an `openai-compatible-http` provider.
+#[derive(Debug)]
 pub struct HttpEmbedder {
-    provider: String,
+    http: JsonEndpoint,
     key: String,
-    url: String,
-    model: String,
-    api_key: Option<String>,
-    /// The context's shared agent (connections and TLS configuration).
-    agent: ureq::Agent,
-    outbound: Option<OutboundProvider>,
     /// Set after the server rejects `encoding_format: "base64"` with 400/422,
     /// so later batches and calls go straight to `"float"`.
     base64_unsupported: AtomicBool,
-    /// Maximum compressed and decompressed reply size in bytes.
-    reply_limit: u64,
     /// The vector size of everything this embedder returned: later replies
     /// of another size are refused, never mixed in.
     dim: OnceLock<usize>,
-}
-
-impl std::fmt::Debug for HttpEmbedder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpEmbedder")
-            .field("provider", &self.provider)
-            .field("url", &self.url)
-            .field("model", &self.model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
 }
 
 impl HttpEmbedder {
@@ -679,43 +661,30 @@ impl HttpEmbedder {
                 entry.id
             )));
         }
-        let base = config
-            .base_url
-            .as_deref()
-            .filter(|b| !b.trim().is_empty())
-            .ok_or_else(|| Error::InvalidInput(format!("provider {} needs base_url", entry.id)))?;
-        let model = config
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .ok_or_else(|| Error::InvalidInput(format!("provider {} needs model", entry.id)))?;
-        validate_model_name(&model)?;
-        let origin = normalized_origin(base)?;
-        let url = endpoint_url(base, EMBEDDINGS_ENDPOINT)?;
-        let agent = execution.http_agent(&url)?.clone();
+        let http = JsonEndpoint::new(
+            entry,
+            config,
+            EMBEDDINGS_ENDPOINT,
+            None,
+            api_key,
+            execution,
+            MAX_EMBEDDING_REPLY_BYTES,
+        )?;
+        let origin = normalized_origin(config.base_url.as_deref().unwrap_or_default())?;
         Ok(Self {
-            provider: entry.id.clone(),
-            key: format!("{}:{model}@{origin}", entry.id),
-            url,
-            model,
-            api_key: api_key.filter(|k| !k.is_empty()),
-            agent,
-            outbound: None,
+            key: format!("{}:{}@{origin}", http.id, http.model),
+            http,
             base64_unsupported: AtomicBool::new(false),
-            reply_limit: MAX_EMBEDDING_REPLY_BYTES,
             dim: OnceLock::new(),
         })
     }
 
     fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
-        self.outbound = Some(outbound);
+        self.http.outbound = Some(outbound);
         self
     }
 
-    /// Sends one `/embeddings` request with `encoding_format`, passing through
-    /// the outbound gate and capping both compressed and decompressed reply
-    /// bytes. Returns `Ok(Err(status))` for non-2xx HTTP statuses so callers
-    /// can handle compatibility fallback.
+    /// Sends one `/embeddings` request with `encoding_format`.
     fn send_once(
         &self,
         texts: &[String],
@@ -724,33 +693,8 @@ impl HttpEmbedder {
         scope: Option<&RequestScope<'_>>,
     ) -> Result<std::result::Result<String, u16>> {
         let body =
-            json!({ "model": self.model, "input": texts, "encoding_format": encoding_format });
-        let body = serde_json::to_string(&body)
-            .map_err(|e| Error::Internal(format!("serialising the request: {e}")))?;
-        let mut req = self
-            .agent
-            .post(&self.url)
-            .config()
-            .max_redirects(0)
-            .https_only(crate::http::is_https(&self.url))
-            .timeout_global(Some(timeout))
-            .build()
-            .header("Content-Type", "application/json");
-        if let Some(key) = &self.api_key {
-            req = req.header("Authorization", &format!("Bearer {key}"));
-        }
-        // Errors name the provider only: ureq messages may carry the URL.
-        let fail = |what: &str| Error::Inference(format!("{}: {what}", self.provider));
-        let mut resp = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
-            req.send(body).map_err(|_| fail("embedding request failed"))
-        })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Ok(Err(status));
-        }
-        let text = crate::http::read_bounded_utf8(resp.body_mut(), self.reply_limit)
-            .map_err(|_| fail("reading the embedding reply failed"))?;
-        Ok(Ok(text))
+            json!({ "model": self.http.model, "input": texts, "encoding_format": encoding_format });
+        self.http.post(|_| body, timeout, scope)
     }
 
     /// One request's vectors, and the reply's top-level `model` when it is a
@@ -779,7 +723,7 @@ impl HttpEmbedder {
             embedding: EmbeddingPayload,
         }
 
-        let fail = |what: &str| Error::Inference(format!("{}: {what}", self.provider));
+        let fail = |what: &str| Error::Inference(format!("{}: {what}", self.http.id));
         let started = Instant::now();
         let try_base64 = !self.base64_unsupported.load(Ordering::Relaxed);
         let first_format = if try_base64 { "base64" } else { "float" };
@@ -1275,7 +1219,7 @@ mod tests {
             e.model_key(),
             "openai-embeddings:text-embedding-3-small@https://api.example.com"
         );
-        assert_eq!(e.url, "https://api.example.com/v1/embeddings");
+        assert_eq!(e.http.url, "https://api.example.com/v1/embeddings");
         assert!(!format!("{e:?}").contains("secret"));
         let chat = crate::llm::registry::ProviderRegistry::builtin()
             .unwrap()
@@ -2131,13 +2075,10 @@ mod tests {
             serve_recording(vec![(200, "Content-Encoding: gzip\r\n".into(), bomb)]);
         let mut e =
             HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
-        e.reply_limit = 4096;
+        e.http.reply_limit = 4096;
         let err = e.embed(&texts(1)).unwrap_err();
         assert_eq!(err.code(), "inference");
-        assert!(
-            err.to_string()
-                .contains("reading the embedding reply failed")
-        );
+        assert!(err.to_string().contains("reading the reply failed"));
         server.join().unwrap();
     }
 }

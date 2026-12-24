@@ -2957,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_notes_survive_full_and_asr_only_reprocessing() {
+    fn saved_notes_and_bookmarks_survive_full_and_asr_only_reprocessing() {
         for asr_only in [false, true] {
             let fx = Fixture::new();
             let wav = fx.wav("notes.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
@@ -2965,6 +2965,8 @@ mod tests {
                 .unwrap()
                 .meeting_id;
             ops::with_index(&fx.lib, |tx, index| {
+                let mark = ops::bookmark(5.0, Some("Invented moment"));
+                ops::edit_bookmark(tx, index, &id, &mark, false, None)?;
                 ops::set_meeting_notes(tx, index, &id, Some("Invented follow-up list"), None)
             })
             .unwrap();
@@ -2985,6 +2987,8 @@ mod tests {
                 Some("Invented follow-up list"),
                 "asr_only={asr_only}"
             );
+            assert_eq!(before.bookmarks.len(), 1);
+            assert_eq!(after.bookmarks, before.bookmarks, "asr_only={asr_only}");
             assert_eq!(
                 ops::notes_body_revision(&after),
                 ops::notes_body_revision(&before)

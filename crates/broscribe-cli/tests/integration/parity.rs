@@ -4514,6 +4514,74 @@ fn saved_notes_are_local_parity_across_cli_and_mcp() {
 }
 
 #[test]
+fn bookmarks_of_a_saved_meeting_are_edited_alike_in_cli_and_mcp() {
+    let f = Fixture::new_small();
+    let id = f.ids[0].as_str();
+    let shown = || f.cli_ok(&["meeting", "timeline", id])["bookmarks"].clone();
+    assert_eq!(shown(), json!([]));
+
+    let added = f.cli_ok(&[
+        "meeting",
+        "bookmark",
+        id,
+        "--at",
+        "00:00:01.5",
+        "--label",
+        "Synthetic moment",
+    ]);
+    let first = json!({ "at_s": 1.5, "label": "Synthetic moment" });
+    assert_eq!(added["bookmark"], first);
+    assert_eq!(shown(), json!([first]));
+
+    let edit = |edit: Value| ("edit_meeting_session", json!({ "edit": edit }));
+    let session = f.mcp(vec![
+        edit(json!({ "action": "bookmark", "meeting": id, "at_s": 1.5 })),
+        edit(json!({ "action": "bookmark", "meeting": id, "at_s": 1.5, "label": "Synthetic moment", "remove": true })),
+        edit(json!({ "action": "undo" })),
+    ]);
+    let second = json!({ "at_s": 1.5, "label": null });
+    assert_eq!(session[0]["result"]["bookmark"], second);
+    assert_eq!(session[1]["result"]["removed"], true);
+    assert_eq!(session[2]["result"], "undone");
+    // Two at the same time have no order of their own.
+    assert_eq!(shown(), json!([second, first]));
+
+    f.cli_ok(&["meeting", "bookmark", id, "--at", "1.5", "--remove"]);
+    assert_eq!(shown(), json!([first]));
+
+    // The position `timeline` prints finds a bookmark made while recording.
+    let live = broscribe_core::schema::Bookmark {
+        at_s: 1.2345678,
+        label: Some("Live  moment".into()),
+    };
+    Library::open_existing(f.lib())
+        .unwrap()
+        .write(|tx| {
+            tx.update_meeting(&f.ids[0], |m| {
+                m.bookmarks.insert(0, live);
+                Ok(())
+            })
+        })
+        .unwrap();
+    let printed = f.cli_text(&["meeting", "timeline", id]);
+    let row: Vec<_> = printed.lines().next().unwrap().split(" · ").collect();
+    let [at, "Bookmark", label] = row[..] else {
+        panic!("{printed}");
+    };
+    f.cli_ok(&[
+        "meeting", "bookmark", id, "--at", at, "--label", label, "--remove",
+    ]);
+    assert_eq!(shown(), json!([first]));
+    for (args, code) in [
+        (&["--at", "1.5", "--remove"][..], "bookmark_changed"),
+        (&["--at", "99:00:00"][..], "invalid_input"),
+    ] {
+        let (exit, v) = f.cli(&[&["meeting", "bookmark", id], args].concat());
+        assert_eq!((exit, &v["error"]["code"]), (1, &json!(code)));
+    }
+}
+
+#[test]
 fn default_exports_and_transcript_resource_omit_saved_notes() {
     use broscribe_core::schema::Note;
     const PRIVATE_SAVED_NOTE_SENTINEL: &str = "PRIVATE_SAVED_NOTE_SENTINEL_DO_NOT_LEAK";

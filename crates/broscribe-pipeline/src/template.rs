@@ -10,7 +10,7 @@
 //!   IDs and line labels, and the transcript built exactly as for
 //!   enrichment (effective speakers, line attribution, notes).
 //! - Long meetings: each part is mapped to notes kept for the template, then
-//!   reduced level by level like enrichment (`enrich::reduce_levels`): span
+//!   reduced level by level like enrichment (`enrich::map_reduce`): span
 //!   notes of at most [`crate::enrich::REDUCE_FAN_IN`] parts at a time, then
 //!   the document with the template's instructions again. No prompt grows
 //!   with the meeting's length.
@@ -18,7 +18,7 @@
 //!   `queue::template_job_key`): synchronous runs and `--queue` requests
 //!   exclude each other exactly as enrichment does.
 //! - The commit re-reads the meeting under the lock: a transcript,
-//!   attribution, notes, bookmarks or grouping change during inference
+//!   attribution, notes or grouping change during inference
 //!   stores the result stale; speaker references follow concurrent
 //!   reprocessing; people forgotten meanwhile lose their labels.
 //! - Per-run instructions come from the job input only (default none; an
@@ -44,7 +44,7 @@ use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, ReplyContext, TemplateReply,
-    check_template, complete_with_fallback, template_schema,
+    check_template, complete_or_note, template_schema,
 };
 use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope};
 use broscribe_platform::SecretStore;
@@ -56,8 +56,8 @@ use crate::enrich::{
     CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, bind_generation_input,
     bind_publication, changed_since, check_llm_confirmation, check_request, chunk_lines,
     claim_and_run, claim_refusal, date_line, interrupted, job_confirmation, language_line,
-    meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at, publish,
-    reduce_levels, remap_to_current, require_job_confirmation, transcript_lines,
+    map_reduce, meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers_at,
+    publish, remap_to_current, require_job_confirmation, transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -430,7 +430,7 @@ fn template_published(
     } else {
         env.lib.load_meeting(meeting_id)?
     };
-    let scope = RequestScope::Transcript {
+    let scope = |from_word_list| RequestScope::Transcript {
         library: env.lib,
         snapshot: &meeting,
         job: lease.map(|lease| JobApproval {
@@ -439,6 +439,7 @@ fn template_published(
         }),
         auto,
         cancelled,
+        from_word_list,
     };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
@@ -466,9 +467,10 @@ fn template_published(
     };
     let schema = template_schema();
     let check = |v: &Value| check_template(v, &ctx);
-    let complete = |prompt: &str| {
+    let complete = |providers: &[&dyn LlmProvider], prompt: &str, listed, failed: &mut _| {
         go_on()?;
-        complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
+        let scope = scope(listed);
+        complete_or_note(providers, prompt, &schema, timeout, &scope, failed, check)
             .map_err(|e| go_on().err().unwrap_or(e))
     };
 
@@ -482,38 +484,15 @@ fn template_published(
     let mut issues = Vec::new();
     let out = if chunks.len() == 1 {
         let prompt = frame.document_prompt(&chunks[0].text, &chunks[0].notes, None);
-        go_on()?;
-        complete(&prompt)?
+        complete(providers, &prompt, false, &mut attempts)?
     } else {
-        let mut parts = Vec::with_capacity(chunks.len());
-        for (i, chunk) in chunks.iter().enumerate() {
-            let part = Part {
-                index: i + 1,
-                count: chunks.len(),
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-            };
-            let prompt = frame.document_prompt(&chunk.text, &chunk.notes, Some(part));
-            go_on()?;
-            let out = complete(&prompt)?;
-            attempts.extend(out.attempts);
-            issues.extend(out.issues);
-            parts.push(Spanned {
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-                value: out.value,
-            });
-        }
-        // Each level's notes are checked like the map's; the final call's
-        // provider and model are what the stored result records.
-        reduce_levels(
-            parts,
+        map_reduce(
+            providers,
+            &chunks,
+            complete,
+            |chunk, part| frame.document_prompt(&chunk.text, &chunk.notes, Some(part)),
             |reply: &TemplateReply| reply.markdown.len(),
-            |parts, stage| {
-                let prompt = frame.reduce_prompt(parts, stage);
-                go_on()?;
-                complete(&prompt)
-            },
+            |parts, stage| Ok(frame.reduce_prompt(parts, stage)),
             &mut attempts,
             &mut issues,
         )?
@@ -800,4 +779,4 @@ pub(crate) fn queue_auto_templates_bound(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

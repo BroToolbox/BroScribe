@@ -577,3 +577,22 @@ pub(crate) fn save_recent(
         .append(entry, None, chrono::Local::now().fixed_offset())
         .unwrap()
 }
+
+/// `models` is on a disk of its own, with less room than the one above it.
+pub(crate) struct ModelsVolume;
+
+impl broscribe_platform::SystemInfo for ModelsVolume {
+    fn chip(&self) -> String {
+        String::new()
+    }
+    fn memory_bytes(&self) -> u64 {
+        16 << 30
+    }
+    fn free_disk_bytes(&self, path: &std::path::Path) -> broscribe_core::Result<u64> {
+        let models = path.ends_with("models");
+        Ok(if models { 900_000_000 } else { 10_000_000_000 })
+    }
+    fn cpu_cores(&self) -> usize {
+        4
+    }
+}

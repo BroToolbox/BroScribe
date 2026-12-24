@@ -4837,6 +4837,7 @@ mod tests {
                 consented_at: Some("2026-11-15T00:00:00+00:00".parse().unwrap()),
                 model: Some("configured-x".into()),
                 base_url: None,
+                ..Default::default()
             },
         );
         f.app.update(cx, |s, cx| s.set_config(config, cx));
@@ -5484,7 +5485,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(text.contains(caption), "{text}");
-            assert!(text.ends_with("It receives the meeting date, transcript, timestamped notes, bookmarks, template text and applicable instructions. Speaker labels use numbers instead of names. Audio and voice data stay on this computer."));
+            assert!(text.ends_with("It receives the meeting date, transcript, timestamped notes, bookmarks, your word list, template text and applicable instructions. Speaker labels use numbers instead of names. Audio and voice data stay on this computer."));
         }
     }
 

@@ -425,12 +425,7 @@ impl SettingsView {
             if let Some(lang_summary) = model_language_summary(row, cx) {
                 facts.push(lang_summary);
             }
-            let runtime = row
-                .runtime_label
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
-            if let Some(runtime) = runtime {
+            if let Some(runtime) = row.runtime_name() {
                 facts.push(runtime.to_owned());
             }
         }
@@ -478,18 +473,19 @@ impl SettingsView {
         } else {
             let reason = test_disabled_reason.unwrap_or("");
             let test_focus = self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::Test5s, cx);
-            div().flex().items_center().child(
-                Button::new("settings-speech-test")
-                    .small()
-                    .outline()
-                    .label(i18n::t(Key::SpeechModelsTest5s, cx))
-                    .track_focus(&test_focus)
-                    .map(|button| {
-                        kit::disable_with_reason(button, test_disabled_reason.is_some(), reason, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_settings_asr_test(&active_id_for_click, cx);
-                    })),
+            div().flex().items_center().max_w_full().child(
+                kit::wrapping_action(
+                    Button::new("settings-speech-test").small().outline(),
+                    i18n::t(Key::SpeechModelsTest5s, cx),
+                    kit::CONTROL_SM,
+                )
+                .track_focus(&test_focus)
+                .map(|button| {
+                    kit::disable_with_reason(button, test_disabled_reason.is_some(), reason, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_settings_asr_test(&active_id_for_click, cx);
+                })),
             )
         };
 
@@ -789,47 +785,44 @@ impl SettingsView {
                 );
             }
         }
-        // Standalone pull failures/cancellations hidden by the active filter
-        // (batch failures are already reported by the batch status banner).
-        if self.models.batch.is_none() {
-            for (id, state) in pulls {
-                let is_asr = list
-                    .rows
-                    .iter()
-                    .any(|r| r.id == *id && r.has_role(ROLE_ASR));
-                if !is_asr || visible_ids.contains(&id.as_str()) {
-                    continue;
-                }
-                let name = list.model_name_in(i18n::locale(cx), id);
-                match state {
-                    PullState::Failed(msg) => {
-                        items.push(
-                            kit::status_line(
-                                format!("settings-speech-hidden-feedback-{id}"),
-                                StatusKind::Failed,
-                                i18n::fmt(
-                                    Key::SpeechModelsPullFailedHidden,
-                                    &[("model", &name), ("error", &msg.words_in(i18n::locale(cx)))],
-                                    cx,
-                                ),
+        // Pull failures/cancellations hidden by the active filter.
+        for (id, state) in pulls {
+            let is_asr = list
+                .rows
+                .iter()
+                .any(|r| r.id == *id && r.has_role(ROLE_ASR));
+            if !is_asr || visible_ids.contains(&id.as_str()) {
+                continue;
+            }
+            let name = list.model_name_in(i18n::locale(cx), id);
+            match state {
+                PullState::Failed(msg) => {
+                    items.push(
+                        kit::status_line(
+                            format!("settings-speech-hidden-feedback-{id}"),
+                            StatusKind::Failed,
+                            i18n::fmt(
+                                Key::SpeechModelsPullFailedHidden,
+                                &[("model", &name), ("error", &msg.words_in(i18n::locale(cx)))],
                                 cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    PullState::Cancelled => {
-                        items.push(
-                            kit::status_line(
-                                format!("settings-speech-hidden-feedback-{id}"),
-                                StatusKind::Info,
-                                i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    _ => {}
+                            ),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
+                PullState::Cancelled => {
+                    items.push(
+                        kit::status_line(
+                            format!("settings-speech-hidden-feedback-{id}"),
+                            StatusKind::Info,
+                            i18n::fmt(Key::SpeechModelsPullCancelled, &[("model", &name)], cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                _ => {}
             }
         }
         items
@@ -856,7 +849,7 @@ impl SettingsView {
         let incomplete = row.is_incomplete();
         let is_recommended_top = recommended_id == Some(row.id.as_str());
         let avg_fit = (!langs.is_empty()).then(|| fit_score(row, langs)).flatten();
-        let dimmed = !row.platform_supported || avg_fit.is_some_and(|score| score < 2.0);
+        let dimmed = row.dimmed(avg_fit);
         let key = row.id.as_str();
 
         // Badges
@@ -1013,7 +1006,6 @@ impl SettingsView {
                             this.request_model(
                                 id_use.clone(),
                                 Some(ROLE_ASR.into()),
-                                false,
                                 opener.clone(),
                                 window,
                                 cx,
@@ -1043,14 +1035,7 @@ impl SettingsView {
                         .track_focus(&opener)
                         .map(|b| kit::disable_with_reason(b, busy, busy_reason, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_model(
-                                id_dl.clone(),
-                                None,
-                                false,
-                                opener.clone(),
-                                window,
-                                cx,
-                            );
+                            this.request_model(id_dl.clone(), None, opener.clone(), window, cx);
                         })),
                 );
             }
@@ -1177,12 +1162,7 @@ impl SettingsView {
         if let Some(lang_summary) = model_language_summary(row, cx) {
             metrics = metrics.child(muted(format!("speech-card-{key}-langs"), lang_summary, cx));
         }
-        let runtime_label = row
-            .runtime_label
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!row.runtime.is_empty()).then_some(row.runtime.as_str()));
-        if let Some(runtime) = runtime_label {
+        if let Some(runtime) = row.runtime_name() {
             let tip = i18n::t(Key::SpeechModelsRuntimeTooltip, cx).to_owned();
             metrics = metrics.child(
                 div()
@@ -2086,7 +2066,7 @@ mod tests {
                         c.pulls_mut_for_tests().insert(
                             "balanced".into(),
                             PullState::Failed(crate::model_catalog::DownloadFailure::new(
-                                "Balanced",
+                                Some("Balanced"),
                                 crate::jobs::CliError::answered(
                                     "synthetic",
                                     "Network unreachable.",
@@ -2393,6 +2373,7 @@ mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             base_url: Some("https://api.example.test/v1".into()),
             model: Some("text-embedding-3-small".into()),
+            ..Default::default()
         };
         cfg.providers.insert("openai".into(), prov);
 

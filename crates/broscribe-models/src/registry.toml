@@ -607,64 +607,6 @@ args = [
 args = ["models"]
 format = "marked-lines"
 
-[[provider]]
-id = "agy-cli"
-name = "Antigravity CLI"
-vendor = "Google"
-terms_url = "https://policies.google.com/terms"
-runtime = "agent-cli"
-binary = "agy"
-version_checked = "1.5.8"
-# Its help (1.5.8) shows no way to pass the print-mode prompt off argv and no
-# switch that turns tools off.
-prompt_transport = "unverified"
-output = "stdout"
-output_keys = ["structured_output", "result", "response"]
-model_args = ["--model", "{model}"]
-args = [
-  { flag = "--print", need = "required" },
-  { flag = "--output-format", values = ["json"], need = "required" },
-  { flag = "--json-schema", values = ["{schema}"], need = "required" },
-  { flag = "--sandbox", need = "safety" },
-  { flag = "--disable-slash-commands", need = "safety" },
-  { flag = "--print-timeout", values = ["{timeout_s}s"], need = "optional" },
-]
-
-[[provider]]
-id = "gemini-cli"
-name = "Gemini CLI"
-vendor = "Google"
-terms_url = "https://policies.google.com/terms"
-runtime = "agent-cli"
-binary = "gemini"
-# Not installed when the registry was written; flags unchecked.
-prompt_transport = "unverified"
-output = "stdout"
-output_keys = ["response"]
-model_args = ["-m", "{model}"]
-args = [
-  { flag = "--output-format", values = ["json"], need = "required" },
-]
-
-[[provider]]
-id = "opencode-cli"
-name = "opencode"
-vendor = "the model provider configured in opencode"
-terms_url = "https://opencode.ai"
-runtime = "agent-cli"
-binary = "opencode"
-version_checked = "2.0.11"
-subcommand = ["run"]
-help_args = ["run", "--help"]
-# `run` takes the message in argv (`--file` only attaches a file) and has no
-# switch that turns tools off.
-prompt_transport = "unverified"
-output = "stdout"
-model_args = ["-m", "{model}"]
-args = [
-  { flag = "--format", values = ["json"], need = "required" },
-]
-
 # OpenAI-compatible server (Ollama, LM Studio, llama.cpp server, vLLM, paid
 # APIs). `base_url` (including `/v1`) and `model` come from the provider's
 # config; the API key, if any, from the SecretStore under

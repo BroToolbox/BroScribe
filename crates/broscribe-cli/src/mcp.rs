@@ -441,13 +441,14 @@ enum WorkerJob {
     },
 }
 
-/// The query vector a semantic or hybrid page was ranked with, kept under
-/// the cursor of the page after it.
+/// The query vector and fused ranking a semantic or hybrid page was ranked
+/// with, kept under the cursor of the page after it.
 #[derive(Clone)]
 struct KeptVector {
     mode: SearchMode,
     vector: QueryVector,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// The last [`QUERY_VECTORS`] kept vectors, oldest dropped first. Without
@@ -628,7 +629,7 @@ struct FollowUpParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PersonParams {
-    /// Person ID, name or email.
+    /// Person ID/name/email.
     person: String,
 }
 
@@ -708,7 +709,7 @@ struct UnconfirmSpeakerParams {
     /// Expected confirmed person (ID/name/alias/email).
     #[serde(default)]
     person: Option<String>,
-    /// Speaker revision from `get_meeting`.
+    /// From `get_meeting`.
     #[serde(default)]
     revision: Option<String>,
     /// Grouping fence from meeting/review read.
@@ -868,9 +869,9 @@ struct TranscriptParams {
 struct NameSpeakerParams {
     meeting_id: String,
     speaker_id: String,
-    /// Person ID, email, or name (new name creates person).
+    /// Person ID/email/name (new name creates person).
     person: String,
-    /// Speaker revision from `get_meeting`.
+    /// From `get_meeting`.
     revision: Option<String>,
 }
 
@@ -1071,6 +1072,9 @@ struct CachedTextModel {
 }
 
 struct TextModelCache {
+    /// Holds the local model handle across `spec.load` (a fast doctor/size
+    /// check; heavy ONNX initialization runs lazily on first embed inside the
+    /// shared `Arc<TextModel>`), deduplicating concurrent cold calls.
     slot: Mutex<Option<CachedTextModel>>,
     ttl: std::time::Duration,
     wake: Arc<tokio::sync::Notify>,
@@ -1100,6 +1104,36 @@ impl TextModelCache {
         }
     }
 
+    fn clear(&self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn get_or_load_local(
+        &self,
+        key: &vectors::LocalTextModelKey,
+        load: impl FnOnce() -> Result<vectors::TextModel>,
+    ) -> Result<Arc<vectors::TextModel>> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_mut()
+            && cached.key == *key
+            && cached.last_used.elapsed() < self.ttl
+        {
+            cached.last_used = std::time::Instant::now();
+            return Ok(Arc::clone(&cached.model));
+        }
+        *guard = None;
+        let loaded = Arc::new(load()?);
+        if loaded.embedder().is_some() {
+            *guard = Some(CachedTextModel {
+                key: key.clone(),
+                model: Arc::clone(&loaded),
+                last_used: std::time::Instant::now(),
+            });
+            self.wake.notify_one();
+        }
+        Ok(loaded)
+    }
+
     fn get_or_load(
         &self,
         config: &Config,
@@ -1108,32 +1142,11 @@ impl TextModelCache {
         execution: &ExecutionContext,
     ) -> Result<Arc<vectors::TextModel>> {
         if let Some(spec) = vectors::resolve_local_text_model(config, data_dir) {
-            let now = std::time::Instant::now();
-            {
-                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = guard.as_mut()
-                    && cached.key == spec.key
-                    && now.duration_since(cached.last_used) < self.ttl
-                {
-                    cached.last_used = now;
-                    return Ok(Arc::clone(&cached.model));
-                }
-                *guard = None;
-            }
-            let loaded = Arc::new(spec.load(data_dir)?);
-            if loaded.embedder().is_some() {
-                *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTextModel {
-                    key: spec.key,
-                    model: Arc::clone(&loaded),
-                    last_used: now,
-                });
-                self.wake.notify_one();
-            }
-            return Ok(loaded);
+            return self.get_or_load_local(&spec.key, || spec.load(data_dir));
         }
         // Release any previously cached local model when semantic search is
         // turned off, switched to a remote provider, or unverified.
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear();
         Ok(Arc::new(vectors::text_model(
             config, data_dir, secrets, execution,
         )?))
@@ -1281,10 +1294,7 @@ impl Server {
 
 #[tool_router(router = library_reads)]
 impl Server {
-    #[tool(
-        description = "Find meetings by title, tags, participants or dates.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Find meetings by title, tags, participants or dates.")]
     async fn search_meetings(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1322,10 +1332,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keyword, semantic or hybrid utterance search.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Keyword, semantic or hybrid utterance search.")]
     async fn search_utterances(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1335,8 +1342,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting metadata, summary text (enrichment.summary), tags, attendees, speakers, review notes and state.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Meeting metadata, summary text (enrichment.summary), tags, attendees, speakers, review notes and state."
     )]
     async fn get_meeting(
         &self,
@@ -1352,10 +1358,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Preview unsent meeting drafts and open tasks. Excludes private notes.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Preview unsent meeting drafts and open tasks. Excludes private notes.")]
     async fn preview_follow_up(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1378,8 +1381,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting summary/template jobs with job_id and run tokens for cancel_generation.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Meeting summary/template jobs with job_id and run tokens for cancel_generation."
     )]
     async fn generation_status(
         &self,
@@ -1394,10 +1396,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Ordered turns with speaker/person provenance and times.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Ordered turns with speaker/person provenance and times.")]
     async fn get_transcript(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1410,8 +1409,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Profile, edit revision, voice sample counts (no vectors) and latest meetings first.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Profile, edit revision, voice sample counts (no vectors) and latest meetings first."
     )]
     async fn get_person(
         &self,
@@ -1428,10 +1426,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Manual and summary actions.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Manual and summary actions.")]
     async fn list_action_items(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1464,10 +1459,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Decisions filtered by topic, meeting, date or text.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Decisions filtered by topic, meeting, date or text.")]
     async fn list_decisions(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1494,10 +1486,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Pending, dismissed or short-voice speaker reviews across meetings.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Pending, dismissed or short-voice speaker reviews across meetings.")]
     async fn list_speaker_reviews(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1532,8 +1521,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview short voices and recordings eligible for deletion after dismissal.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Preview short voices and recordings eligible for deletion after dismissal."
     )]
     async fn preview_short_speaker_reviews(
         &self,
@@ -1550,8 +1538,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Recurring voices, possible duplicate profiles and pending merges. Merge via CLI/app.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Recurring voices, possible duplicate profiles and pending merges. Merge via CLI/app."
     )]
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let cancel = Cancel::of(&ctx);
@@ -1568,8 +1555,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Closest stored voices for one meeting speaker (raw similarity, best first).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Closest stored voices for one meeting speaker (raw similarity, best first)."
     )]
     async fn speaker_voice_matches(
         &self,
@@ -1591,8 +1577,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech, without voice readings, single corrected lines and meeting-app samples).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Check names and samples against independent library evidence. Returns mismatches, kept checks, outliers and saved_voices (samples that may hold other speech, without voice readings, single corrected lines and meeting-app samples)."
     )]
     async fn recheck_identifications(
         &self,
@@ -1608,8 +1593,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Speaker pairs in a meeting that may be the same voice (merges stay in CLI/app).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Speaker pairs in a meeting that may be the same voice (merges stay in CLI/app)."
     )]
     async fn speaker_duplicates(
         &self,
@@ -1629,10 +1613,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Templates and optional saved meeting results. Run via CLI/app.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Templates and optional saved meeting results. Run via CLI/app.")]
     async fn list_templates(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1662,10 +1643,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Saved template Markdown, model metadata and staleness.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
+    #[tool(description = "Saved template Markdown, model metadata and staleness.")]
     async fn get_template_result(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1680,8 +1658,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search of stored template results; get_template_result has the full text.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Keyword search of stored template results; get_template_result has the full text."
     )]
     async fn search_templates(
         &self,
@@ -1693,8 +1670,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search of meeting summaries (stale: out of date), or of recording notes and bookmarks; get_meeting has the full text.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Keyword search of meeting summaries (stale: out of date), or of recording notes and bookmarks; get_meeting has the full text."
     )]
     async fn search_summaries(
         &self,
@@ -1711,8 +1687,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export a meeting with current names and stale markers (srt: transcript cues).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Export a meeting with current names and stale markers (srt: transcript cues)."
     )]
     async fn export_meeting(
         &self,
@@ -1744,8 +1719,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Provisional live turns for current or specified recording. Suggestions are not identities. Edit with attribute_live_turn.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Provisional live turns for current or specified recording. Suggestions are not identities. Edit with attribute_live_turn."
     )]
     async fn get_live_preview(
         &self,
@@ -1773,8 +1747,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Versions, library/queue/journal counts, agent health and platform capabilities; no private text, names or paths.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Versions, library/queue/journal counts, agent health and platform capabilities; no private text, names or paths."
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
         reply(self.diagnostics(&ctx).await)
@@ -1784,12 +1757,7 @@ impl Server {
 #[tool_router(router = library_writes)]
 impl Server {
     #[tool(
-        description = "Edit a profile. Empty strings clear company, role or notes. Returns an undo receipt.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        description = "Edit a profile. Empty strings clear company, role or notes. Returns an undo receipt."
     )]
     async fn edit_person(
         &self,
@@ -1823,15 +1791,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keep a mismatched name, using the fields from recheck_identifications.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Keep a mismatched name, using the fields from recheck_identifications.")]
     async fn keep_identification(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1855,15 +1815,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Keep a sample outlier or saved voice from recheck_identifications.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Keep a sample outlier or saved voice from recheck_identifications.")]
     async fn keep_sample_outlier(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1891,13 +1843,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reopen only one of: a kept identification (meeting_id+speaker_id), a kept outlier (sample_id) or all kept checks (all: true).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Reopen only one of: a kept identification (meeting_id+speaker_id), a kept outlier (sample_id) or all kept checks (all: true)."
     )]
     async fn reopen_identification(
         &self,
@@ -1948,15 +1894,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Preview or permanently remove a person's stored voice sample.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Preview or permanently remove a person's stored voice sample.")]
     async fn remove_voice_sample(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1965,14 +1903,7 @@ impl Server {
         reply(self.remove_sample(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Create a local profile without voice data.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Create a local profile without voice data.")]
     async fn add_person(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1999,14 +1930,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Mark a review note checked by stored position and revision.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Mark a review note checked by stored position and revision.")]
     async fn check_review_note(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2026,14 +1950,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Add a manual action. Owner is a person ID. Due is YYYY-MM-DD.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Add a manual action. Owner is a person ID. Due is YYYY-MM-DD.")]
     async fn add_action_item(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2064,12 +1981,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Edit owner/due. Summary requires meeting_id. Manual (ma-…) omits it and also accepts text, link changes and expected revision.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
+        description = "Edit owner/due. Summary requires meeting_id. Manual (ma-…) omits it and also accepts text, link changes and expected revision."
     )]
     async fn edit_action(
         &self,
@@ -2103,12 +2015,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview manual deletion. To delete, pass confirm: true and the preview revision as expected.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
+        description = "Preview manual deletion. To delete, pass confirm: true and the preview revision as expected."
     )]
     async fn delete_action_item(
         &self,
@@ -2130,14 +2037,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Cancel a queued or running generation job.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Cancel a queued or running generation job.")]
     async fn cancel_generation(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2167,14 +2067,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Restore the previous version of a summary or template result.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Restore the previous version of a summary or template result.")]
     async fn restore_generation(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2192,13 +2085,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently forget a person, their voiceprints, names and cached photos.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or permanently forget a person, their voiceprints, names and cached photos."
     )]
     async fn forget_person(
         &self,
@@ -2209,13 +2096,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts."
     )]
     async fn forget_voice(
         &self,
@@ -2226,13 +2107,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reject a speaker's suggested or auto-assigned person, who is not suggested again.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Reject a speaker's suggested or auto-assigned person, who is not suggested again."
     )]
     async fn reject_speaker(
         &self,
@@ -2243,13 +2118,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or remove a confirmed speaker assignment and its learned samples.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        description = "Preview or remove a confirmed speaker assignment and its learned samples."
     )]
     async fn unconfirm_speaker(
         &self,
@@ -2259,15 +2128,7 @@ impl Server {
         reply_value(self.unconfirm(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Dismiss a speaker from the review queue without naming them.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Dismiss a speaker from the review queue without naming them.")]
     async fn dismiss_speaker_review(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2276,15 +2137,7 @@ impl Server {
         reply_value(self.set_speaker_review_dismissed(&ctx, p, true).await)
     }
 
-    #[tool(
-        description = "Restore a dismissed speaker to the review queue.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Restore a dismissed speaker to the review queue.")]
     async fn restore_speaker_review(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2294,13 +2147,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Confirm who a speaker is; a new name creates the person. Queues voice learning (`get_queue_status`) and a recheck of others."
     )]
     async fn name_speaker(
         &self,
@@ -2311,12 +2158,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Undo a speaker name carried over from a live recording and remove its taught voice samples.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            open_world_hint = false
-        )
+        description = "Undo a speaker name carried over from a live recording and remove its taught voice samples."
     )]
     async fn undo_live_speaker_name(
         &self,
@@ -2326,15 +2168,7 @@ impl Server {
         reply_value(self.undo_live_name(&ctx, p).await)
     }
 
-    #[tool(
-        description = "Add and remove meeting tags.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Add and remove meeting tags.")]
     async fn tag_meeting(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -2355,13 +2189,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Rename a meeting (preserved against calendar/window updates; also updates an active recording).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Rename a meeting (preserved against calendar/window updates; also updates an active recording)."
     )]
     async fn set_meeting_title(
         &self,
@@ -2382,13 +2210,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        description = "Correct when an imported meeting started. Its results become out of date. delete_after counts from the new date; a recording due at once is kept."
     )]
     async fn set_meeting_date(
         &self,
@@ -2411,15 +2233,7 @@ impl Server {
         )
     }
 
-    #[tool(
-        description = "Set status. Omit meeting_id for manual IDs (ma-…).",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
+    #[tool(description = "Set status. Omit meeting_id for manual IDs (ma-…).")]
     async fn update_action_status(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -3479,6 +3293,7 @@ struct PreparedSearch {
     q: SearchQuery,
     page: Option<CursorRequest>,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// Parses the search, its relative dates resolved at `now` (a continuation:
@@ -3504,7 +3319,7 @@ fn prepare_search(
     let (page, at) = page_at(p.filters.page_size, p.filters.cursor.as_deref(), now)?;
     let mut q = search_query(&p.filters, p.meeting_id.as_deref(), page.is_some(), at)?;
     let requested = p.mode.map(Into::into);
-    let note = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
+    let (note, ranking) = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
         let model = text_models.get_or_load(config, data_dir, secrets, execution)?;
         let reused = page
             .as_ref()
@@ -3521,15 +3336,23 @@ fn prepare_search(
             Some(k) => {
                 q.mode = k.mode;
                 q.query_vector = Some(k.vector);
-                k.note
+                (k.note, k.ranking)
             }
-            None => vectors::prepare_search(lib, &model, &mut q, requested)?,
+            None => (
+                vectors::prepare_search(lib, &model, &mut q, requested)?,
+                None,
+            ),
         }
     } else {
         q.mode = SearchMode::Keyword;
-        None
+        (None, None)
     };
-    Ok(PreparedSearch { q, page, note })
+    Ok(PreparedSearch {
+        q,
+        page,
+        note,
+        ranking,
+    })
 }
 
 fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<Value> {
@@ -3543,7 +3366,8 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
             json!({ "results": results })
         }
         Some(page) => {
-            let page = index.search_page(&s.q, page)?;
+            let (page, fresh_ranking) =
+                index.search_page_cached(&s.q, page, s.ranking.as_deref())?;
             if let (Some(cursor), Some(vector)) = (&page.next_cursor, &s.q.query_vector) {
                 kept.keep(
                     cursor.clone(),
@@ -3551,6 +3375,7 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
                         mode: s.q.mode,
                         vector: vector.clone(),
                         note: s.note.clone(),
+                        ranking: fresh_ranking.map(Arc::new).or(s.ranking),
                     },
                 );
             }
@@ -3946,12 +3771,18 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
     Ok(out)
 }
 
-/// Keep `tools/list` compact without changing validation. Drop redundant
-/// schema metadata and empty property maps, fold string enums and inline
-/// single-use `$defs` (preserving `SessionEdit`).
+/// Keep `tools/list` compact without changing validation, and populate each
+/// tool's annotations from [`catalog`]. Drop redundant schema metadata and
+/// empty property maps, fold string enums and inline single-use `$defs`
+/// (preserving `SessionEdit`).
 fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
-    for route in router.map.values_mut() {
+    for (name, route) in &mut router.map {
         compact_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+        debug_assert!(
+            route.attr.annotations.is_none(),
+            "tool {name} must declare its access in mcp::catalog"
+        );
+        route.attr.annotations = catalog::annotations(name);
     }
     router
 }
@@ -5873,6 +5704,131 @@ mod tests {
     }
 
     #[test]
+    fn text_model_cache_deduplicates_concurrent_loads_and_handles_retry_and_key_change() {
+        use broscribe_models::text_embedding::FakeTextEmbedder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_key = |id: &str| vectors::LocalTextModelKey {
+            model_id: id.into(),
+            model_dir: tmp.path().join(id),
+            models_bytes: None,
+            verified_bytes: b"{}".to_vec(),
+        };
+        let key1 = make_key("local-a");
+        let key2 = make_key("local-b");
+
+        // 1. Concurrent cold loads for the same key load only once, share the
+        //    same Arc, and stamp `last_used` at completion rather than start.
+        let cache = Arc::new(TextModelCache::default());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let loads = Arc::clone(&loads);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let released_at = std::time::Instant::now();
+        release_tx.send(()).unwrap();
+        let m1 = t1.join().unwrap().unwrap();
+        let m2 = t2.join().unwrap().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.last_used >= released_at)
+        );
+
+        // 2. A failed load lets a waiting request retry and populate the cache.
+        cache.clear();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    Err(Error::Inference("transient load failure".into()))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let key = key1.clone();
+            std::thread::spawn(move || {
+                cache.get_or_load_local(&key, || {
+                    Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                        "local-a", 4,
+                    ))))
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_err());
+        assert!(t2.join().unwrap().unwrap().embedder().is_some());
+
+        // 3. Key switch replaces the cached entry, and clear() empties the slot.
+        let m2 = cache
+            .get_or_load_local(&key2, || {
+                Ok(vectors::TextModel::Ready(Box::new(FakeTextEmbedder::new(
+                    "local-b", 4,
+                ))))
+            })
+            .unwrap();
+        assert!(m2.embedder().is_some());
+        assert_eq!(
+            cache
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.key.model_id.as_str()),
+            Some("local-b")
+        );
+        cache.clear();
+        assert!(cache.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn get_transcript_cache_invalidates_on_meeting_and_person_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
@@ -5966,5 +5922,184 @@ mod tests {
                 "Updated utterance text"
             );
         });
+    }
+
+    #[test]
+    fn table_command_routes_keep_deserialization_errors_and_empty_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+
+        serve_script(&deps, server, requests, |mut c| async move {
+            // Fixed-route tool works with omitted arguments.
+            c.send(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "get_version" },
+            }))
+            .await;
+            let version = c.ok(1).await;
+            assert!(version["version"].is_string(), "{version}");
+
+            // Parameterized table route surfaces unknown-field errors identically to #[tool].
+            c.call(2, "get_speaker_samples", json!({ "unexpected": true }))
+                .await;
+            let bad = c.answer(2).await;
+            assert_eq!(bad["result"]["isError"], json!(true), "{bad}");
+            let text = bad["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.starts_with("failed to deserialize parameters:"),
+                "{bad}"
+            );
+        });
+    }
+
+    #[test]
+    fn read_search_caches_fused_ranking_across_pages() {
+        use broscribe_core::index::VectorCache;
+        use broscribe_models::text_embedding::{FakeTextEmbedder, TextEmbedder as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id = MeetingId::parse("m-000011").unwrap();
+        let mut m = broscribe_core::schema::Meeting::new(
+            id.clone(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        for (i, text) in [
+            "budget alpha window",
+            "budget beta window",
+            "budget gamma window",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.segments.push(broscribe_core::schema::Segment {
+                original_text: None,
+                speech_overlap: Vec::new(),
+                id: i as u32,
+                track: "mic".into(),
+                speaker: Some(SpeakerId::new((i as u32 % 2) + 1).unwrap()),
+                start: (i as f64) * 5.0,
+                end: (i as f64) * 5.0 + 3.0,
+                text: text.into(),
+                words: Vec::new(),
+            });
+        }
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let model_id = "multilingual-e5-small";
+        let mut config = Config::default();
+        config.profile.text_embedding = model_id.into();
+        let model_dir = broscribe_models::ModelStore::new(&data_dir)
+            .model_dir(model_id)
+            .unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join(broscribe_models::store::VERIFIED_MARKER),
+            b"{}",
+        )
+        .unwrap();
+        let spec = vectors::resolve_local_text_model(&config, &data_dir).unwrap();
+        let embedder = FakeTextEmbedder::new(model_id, 8);
+        let query_vec = embedder.embed_query("budget").unwrap();
+
+        let ro = Index::open_readonly(lib.root()).unwrap();
+        let pending = ro.pending_windows(model_id, None).unwrap();
+        assert_eq!(pending.len(), 3);
+        let doc_vecs = embedder
+            .embed(&pending.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+            .unwrap();
+        let mut cache = VectorCache::open(lib.root()).unwrap();
+        lib.write(|tx| {
+            cache.insert_owned(
+                tx,
+                model_id,
+                pending
+                    .into_iter()
+                    .zip(doc_vecs)
+                    .map(|(p, v)| (p.text_sha256, v))
+                    .collect(),
+            )
+        })
+        .unwrap();
+
+        let text_models = TextModelCache::default();
+        *text_models.slot.lock().unwrap() = Some(CachedTextModel {
+            key: spec.key,
+            model: Arc::new(vectors::TextModel::Ready(Box::new(embedder))),
+            last_used: std::time::Instant::now(),
+        });
+
+        let expected: Vec<u32> = Index::open_readonly(lib.root())
+            .unwrap()
+            .search(&SearchQuery {
+                text: Some("budget".into()),
+                mode: SearchMode::Hybrid,
+                query_vector: Some(QueryVector {
+                    model: model_id.into(),
+                    vector: query_vec,
+                }),
+                ..SearchQuery::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|h| h.segment_id)
+            .collect();
+        assert_eq!(expected.len(), 3);
+
+        let d = deps(&data_dir);
+        let kept = QueryVectors::default();
+        let now = Utc::now();
+        #[cfg(debug_assertions)]
+        broscribe_core::index::reset_fused_ranking_calls();
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..3 {
+            let params = SearchUtterancesParams {
+                filters: SearchFilters {
+                    query: Some("budget".into()),
+                    page_size: Some(1),
+                    cursor: cursor.take(),
+                    ..SearchFilters::default()
+                },
+                meeting_id: None,
+                mode: Some(SearchModeParam::Hybrid),
+            };
+            let prepared = prepare_search(
+                &lib,
+                &config,
+                &data_dir,
+                d.secrets.as_ref(),
+                &d.execution,
+                &kept,
+                &text_models,
+                params,
+                now,
+            )
+            .unwrap();
+            let index = Index::open_readonly(lib.root()).unwrap();
+            let reply = read_search(&index, &kept, prepared).unwrap();
+            let results = reply["results"].as_array().unwrap();
+            assert_eq!(results.len(), 1);
+            seen.push(results[0]["segment_id"].as_u64().unwrap() as u32);
+            cursor = reply["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, expected);
+        #[cfg(debug_assertions)]
+        assert_eq!(broscribe_core::index::fused_ranking_calls(), 1);
     }
 }

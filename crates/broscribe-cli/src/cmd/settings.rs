@@ -369,7 +369,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                     writeln!(
                         out,
                         "The date, transcript, timestamped notes and bookmarks of {each} go to {} \
-                         without asking again.",
+                         with your word list, without asking again.",
                         providers.join(", ")
                     )
                 },

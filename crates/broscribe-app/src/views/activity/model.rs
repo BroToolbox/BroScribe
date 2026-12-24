@@ -2566,12 +2566,14 @@ pub(super) fn rows_from(
                 ))
             } else if let Some(download) = download_failure {
                 let key = Key::FeedbackModelDownloadFailed;
-                Some(match &download.name {
-                    Some(name) => SemanticText::Label {
-                        key,
-                        name: name.clone(),
-                    },
-                    None => SemanticText::Static(key),
+                Some(match download {
+                    crate::model_catalog::DownloadFailure::Model(Some(name), _) => {
+                        SemanticText::Label {
+                            key,
+                            name: name.clone(),
+                        }
+                    }
+                    _ => SemanticText::Static(key),
                 })
             } else if let Some(row) = download.filter(|_| item.state == ActivityState::Running) {
                 Some(SemanticText::Downloading(row.name.clone()))

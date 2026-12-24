@@ -193,6 +193,7 @@ const TRAY_GROUPS: &[&[TrayItem]] = &[
     &[
         TrayItem::Recording(RecordingOperation::Start),
         TrayItem::Recording(RecordingOperation::PauseOrResume),
+        TrayItem::Recording(RecordingOperation::Bookmark),
         TrayItem::Recording(RecordingOperation::Stop),
         TrayItem::StartAgent,
         TrayItem::CopyAgentDetails,
@@ -498,7 +499,10 @@ fn recording_menu(state: TrayMenu<'_>) -> Vec<MenuItemSpec> {
                 TrayItem::Recording(RecordingOperation::Stop) => {
                     i18n::t_menu_in(locale, MenuKey::MenuRecordingStopAndSave, mac).into()
                 }
-                TrayItem::Recording(_) => unreachable!("the tray has three recording commands"),
+                TrayItem::Recording(RecordingOperation::Bookmark) => {
+                    i18n::t_menu_in(locale, MenuKey::MenuRecordingAddBookmark, mac).into()
+                }
+                TrayItem::Recording(_) => unreachable!("a note needs its text field"),
                 TrayItem::StartAgent
                     if matches!(agent, None | Some(AgentStartStatus::Connecting)) =>
                 {
@@ -1151,7 +1155,8 @@ impl RecordingOperation {
             Self::Start => "record-start",
             Self::PauseOrResume => "record-pause-resume",
             Self::Stop => "record-stop",
-            Self::Bookmark | Self::Note => unreachable!("not a tray command"),
+            Self::Bookmark => "record-bookmark",
+            Self::Note => unreachable!("not a tray command"),
         }
     }
 
@@ -1160,6 +1165,7 @@ impl RecordingOperation {
             "record-start" => Some(Self::Start),
             "record-pause-resume" => Some(Self::PauseOrResume),
             "record-stop" => Some(Self::Stop),
+            "record-bookmark" => Some(Self::Bookmark),
             _ => None,
         }
     }
@@ -3684,27 +3690,43 @@ mod tests {
         let status = include_str!("../../broscribe-platform-macos/src/status_item.rs");
         assert!(status.contains("setRepresentedObject") && status.contains("representedObject()"));
         assert!(!status.contains("sender.tag()"));
-        for bare in ["record-start", "record-pause-resume", "record-stop"] {
+        for bare in [
+            "record-start",
+            "record-pause-resume",
+            "record-bookmark",
+            "record-stop",
+        ] {
             assert!(TrayItem::from_id(bare).is_none());
         }
     }
 
     #[gpui::test]
     fn r19_mac_recording_menu_keeps_its_session(cx: &mut TestAppContext) {
-        recording_menu_keeps_its_session("macOS bar", cx);
+        recording_menu_keeps_its_session("macOS bar", STOP, cx);
     }
 
     #[gpui::test]
     fn r19_dock_menu_keeps_its_session(cx: &mut TestAppContext) {
-        recording_menu_keeps_its_session("Dock", cx);
+        recording_menu_keeps_its_session("Dock", STOP, cx);
     }
 
     #[gpui::test]
     fn r19_status_item_keeps_its_session(cx: &mut TestAppContext) {
-        recording_menu_keeps_its_session("status item", cx);
+        recording_menu_keeps_its_session("status item", STOP, cx);
     }
 
-    fn recording_menu_keeps_its_session(surface: &str, cx: &mut TestAppContext) {
+    #[gpui::test]
+    fn status_item_bookmark_keeps_its_session(cx: &mut TestAppContext) {
+        recording_menu_keeps_its_session("status item", "Add bookmark", cx);
+    }
+
+    const STOP: &str = "Stop and save recording";
+
+    fn recording_menu_keeps_its_session(
+        surface: &str,
+        command: &'static str,
+        cx: &mut TestAppContext,
+    ) {
         use broscribe_ipc::Call;
         use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
         use std::sync::{Arc, Mutex};
@@ -3794,9 +3816,7 @@ mod tests {
                 let id = shown
                     .menu
                     .iter()
-                    .find(|item| {
-                        item.enabled && item.title.eq_ignore_ascii_case("Stop and save recording")
-                    })
+                    .find(|item| item.enabled && item.title.eq_ignore_ascii_case(command))
                     .unwrap()
                     .id
                     .clone();
@@ -3825,7 +3845,7 @@ mod tests {
                         action,
                         disabled: false,
                         ..
-                    } if name.eq_ignore_ascii_case("Stop and save recording") => Some(action),
+                    } if name.eq_ignore_ascii_case(command) => Some(action),
                     _ => None,
                 })
                 .unwrap();
@@ -3853,11 +3873,18 @@ mod tests {
         assert_eq!(refusals.get(), 2, "{surface} explains both stale clicks");
         choose(cx)(cx);
         cx.run_until_parked();
-        assert!(
-            matches!(transport.0.lock().unwrap().as_slice(),
-            [Call::RecordStop { session_id }] if session_id == "synthetic-b"),
-            "{surface}"
-        );
+        let calls = transport.0.lock().unwrap();
+        let sent = match calls.as_slice() {
+            [Call::RecordStop { session_id }] if command == STOP => session_id,
+            [
+                Call::RecordBookmark {
+                    session_id,
+                    label: None,
+                },
+            ] if command != STOP => session_id,
+            calls => panic!("{surface}: {calls:?}"),
+        };
+        assert_eq!(sent, "synthetic-b", "{surface}");
     }
 
     #[gpui::test]
@@ -4069,6 +4096,7 @@ mod tests {
             "",
             "record-start",
             "record-pause-resume",
+            "record-bookmark",
             "record-stop",
             "open-panel",
             "",
@@ -4107,6 +4135,7 @@ mod tests {
                 assert_eq!(item("record-start").enabled, recording.is_none());
                 assert_eq!(item("record-stop").enabled, recording.is_some());
                 assert_eq!(item("record-pause-resume").enabled, recording.is_some());
+                assert_eq!(item("record-bookmark").enabled, recording.is_some());
                 assert_eq!(
                     item("open-panel").title,
                     if mac {

@@ -28,6 +28,32 @@ pub(crate) fn is_https(url: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 
+/// Parses a single RFC 9110 entity-tag (`"..."` or `W/"..."`), rejecting
+/// wildcards (`*`), whitespace/CTLs, internal `"`, and duplicate `ETag` headers.
+pub(crate) fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let mut iter = headers.get_all("etag").iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.len() > 512 {
+        return None;
+    }
+    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
+    if opaque.len() >= 2
+        && opaque.starts_with('"')
+        && opaque.ends_with('"')
+        && opaque[1..opaque.len() - 1]
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Reads `body` into UTF-8 text while bounding **both** compressed wire bytes
 /// (via `ureq`'s inner `LimitReader`) and decompressed output bytes (via an
 /// outer `Read::take(limit + 1)`), preventing a small compressed payload from

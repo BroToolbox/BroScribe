@@ -339,14 +339,14 @@ pub(super) struct SpeakerInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderInput {
-    /// Provider ID from list_providers.
+    /// From list_providers.
     pub(super) id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateInputId {
-    /// Template ID from list_templates.
+    /// From list_templates.
     pub(super) template_id: String,
 }
 
@@ -514,7 +514,7 @@ pub(super) struct AutoStopRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordingPromptInput {
-    /// Prompt ID from list_recording_prompts.
+    /// From list_recording_prompts.
     pub(super) prompt_id: String,
     pub(super) action: RecordingAnswer,
 }
@@ -727,7 +727,7 @@ pub(super) struct MeetingClipInput {
 pub(super) struct PersonClipInput {
     /// Person ID/name/alias/email.
     pub(super) person: String,
-    /// Sample ID from list_person_samples.
+    /// From list_person_samples.
     pub(super) sample_id: String,
     /// New `.wav` path outside library/data dir.
     pub(super) out: PathBuf,
@@ -973,7 +973,7 @@ pub(super) struct NewTemplateInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EditTemplateInput {
-    /// Template ID from list_templates.
+    /// From list_templates.
     pub(super) template_id: String,
     pub(super) name: Option<String>,
     pub(super) description: Option<String>,
@@ -985,7 +985,7 @@ pub(super) struct EditTemplateInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateAutoInput {
-    /// Template ID from list_templates.
+    /// From list_templates.
     pub(super) template_id: String,
     pub(super) enabled: bool,
 }
@@ -1016,7 +1016,7 @@ where
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefaultTemplateInput {
-    /// Template ID from list_templates; null for the standard summary.
+    /// From list_templates; null for standard summary.
     #[serde(deserialize_with = "required_nullable")]
     pub(super) template: RequiredNullableString,
 }
@@ -1031,7 +1031,7 @@ pub(super) struct InstructionsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfigurationInput {
-    /// Provider ID from list_providers.
+    /// From list_providers.
     pub(super) id: String,
     /// Base URL (no credentials).
     pub(super) base_url: String,
@@ -1075,7 +1075,7 @@ pub(super) struct SelectCalendarsInput {
     pub(super) account: Option<String>,
     /// Account generation from `list_calendars`.
     pub(super) generation: u64,
-    /// Selection generation from `list_calendars`.
+    /// From `list_calendars`.
     pub(super) selection_generation: u64,
     /// Microsoft routing targets (`[]` clears).
     pub(super) targets: Option<Vec<CalendarRoute>>,
@@ -1116,7 +1116,7 @@ pub(super) struct LibraryMeetingsInput {
     pub(super) needs_names: Option<bool>,
     pub(super) has_summary: Option<bool>,
     pub(super) order: Option<MeetingOrderArg>,
-    /// Start bound (`30d`, `YYYY-MM-DD`, RFC 3339).
+    /// `30d`, `YYYY-MM-DD`, RFC 3339.
     pub(super) since: Option<String>,
     /// End bound.
     pub(super) until: Option<String>,
@@ -1179,7 +1179,7 @@ pub(super) struct UpcomingCalendarArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DismissFailedJobInput {
-    /// Failed job ID from list_activity.
+    /// Failed job from list_activity.
     pub(super) job_id: String,
     /// Optional attempt token to fence newer failures.
     pub(super) attempt: Option<String>,

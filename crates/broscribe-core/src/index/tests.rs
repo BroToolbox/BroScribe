@@ -1261,7 +1261,6 @@ fn windows_are_indexed_and_pending_until_cached() {
             && p.text == w.text));
     }
     assert_eq!(idx.pending_windows("m", Some(&mid(M2))).unwrap().len(), 2);
-    assert_eq!(idx.text_hashes().unwrap().len(), 6);
     drop(idx);
 
     // Cached texts are no longer pending for that model only.
@@ -3467,4 +3466,100 @@ fn a_written_owner_two_people_share_is_on_neither_profile() {
     lib.write(|tx| tx.save_person(&caio)).unwrap();
     rebuild(&lib);
     assert_eq!(owned(Some(ANA)), ["a-written", "a-chosen"]);
+}
+
+#[test]
+fn open_rw_sets_wal_journal_size_limit() {
+    let (_tmp, lib) = setup();
+    let idx = Index::open(lib.root()).unwrap();
+    let limit: i64 = idx
+        .conn
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, 16 * 1024 * 1024);
+}
+
+#[test]
+fn open_readonly_migration_sets_wal_journal_size_limit() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let idx = Index::open_readonly(lib.root()).unwrap();
+    let limit: i64 = idx
+        .conn
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, 16 * 1024 * 1024);
+}
+
+#[test]
+fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallback() {
+    let (_tmp, lib) = setup();
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    let mut m2 = lib.load_meeting(&mid(M2)).unwrap();
+    m1.segments[0].text = "shared fallback phrase".into();
+    m2.segments[0].text = "shared fallback phrase".into();
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    let ro = reader(&lib);
+    let refs = ro.pending_window_refs("m-a", None).unwrap();
+    let shared_hash = crate::schema::sha256_hex(b"shared fallback phrase");
+    let shared_refs: Vec<_> = refs
+        .iter()
+        .filter(|r| r.text_sha256 == shared_hash)
+        .collect();
+    assert_eq!(shared_refs.len(), 2);
+    assert!(shared_refs[0].meeting_id < shared_refs[1].meeting_id);
+
+    // Corrupt only the first shared window's utterance text in SQLite so its
+    // reconstructed hash mismatches: load_window_text rejects it while the
+    // second window with the same hash still reconstructs and validates.
+    let first_win = shared_refs[0].window_id.clone();
+    let second_win = shared_refs[1].window_id.clone();
+    drop(ro);
+    let rw = Index::open(lib.root()).unwrap();
+    rw.conn
+        .execute(
+            "UPDATE utterances SET text = 'corrupted text' WHERE window_id = ?1",
+            [&first_win],
+        )
+        .unwrap();
+    drop(rw);
+
+    let ro = reader(&lib);
+    assert_eq!(ro.load_window_text(&first_win, &shared_hash).unwrap(), None);
+    assert_eq!(
+        ro.load_window_text(&second_win, &shared_hash).unwrap(),
+        Some("shared fallback phrase".into())
+    );
+    // Whitespace-only utterances normalize to empty text and must return None
+    // even when expected_sha256 is the empty-string hash.
+    drop(ro);
+    let rw = Index::open(lib.root()).unwrap();
+    rw.conn
+        .execute(
+            "UPDATE utterances SET text = '   \t\n  ' WHERE window_id = ?1",
+            [&first_win],
+        )
+        .unwrap();
+    drop(rw);
+    let ro = reader(&lib);
+    let empty_hash = crate::schema::sha256_hex(b"");
+    assert_eq!(ro.load_window_text(&first_win, &empty_hash).unwrap(), None);
+
+    // Single-meeting refs only return that meeting's windows.
+    let m2_refs = ro.pending_window_refs("m-a", Some(&mid(M2))).unwrap();
+    assert!(!m2_refs.is_empty());
+    assert!(m2_refs.iter().all(|r| r.meeting_id == mid(M2)));
 }

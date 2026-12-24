@@ -465,6 +465,38 @@ pub fn folded_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize
     ranges
 }
 
+/// What a name in `text` can start and end with: each run of letters and
+/// digits, with the accents that follow, and each other visible character.
+pub fn name_parts(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        let letter = c.is_alphanumeric() || is_combining_mark(c);
+        match parts.last_mut() {
+            Some(part) if letter && part.end == at && is_word(&text[part.clone()]) => {
+                part.end = end;
+            }
+            _ if !c.is_whitespace() => parts.push(at..end),
+            _ => {}
+        }
+    }
+    parts
+}
+
+fn is_word(part: &str) -> bool {
+    part.starts_with(char::is_alphanumeric)
+}
+
+/// A name by its letters and digits alone, folded: "Bea-Invented" and "Bea
+/// Invented" have the same one.
+pub fn run_key(name: &str) -> String {
+    let words: Vec<&str> = (name_parts(name).into_iter())
+        .map(|part| &name[part])
+        .filter(|part| is_word(part))
+        .collect();
+    fold_search_text(&words.join(" "))
+}
+
 /// Whether `range` of `text` is not part of a longer word. As in Search, a
 /// word ends at anything but a letter or digit, so "Ana's" holds "Ana".
 pub fn is_whole_word(text: &str, range: &std::ops::Range<usize>) -> bool {

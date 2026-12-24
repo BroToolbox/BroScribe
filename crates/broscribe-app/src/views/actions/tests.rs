@@ -1004,7 +1004,7 @@ fn the_empty_page_names_who_receives_automatic_summaries(cx: &mut TestAppContext
             let body = tree.read(tree.find("actions-empty-body")).1;
             assert!(
                 body.contains(&format!(
-                    "transcript of each meeting to {named} without asking again"
+                    "transcript of each meeting to {named} with your word list, without asking again"
                 )),
                 "{body}"
             );

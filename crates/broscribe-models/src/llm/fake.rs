@@ -16,6 +16,7 @@ pub struct FakeLlm {
     id: String,
     model: Option<String>,
     reported_model: Option<String>,
+    word_list: bool,
     replies: Mutex<VecDeque<Result<Value>>>,
     prompts: Mutex<Vec<String>>,
 }
@@ -26,6 +27,7 @@ impl FakeLlm {
             id: id.to_string(),
             model: None,
             reported_model: None,
+            word_list: false,
             replies: Mutex::new(VecDeque::new()),
             prompts: Mutex::new(Vec::new()),
         }
@@ -40,6 +42,12 @@ impl FakeLlm {
     /// The model every reply reports ([`Completion::reported_model`]).
     pub fn with_reported_model(mut self, model: &str) -> Self {
         self.reported_model = Some(model.to_string());
+        self
+    }
+
+    /// The consent named the Word list ([`LlmProvider::word_list`]).
+    pub fn with_word_list(mut self) -> Self {
+        self.word_list = true;
         self
     }
 
@@ -71,6 +79,10 @@ impl LlmProvider for FakeLlm {
 
     fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    fn word_list(&self) -> bool {
+        self.word_list
     }
 
     fn complete_json(

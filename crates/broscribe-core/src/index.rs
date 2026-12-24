@@ -73,12 +73,17 @@ pub use page::{
     MAX_PAGE_SIZE, Page, PageCursor,
 };
 pub use schema::INDEX_SCHEMA_VERSION;
+#[cfg(any(test, feature = "test-support"))]
+pub use search::PendingWindow;
 pub use search::{
-    ActionMeeting, CatalogCursor, CatalogPage, MeetingAudioUse, MeetingHit, MeetingOrder,
-    MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindow, PersonMeetingCandidate,
-    PersonRelation, PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode,
-    SearchQuery, SharedMeeting, fts_query,
+    ActionMeeting, CatalogCursor, CatalogPage, FusedRanking, MeetingAudioUse, MeetingHit,
+    MeetingOrder, MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindowRef,
+    PersonMeetingCandidate, PersonRelation, PersonSearchHit, PersonSummary, QueryVector,
+    ReviewItem, SearchHit, SearchMode, SearchQuery, SharedMeeting, fts_query,
 };
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub use search::{fused_ranking_calls, reset_fused_ranking_calls};
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
@@ -878,7 +883,7 @@ impl Index {
                 report.skipped.push(file);
             }
         }
-        report.vectors_pruned = prune_vectors_for(&conn, tx)?;
+        report.vectors_pruned = prune_vectors_for(tx)?;
         Ok(report)
     }
 
@@ -1416,7 +1421,10 @@ impl Index {
     /// Drops text-vector cache entries no search window uses any more (after
     /// a meeting was removed); returns how many went.
     pub fn prune_vectors(&mut self, tx: &WriteTx<'_>) -> Result<usize> {
-        prune_vectors_for(&self.conn, tx)
+        if self.read_only {
+            return Err(Error::InvalidInput("the index was opened read-only".into()));
+        }
+        prune_vectors_for(tx)
     }
 
     /// Replaces the person's rows and refreshes the meetings that mention them.
@@ -1541,19 +1549,14 @@ impl Index {
 }
 
 /// Prunes stale entries from `.index/vectors.sqlite` using an in-SQLite
-/// read-only anti-join when the index path is valid UTF-8, falling back to
-/// hash-set pruning on non-UTF-8 Unix paths.
-fn prune_vectors_for(conn: &Connection, tx: &WriteTx<'_>) -> Result<usize> {
+/// read-only anti-join against the index's `windows_text` covering index.
+fn prune_vectors_for(tx: &WriteTx<'_>) -> Result<usize> {
     if !VectorCache::path(tx.root()).is_file() {
         return Ok(0);
     }
     let index_path = Index::path(tx.root());
     let mut cache = VectorCache::open(tx.root())?;
-    if index_path.to_str().is_some() {
-        cache.prune_against_index(tx, &index_path)
-    } else {
-        cache.prune(tx, &text_hashes(conn)?)
-    }
+    cache.prune_against_index(tx, &index_path)
 }
 
 /// Maps a SQLite error to a BroScribe error (`library_busy` on lock timeout).
@@ -1581,6 +1584,8 @@ fn check_version(v: u32) -> Result<()> {
     }
 }
 
+const WAL_JOURNAL_SIZE_LIMIT: i64 = 16 * 1024 * 1024;
+
 /// Upgrades a migratable index (`kept`, its stored version) in place in an
 /// IMMEDIATE transaction (re-checking the version inside it: another
 /// connection may have upgraded it meanwhile) and returns the version now
@@ -1594,6 +1599,9 @@ fn migrate_if_writable(conn: &mut Connection, kept: u32) -> Result<u32> {
             Some(ErrorCode::ReadOnly | ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
         )
     };
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
+    ));
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if cannot_write(&e) => return Ok(kept),
@@ -1649,17 +1657,6 @@ fn attach_vectors(conn: &Connection, lib_root: &Path) -> bool {
         let _ = conn.execute_batch("DETACH DATABASE vec");
     }
     ok
-}
-
-/// Every distinct window text hash in the index.
-fn text_hashes(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn
-        .prepare("SELECT DISTINCT text_sha256 FROM windows")
-        .map_err(db)?;
-    stmt.query_map([], |r| r.get(0))
-        .map_err(db)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db)
 }
 
 /// A connection to the existing database at `path` for readers: read-write
@@ -2001,8 +1998,10 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     )
     .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;")
-        .map_err(db)?;
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
+    ))
+    .map_err(db)?;
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {
         conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;

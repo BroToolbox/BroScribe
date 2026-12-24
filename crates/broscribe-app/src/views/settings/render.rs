@@ -73,11 +73,12 @@ impl SettingsView {
 
     pub(super) fn render_speech_model_status(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
-        let m = &self.models;
         let state = self.state.read(cx);
         let profile = &state.config().profile;
         let catalog = state.model_catalog().read(cx);
-        let setup_downloads = state.model_downloads().read(cx);
+        let downloads = state.model_downloads().read(cx);
+        let stopping = downloads.stopping();
+        let can_cancel = downloads.can_cancel();
         let running = self.model_actions_busy(cx);
         let matches_profile = catalog.list_matches_profile(profile);
         let missing: Vec<&ModelRow> = if matches_profile {
@@ -88,15 +89,11 @@ impl SettingsView {
             Vec::new()
         };
         let confirmed_ready = matches_profile && catalog.list().all_profile_models_installed();
-        let current_fp = profile.speech_profile_fingerprint();
-        let shown_batch_status = m
-            .batch_status
-            .as_ref()
-            .filter(|(fp, kind, _)| {
-                *fp == current_fp && (*kind != StatusKind::Done || confirmed_ready)
-            })
-            .map(|(_, kind, text)| (*kind, text.text_in(locale)));
-        let all_ready = confirmed_ready && shown_batch_status.is_none() && !running;
+        // Why the shared download of these models ended early.
+        let stopped = (!confirmed_ready)
+            .then(|| downloads.stopped_for_speech_profile(profile, locale))
+            .flatten();
+        let all_ready = confirmed_ready && !running;
         let on_models_page = self.window_page == SettingsPage::SpeechModels;
         let active_pulls: Vec<(String, String, PullState)> = catalog
             .pulls()
@@ -105,30 +102,28 @@ impl SettingsView {
                 if !pull_state.in_progress() {
                     return None;
                 }
-                if m.batch.is_none() {
-                    if on_models_page
-                        && let Some((using_role, using_id)) = catalog.using()
-                        && using_id == id
-                        && matches!(
-                            using_role.as_str(),
-                            "asr" | "speaker_embedding" | "text_embedding"
-                        )
-                    {
+                if on_models_page
+                    && let Some((using_role, using_id)) = catalog.using()
+                    && using_id == id
+                    && matches!(
+                        using_role.as_str(),
+                        "asr" | "speaker_embedding" | "text_embedding"
+                    )
+                {
+                    return None;
+                }
+                if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
+                    if on_models_page && self.shows_speech_card(row, cx) {
                         return None;
                     }
-                    if let Some(row) = catalog.list().rows.iter().find(|r| r.id == *id) {
-                        if on_models_page && self.shows_speech_card(row, cx) {
-                            return None;
-                        }
-                        let is_speech_or_helper = row.roles.iter().any(|r| {
-                            matches!(
-                                r.as_str(),
-                                "vad" | "asr" | "live" | "diarization" | "speaker_embedding"
-                            )
-                        });
-                        if !is_speech_or_helper {
-                            return None;
-                        }
+                    let is_speech_or_helper = row.roles.iter().any(|r| {
+                        matches!(
+                            r.as_str(),
+                            "vad" | "asr" | "live" | "diarization" | "speaker_embedding"
+                        )
+                    });
+                    if !is_speech_or_helper {
+                        return None;
                     }
                 }
                 Some((
@@ -144,18 +139,50 @@ impl SettingsView {
             .w_full()
             .items_stretch()
             .when_some(
-                setup_downloads.percent_for_speech_profile(profile),
+                // Also the set of a profile that was left, until it stops.
+                downloads.percent(),
                 |group, percent| {
-                    group.child(kit::status_line(
-                        "settings-setup-download",
-                        StatusKind::Pending,
+                    let words = if downloads.is_linux_ocr() {
+                        i18n::t_in(locale, Key::SpeechWaitingDownload).to_owned()
+                    } else {
                         i18n::fmt_in(
                             locale,
                             Key::SettingsModelsSetupProgress,
                             &[("percent", &crate::ui::format::percent_in(locale, percent))],
-                        ),
-                        cx,
-                    ))
+                        )
+                    };
+                    group
+                        .child(kit::status_line(
+                            "settings-setup-download",
+                            StatusKind::Pending,
+                            words.clone(),
+                            cx,
+                        ))
+                        .child(kit::progress(
+                            "settings-setup-progress",
+                            words,
+                            f32::from(percent) / 100.,
+                        ))
+                        .when(can_cancel || stopping, |group| {
+                            group.child(
+                                Button::new("settings-setup-cancel")
+                                    .label(i18n::t_in(
+                                        locale,
+                                        if stopping {
+                                            Key::SpeechCancelling
+                                        } else {
+                                            Key::SpeechCancelDownload
+                                        },
+                                    ))
+                                    .small()
+                                    .self_start()
+                                    .disabled(stopping)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let downloads = this.state.read(cx).model_downloads();
+                                        downloads.clone().update(cx, setup::ModelDownloads::cancel);
+                                    })),
+                            )
+                        })
                 },
             )
             .when_some(transcription_block_in(locale, &missing), |group, words| {
@@ -223,7 +250,7 @@ impl SettingsView {
                         )
                 }))
             })
-            .when_some(shown_batch_status, |group, (kind, text)| {
+            .when_some(stopped, |group, (kind, text)| {
                 group.child(kit::status_line(
                     "transcription-download-result",
                     kind,
@@ -379,7 +406,7 @@ impl SettingsView {
                 if choice != active
                     && let Some(opener) = focus.borrow().clone()
                 {
-                    this.request_model(choice.into(), Some(role.into()), false, opener, window, cx);
+                    this.request_model(choice.into(), Some(role.into()), opener, window, cx);
                 }
             },
         )
@@ -827,14 +854,7 @@ impl SettingsView {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.request_model(
-                            id.clone(),
-                            use_for.clone(),
-                            false,
-                            opener.clone(),
-                            window,
-                            cx,
-                        );
+                        this.request_model(id.clone(), use_for.clone(), opener.clone(), window, cx);
                     })),
                 );
             }
@@ -1316,7 +1336,6 @@ impl SettingsView {
                                 this.request_model(
                                     id.into(),
                                     Some("text_embedding".into()),
-                                    false,
                                     opener,
                                     window,
                                     cx,
@@ -1394,7 +1413,6 @@ impl SettingsView {
                                         this.request_model(
                                             id.clone(),
                                             Some("text_embedding".into()),
-                                            false,
                                             opener,
                                             window,
                                             cx,

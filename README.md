@@ -141,7 +141,7 @@ updated by CI when the interface changes on `main`.*
   deleted as soon as the transcript is done. Transcripts and notes stay.
 - AI providers are **off by default** and need your consent one by one. An
   enabled summary provider receives the meeting date, transcript text, notes,
-  bookmarks and your instructions. Once you enable a summary provider, single
+  bookmarks, your word list and your instructions. Once you enable a summary provider, single
   imported files are summarized automatically unless you turn that off in
   Settings. Recorded meetings are summarized when you ask, unless you turn on
   automatic summaries for them: each one is then sent once it is saved. An
