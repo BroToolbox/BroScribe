@@ -60,6 +60,11 @@ fn validate_review_min_speech_s(seconds: f64) -> Result<()> {
     Ok(())
 }
 
+/// Leaves a section that nobody changed out of the file.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -83,7 +88,7 @@ pub struct Config {
     pub import_handling: Handling,
     /// Terms passed to models that accept hotwords.
     pub hotwords: Vec<String>,
-    #[serde(skip_serializing_if = "DictationConfig::is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub dictation: DictationConfig,
     pub profile: Profile,
     /// Naming thresholds per speaker-embedding model ID (design §8.3).
@@ -91,7 +96,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_min_speech_s: Option<f64>,
     /// Second checks of already confirmed names (design §6.4).
-    #[serde(skip_serializing_if = "IdentityCheckConfig::is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub identity_checks: IdentityCheckConfig,
     /// Explicit grouping choices. Their thresholds live in `identity` and
     /// take precedence over the grouping floor fitted by calibration.
@@ -105,7 +110,7 @@ pub struct Config {
     /// What happens to recordings the library owns (design §7.2).
     pub retention: Retention,
     /// What to do with manual actions linked to a deleted meeting.
-    #[serde(skip_serializing_if = "ActionsConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub actions: ActionsConfig,
     /// When enrichment runs on its own (plan §9.8).
     pub auto_enrich: AutoEnrich,
@@ -117,10 +122,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_enrich_recorded_opt_in: Option<String>,
     /// The built-in summary's saved instructions (`[enrichment]`).
-    #[serde(skip_serializing_if = "EnrichmentConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub enrichment: EnrichmentConfig,
     /// Meeting templates (`[templates]`).
-    #[serde(skip_serializing_if = "TemplatesConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub templates: TemplatesConfig,
     /// Enrichment and remote-embedding providers by registry provider ID;
     /// a provider absent here is disabled.
@@ -138,41 +143,41 @@ pub struct Config {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_checks: Vec<AudioCheckChoice>,
     /// Capture devices (`[audio]`).
-    #[serde(skip_serializing_if = "AudioConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub audio: AudioConfig,
     /// Agent access through MCP (`[mcp]`).
-    #[serde(skip_serializing_if = "McpConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub mcp: McpConfig,
     /// The BroScribe skill for AI agents (`[agents]`).
-    #[serde(skip_serializing_if = "AgentsSettings::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub agents: AgentsSettings,
     /// App behaviour (`[app]`).
-    #[serde(skip_serializing_if = "AppConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub app: AppConfig,
     /// Recording controls presentation (`[panel]`).
     #[serde(skip_serializing_if = "PanelConfig::is_unset")]
     pub panel: PanelConfig,
     /// What runs alongside a recording's live transcript (`[live]`).
-    #[serde(skip_serializing_if = "LiveConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub live: LiveConfig,
     /// Meeting-app reader behaviour (`[readers]`).
-    #[serde(skip_serializing_if = "ReadersConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub readers: ReadersConfig,
     /// Reading presentation (`[appearance]`).
-    #[serde(skip_serializing_if = "AppearanceConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub appearance: AppearanceConfig,
     /// Export picker preferences.
-    #[serde(skip_serializing_if = "ExportConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub export: ExportConfig,
     /// The signed updater's overrides (`[updates]`); validated by
     /// `broscribe-updates` before use.
-    #[serde(skip_serializing_if = "UpdateSettings::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub updates: UpdateSettings,
     /// System notifications (`[notifications]`).
-    #[serde(skip_serializing_if = "NotificationsSettings::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub notifications: NotificationsSettings,
     /// Calendar use beyond the agenda (`[calendar]`).
-    #[serde(skip_serializing_if = "CalendarConfig::is_unset")]
+    #[serde(skip_serializing_if = "is_default")]
     pub calendar: CalendarConfig,
     /// Builds skipped by the user for OS update notifications (`[update_skips]`),
     /// keyed by canonical updater feed scope (`UpdateConfig::feed_scope`).
@@ -186,12 +191,6 @@ pub struct Config {
 #[serde(default)]
 pub struct ActionsConfig {
     pub on_meeting_delete: MeetingDeleteActions,
-}
-
-impl ActionsConfig {
-    fn is_unset(&self) -> bool {
-        self.on_meeting_delete == MeetingDeleteActions::Ask
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,22 +219,10 @@ impl Default for IdentityCheckConfig {
     }
 }
 
-impl IdentityCheckConfig {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportConfig {
     pub last_dir: Option<PathBuf>,
-}
-
-impl ExportConfig {
-    fn is_unset(&self) -> bool {
-        self.last_dir.is_none()
-    }
 }
 
 /// `[enrichment]`: the user's default instructions for the built-in summary.
@@ -254,12 +241,6 @@ pub struct EnrichmentConfig {
     pub default_template: Option<String>,
 }
 
-impl EnrichmentConfig {
-    fn is_unset(&self) -> bool {
-        self.instructions.is_none() && self.default_template.is_none()
-    }
-}
-
 /// `[templates]`: which templates run on their own after enrichment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -269,12 +250,6 @@ pub struct TemplatesConfig {
     /// default.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auto: Vec<String>,
-}
-
-impl TemplatesConfig {
-    fn is_unset(&self) -> bool {
-        self.auto.is_empty()
-    }
 }
 
 /// Longest user instructions accepted for the summary or a template run.
@@ -308,12 +283,6 @@ pub struct AudioConfig {
     pub pinned_mic: Option<String>,
 }
 
-impl AudioConfig {
-    fn is_unset(&self) -> bool {
-        self.pinned_mic.is_none()
-    }
-}
-
 /// `[mcp]`: whether `broscribe mcp` serves agents, and which tools it lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -326,12 +295,6 @@ pub struct McpConfig {
     /// as `defaulted_from_upgrade` until a selection is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<McpToolsConfig>,
-}
-
-impl McpConfig {
-    fn is_unset(&self) -> bool {
-        self.enabled.is_none() && self.tools.is_none()
-    }
 }
 
 /// `[mcp] tools`: a preset name or an explicit list of tool names. The
@@ -377,10 +340,6 @@ pub struct AgentsSettings {
 }
 
 impl AgentsSettings {
-    fn is_unset(&self) -> bool {
-        self.skill_enabled.is_none()
-    }
-
     /// Whether the skill may be installed; on when unset.
     pub fn skill_enabled(&self) -> bool {
         self.skill_enabled != Some(false)
@@ -402,17 +361,8 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_controls_from_screen_sharing: bool,
     /// App UI language (`system`, `en-US`, `pt-BR`, `fr-FR`). Unset means `system`.
-    #[serde(skip_serializing_if = "AppLanguage::is_system")]
+    #[serde(skip_serializing_if = "is_default")]
     pub language: AppLanguage,
-}
-
-impl AppConfig {
-    fn is_unset(&self) -> bool {
-        self.open_at_login.is_none()
-            && self.show_status_item.is_none()
-            && !self.hide_controls_from_screen_sharing
-            && self.language.is_system()
-    }
 }
 
 /// Normalizes a POSIX/BCP-47 locale tag by stripping any `@modifier`,
@@ -507,10 +457,6 @@ pub enum AppLanguage {
 }
 
 impl AppLanguage {
-    pub const fn is_system(&self) -> bool {
-        matches!(self, Self::System)
-    }
-
     pub const fn as_canonical_str(&self) -> &'static str {
         match self {
             Self::System | Self::Unknown(_) => "system",
@@ -604,10 +550,6 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
-    fn is_unset(&self) -> bool {
-        *self == Self::default()
-    }
-
     pub fn promotion_min_lines(&self) -> usize {
         self.promotion_min_lines
             .map_or(Self::MIN_PROMOTION_LINES, std::num::NonZeroUsize::get)
@@ -659,10 +601,6 @@ pub struct ReadersConfig {
 }
 
 impl ReadersConfig {
-    pub fn is_unset(&self) -> bool {
-        self.speaker_activity.is_none() && self.visual_fallback.is_none()
-    }
-
     pub fn speaker_activity_mode(&self) -> UiSpeakerNaming {
         self.speaker_activity.unwrap_or_default()
     }
@@ -723,10 +661,6 @@ impl Default for NotificationsSettings {
 }
 
 impl NotificationsSettings {
-    fn is_unset(&self) -> bool {
-        *self == Self::default()
-    }
-
     /// `invalid_input` unless `minutes` is off or one of [`CALENDAR_LEAD_CHOICES`].
     pub fn set_calendar_lead_minutes(&mut self, minutes: Option<u8>) -> Result<()> {
         validate_lead(minutes).map_err(Error::InvalidInput)?;
@@ -793,10 +727,6 @@ pub struct CalendarConfig {
 }
 
 impl CalendarConfig {
-    fn is_unset(&self) -> bool {
-        self.use_invitees_for_suggestions.is_none()
-    }
-
     pub fn invitees_for_suggestions(&self) -> bool {
         self.use_invitees_for_suggestions.unwrap_or(true)
     }
@@ -811,12 +741,6 @@ pub struct AppearanceConfig {
     pub reading_size: ReadingSize,
     /// Light, dark, or the system's appearance (the default).
     pub theme: ThemeChoice,
-}
-
-impl AppearanceConfig {
-    fn is_unset(&self) -> bool {
-        self.reading_size == ReadingSize::default() && self.theme == ThemeChoice::default()
-    }
 }
 
 /// Whether BroScribe's windows are light, dark, or follow the system:
@@ -993,10 +917,6 @@ impl UpdateSettings {
             _ => false,
         };
         matches_built_in_channel && self.trusted_keys.is_empty() && self.signer.is_none()
-    }
-
-    fn is_unset(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -3579,7 +3499,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut defaults = Config::load(dir.path()).unwrap();
         assert_eq!(defaults.app.language, AppLanguage::System);
-        assert!(defaults.app.is_unset());
+        assert_eq!(defaults.app, AppConfig::default());
         defaults.save(dir.path()).unwrap();
         let saved_text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
         assert!(!saved_text.contains("[app]"), "{saved_text}");
@@ -3608,7 +3528,7 @@ mod tests {
         std::fs::write(Config::path(dir.path()), "[app]\nlanguage = \"de-DE\"\n").unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.app.language, AppLanguage::Unknown("de-DE".into()));
-        assert!(!loaded.app.is_unset());
+        assert_ne!(loaded.app, AppConfig::default());
         assert_eq!(loaded.app.language.as_canonical_str(), "system");
         assert_eq!(loaded.app.language.unknown_stored(), Some("de-DE"));
         assert_eq!(
