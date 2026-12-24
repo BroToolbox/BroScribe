@@ -791,6 +791,10 @@ fn reprocess_published(
                 segment.id = u32::try_from(id)
                     .map_err(|_| Error::InvalidInput("too many transcript segments".into()))?;
             }
+            // Stabilize float timestamps to their exact JSON-persisted bits before
+            // reapplying line corrections and rendering/indexing so utterance_people
+            // and TranscriptRevision match later loads from disk.
+            json_roundtrip(&mut segments)?;
             cur.segments = segments;
             let used = speech_models_used(&env.config.profile);
             let dropped = if let Some(model) = speaker_model {
@@ -820,7 +824,6 @@ fn reprocess_published(
             };
             opts.apply_language(cur.duration_s, &mut cur);
             cur.translations.clear();
-            json_roundtrip(&mut cur.segments)?;
             json_roundtrip(&mut cur.languages)?;
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &published, &before, &after);
@@ -1083,9 +1086,6 @@ fn reprocess_published(
             ops::reconcile_live_speakers(tx.library(), &mut done, &env.config.live)?;
             let proven = ops::caption_proven(tx.library(), &done)?;
             ops::apply_auto_groups(&mut done, &model, thresholds.as_ref(), &proven)?;
-            if !done.speaker_groups.is_empty() {
-                json_roundtrip(&mut done.speaker_groups)?;
-            }
             // Resolution and caption replay synced weak samples before the groups
             // existed: a grouped member's own auto name must teach nothing.
             let members: Vec<SpeakerId> = done
@@ -5019,5 +5019,78 @@ mod tests {
         );
         assert!(conflict.rejected);
         assert_eq!(conflict.candidate.as_ref(), Some(&person_a.id));
+    }
+
+    #[test]
+    fn asr_only_reprocess_keeps_line_correction_timestamps_and_revision_consistent() {
+        let fx = Fixture::new();
+        let (id, _, _) = split_import(&fx);
+        let before = fx.lib.load_meeting(&id).unwrap();
+        // Segment 2 from split_import/split_models produces a float end timestamp
+        // (13.814400168895721) that drifts by 1 ULP on serde_json roundtrip.
+        let target_fp = ops::segment_fingerprint(&before.segments[2]);
+        let model = models().embedder.model_id().to_owned();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::set_utterance_people(
+                tx,
+                idx,
+                &id,
+                std::slice::from_ref(&target_fp),
+                Some("Cara Invented"),
+                &model,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let cara = fx
+            .lib
+            .find_person_by_name("Cara Invented")
+            .unwrap()
+            .unwrap();
+
+        let out = reprocess(
+            &fx.env(),
+            &mut split_models(),
+            &id,
+            ReprocessOptions {
+                asr_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let reloaded = fx.lib.load_meeting(&id).unwrap();
+        let people = fx.lib.people_lookup().unwrap();
+        let dir = fx.lib.meeting_dir(&id).unwrap();
+        let on_disk_md =
+            std::fs::read_to_string(dir.join(broscribe_core::paths::MEETING_MD)).unwrap();
+        let fresh_md = broscribe_core::render::render_meeting_md(&reloaded, &people).unwrap();
+        assert_eq!(
+            on_disk_md, fresh_md,
+            "meeting.md written during ASR-only reprocess must match a fresh render of reloaded meeting.json"
+        );
+        assert!(
+            on_disk_md.contains("Cara Invented"),
+            "surviving manual line correction must appear in saved meeting.md"
+        );
+
+        let idx = Index::open_readonly(fx.lib.root()).unwrap();
+        assert!(
+            idx.person_meeting_candidates(&cara.id)
+                .unwrap()
+                .iter()
+                .any(|c| c.meeting_id == id),
+            "indexed line attribution must include Cara Invented after ASR-only reprocess"
+        );
+
+        let expected_rev = TranscriptRevision::capture(&reloaded).unwrap();
+        let published = out
+            .publication
+            .expect("ASR-only reprocess must report publication revision");
+        assert_eq!(
+            published.transcript(),
+            expected_rev.transcript(),
+            "ASR-only publication transcript revision must match reloaded meeting.json"
+        );
     }
 }

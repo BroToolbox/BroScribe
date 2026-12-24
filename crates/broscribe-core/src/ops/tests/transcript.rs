@@ -425,8 +425,8 @@ fn equal_start_segments_and_tied_markers_keep_one_order_across_outputs() {
 fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turns() {
     use crate::SpeakerId;
     use crate::ops::{
-        SegmentTextEdit, SplitSpeakerTarget, edit_transcript_text, line_restore_fingerprints,
-        line_word_slots, line_word_slots_at, plan_line_split, plan_line_text_edits,
+        SegmentTextEdit, SplitSpeakerTarget, edit_transcript_text, line_word_slots,
+        line_word_slots_at, plan_line_restore_fingerprints, plan_line_split, plan_line_text_edits,
         record_review_edit, restore_transcript_text, segment_fingerprint, split_transcript_line,
         with_index,
     };
@@ -587,7 +587,7 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
     assert_eq!(after_edit.segments[119].text, "updated120");
 
     // Restore all 120 segments via indexed span lookup.
-    let restore_fps = line_restore_fingerprints(&after_edit, &all_ids);
+    let restore_fps = plan_line_restore_fingerprints(&after_edit, &all_ids).unwrap();
     assert_eq!(restore_fps.len(), 120);
     with_index(&lib, |tx, index| {
         restore_transcript_text(tx, index, &long_id, &restore_fps, None, None)
@@ -628,8 +628,8 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
 fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     use crate::SpeakerId;
     use crate::ops::{
-        MergeKeep, SplitSpeakerTarget, line_restore_fingerprints, plan_line_merge, plan_line_split,
-        plan_line_text_edits, segment_fingerprint,
+        MergeKeep, SegmentSplitPoint, SplitSpeakerTarget, plan_line_merge,
+        plan_line_restore_fingerprints, plan_line_split, plan_line_text_edits, segment_fingerprint,
     };
     use crate::schema::{Meeting, ProcessingStatus, Segment, Source, Speaker, now};
 
@@ -652,10 +652,10 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
         words: Vec::new(),
         speech_overlap: Vec::new(),
     };
-    // Three-segment duplicate-ID fixture: S1 ID 7 "Alpha", S2 ID 7 "Bravo", S2 ID 8 "tail".
+    // Three-segment duplicate-ID fixture: S1 ID 7 "Alpha", S2 ID 7 "Bravo two", S2 ID 8 "tail".
     m.segments = vec![
         mk(7, s1, 1.0, 2.0, "Alpha", Some("Original Alpha")),
-        mk(7, s2, 3.0, 4.0, "Bravo", Some("Original Bravo")),
+        mk(7, s2, 3.0, 4.0, "Bravo two", Some("Original Bravo")),
         mk(8, s2, 4.0, 5.0, "tail", None),
     ];
 
@@ -678,10 +678,9 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
         plan_line_merge(&m, &[7], MergeKeep::First).is_err(),
         "plan_line_merge must reject ambiguous duplicate segment ID 7"
     );
-    let restore = line_restore_fingerprints(&m, &[7, 8]);
     assert!(
-        !restore.contains(&segment_fingerprint(&m.segments[0])),
-        "line_restore_fingerprints must not collect another speaker's duplicate-ID segment"
+        plan_line_restore_fingerprints(&m, &[7, 8]).is_err(),
+        "plan_line_restore_fingerprints must reject duplicate target ID 7"
     );
 
     // Emptied attachment carrying a duplicate ID must also be rejected.
@@ -691,17 +690,8 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
         mk(8, s2, 3.0, 4.0, "Bravo", None),
         mk(7, s2, 4.0, 5.0, "", Some("Emptied Bravo")),
     ];
-    let restore_attached = line_restore_fingerprints(&attached, &[8]);
     assert!(
-        !restore_attached.contains(&segment_fingerprint(&attached.segments[0])),
-        "restore attachment with duplicate ID must not collect S1's segment"
-    );
-    assert!(
-        crate::ops::plan_line_restore_fingerprints(&m, &[7, 8]).is_err(),
-        "plan_line_restore_fingerprints must reject duplicate target ID 7"
-    );
-    assert!(
-        crate::ops::plan_line_restore_fingerprints(&attached, &[8]).is_err(),
+        plan_line_restore_fingerprints(&attached, &[8]).is_err(),
         "plan_line_restore_fingerprints must reject duplicate-ID emptied attachment"
     );
 
@@ -715,6 +705,13 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     let fp0 = segment_fingerprint(&m.segments[0]);
     let fp1 = segment_fingerprint(&m.segments[1]);
     let fp2 = segment_fingerprint(&m.segments[2]);
+    fn assert_dup_err<T: std::fmt::Debug>(res: crate::Result<T>, op: &str) {
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("duplicate segment ID"),
+            "{op} must fail specifically on duplicate segment ID, got: {msg}"
+        );
+    }
     let edit_err = crate::ops::with_index(&lib, |tx, idx| {
         crate::ops::edit_transcript_text(
             tx,
@@ -728,30 +725,26 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
             None,
         )
     });
-    assert!(
-        edit_err.is_err(),
-        "edit_transcript_text must reject duplicate ID 7"
-    );
+    assert_dup_err(edit_err, "edit_transcript_text");
     let restore_err = crate::ops::with_index(&lib, |tx, idx| {
         crate::ops::restore_transcript_text(tx, idx, &m.id, std::slice::from_ref(&fp0), None, None)
     });
-    assert!(
-        restore_err.is_err(),
-        "restore_transcript_text must reject duplicate ID 7"
-    );
+    assert_dup_err(restore_err, "restore_transcript_text");
+    // Valid mid-segment split ("Bravo | two tail") that would succeed without duplicate-ID guard.
     let split_err = crate::ops::with_index(&lib, |tx, idx| {
         let spec = crate::ops::SplitSegmentSpec {
-            split_segment: None,
-            trailing_fingerprints: vec![fp1.clone(), fp2.clone()],
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: fp1.clone(),
+                word_index: 1,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: vec![fp2.clone()],
             target: SplitSpeakerTarget::NewSpeaker,
             fence: None,
         };
         crate::ops::split_transcript_line(tx, idx, &m.id, &spec, "synthetic-model")
     });
-    assert!(
-        split_err.is_err(),
-        "split_transcript_line must reject duplicate ID 7"
-    );
+    assert_dup_err(split_err, "split_transcript_line");
     let merge_err = crate::ops::with_index(&lib, |tx, idx| {
         let spec = crate::ops::MergeLinesSpec {
             first: vec![fp0.clone()],
@@ -771,12 +764,9 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
             &crate::config::LiveConfig::default(),
         )
     });
-    assert!(
-        merge_err.is_err(),
-        "merge_transcript_lines must reject duplicate ID 7"
-    );
+    assert_dup_err(merge_err, "merge_transcript_lines");
     let unchanged = lib.load_meeting(&m.id).unwrap();
     assert_eq!(unchanged.segments[0].text, "Alpha");
-    assert_eq!(unchanged.segments[1].text, "Bravo");
+    assert_eq!(unchanged.segments[1].text, "Bravo two");
     assert_eq!(unchanged.segments[2].text, "tail");
 }

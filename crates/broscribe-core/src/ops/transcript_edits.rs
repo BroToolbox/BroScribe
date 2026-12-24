@@ -239,45 +239,24 @@ fn ensure_unique_segment_ids(
 fn resolve_segment_indices(meeting: &Meeting, segment_ids: &[u32]) -> Result<Vec<usize>> {
     let stale = || Error::InvalidInput("the transcript changed; reload".into());
     let dup_id = || Error::InvalidInput("duplicate segment ID in transcript; reload".into());
-    let mut seen = BTreeSet::new();
-    if segment_ids.len() <= 2 {
-        let mut out = Vec::with_capacity(segment_ids.len());
-        for &id in segment_ids {
-            if !seen.insert(id) {
-                return Err(dup_id());
-            }
-            let mut found = None;
-            for (idx, seg) in meeting.segments.iter().enumerate() {
-                if seg.id == id {
-                    if found.is_some() {
-                        return Err(dup_id());
-                    }
-                    found = Some(idx);
-                }
-            }
-            out.push(found.ok_or_else(stale)?);
-        }
-        return Ok(out);
-    }
-    let mut by_id: HashMap<u32, Option<usize>> = HashMap::with_capacity(meeting.segments.len());
-    for (idx, seg) in meeting.segments.iter().enumerate() {
-        by_id
-            .entry(seg.id)
-            .and_modify(|slot| *slot = None)
-            .or_insert(Some(idx));
-    }
-    let mut out = Vec::with_capacity(segment_ids.len());
+    let mut wanted: HashMap<u32, Option<usize>> = HashMap::with_capacity(segment_ids.len());
     for &id in segment_ids {
-        if !seen.insert(id) {
+        if wanted.insert(id, None).is_some() {
             return Err(dup_id());
         }
-        match by_id.get(&id) {
-            Some(Some(idx)) => out.push(*idx),
-            Some(None) => return Err(dup_id()),
-            None => return Err(stale()),
+    }
+    for (idx, seg) in meeting.segments.iter().enumerate() {
+        if let Some(slot) = wanted.get_mut(&seg.id) {
+            if slot.is_some() {
+                return Err(dup_id());
+            }
+            *slot = Some(idx);
         }
     }
-    Ok(out)
+    segment_ids
+        .iter()
+        .map(|id| wanted.get(id).copied().flatten().ok_or_else(stale))
+        .collect()
 }
 
 /// Fingerprints for `segment_ids` only when every ID resolves uniquely in `meeting`.
@@ -496,18 +475,6 @@ pub fn plan_line_restore_fingerprints(
         .into_iter()
         .map(|i| segment_fingerprint(&meeting.segments[i]))
         .collect())
-}
-
-/// Returns fingerprints of every edited segment belonging to the displayed
-/// merged line `segment_ids`, including adjacent segments in the same
-/// chronological turn that were emptied by an earlier edit (whether or not
-/// the remaining visible segments have explicit line attributions). Returns
-/// empty when any target or attached segment ID is missing or duplicated.
-pub fn line_restore_fingerprints(
-    meeting: &Meeting,
-    segment_ids: &[u32],
-) -> Vec<SegmentFingerprint> {
-    plan_line_restore_fingerprints(meeting, segment_ids).unwrap_or_default()
 }
 
 /// Applies text edits to one or more transcript segments of `meeting_id`.
@@ -4415,8 +4382,8 @@ mod tests {
         assert_eq!(lines[0].text, "Let's start.");
         assert!(lines[0].edited);
 
-        // Restoring via line_restore_fingerprints recovers the emptied segment too.
-        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        // Restoring via plan_line_restore_fingerprints recovers the emptied segment too.
+        let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
         super::super::with_index(&lib, |tx, idx| {
             restore_transcript_text(tx, idx, &m.id, &restore_fps, None, None)
@@ -4784,7 +4751,7 @@ mod tests {
             "attributed line with adjacent emptied segment must stay marked edited"
         );
 
-        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
         super::super::with_index(&lib, |tx, idx| {
             restore_transcript_text(

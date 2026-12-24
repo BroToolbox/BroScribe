@@ -2514,7 +2514,6 @@ impl WriteTx<'_> {
                 hook();
             }
             if !to_write.is_empty() {
-                let mut templates_dir_ready = false;
                 let window_rev = crate::index::meeting_window_revision(meeting);
                 let attr_rev = crate::ops::attribution_revision(meeting);
                 for (path, result, preflight, keep_conflict) in to_write {
@@ -2527,20 +2526,27 @@ impl WriteTx<'_> {
                     );
                     let new_mark = ledger::full_bytes_mark(text.as_bytes());
                     if keep_conflict
-                        && preflight.recorded
-                        && preflight.mark.as_ref() == Some(&new_mark)
                         && preflight.version.is_some()
+                        && preflight.mark.as_ref() == Some(&new_mark)
                         && store.file_version(&path) == preflight.version
                     {
                         continue;
                     }
-                    if !templates_dir_ready {
-                        fsutil::create_dir_durable(&templates)?;
-                        templates_dir_ready = true;
-                    }
-                    match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
-                        ledger::check_file_write(&path, preflight.mark.as_ref())
-                    }) {
+                    let checked_templates = store
+                        .check(&templates, fs::Metadata::is_dir)
+                        .map_err(|(at, reason)| crate::cleanup::unproven(&at, reason.words()))?;
+                    let present = checked_templates.is_some() && crate::cleanup::present(&path)?;
+                    let write_res = if !present {
+                        store.create_marked_file(&path, text.as_bytes()).map(|_| ())
+                    } else {
+                        fsutil::write_atomic_checked(&path, text.as_bytes(), || {
+                            store.check(&templates, fs::Metadata::is_dir).map_err(
+                                |(at, reason)| crate::cleanup::unproven(&at, reason.words()),
+                            )?;
+                            ledger::check_file_write(&path, preflight.mark.as_ref())
+                        })
+                    };
+                    match write_res {
                         Ok(()) => {
                             files.record_mark(&owner, &path, ledger::Kind::Record, new_mark)?
                         }
@@ -3564,6 +3570,55 @@ mod tests {
         assert_eq!(
             store.current_mark(&owner, &alpha, ledger::Kind::Record),
             Some(original_mark)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_symlinked_templates_dir_fails_closed_without_writing_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside-empty");
+        fs::create_dir_all(&outside).unwrap();
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        let mut m = sample_meeting();
+        let tpl: crate::schema::TemplateResult = serde_json::from_value(serde_json::json!({
+            "template_id": "alpha",
+            "template_name": "alpha",
+            "instructions_sha256": "",
+            "provider": "synthetic",
+            "created_at": m.started_at,
+            "markdown": "Alpha body",
+        }))
+        .unwrap();
+        m.template_results = vec![tpl];
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let templates_dir = dir.join(paths::MEETING_TEMPLATES_DIR);
+        assert!(templates_dir.join("alpha.md").is_file());
+
+        // Between preflight and the fallback write, swap templates/ for a symlink
+        // pointing to an empty external directory.
+        let templates_for_hook = templates_dir.clone();
+        let outside_for_hook = outside.clone();
+        AFTER_MEETING_MD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(&templates_for_hook).unwrap();
+                std::os::unix::fs::symlink(&outside_for_hook, &templates_for_hook).unwrap();
+            }));
+        });
+        m.tags.push("late-symlink-templates".into());
+        let err = lib.write(|tx| tx.save_meeting(&m)).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "late symlinked templates/ must fail closed without writing anything outside the library"
         );
     }
 

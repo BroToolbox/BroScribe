@@ -176,13 +176,18 @@ impl LineDraft {
     /// Whether its own segments, still the same pieces of the recording,
     /// now say this and nothing else.
     pub(super) fn saved_in(&self, data: &MeetingData) -> bool {
+        if self.segment_ids.len() != self.fingerprints.len() {
+            return false;
+        }
+        let Some(indices) = data.unique_line_segment_indices(&self.segment_ids) else {
+            return false;
+        };
         let mut shown = Vec::new();
-        for (id, was) in self.segment_ids.iter().zip(&self.fingerprints) {
-            let Some(now) = data
-                .segment_indices
-                .get(id)
-                .and_then(|&ix| data.meeting.segments.get(ix))
-                .filter(|now| (&now.track, now.start, now.end) == (&was.track, was.start, was.end))
+        for ((id, was), ix) in self.segment_ids.iter().zip(&self.fingerprints).zip(indices) {
+            let Some(now) =
+                data.meeting.segments.get(ix).filter(|now| {
+                    (&now.track, now.start, now.end) == (&was.track, was.start, was.end)
+                })
             else {
                 return false;
             };

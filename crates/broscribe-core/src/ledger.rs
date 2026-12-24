@@ -1068,7 +1068,6 @@ impl Store {
         if !crate::cleanup::present(path)? {
             return Ok(TemplatePreflight {
                 mark: None,
-                recorded: false,
                 version: None,
             });
         }
@@ -1091,7 +1090,6 @@ impl Store {
             };
             return Ok(TemplatePreflight {
                 mark: Some(mark),
-                recorded: false,
                 version: None,
             });
         }
@@ -1101,7 +1099,6 @@ impl Store {
                 let after = root.file_version(path);
                 return Ok(TemplatePreflight {
                     mark: Some(entry.mark.clone()),
-                    recorded: true,
                     version: before.filter(|v| after == Some(*v)),
                 });
             }
@@ -1804,10 +1801,10 @@ pub fn capture_mark(dir: &Path) -> Result<Mark> {
 }
 
 /// Result of preflighting an existing or new template output against one
-/// opened [`StoreRoot`] and meeting [`Ledger`].
+/// opened [`StoreRoot`] and meeting [`Ledger`]. Only verified, recorded
+/// full-content marks carry a bracketed `version`.
 pub(crate) struct TemplatePreflight {
     pub(crate) mark: Option<Mark>,
-    pub(crate) recorded: bool,
     pub(crate) version: Option<crate::cleanup::FileVersion>,
 }
 

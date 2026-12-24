@@ -1263,20 +1263,6 @@ impl MeetingData {
             .collect()
     }
 
-    /// Fingerprints for `segment_ids` resolved through `segment_indices`.
-    #[cfg(test)]
-    pub(super) fn line_fingerprints(
-        &self,
-        segment_ids: &[u32],
-    ) -> Option<Vec<ops::SegmentFingerprint>> {
-        self.line_segment_indices(segment_ids).map(|indices| {
-            indices
-                .into_iter()
-                .map(|idx| ops::segment_fingerprint(&self.meeting.segments[idx]))
-                .collect()
-        })
-    }
-
     /// Unique segment positions for `segment_ids` (all present, none repeated
     /// in `segment_ids` or duplicated in `meeting.segments`), for mutations.
     pub(super) fn unique_line_segment_indices(&self, segment_ids: &[u32]) -> Option<Vec<usize>> {
@@ -9016,16 +9002,12 @@ mod tests {
         let data = load_meeting_data(&lib, &dup.id, dir.path()).unwrap();
         assert_eq!(data.line_segment_indices(&[0]), Some(vec![0]));
         let expected_first = ops::segment_fingerprint(&dup.segments[0]);
-        assert_eq!(
-            data.line_fingerprints(&[0]),
-            Some(vec![expected_first.clone()])
-        );
         assert!(data.line_fingerprints_match(&[0], std::slice::from_ref(&expected_first)));
         assert!(!data.line_fingerprints_match(
             &[0],
             &[ops::segment_fingerprint(dup.segments.last().unwrap())]
         ));
-        let three_fps = data.line_fingerprints(&[0, 1, 2]).unwrap();
+        let three_fps = line_fingerprints(&dup, &[0, 1, 2]).unwrap();
         let scope = history::Scope::Line {
             fingerprints: three_fps.clone(),
             fence: SpeakerFence::of(&dup),
@@ -19542,6 +19524,71 @@ mod lane_tests {
                 ),
                 "expected save failure notice, got {:?}",
                 view.edit_status.get(&EditTarget::Line(vec![7]))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn refused_duplicate_id_draft_survives_tab_switch_and_reload(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (meeting, visual, app, lib, s, _dir) = fixture::open_edited_rooted(cx, |meeting, _| {
+            let mk = |id, speaker, start, end, text: &str| Segment {
+                id,
+                track: "system".into(),
+                start,
+                end,
+                text: text.into(),
+                original_text: None,
+                speaker: Some(speaker),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            };
+            meeting.segments = vec![mk(7, s1, 1.0, 2.0, "No"), mk(8, s2, 3.0, 4.0, "Yes")];
+        });
+
+        // Open S1 ID 7 ("No") and type "Yes" (matching S2's text).
+        meeting.update_in(visual, |view, window, cx| {
+            view.open_transcript_text_edit(0, window, cx);
+            let textarea = view.text_edit_textarea();
+            textarea.update(cx, |state, cx| {
+                state.set_value("Yes", window, cx);
+            });
+        });
+
+        // Mutate S2's "Yes" segment to duplicate ID 7 on disk before saving.
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&s.meeting)?;
+            m.segments[1].id = 7;
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        // Attempt Save -> refused under the write lock.
+        meeting.update_in(visual, |view, window, cx| {
+            view.submit_transcript_text_edit(window, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(lib.load_meeting(&s.meeting).unwrap().segments[0].text, "No");
+
+        // Switch away from the Transcript tab (keeping the draft in AppState) and reload.
+        meeting.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Notes, cx);
+            assert!(
+                view.line_edit.is_none(),
+                "leaving Transcript tab should close the inline editor and stash the draft"
+            );
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+
+        // Reload must NOT clear S1's refused draft "Yes" by matching S2's duplicate-ID line.
+        app.read_with(visual, |state, _| {
+            let kept = state.line_drafts(&s.meeting).count();
+            assert_eq!(
+                kept, 1,
+                "refused duplicate-ID draft must survive tab switch and reload"
             );
         });
     }
