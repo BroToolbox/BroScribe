@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use broscribe_platform::capture::XrunThrottle;
 use broscribe_platform::devices::collect_devices;
 use broscribe_platform::{
     AudioDevice, CaptureSession, Error, MicCapture, MicChunk, MicSink, Result,
@@ -128,7 +129,7 @@ impl MicCapture for MacMicCapture {
 
         let on_error = {
             let failure = failure.clone();
-            move |e: cpal::Error| failure.record(|| e.to_string())
+            move |e: cpal::Error| failure.record_stream_error(&e)
         };
         let stream_config = config.config();
         let stream = match config.sample_format() {
@@ -221,6 +222,7 @@ fn spawn_worker(
             ) {
                 tracing::warn!(%error, "microphone worker priority unavailable");
             }
+            let mut xrun_log = XrunThrottle::default();
             loop {
                 // Read the flags before draining so the final drain after a
                 // stop still delivers everything captured.
@@ -235,13 +237,16 @@ fn spawn_worker(
                 }
                 let dropped = ring.dropped();
                 if dropped != 0 {
+                    xrun_log.log(&failure.xruns, true);
                     failure.record(|| format!("microphone delivery overrun ({dropped} samples)"));
                     return;
                 }
                 if stopping || failing {
+                    xrun_log.log(&failure.xruns, true);
                     // Dropping the sink tells its owner capture is over.
                     return;
                 }
+                xrun_log.log(&failure.xruns, false);
                 std::thread::sleep(DRAIN_INTERVAL);
             }
         })
@@ -249,6 +254,12 @@ fn spawn_worker(
             context: "starting the microphone worker".into(),
             source: e,
         })
+}
+
+/// Only a transient buffer underrun/overrun (`Xrun`) is recoverable on the
+/// microphone stream; every other CPAL error ends the segment.
+fn mic_error_is_fatal(kind: cpal::ErrorKind) -> bool {
+    kind != cpal::ErrorKind::Xrun
 }
 
 /// What the stream's error callback reported. The flag is authoritative: the
@@ -259,6 +270,7 @@ fn spawn_worker(
 struct StreamFailure {
     failed: AtomicBool,
     message: Mutex<Option<String>>,
+    xruns: AtomicU64,
 }
 
 impl StreamFailure {
@@ -272,6 +284,16 @@ impl StreamFailure {
             *stored = Some(message());
         }
         self.failed.store(true, Ordering::Release);
+    }
+
+    /// Audio-thread CPAL error handler: counts transient `Xrun`s atomically
+    /// for throttled worker logging and records every other error as fatal.
+    fn record_stream_error(&self, error: &cpal::Error) {
+        if mic_error_is_fatal(error.kind()) {
+            self.record(|| error.to_string());
+        } else {
+            self.xruns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn failed(&self) -> bool {
@@ -628,6 +650,57 @@ mod tests {
         failure.record(|| "device unplugged".into());
         failure.record(|| "a later error".into());
         assert_eq!(capture.failure().as_deref(), Some("device unplugged"));
+    }
+
+    #[test]
+    fn xrun_is_ignored_while_every_other_stream_error_is_fatal() {
+        assert!(!mic_error_is_fatal(cpal::ErrorKind::Xrun));
+
+        let failure = Arc::new(StreamFailure::default());
+        let capture = session(failure.clone());
+        let xrun = cpal::Error::new(cpal::ErrorKind::Xrun);
+        failure.record_stream_error(&xrun);
+        failure.record_stream_error(&xrun);
+        assert_eq!(capture.failure(), None);
+        assert_eq!(failure.xruns.load(Ordering::Relaxed), 2);
+        assert!(capture.stop().is_ok());
+
+        let fatal_kinds = [
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::InvalidInput,
+            cpal::ErrorKind::PermissionDenied,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::ResourceExhausted,
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::UnsupportedConfig,
+            cpal::ErrorKind::UnsupportedOperation,
+            cpal::ErrorKind::BackendError,
+            cpal::ErrorKind::Other,
+        ];
+        for kind in fatal_kinds {
+            assert!(mic_error_is_fatal(kind), "{kind:?} must remain fatal");
+            let failure = Arc::new(StreamFailure::default());
+            let capture = session(failure.clone());
+            failure.record_stream_error(&cpal::Error::new(kind));
+            assert_eq!(failure.xruns.load(Ordering::Relaxed), 0);
+            assert!(capture.failure().is_some(), "{kind:?} must remain fatal");
+            assert!(capture.stop().is_err(), "{kind:?} must fail stop");
+        }
+
+        // A fatal error after earlier Xruns still ends the session and keeps its message.
+        let failure = Arc::new(StreamFailure::default());
+        let capture = session(failure.clone());
+        failure.record_stream_error(&xrun);
+        failure.record_stream_error(&cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "microphone unplugged",
+        ));
+        assert_eq!(failure.xruns.load(Ordering::Relaxed), 1);
+        assert_eq!(capture.failure().as_deref(), Some("microphone unplugged"));
+        assert!(capture.stop().is_err());
     }
 
     #[test]

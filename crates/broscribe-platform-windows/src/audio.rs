@@ -1,4 +1,5 @@
 use crate::timed::{HostClock, TimedRing};
+use broscribe_platform::capture::XrunThrottle;
 use broscribe_platform::devices::collect_devices;
 use broscribe_platform::{
     AudioDevice, CaptureSession, Error, MicCapture, MicChunk, MicSink, MicUsageMonitor, MicUser,
@@ -8,7 +9,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -27,20 +28,35 @@ pub struct WinMicUsageMonitor {
 pub struct WinSystemAudioCapture {
     excluded: Mutex<Vec<u32>>,
 }
+/// Only a transient buffer underrun/overrun (`Xrun`) is recoverable on the
+/// microphone stream; every other CPAL error ends the segment.
+fn mic_error_is_fatal(kind: cpal::ErrorKind) -> bool {
+    kind != cpal::ErrorKind::Xrun
+}
+
 struct State {
     stop: AtomicBool,
     failure: Mutex<Option<String>>,
+    xruns: AtomicU64,
 }
 impl State {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
+            xruns: AtomicU64::new(0),
         })
     }
     fn fail(&self, e: impl std::fmt::Display) {
         *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
         self.stop.store(true, Ordering::Release);
+    }
+    fn record_stream_error(&self, error: &cpal::Error) {
+        if mic_error_is_fatal(error.kind()) {
+            self.fail(error);
+        } else {
+            self.xruns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 struct Session {
@@ -211,6 +227,7 @@ impl MicCapture for WinMicCapture {
                 .send(Ok((rate, device_name(&device))))
                 .map_err(|e| crate::error("capture startup", e))?;
             let mut input_changed = false;
+            let mut xrun_log = XrunThrottle::default();
             while !state.stop.load(Ordering::Acquire) {
                 if let Some(initial) = &default_id
                     && last_check.elapsed() >= Duration::from_secs(1)
@@ -226,6 +243,7 @@ impl MicCapture for WinMicCapture {
                         break;
                     }
                 }
+                xrun_log.log(&state.xruns, false);
                 if ring.dropped() != 0 {
                     break;
                 }
@@ -238,6 +256,7 @@ impl MicCapture for WinMicCapture {
                 std::thread::sleep(Duration::from_millis(10));
             }
             drop(stream);
+            xrun_log.log(&state.xruns, true);
             let mut tail = Vec::new();
             while let Some(time) = ring.pop(&mut tail) {
                 let mut chunk = MicChunk::new(std::mem::take(&mut tail), rate);
@@ -280,7 +299,7 @@ where
                         / channels as f32
                 });
             },
-            move |e| state.fail(e),
+            move |e: cpal::Error| state.record_stream_error(&e),
             None,
         )
         .map_err(|e| microphone_error("building microphone stream", e))
@@ -667,6 +686,61 @@ fn created_at(pid: u32) -> Option<u64> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn xrun_is_ignored_while_every_other_stream_error_is_fatal() {
+        assert!(!mic_error_is_fatal(cpal::ErrorKind::Xrun));
+
+        let state = State::new();
+        let xrun = cpal::Error::new(cpal::ErrorKind::Xrun);
+        state.record_stream_error(&xrun);
+        state.record_stream_error(&xrun);
+        assert!(!state.stop.load(Ordering::Acquire));
+        assert_eq!(state.xruns.load(Ordering::Relaxed), 2);
+        assert_eq!(state.failure.lock().unwrap().as_deref(), None);
+
+        let fatal_kinds = [
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::InvalidInput,
+            cpal::ErrorKind::PermissionDenied,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::ResourceExhausted,
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::UnsupportedConfig,
+            cpal::ErrorKind::UnsupportedOperation,
+            cpal::ErrorKind::BackendError,
+            cpal::ErrorKind::Other,
+        ];
+        for kind in fatal_kinds {
+            assert!(mic_error_is_fatal(kind), "{kind:?} must remain fatal");
+            let state = State::new();
+            state.record_stream_error(&cpal::Error::new(kind));
+            assert!(
+                state.stop.load(Ordering::Acquire),
+                "{kind:?} must stop stream"
+            );
+            assert_eq!(state.xruns.load(Ordering::Relaxed), 0);
+            assert!(
+                state.failure.lock().unwrap().is_some(),
+                "{kind:?} must record failure"
+            );
+        }
+
+        // A fatal error after earlier Xruns still stops and records the failure.
+        state.record_stream_error(&cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "microphone unplugged",
+        ));
+        assert!(state.stop.load(Ordering::Acquire));
+        assert_eq!(state.xruns.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.failure.lock().unwrap().as_deref(),
+            Some("microphone unplugged")
+        );
+    }
 
     /// Prints counts and times only. Each scan runs on a thread of its own, as
     /// the daemon's polls may, and the new enumerators run first: a kept one
