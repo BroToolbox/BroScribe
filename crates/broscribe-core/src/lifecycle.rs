@@ -1534,6 +1534,31 @@ pub fn session_meetings_batch(
     out
 }
 
+fn published_session_meeting_with(
+    lib: &Library,
+    queue: &Queue,
+    journal: &Path,
+    session_id: &str,
+    load: impl FnOnce(&MeetingId) -> Result<Meeting>,
+) -> Result<Option<Meeting>> {
+    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
+    match queue.get(&final_job) {
+        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
+        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
+        return Ok(None);
+    };
+    match load(&id) {
+        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
+            && meeting.processing.status == ProcessingStatus::Done)
+            .then_some(meeting)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The saved meeting explicitly bound to this journal by the final job.
 /// The caller holds the library write lock.
 pub fn published_session_meeting(
@@ -1544,22 +1569,7 @@ pub fn published_session_meeting(
     let Some(queue) = Queue::open_existing(lib.root())? else {
         return Ok(None);
     };
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match lib.load_meeting(&id) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, &queue, journal, session_id, |id| lib.load_meeting(id))
 }
 
 /// Batched equivalent of [`published_session_meeting`] reusing an already-opened
@@ -1571,22 +1581,7 @@ pub fn published_session_meeting_in(
     journal: &Path,
     session_id: &str,
 ) -> Result<Option<Meeting>> {
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match meetings.load(&id) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, queue, journal, session_id, |id| meetings.load(id))
 }
 
 /// [`published_session_meeting_in`] backed by a shared [`MeetingCandidateCache`]
@@ -1599,22 +1594,9 @@ pub fn published_session_meeting_cached(
     session_id: &str,
     cache: &mut MeetingCandidateCache,
 ) -> Result<Option<Meeting>> {
-    let final_job = JobId::for_key(crate::queue::RECORD_FINAL_KIND, session_id);
-    match queue.get(&final_job) {
-        Ok(job) if lib.matches_recording_job_journal(&job, session_id, journal) => {}
-        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let Some(id) = queue.recorded_meeting_id(&final_job)? else {
-        return Ok(None);
-    };
-    match meetings.load_cached(&id, cache) {
-        Ok(meeting) => Ok((recording_session(&meeting) == Some(session_id)
-            && meeting.processing.status == ProcessingStatus::Done)
-            .then_some(meeting)),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    published_session_meeting_with(lib, queue, journal, session_id, |id| {
+        meetings.load_cached(id, cache)
+    })
 }
 
 /// The meeting in folder `dir` when it is recording `session_id`'s, through

@@ -234,6 +234,7 @@ pub(super) type Kept = BTreeMap<String, KeptValue>;
 
 type RejectionKey = (PersonId, MeetingId, String, SpeakerId);
 
+#[derive(Clone)]
 struct Profile {
     name: Option<Arc<str>>,
     data: Arc<CachedIdentityProfile>,
@@ -290,6 +291,30 @@ pub(super) fn forget_identity_checks(tx: &WriteTx<'_>, person: &PersonId) -> Res
     }
 }
 
+fn commit_kept(tx: &mut WriteTx<'_>, person: &PersonId, kept: &Kept) -> Result<()> {
+    let lib = tx.library().clone();
+    if let Some(edit) = &mut tx.review_edit {
+        edit.person(&lib, person)?;
+    }
+    write_kept(tx, person, kept)
+}
+
+fn update_kept_or_warn(
+    tx: &mut WriteTx<'_>,
+    person: &PersonId,
+    update: impl FnOnce(&mut Kept) -> bool,
+) -> Result<bool> {
+    let lib = tx.library().clone();
+    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
+        return Ok(false);
+    };
+    if !update(&mut kept) {
+        return Ok(false);
+    }
+    commit_kept(tx, person, &kept)?;
+    Ok(true)
+}
+
 /// Remove any kept-identification entries for `(meeting, speaker)` (across all
 /// embedding models) on `person`. Returns whether any entry was removed.
 pub(super) fn clear_speaker_kept_checks(
@@ -298,21 +323,12 @@ pub(super) fn clear_speaker_kept_checks(
     meeting: &MeetingId,
     speaker: SpeakerId,
 ) -> Result<bool> {
-    let lib = tx.library().clone();
-    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
-        return Ok(false);
-    };
     let prefix = format!("{meeting}/{speaker}/");
-    let before = kept.len();
-    kept.retain(|k, _| !k.starts_with(&prefix));
-    if kept.len() == before {
-        return Ok(false);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)?;
-    Ok(true)
+    update_kept_or_warn(tx, person, |kept| {
+        let before = kept.len();
+        kept.retain(|k, _| !k.starts_with(&prefix));
+        kept.len() != before
+    })
 }
 
 /// Remove any kept-sample entries for `sample_ids` (across all models) on
@@ -325,20 +341,11 @@ pub(super) fn clear_sample_kept_checks(
     if sample_ids.is_empty() {
         return Ok(false);
     }
-    let lib = tx.library().clone();
-    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
-        return Ok(false);
-    };
-    let before = kept.len();
-    kept.retain(|k, _| !sample_key_matches(k, sample_ids));
-    if kept.len() == before {
-        return Ok(false);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)?;
-    Ok(true)
+    update_kept_or_warn(tx, person, |kept| {
+        let before = kept.len();
+        kept.retain(|k, _| !sample_key_matches(k, sample_ids));
+        kept.len() != before
+    })
 }
 
 pub(super) fn rename_sample_kept_checks(
@@ -349,18 +356,7 @@ pub(super) fn rename_sample_kept_checks(
     if renames.is_empty() {
         return Ok(false);
     }
-    let lib = tx.library().clone();
-    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
-        return Ok(false);
-    };
-    if !rename_kept_keys(&mut kept, renames) {
-        return Ok(false);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)?;
-    Ok(true)
+    update_kept_or_warn(tx, person, |kept| rename_kept_keys(kept, renames))
 }
 
 pub(super) fn rename_kept_keys(kept: &mut Kept, renames: &[(String, String)]) -> bool {
@@ -2018,15 +2014,7 @@ pub fn keep_identification(
         None,
         true,
         false,
-        Some((
-            decision.person_id.clone(),
-            Profile {
-                name: profile.name.clone(),
-                data: Arc::clone(&profile.data),
-                kept: Arc::clone(&profile.kept),
-                kept_unreadable: false,
-            },
-        )),
+        Some((decision.person_id.clone(), profile.clone())),
     )?;
     let mut names = BTreeMap::new();
     let mut compared = 0;
@@ -2064,11 +2052,8 @@ pub fn keep_identification(
     if kept.as_ref() == Some(&next_kept) {
         return Ok(());
     }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, &decision.person_id)?;
-    }
     kept_map.insert(key, next_kept);
-    write_kept(tx, &decision.person_id, &kept_map)
+    commit_kept(tx, &decision.person_id, &kept_map)
 }
 
 /// Keep a flagged voice sample outlier for these exact inputs so it no longer
@@ -2105,10 +2090,7 @@ pub fn keep_sample(
     if kept == before {
         return Ok(());
     }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
-    write_kept(tx, person, &kept)
+    commit_kept(tx, person, &kept)
 }
 
 /// Refuses when one of the `decisions` shown on a sample no longer applies or
@@ -2161,15 +2143,7 @@ fn kept_entry(
         None,
         true,
         false,
-        Some((
-            decision.person_id.clone(),
-            Profile {
-                name: profile.name.clone(),
-                data: Arc::clone(&profile.data),
-                kept: Arc::clone(&profile.kept),
-                kept_unreadable: false,
-            },
-        )),
+        Some((decision.person_id.clone(), profile.clone())),
     )?;
     let rejected: Vec<PersonId> = print
         .source
@@ -2204,6 +2178,24 @@ fn kept_entry(
     Ok((key, value, is_kept))
 }
 
+fn reopen_kept(
+    tx: &mut WriteTx<'_>,
+    person_id: &PersonId,
+    update: impl FnOnce(&mut Kept) -> Result<usize>,
+) -> Result<usize> {
+    let lib = tx.library().clone();
+    super::check_profile_write(&lib, person_id)?;
+    // Verify the profile exists.
+    let _ = lib.load_person(person_id)?;
+    let mut kept = read_kept(&lib, person_id)?;
+    let removed = update(&mut kept)?;
+    if removed == 0 {
+        return Ok(0);
+    }
+    commit_kept(tx, person_id, &kept)?;
+    Ok(removed)
+}
+
 /// Reopen one kept identification (when `meeting_id` and `speaker_id` are
 /// given) or all kept identifications and kept sample outliers for `person_id`
 /// on `model` (when both are `None`). Returns the number of kept decisions cleared.
@@ -2214,39 +2206,28 @@ pub fn reopen_identification(
     speaker_id: Option<SpeakerId>,
     model: &str,
 ) -> Result<usize> {
-    let lib = tx.library().clone();
-    super::check_profile_write(&lib, person_id)?;
-    // Verify the profile exists.
-    let _ = lib.load_person(person_id)?;
-    let mut kept = read_kept(&lib, person_id)?;
-    let before = kept.len();
-    match (meeting_id, speaker_id) {
-        (Some(meeting_id), Some(speaker_id)) => {
-            kept.remove(&key(meeting_id, speaker_id, model));
+    reopen_kept(tx, person_id, |kept| {
+        let before = kept.len();
+        match (meeting_id, speaker_id) {
+            (Some(meeting_id), Some(speaker_id)) => {
+                kept.remove(&key(meeting_id, speaker_id, model));
+            }
+            (None, None) => {
+                kept.retain(|k, _| {
+                    let key_model = parse_sample_key(k)
+                        .map(|(_, m)| m)
+                        .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
+                    key_model != Some(model) && key_model != Some(&saved_voice_scope(model))
+                });
+            }
+            _ => {
+                return Err(Error::InvalidInput(
+                    "give both meeting_id and speaker_id, or omit both to reopen all".into(),
+                ));
+            }
         }
-        (None, None) => {
-            kept.retain(|k, _| {
-                let key_model = parse_sample_key(k)
-                    .map(|(_, m)| m)
-                    .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
-                key_model != Some(model) && key_model != Some(&saved_voice_scope(model))
-            });
-        }
-        _ => {
-            return Err(Error::InvalidInput(
-                "give both meeting_id and speaker_id, or omit both to reopen all".into(),
-            ));
-        }
-    }
-    let removed = before.saturating_sub(kept.len());
-    if removed == 0 {
-        return Ok(0);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person_id)?;
-    }
-    write_kept(tx, person_id, &kept)?;
-    Ok(removed)
+        Ok(before.saturating_sub(kept.len()))
+    })
 }
 
 /// Reopen one kept voice-sample outlier for `person_id` on `model`.
@@ -2257,22 +2238,12 @@ pub fn reopen_sample_outlier(
     sample_id: &str,
     model: &str,
 ) -> Result<usize> {
-    let lib = tx.library().clone();
-    super::check_profile_write(&lib, person_id)?;
-    let _ = lib.load_person(person_id)?;
-    let mut kept = read_kept(&lib, person_id)?;
-    let before = kept.len();
-    kept.remove(&sample_key(sample_id, model));
-    kept.remove(&sample_key(sample_id, &saved_voice_scope(model)));
-    let removed = usize::from(kept.len() != before);
-    if removed == 0 {
-        return Ok(0);
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person_id)?;
-    }
-    write_kept(tx, person_id, &kept)?;
-    Ok(removed)
+    reopen_kept(tx, person_id, |kept| {
+        let before = kept.len();
+        kept.remove(&sample_key(sample_id, model));
+        kept.remove(&sample_key(sample_id, &saved_voice_scope(model)));
+        Ok(usize::from(kept.len() != before))
+    })
 }
 
 /// Whether `print` is a weak automatic sample still backed by an automatic
@@ -2451,11 +2422,8 @@ pub fn remove_voice_sample(
     // record best-effort), while a post-rename directory-sync failure that
     // already published the deletion preserves both files and returns a usable
     // session Undo receipt.
-    if let Some((before_kept, after_kept)) = updated_kept {
-        if let Some(edit) = &mut tx.review_edit {
-            edit.person(&lib, person_id)?;
-        }
-        write_kept(tx, person_id, &after_kept)?;
+    let rollback_kept = if let Some((before_kept, after_kept)) = updated_kept {
+        commit_kept(tx, person_id, &after_kept)?;
         #[cfg(test)]
         if let Some(hook) = AFTER_REMOVE_SAMPLE_KEPT_WRITE.with(|cell| cell.borrow_mut().take())
             && let Err(error) = hook()
@@ -2463,26 +2431,11 @@ pub fn remove_voice_sample(
             let _ = write_kept(tx, person_id, &before_kept);
             return Err(error);
         }
-        if let Err(error) = tx.save_voiceprints(&vps) {
-            let already_deleted = lib.load_voiceprints(person_id).is_ok_and(|saved| {
-                saved.person_id == *person_id
-                    && !saved.embeddings.iter().any(|e| e.id == removed.id)
-            });
-            if already_deleted {
-                if let Err(sync_err) = fsutil::sync_dir(&lib.person_dir(person_id)) {
-                    tracing::warn!(
-                        person = %person_id,
-                        sample = %removed.id,
-                        error = %sync_err,
-                        "voiceprints replacement succeeded but directory sync failed"
-                    );
-                }
-            } else {
-                let _ = write_kept(tx, person_id, &before_kept);
-                return Err(error);
-            }
-        }
-    } else if let Err(error) = tx.save_voiceprints(&vps) {
+        Some(before_kept)
+    } else {
+        None
+    };
+    if let Err(error) = tx.save_voiceprints(&vps) {
         let already_deleted = lib.load_voiceprints(person_id).is_ok_and(|saved| {
             saved.person_id == *person_id && !saved.embeddings.iter().any(|e| e.id == removed.id)
         });
@@ -2496,6 +2449,9 @@ pub fn remove_voice_sample(
                 );
             }
         } else {
+            if let Some(before_kept) = rollback_kept {
+                let _ = write_kept(tx, person_id, &before_kept);
+            }
             return Err(error);
         }
     }

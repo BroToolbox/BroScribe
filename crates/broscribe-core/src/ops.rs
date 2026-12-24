@@ -3960,11 +3960,18 @@ fn read_review_entries(
     min_speech_s: f64,
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<ReviewEntry>> {
-    let items = if Index::pending_review_state(lib.root())?.rebuild {
-        canonical_review_items(lib, files)?
-    } else {
-        Index::open_unmigrated(lib.root())?.review_queue(None)?
-    };
+    let items =
+        if Index::pending_review_state(lib.root())?.rebuild || !Index::path(lib.root()).exists() {
+            canonical_review_items(lib, files)?
+        } else {
+            match Index::open_unmigrated(lib.root()) {
+                Ok(index) => index.review_queue(None)?,
+                Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => {
+                    canonical_review_items(lib, files)?
+                }
+                Err(error) => return Err(error),
+            }
+        };
     review_entries(lib, items, min_speech_s, files)
 }
 
@@ -4469,14 +4476,7 @@ pub fn review_work_using(
     config: &Config,
     files: &mut ReviewFiles<'_>,
 ) -> Result<ReviewWork> {
-    let queue = match configured_review_queue_using(lib, config, files) {
-        Ok(queue) => queue,
-        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => ReviewQueue {
-            entries: Vec::new(),
-            groups: Ok(Vec::new()),
-        },
-        Err(error) => return Err(error),
-    };
+    let queue = configured_review_queue_using(lib, config, files)?;
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
     let pending_state = Index::pending_review_state(lib.root())?;
@@ -4618,11 +4618,7 @@ pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
 /// recurring voice once. Identity checks, duplicate people, a pending merge
 /// and live reviews are not voices to name and are left out.
 pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
-    let unindexed = || match configured_review_queue(lib, config) {
-        Ok(queue) => Ok(naming_count(&queue, true)),
-        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => Ok(0),
-        Err(error) => Err(error),
-    };
+    let unindexed = || Ok(naming_count(&configured_review_queue(lib, config)?, true));
     let index = match Index::open_readonly(lib.root()) {
         Ok(index) => index,
         Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
@@ -4808,109 +4804,6 @@ fn display_name_for(person: &Person) -> Option<String> {
     }
 }
 
-/// File-backed fallback naming queue when no SQLite index exists yet, applying
-/// the same candidate, placement, and recurring-voice promotion rules as
-/// [`indexed_voice_reviews`].
-fn file_naming_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
-    let min = config.review_min_speech_s();
-    let people: HashMap<PersonId, Person> = lib
-        .list_people()?
-        .into_iter()
-        .map(|person| (person.id.clone(), person))
-        .collect();
-    let mut raw: Vec<(ReviewItem, bool, bool, Option<GroupEvidence>)> = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        let meeting = match lib.load_meeting_without_words_at(&dir) {
-            Ok(meeting) => meeting,
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code(),
-                    "skipping an unreadable meeting in speaker review"
-                );
-                continue;
-            }
-        };
-        let mut evidence: Option<UserSpeakerEvidence> = None;
-        for speaker in effective_speakers(&meeting) {
-            let person = speaker.person_id.as_ref().and_then(|id| people.get(id));
-            let is_candidate =
-                !matches!(speaker.assignment, Assignment::Confirmed | Assignment::Auto)
-                    || person.is_some_and(|p| p.needs_review)
-                    || (speaker.assignment == Assignment::Auto && person.is_none());
-            if !is_candidate {
-                continue;
-            }
-            let talk_s = effective_talk_s(&meeting, speaker.id);
-            let placement = review_placement(Some((&dir, &meeting)), speaker.id, min);
-            if placement == ReviewPlacement::Hidden {
-                continue;
-            }
-            let without_transcript = placement == ReviewPlacement::WithoutTranscript;
-            let too_short = placement == ReviewPlacement::TooShort;
-            let settled =
-                speaker.assignment == Assignment::Auto && person.is_some_and(|p| !p.needs_review);
-            let group_evidence = if !without_transcript && !settled {
-                let ev = evidence.get_or_insert_with(|| UserSpeakerEvidence::of(&meeting));
-                GroupEvidence::for_index_with_evidence(&meeting, speaker.id, ev)?
-            } else {
-                None
-            };
-            let suggested = speaker
-                .suggestion
-                .as_ref()
-                .and_then(|s| people.get(&s.person_id));
-            let item = ReviewItem {
-                meeting_id: meeting.id.clone(),
-                meeting_title: meeting.title.clone(),
-                started_at: meeting.started_at,
-                speaker_id: speaker.id,
-                talk_s,
-                assignment: speaker.assignment,
-                person_id: speaker.person_id.clone(),
-                person_name: person.and_then(display_name_for),
-                score: speaker.score,
-                suggested_person_id: speaker.suggestion.as_ref().map(|s| s.person_id.clone()),
-                suggested_name: suggested.and_then(display_name_for),
-                suggested_score: speaker.suggestion.as_ref().map(|s| s.score),
-            };
-            raw.push((item, without_transcript, too_short, group_evidence));
-        }
-    }
-    raw.sort_by(|a, b| {
-        b.0.talk_s
-            .total_cmp(&a.0.talk_s)
-            .then_with(|| b.0.started_at.cmp(&a.0.started_at))
-            .then_with(|| a.0.meeting_id.cmp(&b.0.meeting_id))
-            .then_with(|| a.0.speaker_id.cmp(&b.0.speaker_id))
-    });
-    let too_short_any = raw.iter().any(|(_, _, too_short, _)| *too_short);
-    let mut entries = Vec::with_capacity(raw.len());
-    let mut grouping = Vec::new();
-    for (item, without_transcript, too_short, evidence) in raw {
-        if let Some(evidence) = evidence {
-            grouping.push((evidence, item.talk_s));
-        }
-        entries.push(ReviewEntry {
-            item,
-            sample_text: Vec::new(),
-            sample_text_error: None,
-            without_transcript,
-            too_short,
-            short_target: None,
-            live_suggestion_lines: None,
-            identity_conflict: None,
-            conflict_names: BTreeMap::new(),
-        });
-    }
-    let model = &config.profile.speaker_embedding;
-    let groups = if too_short_any {
-        identity_review::indexed_groups(grouping, model, config.thresholds(model).as_ref())
-    } else {
-        Ok(Vec::new())
-    };
-    Ok(finish_review_queue(entries, groups, min))
-}
-
 fn meeting_voice_reviews(
     lib: &Library,
     config: &Config,
@@ -4918,7 +4811,7 @@ fn meeting_voice_reviews(
     match indexed_voice_reviews(lib, config)? {
         Some(reviews) => Ok(reviews),
         None => Ok(std::sync::Arc::new(voice_reviews_from_queue(
-            file_naming_queue(lib, config)?,
+            configured_review_queue(lib, config)?,
         ))),
     }
 }
