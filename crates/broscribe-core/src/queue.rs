@@ -3989,12 +3989,7 @@ impl MergeVoiceFence {
         meeting
             .segments
             .iter()
-            .find(|segment| {
-                segment.track == line.track
-                    && segment.start.to_bits() == line.start.to_bits()
-                    && segment.end.to_bits() == line.end.to_bits()
-                    && crate::ops::segment_fingerprint(segment) == fingerprint
-            })
+            .find(|segment| fingerprint.matches_segment(segment))
             .map(|segment| segment.id)
     }
 

@@ -248,8 +248,8 @@ fn write_notes(conn: &Connection, m: &Meeting) -> Result<()> {
 
 /// Deletes the meeting's enrichment rows and FTS entries.
 pub(super) fn delete_rows(conn: &Connection, id: &str) -> Result<()> {
-    super::delete_fts_rows(conn, super::FtsTable::Enrichment, id, PROSE)?;
-    super::delete_fts_rows(conn, super::FtsTable::Enrichment, id, NOTES)?;
+    super::delete_fts_rows(conn, id, PROSE)?;
+    super::delete_fts_rows(conn, id, NOTES)?;
     for table in TABLES {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
@@ -468,7 +468,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
 
 pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        super::delete_fts_rows(conn, super::FtsTable::Enrichment, id, PROSE)?;
+        super::delete_fts_rows(conn, id, PROSE)?;
     }
     let summary: Option<String> = conn
         .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")

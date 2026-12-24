@@ -292,10 +292,7 @@ pub(super) fn forget_identity_checks(tx: &WriteTx<'_>, person: &PersonId) -> Res
 }
 
 fn commit_kept(tx: &mut WriteTx<'_>, person: &PersonId, kept: &Kept) -> Result<()> {
-    let lib = tx.library().clone();
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
+    tx.capture_review_person(person)?;
     write_kept(tx, person, kept)
 }
 

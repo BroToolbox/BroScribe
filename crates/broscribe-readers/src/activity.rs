@@ -152,7 +152,7 @@ impl IntervalBuilder {
     }
 
     /// True once remote participants have been seen on the roster for at least
-    /// [`SILENT_SELECTOR_WARN_S`] without any speaking/active indicator.
+    /// `SILENT_SELECTOR_WARN_S` without any speaking/active indicator.
     pub fn silent_selector_warning(&self) -> bool {
         self.silent_warning
     }

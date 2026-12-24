@@ -2246,29 +2246,23 @@ fn delete_transcript_rows(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) enum FtsTable {
-    Meetings,
-    Enrichment,
-}
-
-/// Deletes one meeting's rows of `kind` from `table` and `meeting_fts_rowids`
-/// via the indexed map rather than scanning the unindexed FTS table.
-pub(super) fn delete_fts_rows(
-    conn: &Connection,
-    table: FtsTable,
-    id: &str,
-    kind: &str,
-) -> Result<()> {
-    let fts_sql = match table {
-        FtsTable::Meetings => {
+/// Deletes one meeting's rows of `kind` from its FTS table and
+/// `meeting_fts_rowids` via the indexed map rather than scanning the
+/// unindexed FTS table.
+fn delete_fts_rows(conn: &Connection, id: &str, kind: &str) -> Result<()> {
+    let fts_sql = match kind {
+        "meeting" => {
             "DELETE FROM meetings_fts WHERE rowid IN (
                  SELECT fts_rowid FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1
              )"
         }
-        FtsTable::Enrichment => {
+        "enrichment" | "note" => {
             "DELETE FROM enrichment_fts WHERE rowid IN (
                  SELECT fts_rowid FROM meeting_fts_rowids WHERE kind = ?2 AND meeting_id = ?1
              )"
+        }
+        other => {
+            return Err(Error::Internal(format!("unknown FTS row kind: {other}")));
         }
     };
     for sql in [
@@ -2290,7 +2284,7 @@ fn delete_meeting_level_rows(conn: &Connection, id: &str) -> Result<bool> {
         conn.execute(&format!("DELETE FROM {table} WHERE meeting_id = ?1"), [id])
             .map_err(db)?;
     }
-    delete_fts_rows(conn, FtsTable::Meetings, id, "meeting")?;
+    delete_fts_rows(conn, id, "meeting")?;
     enrichment::delete_rows(conn, id)?;
     let removed = conn
         .execute("DELETE FROM meetings WHERE id = ?1", [id])
@@ -2980,7 +2974,7 @@ fn projection_json(value: &impl Serialize) -> Result<String> {
 /// tags, participants (names, e-mails, linked people) and named speakers.
 fn refresh_meeting_fts(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
     if delete_existing {
-        delete_fts_rows(conn, FtsTable::Meetings, id, "meeting")?;
+        delete_fts_rows(conn, id, "meeting")?;
     }
     let title: Option<String> = match conn
         .prepare_cached("SELECT title FROM meetings WHERE id = ?1")

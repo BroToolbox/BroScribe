@@ -168,7 +168,7 @@ pub struct Resolution {
 
 impl Resolution {
     /// An empty resolution that clears any non-confirmed assignment.
-    pub const fn none() -> Self {
+    pub(crate) const fn none() -> Self {
         Self {
             assignment: Assignment::None,
             person_id: None,

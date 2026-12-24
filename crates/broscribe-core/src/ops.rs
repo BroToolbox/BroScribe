@@ -627,7 +627,7 @@ fn processed_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId, what: &str) -> Re
 const TITLE_MAX_CHARS: usize = 200;
 
 /// A title as the user typed it, trimmed: non-empty, one line, at most
-/// 200 characters.
+/// `TITLE_MAX_CHARS` characters.
 pub fn validate_title(title: &str) -> Result<String> {
     let title = title.trim();
     if title.is_empty() {
@@ -3960,18 +3960,15 @@ fn read_review_entries(
     min_speech_s: f64,
     files: &mut ReviewFiles<'_>,
 ) -> Result<Vec<ReviewEntry>> {
-    let items =
-        if Index::pending_review_state(lib.root())?.rebuild || !Index::path(lib.root()).exists() {
-            canonical_review_items(lib, files)?
-        } else {
-            match Index::open_unmigrated(lib.root()) {
-                Ok(index) => index.review_queue(None)?,
-                Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => {
-                    canonical_review_items(lib, files)?
-                }
-                Err(error) => return Err(error),
-            }
-        };
+    let items = if Index::pending_review_state(lib.root())?.rebuild {
+        canonical_review_items(lib, files)?
+    } else {
+        match Index::open_unmigrated(lib.root()) {
+            Ok(index) => index.review_queue(None)?,
+            Err(Error::NotFound(_)) => canonical_review_items(lib, files)?,
+            Err(error) => return Err(error),
+        }
+    };
     review_entries(lib, items, min_speech_s, files)
 }
 
@@ -4566,7 +4563,7 @@ pub fn live_reviews_and_namings_indexed(
 pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
     let index = match Index::open_readonly(lib.root()) {
         Ok(index) => index,
-        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => {
+        Err(Error::NotFound(_)) => {
             return Ok(review_work(lib, config)?.decision_count());
         }
         Err(error) => return Err(error),
@@ -4621,7 +4618,7 @@ pub fn voices_needing_names(lib: &Library, config: &Config) -> Result<usize> {
     let unindexed = || Ok(naming_count(&configured_review_queue(lib, config)?, true));
     let index = match Index::open_readonly(lib.root()) {
         Ok(index) => index,
-        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => return unindexed(),
+        Err(Error::NotFound(_)) => return unindexed(),
         Err(error) => return Err(error),
     };
     index.read_snapshot_without_vectors(|| {
@@ -4684,9 +4681,11 @@ static MEETING_VOICE_REVIEWS_CACHE: std::sync::Mutex<
     std::collections::VecDeque<CachedMeetingVoiceReviews>,
 > = std::sync::Mutex::new(std::collections::VecDeque::new());
 
-fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVoiceReview> {
+fn voice_reviews_from_entries(
+    entries: Vec<ReviewEntry>,
+) -> BTreeMap<MeetingId, MeetingVoiceReview> {
     let mut map = BTreeMap::<MeetingId, MeetingVoiceReview>::new();
-    for entry in queue.entries {
+    for entry in entries {
         if entry.too_short {
             map.entry(entry.item.meeting_id)
                 .or_default()
@@ -4702,6 +4701,15 @@ fn voice_reviews_from_queue(queue: ReviewQueue) -> BTreeMap<MeetingId, MeetingVo
     map
 }
 
+fn configured_voice_reviews(
+    lib: &Library,
+    config: &Config,
+) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
+    Ok(std::sync::Arc::new(voice_reviews_from_entries(
+        configured_review_entries_using(lib, config, &mut ReviewFiles::new(lib))?,
+    )))
+}
+
 /// Per-meeting Review placements from an already-open index snapshot, reusing
 /// an 8-entry LRU cache keyed on `(lib_root, IndexRevision, review config)`
 /// whenever no full rebuild is pending, `pending` is empty and no disk probe
@@ -4714,9 +4722,7 @@ pub(crate) fn indexed_meeting_voice_reviews(
     pending_state: &crate::index::PendingReviewState,
 ) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
     if pending_state.rebuild {
-        return Ok(std::sync::Arc::new(voice_reviews_from_queue(
-            configured_review_queue(lib, config)?,
-        )));
+        return configured_voice_reviews(lib, config);
     }
     let pending = &pending_state.meetings;
     let cache_key = if pending.is_empty() {
@@ -4747,7 +4753,7 @@ pub(crate) fn indexed_meeting_voice_reviews(
     }
     let (queue, used_disk_probe) =
         indexed_meeting_naming_queue_tracked(lib, index, config, pending)?;
-    let reviews = std::sync::Arc::new(voice_reviews_from_queue(queue));
+    let reviews = std::sync::Arc::new(voice_reviews_from_entries(queue.entries));
     if let Some(key) = cache_key
         && !used_disk_probe
     {
@@ -4786,9 +4792,7 @@ fn indexed_voice_reviews(
             if !pending_state.rebuild && index.review_evidence_ready()? {
                 indexed_meeting_voice_reviews(lib, &index, config, &pending_state)
             } else {
-                Ok(std::sync::Arc::new(voice_reviews_from_queue(
-                    configured_review_queue(lib, config)?,
-                )))
+                configured_voice_reviews(lib, config)
             }
         })
         .map(Some)
@@ -4810,9 +4814,7 @@ fn meeting_voice_reviews(
 ) -> Result<std::sync::Arc<BTreeMap<MeetingId, MeetingVoiceReview>>> {
     match indexed_voice_reviews(lib, config)? {
         Some(reviews) => Ok(reviews),
-        None => Ok(std::sync::Arc::new(voice_reviews_from_queue(
-            configured_review_queue(lib, config)?,
-        ))),
+        None => configured_voice_reviews(lib, config),
     }
 }
 
