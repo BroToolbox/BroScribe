@@ -823,10 +823,12 @@ pub(super) fn disk_usage(ctx: &mut Ctx<'_>, meetings: bool) -> Result<()> {
     // Unknown counts as separate: never one denominator for two volumes.
     let models_same_volume = broscribe_platform::same_volume(&path, &models).unwrap_or(false);
     let library_total_bytes = breakdown.library_total_bytes();
-    // An empty library has no index to ask.
-    let largest = if meetings && !breakdown.meeting_audio.is_empty() {
-        broscribe_core::index::Index::open_unmigrated(&path)?
-            .largest_meetings(&breakdown.meeting_audio)?
+    let largest = if meetings {
+        broscribe_core::index::Index::largest_meetings_at(
+            &path,
+            &breakdown.meeting_audio,
+            &broscribe_platform::release_layout::is_reparse,
+        )?
     } else {
         Vec::new()
     };

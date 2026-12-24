@@ -4687,8 +4687,9 @@ fn measure_disk_use_snapshot(
         other: library.map(|b| b.other_bytes()),
         largest_meetings: library
             .and_then(|b| {
-                let index = broscribe_core::index::Index::open_unmigrated(root).ok()?;
-                index.largest_meetings(&b.meeting_audio).ok()
+                let is_link = &broscribe_platform::release_layout::is_reparse;
+                broscribe_core::index::Index::largest_meetings_at(root, &b.meeting_audio, is_link)
+                    .ok()
             })
             .unwrap_or_default(),
         library_free,

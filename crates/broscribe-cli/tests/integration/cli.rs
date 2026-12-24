@@ -12154,16 +12154,81 @@ fn disk_usage_names_the_largest_meetings_only_when_asked() {
     // More audio beside a record linked from elsewhere names nobody.
     #[cfg(unix)]
     {
+        use broscribe_core::schema::{Meeting, Source};
         let stray = f.lib().join("2026/01/2026-01-01-0900-stray-ffffff");
         std::fs::create_dir_all(&stray).unwrap();
         std::fs::write(stray.join("audio.wav"), vec![0; 5_000_000]).unwrap();
         let elsewhere = f.tmp.path().join("elsewhere.json");
-        std::fs::write(&elsewhere, r#"{"id":"m-ffffff","title":"Elsewhere"}"#).unwrap();
+        let started = "2026-01-01T09:00:00Z".parse().unwrap();
+        let mut meeting = Meeting::new("m-ffffff".parse().unwrap(), Source::Recording, started);
+        meeting.title = Some("Elsewhere".into());
+        std::fs::write(&elsewhere, serde_json::to_vec(&meeting).unwrap()).unwrap();
         std::os::unix::fs::symlink(&elsewhere, stray.join("meeting.json")).unwrap();
+        // Whoever read the record would have the title.
+        let library = Library::open_existing(f.lib()).unwrap();
+        let read = library.load_meeting_without_segments_at(&stray).unwrap();
+        assert_eq!(read.title, meeting.title);
         let after = f.json(&["library", "disk-usage", "--meetings"]);
         assert_eq!(after["largest_meetings"], named["largest_meetings"]);
         let audio = |report: &Value| report["audio_bytes"].as_u64().unwrap();
         assert_eq!(audio(&after), audio(&named) + 5_000_000);
+    }
+}
+
+/// An index that is a link may belong to another library, and a folder at the
+/// same place in both would take a title from there.
+#[cfg(unix)]
+#[test]
+fn disk_usage_names_no_meeting_from_a_linked_or_missing_index() {
+    use broscribe_core::paths::{INDEX_DB, INDEX_DIR};
+    use broscribe_core::{fsutil, index::Index};
+    use broscribe_platform::release_layout::is_reparse;
+    use std::os::unix::fs::symlink;
+    let (owner, other) = (Fixture::new(), Fixture::new());
+    import_one(&owner, "synthetic-standup.wav");
+    let named = owner.json(&["library", "disk-usage", "--meetings"]);
+    let title = named["largest_meetings"][0]["title"].as_str().unwrap();
+    let home = &Library::open_existing(owner.lib())
+        .unwrap()
+        .list_meeting_dirs()
+        .unwrap()[0];
+    let folder = other.lib().join(home.strip_prefix(owner.lib()).unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("audio.wav"), vec![0; 5000]).unwrap();
+
+    let index = other.lib().join(INDEX_DIR);
+    for linked in ["", INDEX_DIR, INDEX_DB] {
+        if linked == INDEX_DB {
+            std::fs::remove_file(&index).unwrap();
+            std::fs::create_dir(&index).unwrap();
+        }
+        if !linked.is_empty() {
+            symlink(owner.lib().join(linked), other.lib().join(linked)).unwrap();
+        }
+        let report = other.json(&["library", "disk-usage", "--meetings"]);
+        assert_eq!(report["audio_bytes"], 5000, "{linked}");
+        assert_eq!(
+            report["largest_meetings"],
+            serde_json::json!([]),
+            "{linked}"
+        );
+
+        let models = other.tmp.path().join("models");
+        let sizes = fsutil::library_breakdown(&other.lib(), &models, &is_reparse, &mut || Ok(()));
+        let sizes = sizes.unwrap();
+        assert_eq!(sizes.audio_bytes, 5000, "{linked}");
+        let largest = |skip_link: &dyn Fn(&std::fs::Metadata) -> bool| {
+            Index::largest_meetings_at(&other.lib(), &sizes.meeting_audio, skip_link).unwrap()
+        };
+        assert_eq!(largest(&is_reparse), [], "{linked}");
+        // Followed, the link would have named the other library's meeting.
+        if !linked.is_empty() {
+            assert_eq!(
+                largest(&|_| false)[0].title.as_deref(),
+                Some(title),
+                "{linked}"
+            );
+        }
     }
 }
 

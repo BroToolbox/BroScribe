@@ -2889,11 +2889,9 @@ impl UpdateView {
         use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
         let busy = self.busy();
         let locale = i18n::locale(cx);
-        let mut parts = vec![Part::Node(super::search::landing_heading(
-            "updates-title",
+        let mut parts = vec![Part::Node(
             title("updates-title", i18n::t(Key::SettingsPageUpdatesTitle, cx)).aria_level(2),
-            cx,
-        ))];
+        )];
         parts.extend(self.facts(cx));
         match (&self.phase, &self.pending) {
             (Phase::Loading, _) => parts.push(Part::Node(status_line(
@@ -3128,7 +3126,12 @@ impl UpdateView {
 
 impl Render for UpdateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut parts = self.parts(cx).into_iter().map(|part| match part {
+        let mut parts = self.parts(cx).into_iter();
+        let title = parts.next().map(|part| match part {
+            Part::Node(title) => super::search::landing_heading("updates-title", title, cx),
+            Part::Control(control) => control,
+        });
+        let parts = parts.map(|part| match part {
             Part::Node(node) => node.into_any_element(),
             Part::Control(control) => control,
         });
@@ -3151,7 +3154,7 @@ impl Render for UpdateView {
                 crate::ui::kit::stack()
                     .items_stretch()
                     .gap(crate::ui::kit::SPACE_1)
-                    .children(parts.next())
+                    .children(title)
                     .child(intro),
             )
             .child(super::render::settings_group(cx).children(parts))

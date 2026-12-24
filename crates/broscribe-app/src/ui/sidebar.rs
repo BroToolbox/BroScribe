@@ -902,7 +902,7 @@ pub(super) fn render_settings_sidebar(
         let label = i18n::t_in(locale, Key::SettingsSearch);
         // The picker fills its parent, so its height comes from here.
         div().flex_none().w_full().child(
-            Picker::new(
+            Picker::shared(
                 "settings-search",
                 label,
                 settings::search_options(locale),

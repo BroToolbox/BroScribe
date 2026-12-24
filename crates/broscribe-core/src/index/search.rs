@@ -3,7 +3,9 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
@@ -1084,8 +1086,29 @@ impl Index {
 
     /// The ten meetings with the most audio, largest first, of the folders in
     /// [`crate::fsutil::LibraryBreakdown::meeting_audio`]. A folder that isn't
-    /// the home of an indexed meeting is passed over; no record is read.
-    pub fn largest_meetings(&self, folders: &[(PathBuf, u64)]) -> Result<Vec<MeetingAudioUse>> {
+    /// the home of an indexed meeting is passed over; no record is read. None
+    /// without an index, or with one that is a link (`skip_link`, as for the
+    /// breakdown): it could name the meetings of another library.
+    pub fn largest_meetings_at(
+        root: &Path,
+        folders: &[(PathBuf, u64)],
+        skip_link: &dyn Fn(&fs::Metadata) -> bool,
+    ) -> Result<Vec<MeetingAudioUse>> {
+        for path in [root.join(crate::paths::INDEX_DIR), Self::path(root)] {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if skip_link(&meta) => return Ok(Vec::new()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(Error::io_at(&path, e)),
+            }
+        }
+        Self::open_unmigrated(root)?.largest_meetings(folders)
+    }
+
+    pub(super) fn largest_meetings(
+        &self,
+        folders: &[(PathBuf, u64)],
+    ) -> Result<Vec<MeetingAudioUse>> {
         let mut folders: Vec<_> = folders.iter().collect();
         folders.sort_by(|(a, a_bytes), (b, b_bytes)| b_bytes.cmp(a_bytes).then_with(|| a.cmp(b)));
         let mut stmt = self

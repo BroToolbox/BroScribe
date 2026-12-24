@@ -635,19 +635,6 @@ fn read_word_list(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Adds the `words` not already in `into` (case-insensitive); returns how many.
-fn merge_words(into: &mut Vec<String>, words: &[String]) -> usize {
-    let mut seen: std::collections::HashSet<String> = into.iter().map(|x| fold(x)).collect();
-    let mut added = 0;
-    for w in words {
-        if seen.insert(fold(w)) {
-            into.push(w.clone());
-            added += 1;
-        }
-    }
-    added
-}
-
 /// `--enroll-me <meeting|file> --range a-b`: embeds the range outside the
 /// lock, then stores enrollment voiceprints on the Me person.
 fn enroll_me(
@@ -1069,7 +1056,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             }
             // 7. Words.
             if let Some(words) = &words {
-                words_added = merge_words(&mut c.hotwords, words);
+                words_added = c.add_hotwords(words)?;
                 mark(c, "words");
             }
             Ok(())

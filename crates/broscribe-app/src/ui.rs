@@ -1143,10 +1143,11 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((page, heading)) = settings::search_result(result)
-            && let follow_up = SettingsPageFollowUp::Heading(heading)
-            && self.show_settings_page(page, true, follow_up, window, cx)
-        {
+        let Some((page, heading)) = settings::search_result(result) else {
+            return;
+        };
+        let heading = SettingsPageFollowUp::Heading(heading);
+        if self.show_settings_page(page, true, heading, window, cx) {
             self.scroll_settings_sidebar_to(page);
         }
     }

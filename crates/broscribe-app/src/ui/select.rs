@@ -156,6 +156,12 @@ impl Options {
             .filter(|item| item.matches(&folded))
             .cloned()
             .collect();
+        // Enter takes the first row: the title that was typed, then the titles
+        // that contain it, before what only the other words of a row match.
+        self.shown.sort_by_cached_key(|item| {
+            let label = folded_name(&item.label);
+            (label != folded, !label.contains(&folded))
+        });
         if self.language_codes
             && let Some(canonical) = canonical_language_code(code)
             && !self
