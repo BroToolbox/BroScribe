@@ -1547,9 +1547,11 @@ pub fn opened_file_mark(path: &Path, file: &mut fs::File) -> Result<Mark> {
     let mut hash_exact = |file: &mut fs::File, mut remaining: u64| -> Result<()> {
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            let n = file
-                .read(&mut buf[..want])
-                .map_err(|e| Error::io_at(path, e))?;
+            let n = match file.read(&mut buf[..want]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::io_at(path, e)),
+            };
             if n == 0 {
                 return Err(Error::io_at(
                     path,

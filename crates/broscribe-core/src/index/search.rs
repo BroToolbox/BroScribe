@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
@@ -282,6 +281,7 @@ pub enum MetadataMatch {
 }
 
 /// A window text that has no vector yet for the model asked about.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingWindow {
     /// The first meeting (by ID) with a window holding this text.
@@ -1001,8 +1001,14 @@ pub struct FusedRanking {
 }
 
 impl FusedRanking {
+    fn has_identity(snap: &PageSnapshot<'_>) -> bool {
+        !snap.index.instance.is_empty()
+            && snap.vectors.as_ref().is_none_or(|v| !v.instance.is_empty())
+    }
+
     fn matches(&self, snap: &PageSnapshot<'_>) -> bool {
-        self.index == *snap.index
+        Self::has_identity(snap)
+            && self.index == *snap.index
             && self.vectors.as_ref() == snap.vectors
             && self.query == snap.query
     }
@@ -1743,12 +1749,14 @@ impl Index {
             _ => {
                 let ranked = self.fused_ranking(q, fts_text.as_deref(), voices)?;
                 let rows = slice_after(&ranked);
-                *fresh_out = Some(FusedRanking {
-                    index: snap.index.clone(),
-                    vectors: snap.vectors.cloned(),
-                    query: snap.query.to_owned(),
-                    ranked,
-                });
+                if FusedRanking::has_identity(snap) {
+                    *fresh_out = Some(FusedRanking {
+                        index: snap.index.clone(),
+                        vectors: snap.vectors.cloned(),
+                        query: snap.query.to_owned(),
+                        ranked,
+                    });
+                }
                 rows
             }
         };
@@ -2192,36 +2200,6 @@ impl Index {
             .map_err(db)
     }
 
-    /// Indexed meeting folder for `id` when stored as a normal relative path
-    /// under this library whose folder name still matches `id`.
-    pub fn meeting_dir(&self, id: &MeetingId) -> Result<Option<PathBuf>> {
-        let rel: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT dir FROM meetings WHERE id = ?1",
-                [id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        let Some(rel) = rel else {
-            return Ok(None);
-        };
-        let rel_path = Path::new(&rel);
-        if rel.is_empty()
-            || !rel_path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return Ok(None);
-        }
-        let dir = self.lib_root.join(rel_path);
-        if crate::lifecycle::meeting_id_of_folder(&dir).as_ref() != Some(id) {
-            return Ok(None);
-        }
-        Ok(Some(dir))
-    }
-
     /// Whether `windows_text` and `vec.vectors_text` both exist so a full-library
     /// missing-hash diff can run as an ordered covering-index `MERGE (EXCEPT)`.
     fn can_ordered_vector_diff(&self, has_vectors: bool, meeting: Option<&MeetingId>) -> bool {
@@ -2343,7 +2321,7 @@ impl Index {
             return Ok(None);
         }
         let text = window_text(texts.iter().map(String::as_str));
-        if sha256_hex(text.as_bytes()) != expected_sha256 {
+        if text.is_empty() || sha256_hex(text.as_bytes()) != expected_sha256 {
             return Ok(None);
         }
         Ok(Some(text))
@@ -2351,116 +2329,33 @@ impl Index {
 
     /// Distinct non-empty window texts (of one meeting, or all) without a
     /// vector for `model` in the attached cache; every text when the cache
-    /// is not attached. Texts are rebuilt from the utterances with
-    /// [`window_text`] and checked against their stored hash.
+    /// is not attached. Delegates to [`Self::pending_window_refs`] and
+    /// [`Self::load_window_text`] inside one snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pending_windows(
         &self,
         model: &str,
         meeting: Option<&MeetingId>,
     ) -> Result<Vec<PendingWindow>> {
-        let has_vectors = self.ensure_vectors();
-        // For full-library checks with an attached vector cache that has both
-        // covering hash indexes (`windows_text` and `vec.vectors_text`), compute
-        // the missing hashes first via an ordered `MERGE (EXCEPT)` over those
-        // tiny covering indexes rather than probing the inline vector B-tree
-        // once per window.
-        let use_ordered_diff = self.can_ordered_vector_diff(has_vectors, meeting);
-
-        let sql = if use_ordered_diff {
-            let mut sql = Sql::new(
-                "WITH missing AS MATERIALIZED (
-                     SELECT text_sha256
-                     FROM windows INDEXED BY windows_text
-                     WHERE text_sha256 <> ",
-            );
-            let empty = sql.bind(sha256_hex(b""));
-            let m = sql.bind(model.to_owned());
-            sql.push(&format!(
-                "?{empty}
-                     EXCEPT
-                     SELECT text_sha256
-                     FROM vec.vectors INDEXED BY vectors_text
-                     WHERE model = ?{m}
-                     ORDER BY 1
-                 )
-                 SELECT w.meeting_id, w.id, w.text_sha256, u.text
-                 FROM missing x
-                 CROSS JOIN windows w ON w.text_sha256 = x.text_sha256
-                 CROSS JOIN utterances u ON {WINDOW_LINES}
-                 ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id"
-            ));
-            sql
-        } else {
-            let mut sql = Sql::new(format!(
-                "SELECT w.meeting_id, w.id, w.text_sha256, u.text FROM windows w
-                 CROSS JOIN utterances u ON {WINDOW_LINES}"
-            ));
-            let empty = sql.bind(sha256_hex(b""));
-            sql.push(&format!(" WHERE w.text_sha256 <> ?{empty}"));
-            if let Some(id) = meeting {
-                let n = sql.bind(id.as_str().to_owned());
-                sql.push(&format!(" AND w.meeting_id = ?{n}"));
+        self.read_snapshot(|| {
+            let refs = self.pending_window_refs(model, meeting)?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for r in refs {
+                if seen.contains(&r.text_sha256) {
+                    continue;
+                }
+                if let Some(text) = self.load_window_text(&r.window_id, &r.text_sha256)? {
+                    seen.insert(r.text_sha256.clone());
+                    out.push(PendingWindow {
+                        meeting_id: r.meeting_id,
+                        text_sha256: r.text_sha256,
+                        text,
+                    });
+                }
             }
-            if has_vectors {
-                let n = sql.bind(model.to_owned());
-                sql.push(&format!(
-                    " AND NOT EXISTS (SELECT 1 FROM vec.vectors v
-                                      WHERE v.model = ?{n} AND v.text_sha256 = w.text_sha256)"
-                ));
-            }
-            sql.push(" ORDER BY w.meeting_id, w.id, u.start_s, u.segment_id");
-            sql
-        };
-
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-        let mut rows = stmt
-            .query(params_from_iter(sql.params.iter()))
-            .map_err(db)?;
-        let mut cur_meeting = String::new();
-        let mut cur_window = String::new();
-        let mut cur_hash = String::new();
-        let mut cur_texts: Vec<String> = Vec::new();
-        let flush_window = |meeting: &str,
-                            hash: &str,
-                            texts: &mut Vec<String>,
-                            seen: &mut HashSet<String>,
-                            out: &mut Vec<PendingWindow>|
-         -> Result<()> {
-            if texts.is_empty() {
-                return Ok(());
-            }
-            let text = window_text(texts.iter().map(String::as_str));
-            texts.clear();
-            // A window whose utterances no longer give its hash (duplicate
-            // segment IDs) is skipped rather than cached under a wrong key.
-            if sha256_hex(text.as_bytes()) == hash && seen.insert(hash.to_owned()) {
-                out.push(PendingWindow {
-                    meeting_id: meeting_id(meeting)?,
-                    text_sha256: hash.to_owned(),
-                    text,
-                });
-            }
-            Ok(())
-        };
-        while let Some(row) = rows.next().map_err(db)? {
-            let win_ref = row
-                .get_ref(1)
-                .map_err(db)?
-                .as_str()
-                .map_err(|e| bad_row("window ID", e))?;
-            if cur_texts.is_empty() || cur_window != win_ref {
-                flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
-                cur_meeting = row.get(0).map_err(db)?;
-                cur_window.clear();
-                cur_window.push_str(win_ref);
-                cur_hash = row.get(2).map_err(db)?;
-            }
-            cur_texts.push(row.get(3).map_err(db)?);
-        }
-        flush_window(&cur_meeting, &cur_hash, &mut cur_texts, &mut seen, &mut out)?;
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Distinct non-empty meeting apps, sorted case-insensitively.

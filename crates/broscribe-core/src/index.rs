@@ -72,11 +72,13 @@ pub use page::{
     MAX_PAGE_SIZE, Page, PageCursor,
 };
 pub use schema::INDEX_SCHEMA_VERSION;
+#[cfg(any(test, feature = "test-support"))]
+pub use search::PendingWindow;
 pub use search::{
     ActionMeeting, CatalogCursor, CatalogPage, FusedRanking, MeetingHit, MeetingOrder,
-    MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindow, PendingWindowRef,
-    PersonMeetingCandidate, PersonRelation, PersonSearchHit, PersonSummary, QueryVector,
-    ReviewItem, SearchHit, SearchMode, SearchQuery, SharedMeeting, fts_query,
+    MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindowRef, PersonMeetingCandidate,
+    PersonRelation, PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode,
+    SearchQuery, SharedMeeting, fts_query,
 };
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
@@ -1782,6 +1784,8 @@ fn check_version(v: u32) -> Result<()> {
     }
 }
 
+const WAL_JOURNAL_SIZE_LIMIT: i64 = 16 * 1024 * 1024;
+
 /// Upgrades a migratable index (`kept`, its stored version) in place in an
 /// IMMEDIATE transaction (re-checking the version inside it: another
 /// connection may have upgraded it meanwhile) and returns the version now
@@ -1795,6 +1799,9 @@ fn migrate_if_writable(conn: &mut Connection, kept: u32) -> Result<u32> {
             Some(ErrorCode::ReadOnly | ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
         )
     };
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
+    ));
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if cannot_write(&e) => return Ok(kept),
@@ -2171,9 +2178,9 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     )
     .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-    conn.execute_batch(
-        "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 16777216;",
-    )
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
+    ))
     .map_err(db)?;
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {

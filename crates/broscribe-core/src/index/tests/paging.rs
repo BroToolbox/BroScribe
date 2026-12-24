@@ -1042,5 +1042,51 @@ fn search_page_cached_reuses_ranking_across_pages_and_invalidates_on_mismatch() 
         .search_page_cached(&q, &CursorRequest::first(2), Some(&ranking))
         .unwrap();
     assert_eq!(fused_ranking_calls(), 2);
-    assert!(refreshed.is_some());
+    let refreshed = refreshed.expect("more pages follow");
+    drop(r);
+
+    // Mutating broscribe.sqlite (index revision) also invalidates the cached ranking.
+    lib.write(|tx| {
+        let mut idx = Index::open(tx.root())?;
+        idx.remove_meeting(tx, &mid("m-000003"))?;
+        Ok(())
+    })
+    .unwrap();
+    let r = reader(&lib);
+    let (_, after_index_write) = r
+        .search_page_cached(&q, &CursorRequest::first(2), Some(&refreshed))
+        .unwrap();
+    assert_eq!(fused_ranking_calls(), 3);
+    assert!(after_index_write.is_some());
+}
+
+#[test]
+fn search_page_cached_refuses_empty_legacy_instance_reuse() {
+    let (_tmp1, lib1) = paging_library();
+    let (_tmp2, lib2) = paging_library();
+    for lib in [&lib1, &lib2] {
+        Connection::open(Index::path(lib.root()))
+            .unwrap()
+            .execute(
+                "DELETE FROM meta WHERE key IN ('instance', 'cursor_secret', 'revision')",
+                [],
+            )
+            .unwrap();
+    }
+    let q = SearchQuery {
+        text: Some("budget".into()),
+        mode: SearchMode::Hybrid,
+        ..SearchQuery::default()
+    };
+    reset_fused_ranking_calls();
+    let (p1, ranking1) = reader(&lib1)
+        .search_page_cached(&q, &CursorRequest::first(2), None)
+        .unwrap();
+    assert!(p1.next_cursor.is_some());
+    assert!(ranking1.is_none());
+    let (_, ranking2) = reader(&lib2)
+        .search_page_cached(&q, &CursorRequest::first(2), ranking1.as_ref())
+        .unwrap();
+    assert!(ranking2.is_none());
+    assert_eq!(fused_ranking_calls(), 2);
 }

@@ -3323,11 +3323,8 @@ impl ReviewEdit {
                         true,
                     )?;
                 }
-                let revision = match &meeting_revision {
-                    Some(rev) => rev,
-                    None => meeting_revision
-                        .insert(crate::publication::TranscriptRevision::capture(&meeting)?),
-                };
+                let revision = meeting_revision
+                    .insert(crate::publication::TranscriptRevision::capture(&meeting)?);
                 let _ = super::withdraw_line_samples(tx, before, &meeting, Some(revision))?;
             }
             let mut dispatch_confirmations = self.line_merge;

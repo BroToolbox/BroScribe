@@ -3448,6 +3448,25 @@ fn open_rw_sets_wal_journal_size_limit() {
 }
 
 #[test]
+fn open_readonly_migration_sets_wal_journal_size_limit() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let idx = Index::open_readonly(lib.root()).unwrap();
+    let limit: i64 = idx
+        .conn
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, 16 * 1024 * 1024);
+}
+
+#[test]
 fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallback() {
     let (_tmp, lib) = setup();
     let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
@@ -3492,6 +3511,21 @@ fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallbac
         ro.load_window_text(&second_win, &shared_hash).unwrap(),
         Some("shared fallback phrase".into())
     );
+    // Whitespace-only utterances normalize to empty text and must return None
+    // even when expected_sha256 is the empty-string hash.
+    drop(ro);
+    let rw = Index::open(lib.root()).unwrap();
+    rw.conn
+        .execute(
+            "UPDATE utterances SET text = '   \t\n  ' WHERE window_id = ?1",
+            [&first_win],
+        )
+        .unwrap();
+    drop(rw);
+    let ro = reader(&lib);
+    let empty_hash = crate::schema::sha256_hex(b"");
+    assert_eq!(ro.load_window_text(&first_win, &empty_hash).unwrap(), None);
+
     // Single-meeting refs only return that meeting's windows.
     let m2_refs = ro.pending_window_refs("m-a", Some(&mid(M2))).unwrap();
     assert!(!m2_refs.is_empty());
