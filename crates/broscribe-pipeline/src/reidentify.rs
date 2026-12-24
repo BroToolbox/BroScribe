@@ -50,7 +50,7 @@ use broscribe_core::queue::{LeaseHandle, Next, Queue};
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use chrono::TimeDelta;
 
-use crate::reresolve::{self, Evidence, Repaired, Visit};
+use crate::reresolve::{self, Evidence, MAX_FAST_BATCH_TIME, Repaired, Visit};
 
 #[cfg(test)]
 type PlannedPublishHook = Box<dyn FnOnce(&MeetingId)>;
@@ -107,7 +107,7 @@ pub fn run(
         cached_config: None,
     };
     loop {
-        match lib.write(|tx| state.step(tx, lease, data_dir))? {
+        match lib.write_batch_turn(|tx| state.step(tx, lease, data_dir))? {
             Step::Continue(None) => {}
             Step::Continue(Some(line)) => progress(&line),
             Step::Stop { message, continues } => {
@@ -324,7 +324,6 @@ impl Run<'_> {
         // this single write so unchanged sweeps avoid per-meeting lock and
         // fsync overhead while keeping library lock hold time bounded.
         const MAX_FAST_VISITS_PER_WRITE: usize = 40;
-        const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
         let batch_start = std::time::Instant::now();
         let mut batch_visits = 0usize;
         let mut active_jobs: Option<broscribe_core::queue::ActiveJobSnapshot> = None;
@@ -439,7 +438,7 @@ impl Run<'_> {
             };
             let visit = match visit {
                 Some(visit) => visit,
-                None => reresolve::visit_with_active_jobs(
+                None => reresolve::visit(
                     tx,
                     self.meetings.as_ref().expect("loaded above"),
                     &meeting,
@@ -448,8 +447,7 @@ impl Run<'_> {
                     &config.live,
                     config.readers.speaker_activity_mode(),
                     &mut kept_captions,
-                    active_jobs.as_ref(),
-                    true,
+                    active_jobs.as_ref().expect("read above"),
                 )?,
             };
             let flush_now = match visit {

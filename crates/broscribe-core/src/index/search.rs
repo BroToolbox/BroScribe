@@ -3059,6 +3059,7 @@ impl Index {
 
     pub fn review_evidence_ready(&self) -> Result<bool> {
         Ok(self.version >= REVIEW_EVIDENCE_VERSION
+            && super::schema::is_complete(&self.conn)?
             && !super::schema::review_rebuild_required(&self.conn)?)
     }
 

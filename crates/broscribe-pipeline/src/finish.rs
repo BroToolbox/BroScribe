@@ -12,13 +12,15 @@ use broscribe_core::index::Index;
 use broscribe_core::learning::evidence_fingerprint;
 use broscribe_core::library::is_meeting_home;
 use broscribe_core::ops;
-use broscribe_core::schema::{Assignment, Centroid, Meeting, ProcessingStatus, SpeakerGroup};
+use broscribe_core::schema::{
+    Assignment, Centroid, Meeting, ProcessingStatus, Source, SpeakerGroup,
+};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 use chrono::{DateTime, FixedOffset};
 
 use crate::manifest::fold;
 
-pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
+fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
     let path = dir.join(broscribe_core::paths::MEETING_JSON);
     if !broscribe_core::cleanup::regular_file(&path).unwrap_or(false) {
         return None;
@@ -27,93 +29,165 @@ pub(crate) fn meeting_json_version(dir: &Path) -> Option<FileVersion> {
     FileVersion::from_file(&file).ok()
 }
 
-/// File-version-keyed lookup of existing meetings by `recording.sha256`,
-/// avoiding repeated full-library `meeting.json` parses during folder imports.
+/// What a lookup compares of one meeting to find an import's or recording's
+/// own.
+#[derive(PartialEq)]
+pub(crate) struct KnownMeeting {
+    dir: PathBuf,
+    /// `None` when the file changed while it was read: read it again.
+    version: Option<FileVersion>,
+    /// What a copy holds must not decide what the meeting accepts.
+    home: bool,
+    pub(crate) id: MeetingId,
+    pub(crate) source: Source,
+    pub(crate) source_id: Option<String>,
+    pub(crate) started_at: DateTime<FixedOffset>,
+    pub(crate) sha256: Option<String>,
+    pub(crate) source_sha256: Option<String>,
+}
+
+/// The library's meetings as the duplicate lookups see them, kept by one
+/// import, folder, manifest or recording: its next lookup, under the library
+/// lock, reads only the meeting files that are new, changed or unreadable.
 #[derive(Default)]
-pub(crate) struct ShaLookupCache {
-    entries: HashMap<PathBuf, (FileVersion, Option<String>)>,
-    by_sha: HashMap<String, PathBuf>,
+pub(crate) struct KnownMeetings {
+    /// In folder order, so the first match is that of a full scan.
+    meetings: Vec<KnownMeeting>,
     unreadable: Vec<(PathBuf, broscribe_core::Error)>,
 }
 
-impl ShaLookupCache {
-    fn refresh(&mut self, lib: &Library) -> Result<()> {
+impl KnownMeeting {
+    fn of(dir: PathBuf, version: Option<FileVersion>, meeting: &Meeting) -> Self {
+        let recording = meeting.recording.as_ref();
+        Self {
+            version,
+            home: is_meeting_home(&dir, &meeting.id),
+            dir,
+            id: meeting.id.clone(),
+            source: meeting.source,
+            source_id: meeting.source_id.clone(),
+            started_at: meeting.started_at,
+            sha256: recording.map(|r| r.sha256.clone()),
+            source_sha256: recording.and_then(|r| r.source_sha256.clone()),
+        }
+    }
+}
+
+impl KnownMeetings {
+    pub(crate) fn refresh(&mut self, lib: &Library) -> Result<()> {
         let dirs = lib.list_meeting_dirs()?;
-        let mut next_entries = HashMap::with_capacity(dirs.len());
-        self.by_sha.clear();
+        let mut before: HashMap<_, _> = std::mem::take(&mut self.meetings)
+            .into_iter()
+            .map(|known| (known.dir.clone(), known))
+            .collect();
         self.unreadable.clear();
         for dir in dirs {
-            let ver = meeting_json_version(&dir);
-            if let Some(ver) = ver
-                && let Some((cached_ver, sha)) = self.entries.get(&dir)
-                && *cached_ver == ver
+            let version = meeting_json_version(&dir);
+            if let Some(known) = before.remove(&dir)
+                && version.is_some()
+                && known.version == version
             {
-                if let Some(sha) = sha {
-                    self.by_sha
-                        .entry(sha.clone())
-                        .or_insert_with(|| dir.clone());
-                }
-                next_entries.insert(dir, (ver, sha.clone()));
+                self.meetings.push(known);
                 continue;
             }
             match lib.load_meeting_without_segments_at(&dir) {
                 Ok(m) => {
-                    let sha = m
-                        .recording
-                        .as_ref()
-                        .filter(|_| is_meeting_home(&dir, &m.id))
-                        .map(|r| r.sha256.clone());
-                    if let Some(sha) = &sha {
-                        self.by_sha
-                            .entry(sha.clone())
-                            .or_insert_with(|| dir.clone());
-                    }
-                    if let Some(ver) = ver
-                        && meeting_json_version(&dir) == Some(ver)
-                    {
-                        next_entries.insert(dir, (ver, sha));
-                    }
+                    let version = version.filter(|v| meeting_json_version(&dir) == Some(*v));
+                    self.meetings.push(KnownMeeting::of(dir, version, &m));
                 }
-                Err(error) => {
-                    self.unreadable.push((dir, error));
-                }
+                Err(error) => self.unreadable.push((dir, error)),
             }
         }
-        self.entries = next_entries;
         Ok(())
     }
 
-    pub(crate) fn find_meeting_by_sha(
+    /// The first meeting `matches` accepts, in its own folder, and its place.
+    pub(crate) fn first(
+        &self,
+        matches: impl Fn(&KnownMeeting) -> bool,
+    ) -> Option<(usize, &KnownMeeting)> {
+        let mut meetings = self.meetings.iter().enumerate();
+        meetings.find(|(_, m)| m.home && matches(m))
+    }
+
+    /// Loads the meeting at `place`. `None` when its file no longer holds what
+    /// was compared: an equal version cannot prove that where file times are
+    /// coarse. The place then holds what the file does, to look again.
+    pub(crate) fn load(&mut self, lib: &Library, place: usize) -> Result<Option<Meeting>> {
+        let known = &self.meetings[place];
+        let meeting = lib.load_meeting_at(&known.dir)?;
+        let now = KnownMeeting::of(known.dir.clone(), known.version, &meeting);
+        if now == *known {
+            return Ok(Some(meeting));
+        }
+        self.meetings[place] = KnownMeeting {
+            version: None,
+            ..now
+        };
+        Ok(None)
+    }
+
+    /// The first unreadable folder that may be the meeting sought: `judge`
+    /// tells why (`None`: it is proven to be another one).
+    pub(crate) fn suspect(
+        &self,
+        judge: impl Fn(&Path) -> Result<Option<Suspicion>>,
+    ) -> Result<Option<(&Path, &broscribe_core::Error, Suspicion)>> {
+        for (dir, error) in &self.unreadable {
+            if let Some(why) = judge(dir)? {
+                return Ok(Some((dir, error, why)));
+            }
+            tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+        }
+        Ok(None)
+    }
+
+    /// The first readable meeting `matches` accepts. Unreadable meeting files
+    /// are skipped (logged without their path) unless `judge` says that folder
+    /// may be the very meeting sought; then, when no readable meeting matches,
+    /// the lookup fails (`invalid_input` naming the folder) so the caller
+    /// never creates a duplicate of a meeting it cannot read.
+    pub(crate) fn find(
+        &mut self,
+        lib: &Library,
+        matches: impl Fn(&KnownMeeting) -> bool,
+        judge: impl Fn(&Path) -> Result<Option<Suspicion>>,
+    ) -> Result<Option<Meeting>> {
+        self.refresh(lib)?;
+        while let Some((place, _)) = self.first(&matches) {
+            if let Some(meeting) = self.load(lib, place)? {
+                return Ok(Some(meeting));
+            }
+        }
+        match self.suspect(judge)? {
+            Some((dir, error, why)) => Err(why.refusal(dir, error, "this meeting")),
+            None => Ok(None),
+        }
+    }
+
+    /// The meeting whose recording has this content hash. An unreadable
+    /// `meeting.json` of another meeting never blocks the lookup once its
+    /// files prove that it is another meeting ([`suspicion`]); one that may be
+    /// this file's own meeting — its folder holds audio of exactly this
+    /// content (`bytes` long, hashing to `sha256`), its files still name this
+    /// hash, or nothing it keeps rules it out — is reported instead of letting
+    /// the caller import the file a second time.
+    pub(crate) fn find_by_sha(
         &mut self,
         lib: &Library,
         sha256: &str,
         bytes: u64,
     ) -> Result<Option<Meeting>> {
-        self.refresh(lib)?;
-        if let Some(dir) = self.by_sha.get(sha256) {
-            return Ok(Some(lib.load_meeting_at(dir)?));
-        }
-        let mut suspect = None;
-        for (dir, error) in &self.unreadable {
-            if suspect.is_none() {
-                let why = if holds_audio(dir, sha256, bytes)? {
-                    Some(Suspicion::Named)
-                } else {
-                    suspicion(dir, Sought::Recording(sha256))
-                };
-                if let Some(why) = why {
-                    suspect = Some((dir, error, why));
-                } else {
-                    tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
+        self.find(
+            lib,
+            |m| m.sha256.as_deref() == Some(sha256),
+            |dir| {
+                if holds_audio(dir, sha256, bytes)? {
+                    return Ok(Some(Suspicion::Named));
                 }
-            } else {
-                tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
-            }
-        }
-        match suspect {
-            Some((dir, error, why)) => Err(why.refusal(dir, error, "this meeting")),
-            None => Ok(None),
-        }
+                Ok(suspicion(dir, Sought::Recording(sha256)))
+            },
+        )
     }
 }
 
@@ -145,76 +219,6 @@ impl CachedPeopleSamples {
     }
 }
 
-/// The meeting whose recording has this content hash. An unreadable
-/// `meeting.json` of another meeting never blocks the lookup once its files
-/// prove that it is another meeting ([`suspicion`]); one that may be this
-/// file's own meeting — its folder holds audio of exactly this content
-/// (`bytes` long, hashing to `sha256`), its files still name this hash, or
-/// nothing it keeps rules it out — is reported instead of letting the
-/// caller import the file a second time.
-pub(crate) fn find_meeting_by_sha(
-    lib: &Library,
-    sha256: &str,
-    bytes: u64,
-) -> Result<Option<Meeting>> {
-    find_meeting_judged(
-        lib,
-        |m| m.recording.as_ref().is_some_and(|r| r.sha256 == sha256),
-        |dir| {
-            if holds_audio(dir, sha256, bytes)? {
-                return Ok(Some(Suspicion::Named));
-            }
-            Ok(suspicion(dir, Sought::Recording(sha256)))
-        },
-    )
-}
-
-/// The first readable meeting `matches` accepts, in its own folder: a copy
-/// decides nothing. Unreadable meeting files are
-/// isolated: skipped (logged without their path) unless `could_be(dir)` says
-/// that folder may be the very meeting sought; then, when no readable meeting
-/// matches, the lookup fails (`invalid_input` naming the folder) so the
-/// caller never creates a duplicate of a meeting it cannot read.
-pub(crate) fn find_meeting(
-    lib: &Library,
-    matches: impl Fn(&Meeting) -> bool,
-    could_be: impl Fn(&Path) -> Result<bool>,
-) -> Result<Option<Meeting>> {
-    find_meeting_judged(lib, matches, |dir| {
-        Ok(could_be(dir)?.then_some(Suspicion::Named))
-    })
-}
-
-/// [`find_meeting`], with `judge` telling why an unreadable folder may be
-/// the meeting sought (`None`: it is proven to be another one).
-fn find_meeting_judged(
-    lib: &Library,
-    matches: impl Fn(&Meeting) -> bool,
-    judge: impl Fn(&Path) -> Result<Option<Suspicion>>,
-) -> Result<Option<Meeting>> {
-    let mut suspect = None;
-    for dir in lib.list_meeting_dirs()? {
-        let error = match lib.load_meeting_without_words_at(&dir) {
-            Ok(m) if matches(&m) && is_meeting_home(&dir, &m.id) => {
-                return Ok(Some(lib.load_meeting_at(&dir)?));
-            }
-            Ok(_) => continue,
-            Err(error) => error,
-        };
-        if suspect.is_none()
-            && let Some(why) = judge(&dir)?
-        {
-            suspect = Some((dir, error, why));
-        } else {
-            tracing::warn!(code = error.code(), "skipping an unreadable meeting file");
-        }
-    }
-    match suspect {
-        Some((dir, error, why)) => Err(why.refusal(&dir, &error, "this meeting")),
-        None => Ok(None),
-    }
-}
-
 /// Whether meeting folder `dir` holds an `audio.*` file with this content.
 pub(crate) fn holds_audio(dir: &Path, sha256: &str, bytes: u64) -> Result<bool> {
     let entries = match std::fs::read_dir(dir) {
@@ -243,7 +247,7 @@ pub(crate) fn holds_audio(dir: &Path, sha256: &str, bytes: u64) -> Result<bool> 
 /// cannot be read ([`suspicion`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Sought<'a> {
-    /// A meeting whose `recording.sha256` is this ([`find_meeting_by_sha`]).
+    /// A meeting whose `recording.sha256` is this ([`KnownMeetings::find_by_sha`]).
     Recording(&'a str),
     /// A manifest entry's meeting: its `recording.sha256` or original
     /// multi-source fingerprint (`recording.source_sha256`) is one of
@@ -1381,7 +1385,9 @@ pub(crate) mod unreadable_lookup_tests {
         unreadable(&fixture, None);
         let (sha, bytes) = new_recording(&fixture);
         assert_eq!(
-            find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap(),
+            KnownMeetings::default()
+                .find_by_sha(&fixture.lib, &sha, bytes)
+                .unwrap(),
             None
         );
         // Every version of meeting.md records the recording's hash, all
@@ -1389,7 +1395,9 @@ pub(crate) mod unreadable_lookup_tests {
         // proves the folder is another meeting.
         strip_provenance(&dir);
         assert_eq!(
-            find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap(),
+            KnownMeetings::default()
+                .find_by_sha(&fixture.lib, &sha, bytes)
+                .unwrap(),
             None
         );
     }
@@ -1413,12 +1421,16 @@ pub(crate) mod unreadable_lookup_tests {
         );
         assert_ne!(pending, md);
         std::fs::write(&md_path, pending).unwrap();
-        let error = find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap_err();
+        let error = KnownMeetings::default()
+            .find_by_sha(&fixture.lib, &sha, bytes)
+            .unwrap_err();
         assert_eq!(error.code(), "invalid_input");
         assert!(error.to_string().contains("rule out"), "{error}");
         // Neither does a missing one.
         std::fs::remove_file(&md_path).unwrap();
-        let error = find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap_err();
+        let error = KnownMeetings::default()
+            .find_by_sha(&fixture.lib, &sha, bytes)
+            .unwrap_err();
         assert_eq!(error.code(), "invalid_input");
         let message = error.to_string();
         assert!(message.contains(&dir.display().to_string()), "{message}");
@@ -1426,7 +1438,8 @@ pub(crate) mod unreadable_lookup_tests {
         // A damaged meeting.md proves nothing either.
         std::fs::write(dir.join(broscribe_core::paths::MEETING_MD), b"---\nid: [\n").unwrap();
         assert_eq!(
-            find_meeting_by_sha(&fixture.lib, &sha, bytes)
+            KnownMeetings::default()
+                .find_by_sha(&fixture.lib, &sha, bytes)
                 .unwrap_err()
                 .code(),
             "invalid_input"
@@ -1434,7 +1447,9 @@ pub(crate) mod unreadable_lookup_tests {
         // Removing the damaged meeting.json, as the refusal says, unblocks it.
         std::fs::remove_file(dir.join(broscribe_core::paths::MEETING_JSON)).unwrap();
         assert_eq!(
-            find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap(),
+            KnownMeetings::default()
+                .find_by_sha(&fixture.lib, &sha, bytes)
+                .unwrap(),
             None
         );
     }
@@ -1446,7 +1461,9 @@ pub(crate) mod unreadable_lookup_tests {
         let source = fixture.input.join("same.wav");
         std::fs::write(&source, b"same recording").unwrap();
         let (sha, bytes) = crate::audio::file_sha256(&source).unwrap();
-        let error = find_meeting_by_sha(&fixture.lib, &sha, bytes).unwrap_err();
+        let error = KnownMeetings::default()
+            .find_by_sha(&fixture.lib, &sha, bytes)
+            .unwrap_err();
         assert_eq!(error.code(), "invalid_input");
         assert!(
             error.to_string().contains(&dir.display().to_string()),
@@ -1480,7 +1497,8 @@ pub(crate) mod unreadable_lookup_tests {
                 tx.save_meeting(&meeting)
             })
             .unwrap();
-        let found = find_meeting_by_sha(&fixture.lib, &sha, bytes)
+        let found = KnownMeetings::default()
+            .find_by_sha(&fixture.lib, &sha, bytes)
             .unwrap()
             .unwrap();
         assert_eq!(found.id, meeting.id);
@@ -1492,14 +1510,26 @@ pub(crate) mod unreadable_lookup_tests {
         std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
         meeting.title = Some("Current".into());
         fixture.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-        let mut cache = ShaLookupCache::default();
+        let mut cache = KnownMeetings::default();
         for found in [
-            find_meeting_by_sha(&fixture.lib, &sha, bytes),
-            cache.find_meeting_by_sha(&fixture.lib, &sha, bytes),
-            cache.find_meeting_by_sha(&fixture.lib, &sha, bytes),
+            cache.find_by_sha(&fixture.lib, &sha, bytes),
+            cache.find_by_sha(&fixture.lib, &sha, bytes),
         ] {
             assert_eq!(found.unwrap().unwrap().title.as_deref(), Some("Current"));
         }
+    }
+
+    #[test]
+    fn a_match_is_compared_again_with_the_file_it_loads() {
+        let fixture = Fixture::new();
+        crate::testutil::add_other_meetings(&fixture.lib, 1);
+        let mut known = KnownMeetings::default();
+        known.refresh(&fixture.lib).unwrap();
+        // As if the file had changed under an equal version.
+        known.meetings[0].sha256 = Some("a".repeat(64));
+        let found = known.find_by_sha(&fixture.lib, &"a".repeat(64), 1);
+        assert_eq!(found.unwrap(), None);
+        assert!(known.meetings[0].version.is_none(), "it is read again");
     }
 
     #[test]

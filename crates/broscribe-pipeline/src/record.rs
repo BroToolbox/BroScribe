@@ -1,5 +1,6 @@
 //! Lossless two-track recording jobs. Inference and encoding run outside the
 //! library lock; only a verified, committed final recording releases its journal.
+use crate::finish::{KnownMeetings, Suspicion};
 use crate::{
     Env, Recognition,
     analyze::{self, Analysis, AnalyzeOptions},
@@ -570,10 +571,11 @@ fn run_recording(
             broscribe_core::lifecycle::discard_fenced(library, root, &input.session_id)
         })
     };
+    let mut known = KnownMeetings::default();
     // A folder left without its manifest (an interrupted cleanup or a deleted
     // recording) is not a capture: the saved meeting decides.
     let existing = if let Ok(manifest) = &manifest {
-        session_meeting(env.lib, &source_id, manifest.started_at)?
+        session_meeting(&mut known, env.lib, &source_id, manifest.started_at)?
     } else if !provisional
         && !broscribe_core::lifecycle::journal_manifest_present(&input.journal_dir)?
         && !discarded(env.lib.root())
@@ -803,6 +805,7 @@ fn run_recording(
         encoded: scratch.as_ref(),
         evidence: &evidence,
         retained: &std::cell::RefCell::new(kept),
+        known: &std::cell::RefCell::new(known),
         saving,
     };
     // Encoded and verified once; a pass analysed again reuses it.
@@ -1080,6 +1083,7 @@ struct Pass<'a> {
     encoded: Option<&'a crate::import::StagedAudio>,
     evidence: &'a JournalEvidence,
     retained: &'a std::cell::RefCell<Vec<cleanup::LeftItem>>,
+    known: &'a std::cell::RefCell<KnownMeetings>,
     saving: &'a dyn Fn(),
 }
 
@@ -1182,6 +1186,7 @@ fn publish_pass(
         encoded,
         evidence,
         retained: kept,
+        known,
         saving,
     } = *pass;
     let model = models.embedder.model_id().to_owned();
@@ -1450,7 +1455,12 @@ fn publish_pass(
                 "the recording journal was replaced".into(),
             ));
         }
-        let current = session_meeting(tx.library(), source_id, manifest.started_at)?;
+        let current = session_meeting(
+            &mut known.borrow_mut(),
+            tx.library(),
+            source_id,
+            manifest.started_at,
+        )?;
         if let Some(current) = &current
             && (current.processing.status == ProcessingStatus::Done
                 || (provisional && current.duration_s > meeting.duration_s))
@@ -1751,12 +1761,13 @@ fn publish_pass(
 /// start minute (`started`) may be this session's own meeting, so the lookup
 /// fails rather than publishing a second meeting for the session.
 fn session_meeting(
-    lib: &broscribe_core::Library,
+    known: &mut KnownMeetings,
+    lib: &Library,
     source_id: &str,
     started: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Meeting>> {
     let prefix = started.format("%Y-%m-%d-%H%M").to_string();
-    crate::finish::find_meeting(
+    known.find(
         lib,
         |m| {
             m.source == Source::Recording
@@ -1767,7 +1778,8 @@ fn session_meeting(
             Ok(dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| name.starts_with(&prefix)))
+                .is_some_and(|name| name.starts_with(&prefix))
+                .then_some(Suspicion::Named))
         },
     )
 }
@@ -8110,6 +8122,36 @@ mod tests {
             journal_dir: dir.to_owned(),
             cutoff: None,
         }
+    }
+
+    #[test]
+    fn a_finished_recording_reads_each_other_meeting_once() {
+        let reads = |others| {
+            let mut fixture = Fixture::new();
+            fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+            crate::testutil::add_other_meetings(&fixture.lib, others);
+            let mut writer = writer(&fixture);
+            for track in CaptureTrack::ALL {
+                writer.append(track, 0, &speech(2.0, -18.0, 3)).unwrap();
+            }
+            let dir = writer.dir().to_owned();
+            writer.finish(2_000_000_000, "user").unwrap();
+            let input = final_input(&dir);
+            let lease = claim(&fixture, &input, false);
+            let before = broscribe_core::library::meeting_reads();
+            run(
+                &fixture.env(),
+                &mut models(),
+                &lease,
+                &input,
+                false,
+                &FakeEncoder::default(),
+                &NoQuery,
+            )
+            .unwrap();
+            broscribe_core::library::meeting_reads() - before
+        };
+        assert_eq!(reads(5) - reads(0), 5);
     }
 
     #[test]
