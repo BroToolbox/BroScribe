@@ -71,12 +71,12 @@ impl<'a> From<&'a String> for StepAction<'a> {
 }
 
 #[derive(Debug)]
-struct StepError {
+pub(super) struct StepError {
     error: Error,
     detail: Option<(UninstallDetail, Option<PathBuf>)>,
 }
 
-type StepResult<T> = std::result::Result<T, StepError>;
+pub(super) type StepResult<T> = std::result::Result<T, StepError>;
 
 impl StepError {
     fn known(detail: UninstallDetail, path: Option<PathBuf>) -> Self {
@@ -1103,15 +1103,11 @@ pub(super) fn clean_journal_files(
     data: &Path,
     discard_unsaved: bool,
     apply: bool,
-) -> Result<BTreeSet<PathBuf>> {
+) -> StepResult<BTreeSet<PathBuf>> {
     let root = data.join("journal");
     let mut roots = vec![root.clone()];
     let profiles = root.join(".profiles");
-    for entry in journal_entries(&profiles)
-        .map_err(StepError::into_error)?
-        .into_iter()
-        .flatten()
-    {
+    for entry in journal_entries(&profiles)?.into_iter().flatten() {
         let entry = entry.map_err(|e| Error::io_at(&profiles, e))?;
         if entry
             .file_name()
@@ -1123,17 +1119,9 @@ pub(super) fn clean_journal_files(
     }
     let mut verified = BTreeSet::new();
     for root in roots {
-        for entry in journal_entries(&root)
-            .map_err(StepError::into_error)?
-            .into_iter()
-            .flatten()
-        {
+        for entry in journal_entries(&root)?.into_iter().flatten() {
             let session = entry.map_err(|e| Error::io_at(&root, e))?.path();
-            if journal_entries(&session)
-                .map_err(StepError::into_error)?
-                .is_some()
-                && session != profiles
-            {
+            if journal_entries(&session)?.is_some() && session != profiles {
                 verified.extend(broscribe_capture::journal::clean_offline_files(
                     &session,
                     discard_unsaved,
@@ -2489,13 +2477,7 @@ fn apply(
             && let Err(error) = Removal::Data(profile)
                 .validate(ctx, args, profiles, &profile.data)
                 .and_then(|()| check_journals(profile, args))
-                .and_then(|()| {
-                    Ok(clean_journal_files(
-                        &profile.data,
-                        args.discard_unsaved,
-                        true,
-                    )?)
-                })
+                .and_then(|()| clean_journal_files(&profile.data, args.discard_unsaved, true))
         {
             report.outcome(
                 "Remove verified journal files",
@@ -3791,5 +3773,27 @@ mod journal_tests {
         assert_eq!(steps[1]["action_id"], "helper");
         assert_eq!(steps[1]["detail_id"], "missing_helper");
         assert_eq!(steps[1]["detail_path"], "/synthetic/helper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_journal_files_preserves_structured_journal_link_detail() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir_all(data.join("journal")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let profiles = data.join("journal").join(".profiles");
+        symlink(&target, &profiles).unwrap();
+
+        let mut report = Report::default();
+        let result = clean_journal_files(&data, false, true).map(|_| true);
+        report.outcome("Remove verified journal files", Some(&data), result);
+        let steps = serde_json::to_value(&report.0).unwrap();
+        assert_eq!(steps[0]["status"], "failed");
+        assert_eq!(steps[0]["detail_id"], "journal_link");
+        assert_eq!(steps[0]["detail_path"], profiles.display().to_string());
     }
 }

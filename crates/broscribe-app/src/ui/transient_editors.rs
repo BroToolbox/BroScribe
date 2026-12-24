@@ -94,7 +94,7 @@ const SURFACES: &[Surface] = &[
     ("views/library/render.rs", "import_run_row", Menu, 1, Component),
     ("views/library/render.rs", "import_split_button", Menu, 1, Component),
     ("views/library/mod.rs", "show_row_menu", Menu, 1, Component),
-    ("views/library/mod.rs", "new", Field, 1, Persistent),
+    ("views/library/mod.rs", "new_with_embedded", Field, 1, Persistent),
     ("views/meeting/document.rs", "new", Field, 1, In("Saved meeting notes")),
     ("views/meeting/mod.rs", "new", Field, 3, In("Add tag, Find in transcript and Replace with")),
     ("views/meeting/mod.rs", "new", Popover, 2, Component),

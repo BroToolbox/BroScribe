@@ -918,7 +918,11 @@ pub fn install(
         let sources = sources.clone();
         let mut updates = sources.daemon.read(cx).activity_updates();
         move |daemon, cx| {
-            if updates.changed(daemon.read(cx)) || item.borrow().shown.is_none() {
+            let needs_retry = {
+                let s = item.borrow();
+                s.item.is_some() && s.shown.is_none()
+            };
+            if updates.changed(daemon.read(cx)) || needs_retry {
                 sources.refresh(&item, cx);
             }
         }

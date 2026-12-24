@@ -154,8 +154,11 @@ pub struct ProgressEvent {
     pub fraction: Option<f64>,
     #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
-    pub retention_stop: Option<broscribe_core::retention::StopReason>,
+    #[serde(
+        default,
+        deserialize_with = "broscribe_ipc::jobs::deserialize_retention_stop"
+    )]
+    pub retention_stop: Option<broscribe_ipc::RetentionStop>,
 }
 
 /// Parses one stdout line; `None` for blank lines and anything that is not a
@@ -238,8 +241,9 @@ impl WorkerBatch {
                             last.kind = new.kind.clone().or(last.kind.take());
                             last.fraction = new.fraction.or(last.fraction);
                             last.message = new.message.clone().or(last.message.take());
-                            last.retention_stop =
-                                new.retention_stop.clone().or(last.retention_stop.take());
+                            if new.retention_stop.is_some() || new.message.is_some() {
+                                last.retention_stop = new.retention_stop.clone();
+                            }
                             return;
                         }
                     }
@@ -462,7 +466,7 @@ pub struct ActiveJob {
     pub meeting_id: Option<broscribe_core::MeetingId>,
     pub fraction: Option<f64>,
     pub message: Option<String>,
-    pub retention_stop: Option<broscribe_core::retention::StopReason>,
+    pub retention_stop: Option<broscribe_ipc::RetentionStop>,
     pub source: JobSource,
 }
 
@@ -689,10 +693,13 @@ impl JobsStatus {
                         if ev.event == ProgressEventKind::JobStarted || fraction.is_some() {
                             job.fraction = fraction;
                         }
-                        if ev.message.is_some() || ev.event == ProgressEventKind::JobStarted {
+                        let has_message = ev.message.is_some();
+                        if has_message || ev.event == ProgressEventKind::JobStarted {
                             job.message = ev.message;
                         }
-                        if ev.retention_stop.is_some() || ev.event == ProgressEventKind::JobStarted
+                        if ev.retention_stop.is_some()
+                            || has_message
+                            || ev.event == ProgressEventKind::JobStarted
                         {
                             job.retention_stop = ev.retention_stop;
                         }

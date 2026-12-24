@@ -299,7 +299,10 @@ impl MeetingSearch {
         want: usize,
         replace: bool,
     ) -> PageJob {
-        self.cancel();
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.generation += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.loading = Some(load);
@@ -325,11 +328,13 @@ impl MeetingSearch {
     /// Stops the read in flight (killing its CLI child); its result is
     /// never applied.
     pub fn cancel(&mut self) {
+        let in_flight = self.loading.take().is_some();
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::SeqCst);
+            self.generation += 1;
+        } else if in_flight {
+            self.generation += 1;
         }
-        self.generation += 1;
-        self.loading = None;
     }
 
     /// Applies the outcome of the read `generation`; `false` (changing

@@ -8417,6 +8417,142 @@ mod tests {
     }
 
     #[gpui::test]
+    fn legacy_uninstall_preview_without_ids_localizes_and_unknown_planned_action_blocks_confirm(
+        cx: &mut TestAppContext,
+    ) {
+        // 1. Legacy v0.6.0 preview (no action_id or manual_step_ids): planned & skipped rows
+        //    and manual steps localize in all three locales and keep Confirm enabled.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({
+            "ready": true,
+            "confirmation": "synthetic-legacy-token",
+            "manual_steps": [
+                "Review BroScribe’s permissions in System Settings › Privacy & Security."
+            ],
+            "steps": [
+                { "action": "Remove cache", "path": "/synthetic/cache", "status": "planned" },
+                { "action": "Remove library", "path": "/synthetic/library", "status": "skipped" }
+            ]
+        });
+        let cli = TestCli::fake(move |_, _| Ok(legacy.clone()));
+        let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx);
+                this.open_uninstall(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        for locale in Locale::ALL {
+            vcx.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx.run_until_parked();
+            let t = |key| i18n::t_in(locale, key);
+            let tree = vcx.update(crate::ui::a11y_tree::draw_and_read);
+            let planned = format!("{} (/synthetic/cache)", t(Key::UninstallCache));
+            let kept = format!("{} (/synthetic/library)", t(Key::UninstallKeepLibrary));
+            for expected in [
+                planned.as_str(),
+                kept.as_str(),
+                t(Key::UninstallPermissions),
+            ] {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| n.name.contains(expected) || n.description.contains(expected)),
+                    "missing legacy localized text {expected:?} in {locale:?}"
+                );
+            }
+            let confirm_disabled = vcx.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|n| {
+                        n.role() == Some(Role::Button)
+                            && n.path()
+                                .last()
+                                .is_some_and(|last| last.to_string() == "uninstall-confirm")
+                    })
+                    .map(|n| n.disabled() == Some(true))
+            });
+            assert_eq!(
+                confirm_disabled,
+                Some(false),
+                "legacy known plan should remain confirmable in {locale:?}"
+            );
+        }
+
+        // 2. Future/unknown planned action_id with a real confirmation token must disable
+        //    Confirm and refuse apply.
+        let dir2 = tempfile::tempdir().unwrap();
+        let log2 = dir2.path().join("args.log");
+        let unknown = serde_json::json!({
+            "ready": true,
+            "confirmation": "synthetic-unknown-token",
+            "manual_steps": [],
+            "manual_step_ids": [],
+            "steps": [
+                {
+                    "action_id": "future_destructive_step",
+                    "action": "Remove library",
+                    "path": "/synthetic/future",
+                    "status": "planned"
+                }
+            ]
+        });
+        let cli2 = {
+            let log = log2.clone();
+            TestCli::fake(move |req, _| {
+                crate::test_support::append_log_line(&log, &req.full_joined());
+                Ok(unknown.clone())
+            })
+        };
+        let (_, view2, vcx2) = settings_root_window_with(cx, dir2.path(), Config::default(), cli2);
+        vcx2.update(|window, cx| {
+            view2.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Privacy, window, cx);
+                this.open_uninstall(window, cx);
+            });
+        });
+        vcx2.run_until_parked();
+        draw_twice(vcx2);
+        let confirm_disabled = vcx2.update(|window, _| {
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.role() == Some(Role::Button)
+                        && n.path()
+                            .last()
+                            .is_some_and(|last| last.to_string() == "uninstall-confirm")
+                })
+                .map(|n| n.disabled() == Some(true))
+        });
+        assert_eq!(
+            confirm_disabled,
+            Some(true),
+            "unknown planned action must disable Confirm"
+        );
+        for locale in Locale::ALL {
+            vcx2.update(|_, cx| i18n::apply_locale(locale, cx));
+            vcx2.run_until_parked();
+            let tree = vcx2.update(crate::ui::a11y_tree::draw_and_read);
+            let guidance = i18n::t_in(locale, Key::UninstallUnknownPlan);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|n| n.name.contains(guidance) || n.description.contains(guidance)),
+                "missing unknown-plan guidance in {locale:?}"
+            );
+        }
+        vcx2.update(|window, cx| {
+            view2.update(cx, |this, cx| this.load_uninstall(true, window, cx));
+        });
+        vcx2.run_until_parked();
+        assert!(
+            !cli_log(dir2.path()).contains("uninstall --yes"),
+            "apply must refuse unknown planned actions"
+        );
+    }
+
+    #[gpui::test]
     fn privacy_names_each_channel_and_opens_people(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let cli = synthetic_cli(dir.path());

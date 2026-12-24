@@ -97,12 +97,6 @@ impl Results {
         }
     }
 
-    fn generated(&self, meeting: &MeetingId, key: &str) -> &GeneratedHit {
-        let mut hits = self.generated.iter();
-        hits.find(|hit| hit.meeting_id == *meeting && hit.key == key)
-            .expect("projected text")
-    }
-
     fn moment(&self, meeting: &MeetingId, segment: u32) -> &Moment {
         &self.groups[self.group_by_id[meeting]][self.line_by_id[&(meeting.clone(), segment)]]
     }
@@ -684,10 +678,8 @@ impl SearchView {
             }
             ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
             ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
-            ResultKey::Generated(id, key) => {
-                let hit = source
-                    .and_then(|ix| self.results.generated.get(ix))
-                    .unwrap_or_else(|| self.results.generated(&id, &key));
+            ResultKey::Generated(id, _) => {
+                let hit = &self.results.generated[source.expect("projected text")];
                 let tab = match (hit.kind, hit.segment_id) {
                     (GeneratedKind::Note | GeneratedKind::Bookmark, Some(line)) => {
                         return self.state.update(cx, |state, cx| {

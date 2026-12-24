@@ -431,11 +431,7 @@ impl MainWindow {
     ) -> Self {
         follow_reading_size(&state, cx);
         register_main_window(window, cx);
-        let library = cx.new(|cx| {
-            let mut library = LibraryView::new(state.clone(), window, cx);
-            library.embed();
-            library
-        });
+        let library = cx.new(|cx| LibraryView::new_embedded(state.clone(), window, cx));
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
         let update_display = |view: &crate::views::update::UpdateView, cx: &App| {
@@ -1375,11 +1371,16 @@ impl MainWindow {
                             people.focus_handle(cx).focus(window, cx);
                         }
                     }
-                    SidebarPlace::Today
-                    | SidebarPlace::Actions
-                    | SidebarPlace::Live
-                    | SidebarPlace::Dictation
-                    | SidebarPlace::Activity => {
+                    SidebarPlace::Live => {
+                        this.live_page.focus_handle(cx).focus(window, cx);
+                    }
+                    SidebarPlace::Dictation => {
+                        this.dictation_page.focus_handle(cx).focus(window, cx);
+                    }
+                    SidebarPlace::Activity => {
+                        this.activity.page_focus(cx).focus(window, cx);
+                    }
+                    SidebarPlace::Today | SidebarPlace::Actions => {
                         this.content_focus.focus(window, cx);
                     }
                     _ => {}
@@ -12579,7 +12580,7 @@ mod tests {
             assert!(!main.read(cx).content_focus.is_focused(window));
         });
 
-        // Live, Dictation, and Activity commands navigate and focus content.
+        // Live, Dictation, and Activity commands navigate and focus each page's own focus handle.
         for (command, expected) in [
             (crate::menu::AppCommand::Live, Route::Live),
             (crate::menu::AppCommand::Dictation, Route::Dictation),
@@ -12597,9 +12598,76 @@ mod tests {
             visual.run_until_parked();
             visual.update(|window, cx| {
                 assert_eq!(state.read(cx).route(), &expected);
-                assert!(main.read(cx).content_focus.is_focused(window));
+                let main_ref = main.read(cx);
+                let page_focus = match expected {
+                    Route::Live => main_ref.live_page.focus_handle(cx),
+                    Route::Dictation => main_ref.dictation_page.focus_handle(cx),
+                    Route::Activity => main_ref.activity.page_focus(cx),
+                    _ => unreachable!(),
+                };
+                assert!(
+                    page_focus.is_focused(window),
+                    "{expected:?} command must focus the page's own focus handle"
+                );
+                assert!(main_ref.content_focus.contains_focused(window, cx));
             });
         }
+    }
+
+    #[gpui::test]
+    fn main_window_opening_on_today_defers_meetings_query_until_meetings_route(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    crate::test_support::native_cli_path(&dir.path().join("no-such-cli")),
+                ),
+                cx,
+            )
+        });
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some("MainWindow deferred meeting".into());
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let (_main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            assert_eq!(s.route(), &Route::Today);
+            assert_eq!(
+                s.search().generation(),
+                0,
+                "opening MainWindow on Today must not run a Meetings query"
+            );
+            assert!(s.search().results().is_empty());
+        });
+
+        state.update(visual, |s, cx| s.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        state.read_with(visual, |s, _| {
+            assert!(s.search().generation() > 0);
+            assert_eq!(s.search().results().len(), 1);
+            assert_eq!(
+                s.search().results()[0].title.as_deref(),
+                Some("MainWindow deferred meeting")
+            );
+        });
     }
 
     #[gpui::test]

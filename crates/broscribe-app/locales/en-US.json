@@ -856,6 +856,7 @@
   "uninstall.terminal": "Check the terminal's current folder",
   "uninstall.title": "Uninstall BroScribe?",
   "uninstall.tools": "Remove AI tool registrations, CLI link and skills",
+  "uninstall.unknown_plan": "This uninstall plan includes an unrecognized step. Update BroScribe or run the matching CLI in the terminal.",
   "uninstall.unsaved": "This profile holds unsaved recordings or recordings being processed. Save them first. To permanently delete their journals, use --remove-data --discard-unsaved in the terminal.",
   "uninstall.updating": "An update runner is active. Let it finish before uninstalling.",
   "uninstall.validate_app": "Validate app removal",

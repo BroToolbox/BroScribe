@@ -773,6 +773,7 @@ pub struct LibraryView {
     filters_open: bool,
     focus_first_filter: bool,
     selected_id: Option<MeetingId>,
+    pending_delete_selection: Option<MeetingId>,
     scroll: VirtualListScrollHandle,
     sizes: Rc<Vec<Size<Pixels>>>,
     measured: Option<(Pixels, bool, bool)>,
@@ -899,6 +900,23 @@ impl Focusable for LibraryView {
 
 impl LibraryView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_embedded(state, false, window, cx)
+    }
+
+    pub(crate) fn new_embedded(
+        state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_embedded(state, true, window, cx)
+    }
+
+    fn new_with_embedded(
+        state: Entity<AppState>,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let current = state.read(cx).search().query().clone();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1053,10 +1071,11 @@ impl LibraryView {
             shown: None,
             seen_revisions: None,
             selected: None,
-            embedded: false,
+            embedded,
             filters_open: false,
             focus_first_filter: false,
             selected_id: None,
+            pending_delete_selection: None,
             scroll: VirtualListScrollHandle::new(),
             sizes: Rc::default(),
             measured: None,
@@ -1094,9 +1113,14 @@ impl LibraryView {
                 }
             });
         view._subscriptions.push(shown);
-        // First show: nothing searched yet.
+        // First show: nothing searched yet. Defer off-route queries when embedded.
         if view.state.read(cx).search().generation() == 0 {
-            view.search_now(cx);
+            if view.is_visible(cx) {
+                view.search_now(cx);
+            } else {
+                view.state
+                    .update(cx, |state, cx| state.rerun_search_if_visible(cx));
+            }
         }
         // The window before this one may have closed under Settings.
         view.state
@@ -1268,6 +1292,7 @@ impl LibraryView {
         let query = place.filters.query();
         let restore_filters = self.filters(cx) != place.filters;
         self.selected_id = place.selected;
+        self.pending_delete_selection = None;
         if restore_filters {
             self.filters = place.filters;
             self.clear_custom_date(window, cx);
@@ -1396,6 +1421,14 @@ impl LibraryView {
     }
 
     pub(crate) fn select_after_deleting(&mut self, id: &MeetingId, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            self.pending_delete_selection = Some(id.clone());
+            self.selected = None;
+            self.selected_id = None;
+            cx.notify();
+            return;
+        }
+        self.pending_delete_selection = None;
         let row =
             meeting_row(&self.rows, self.state.read(cx).search().results(), id).or(self.selected);
         let next = next_meeting_row(&self.rows, row, true)
@@ -1426,6 +1459,7 @@ impl LibraryView {
         self.reset_filters(window, cx);
         self.selected = None;
         self.selected_id = None;
+        self.pending_delete_selection = None;
         self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1776,15 +1810,27 @@ impl LibraryView {
                             .position(|row| matches!(row, LibraryRow::Meeting(_)))
                     })?
                 });
+            let meeting_at = |row| match self.rows.get(row) {
+                Some(LibraryRow::Meeting(i)) => hits.get(*i).map(|hit| hit.meeting_id.clone()),
+                _ => None,
+            };
             // Only rewrite `selected_id` when NowRow was selected and vanished:
             // preserving `selected_id` across ordinary rebuilds lets
             // `restore_place` find a meeting once its page loads.
             if now_selected && !same_session {
-                self.selected_id = self.selected.and_then(|row| match self.rows.get(row) {
-                    Some(LibraryRow::Meeting(i)) => hits.get(*i).map(|hit| hit.meeting_id.clone()),
-                    _ => None,
-                });
+                self.selected_id = self.selected.and_then(meeting_at);
             }
+            if search.lists_current_query()
+                && let Some(deleted_id) = self.pending_delete_selection.take()
+            {
+                let row = meeting_row(&self.rows, hits, &deleted_id);
+                self.selected = next_meeting_row(&self.rows, row, true)
+                    .or_else(|| row.and_then(|row| next_meeting_row(&self.rows, Some(row), false)));
+                self.selected_id = self.selected.and_then(meeting_at);
+            }
+        }
+        if loading.is_none() && error.is_some() {
+            self.pending_delete_selection = None;
         }
         if loading == Some(Load::Search) && search.results().is_empty() {
             if self.initial_load.is_none() && !self.show_loading {
@@ -2065,6 +2111,7 @@ impl LibraryView {
 
     fn select(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         if let Some(row) = row {
+            self.pending_delete_selection = None;
             self.selected = Some(row);
             self.selected_id = self.row_meeting(row, cx);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -2216,10 +2263,6 @@ impl LibraryView {
     /// Folders-only picker (`ImportFolder`).
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
         self.open_import_picker(import_folder_options(), cx);
-    }
-
-    pub(crate) fn embed(&mut self) {
-        self.embedded = true;
     }
 
     pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2710,7 +2753,7 @@ mod tests {
         crate::test_support::open_meetings(&state, cx);
         window
             .update(cx, |view, window, cx| {
-                view.embed();
+                view.embedded = true;
                 view.show_tag_meetings("inside".into(), window, cx);
             })
             .unwrap();
@@ -5904,7 +5947,7 @@ mod tests {
     #[gpui::test]
     fn a_hidden_library_reads_its_filter_choices_when_it_is_shown(cx: &mut gpui::TestAppContext) {
         let (_dir, _lib, state, window, view, _) = setup_library_test(cx, &["Synthetic call"]);
-        view.update(cx, |view, _| view.embed());
+        view.update(cx, |view, _| view.embedded = true);
         state.update(cx, |state, cx| {
             state.navigate(crate::state::Route::Today, cx)
         });

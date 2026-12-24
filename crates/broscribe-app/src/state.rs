@@ -2329,7 +2329,7 @@ impl AppState {
                     fraction: progress.fraction,
                     failure_attempt: progress.failure_attempt.clone(),
                     message: progress.message.clone(),
-                    retention_stop: progress.retention_stop.as_deref().cloned(),
+                    retention_stop: progress.retention_stop.clone(),
                 },
                 JobSource::Daemon,
             )
@@ -3812,8 +3812,10 @@ fn needs_setup_import_discard(lib: &Library) -> bool {
         Ok(meta) if !meta.is_dir() => return true,
         Ok(_) => {}
     }
-    let Ok(queue) = broscribe_core::queue::Queue::open(lib.root()) else {
-        return true;
+    let queue = match broscribe_core::queue::Queue::open_existing(lib.root()) {
+        Ok(Some(queue)) => queue,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
     let Ok(snapshot) = queue.snapshot() else {
         return true;
@@ -3822,7 +3824,7 @@ fn needs_setup_import_discard(lib: &Library) -> bool {
         return true;
     }
     snapshot.jobs.iter().any(|job| {
-        broscribe_core::queue::IMPORT_KINDS.contains(&job.kind.as_str())
+        broscribe_core::queue::is_import_kind(&job.kind)
             && job.state != broscribe_core::queue::JobState::Done
             && job
                 .input

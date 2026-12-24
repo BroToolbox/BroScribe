@@ -549,8 +549,7 @@ pub struct PlaybackCache {
 }
 
 /// Why a voice sample's audio clip cannot be played.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClipUnavailableReason {
     VoiceReadingDeleted,
     MeetingDeleted,
@@ -558,36 +557,6 @@ pub enum ClipUnavailableReason {
     SampleRecordingReplaced,
     RecordingDeleted,
     RecordingMissing,
-}
-
-impl ClipUnavailableReason {
-    pub const ALL: [Self; 6] = [
-        Self::VoiceReadingDeleted,
-        Self::MeetingDeleted,
-        Self::NoRecording,
-        Self::SampleRecordingReplaced,
-        Self::RecordingDeleted,
-        Self::RecordingMissing,
-    ];
-
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::VoiceReadingDeleted => "The voice reading was deleted.",
-            Self::MeetingDeleted => "The meeting was deleted.",
-            Self::NoRecording => "This meeting has no recording.",
-            Self::SampleRecordingReplaced => {
-                "The recording this sample came from is no longer in the meeting."
-            }
-            Self::RecordingDeleted => "The recording was deleted.",
-            Self::RecordingMissing => "The recording file is missing.",
-        }
-    }
-}
-
-impl std::fmt::Display for ClipUnavailableReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.text())
-    }
 }
 
 /// A clip's files as found on disk.

@@ -537,11 +537,11 @@ fn progress_with_session(
     fraction: Option<f64>,
     message: Option<String>,
     failure_attempt: Option<String>,
-    retention_stop: Option<broscribe_core::retention::StopReason>,
+    retention_stop: Option<broscribe_ipc::RetentionStop>,
 ) {
     let mut event = job_progress(job, phase, message);
     event.failure_attempt = failure_attempt;
-    event.retention_stop = retention_stop.map(Box::new);
+    event.retention_stop = retention_stop;
     // Without the percent: the state reads that from the job's current lease.
     lock(&s.jobs).running = Some(event.clone());
     if job.kind == RECORD_FINAL_KIND

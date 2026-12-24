@@ -436,7 +436,7 @@ impl Menu {
         if keyboard {
             self.scroll.scroll_to_item(ix);
         }
-        if changed {
+        if keyboard || changed {
             cx.notify();
         }
     }
@@ -1719,6 +1719,19 @@ mod tests {
     #[gpui::test]
     fn kit_menu_keys_reveal_the_commands_a_long_menu_scrolls_to(cx: &mut TestAppContext) {
         let (_, visual) = probe(cx, 40);
+        let notifies = Rc::new(std::cell::Cell::new(0usize));
+        let counted = notifies.clone();
+        visual.update(|_, cx| {
+            cx.observe_new::<Menu>(move |_, _, cx| {
+                let counted = counted.clone();
+                let entity = cx.entity();
+                cx.observe(&entity, move |_, _, _| {
+                    counted.set(counted.get() + 1);
+                })
+                .detach();
+            })
+            .detach();
+        });
         crate::ui::kit::resize(visual, 1440., 900.);
         use_text_size(visual, ReadingSize::Largest);
         click(visual, "probe-trigger", Role::Button);
@@ -1769,6 +1782,32 @@ mod tests {
         });
         visual.simulate_keystrokes("home");
         assert!(shown(command_bounds(visual, "Command 0")));
+
+        // Stationary wheel away after End, then repeat End: the window must be marked
+        // dirty before any draw helper runs so GPUI executes scroll_to_item.
+        visual.simulate_keystrokes("end");
+        assert_eq!(current(visual), "More");
+        assert!(shown(command_bounds(visual, "More")));
+        let position = visual.debug_bounds("kit-menu").unwrap().center();
+        for _ in 0..8 {
+            visual.simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(480.))),
+                ..Default::default()
+            });
+            crate::ui::kit::dialog_gate::draw(visual);
+        }
+        assert!(
+            !shown(command_bounds(visual, "More")),
+            "the stationary wheel moved the selected end item offscreen"
+        );
+        let before = notifies.get();
+        visual.simulate_keystrokes("end");
+        assert!(
+            notifies.get() > before,
+            "repeating End with unchanged index must still notify to scroll back into view"
+        );
+        assert!(shown(command_bounds(visual, "More")));
     }
 
     /// The focus colour's quads painted inside `bounds`.

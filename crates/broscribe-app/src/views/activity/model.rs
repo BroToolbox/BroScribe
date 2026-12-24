@@ -394,15 +394,15 @@ fn job_meeting(state: &AppState, id: Option<&MeetingId>) -> Option<ActivityMeeti
     })
 }
 
-fn retention_stop_key(reason: &broscribe_core::retention::StopReason) -> Key {
-    use broscribe_core::retention::StopReason;
+fn retention_stop_key(reason: &broscribe_ipc::RetentionStop) -> Key {
+    use broscribe_ipc::RetentionStop;
     match reason {
-        StopReason::TargetChanged => Key::MaintenanceStopRecording,
-        StopReason::PolicyChanged => Key::MaintenanceStopPolicy,
-        StopReason::PendingWriteFailed => Key::MaintenanceStopPending,
-        StopReason::ProgressWriteFailed => Key::MaintenanceStopProgress,
-        StopReason::Failed { code, .. } if code == "library_busy" => Key::MaintenanceStopBusy,
-        StopReason::Failed { .. } => Key::MaintenanceStopFailed,
+        RetentionStop::TargetChanged => Key::MaintenanceStopRecording,
+        RetentionStop::PolicyChanged => Key::MaintenanceStopPolicy,
+        RetentionStop::PendingWriteFailed => Key::MaintenanceStopPending,
+        RetentionStop::ProgressWriteFailed => Key::MaintenanceStopProgress,
+        RetentionStop::Failed { code } if code == "library_busy" => Key::MaintenanceStopBusy,
+        RetentionStop::Failed { .. } => Key::MaintenanceStopFailed,
     }
 }
 
@@ -3925,18 +3925,18 @@ mod tests {
     fn retention_progress_uses_structured_stop_reason_and_hides_diagnostics(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_core::retention::StopReason;
+        use broscribe_ipc::RetentionStop;
         let (_dir, state) = activity_state(cx);
-        let failure = |code: &str| StopReason::Failed {
-            code: code.into(),
-            message: String::new(),
-        };
+        let failure = |code: &str| RetentionStop::Failed { code: code.into() };
         for (reason, expected) in [
-            (StopReason::TargetChanged, Key::MaintenanceStopRecording),
-            (StopReason::PolicyChanged, Key::MaintenanceStopPolicy),
-            (StopReason::PendingWriteFailed, Key::MaintenanceStopPending),
+            (RetentionStop::TargetChanged, Key::MaintenanceStopRecording),
+            (RetentionStop::PolicyChanged, Key::MaintenanceStopPolicy),
             (
-                StopReason::ProgressWriteFailed,
+                RetentionStop::PendingWriteFailed,
+                Key::MaintenanceStopPending,
+            ),
+            (
+                RetentionStop::ProgressWriteFailed,
                 Key::MaintenanceStopProgress,
             ),
             (failure("library_busy"), Key::MaintenanceStopBusy),
@@ -3973,6 +3973,92 @@ mod tests {
                 i18n::t_in(locale, Key::ActivityPhaseRetentionFailed)
             );
         }
+    }
+
+    #[gpui::test]
+    fn retention_progress_tolerates_unknown_and_clears_on_newer_message(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, state) = activity_state(cx);
+        for (extra, expect_some) in [
+            ("", false),
+            (r#","retention_stop":null"#, false),
+            (r#","retention_stop":"policy_changed""#, true),
+            (
+                r#","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}"#,
+                true,
+            ),
+            (r#","retention_stop":"future_reason""#, false),
+            (r#","retention_stop":{"future_variant":{"x":1}}"#, false),
+        ] {
+            let wire = format!(
+                r#"{{"event":"progress","job_id":"j-tol","kind":"import","message":"Working"{extra}}}"#
+            );
+            let event = crate::jobs::parse_progress_line(&wire)
+                .unwrap_or_else(|| panic!("parse_progress_line dropped {wire}"));
+            assert_eq!(event.message.as_deref(), Some("Working"));
+            assert_eq!(event.retention_stop.is_some(), expect_some, "{extra}");
+        }
+
+        // Apply retention_stop, verify fraction-only heartbeat keeps it, then verify a newer
+        // message clears it (both direct apply and batched merge).
+        let stop = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","message":"Retention stopped.","retention_stop":"policy_changed"}"#,
+        )
+        .unwrap();
+        let heartbeat = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","fraction":0.8}"#,
+        )
+        .unwrap();
+        let next = crate::jobs::parse_progress_line(
+            r#"{"event":"progress","job_id":"j-clear","kind":"import","message":"embedding the speaker's turns"}"#,
+        )
+        .unwrap();
+        state.update(cx, |s, _| {
+            s.jobs_mut().apply(stop.clone(), JobSource::LocalWorker);
+            s.jobs_mut()
+                .apply(heartbeat.clone(), JobSource::LocalWorker);
+        });
+        let phase_after_heartbeat = state.read_with(cx, |s, _| {
+            running_jobs(s, true)
+                .into_iter()
+                .find(|j| j.id == "j-clear")
+                .and_then(|j| j.phase)
+                .unwrap()
+        });
+        assert_eq!(
+            phase_after_heartbeat.resolve(Locale::EnUs),
+            i18n::t_in(Locale::EnUs, Key::MaintenanceStopPolicy)
+        );
+        state.update(cx, |s, _| {
+            s.jobs_mut().apply(next.clone(), JobSource::LocalWorker);
+        });
+        let phase_after_next = state.read_with(cx, |s, _| {
+            running_jobs(s, true)
+                .into_iter()
+                .find(|j| j.id == "j-clear")
+                .and_then(|j| j.phase)
+                .unwrap()
+        });
+        assert_eq!(
+            phase_after_next.resolve(Locale::EnUs),
+            i18n::t_in(Locale::EnUs, Key::ActivityPhaseSpeaker)
+        );
+
+        let mut batch = crate::jobs::WorkerBatch::default();
+        batch.push(crate::jobs::WorkerMsg::Progress(stop));
+        batch.push(crate::jobs::WorkerMsg::Progress(next));
+        batch.push(crate::jobs::WorkerMsg::Progress(heartbeat));
+        let drained = batch.into_msgs();
+        assert_eq!(drained.len(), 1);
+        let crate::jobs::WorkerMsg::Progress(merged) = &drained[0] else {
+            panic!("expected merged progress");
+        };
+        assert_eq!(merged.retention_stop, None);
+        assert_eq!(
+            merged.message.as_deref(),
+            Some("embedding the speaker's turns")
+        );
     }
 
     #[gpui::test]

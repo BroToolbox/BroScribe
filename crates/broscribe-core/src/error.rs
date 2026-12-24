@@ -106,9 +106,9 @@ impl Error {
         Error::io(path.display().to_string(), source)
     }
 
-    /// Lossless copy of an [`Error`] for batched lookups that must preserve
-    /// exact variants, codes and `io::ErrorKind`s across multiple queried keys
-    /// without re-reading disk.
+    /// Copies an [`Error`] for batched lookups, preserving variants, codes,
+    /// messages and `io::ErrorKind` across multiple queried keys without
+    /// re-reading disk.
     pub(crate) fn copy_for_lookup(&self) -> Self {
         match self {
             Error::DaemonUnavailable(s) => Error::DaemonUnavailable(s.clone()),

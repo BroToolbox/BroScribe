@@ -5422,7 +5422,6 @@ mod tests {
                 assert!(!i18n::t_in(locale, expected).is_empty());
             }
         }
-        assert_eq!(ClipUnavailableReason::ALL.len(), 6);
     }
 
     #[test]

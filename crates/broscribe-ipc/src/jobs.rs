@@ -36,6 +36,43 @@ impl RecordJobInput {
     }
 }
 
+/// Display reason why a post-completion retention pass stopped early.
+/// Omits raw failure diagnostics so progress streams never leak paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionStop {
+    TargetChanged,
+    PolicyChanged,
+    PendingWriteFailed,
+    ProgressWriteFailed,
+    Failed { code: String },
+}
+
+impl From<&broscribe_core::retention::StopReason> for RetentionStop {
+    fn from(reason: &broscribe_core::retention::StopReason) -> Self {
+        use broscribe_core::retention::StopReason;
+        match reason {
+            StopReason::TargetChanged => Self::TargetChanged,
+            StopReason::PolicyChanged => Self::PolicyChanged,
+            StopReason::PendingWriteFailed => Self::PendingWriteFailed,
+            StopReason::ProgressWriteFailed => Self::ProgressWriteFailed,
+            StopReason::Failed { code, .. } => Self::Failed { code: code.clone() },
+        }
+    }
+}
+
+/// A newer or unrecognized retention stop reason must not invalidate the
+/// surrounding worker line, progress event, or daemon state snapshot.
+pub fn deserialize_retention_stop<'de, D>(
+    deserializer: D,
+) -> Result<Option<RetentionStop>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<serde_json::Value>::deserialize(deserializer)?
+        .and_then(|value| serde_json::from_value(value).ok()))
+}
+
 /// One progress line of a worker:
 /// `{"event","job_id","kind","fraction","message"}`, `event` one of
 /// `job_started`, `progress`, `job_done`, `job_failed`, `idle`.
@@ -52,8 +89,12 @@ pub struct WorkerLine {
     pub fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_stop: Option<broscribe_core::retention::StopReason>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_retention_stop"
+    )]
+    pub retention_stop: Option<RetentionStop>,
 }
 
 impl WorkerLine {
@@ -97,5 +138,46 @@ mod tests {
             RecordJobInput::provisional_key("s-1", &cut(3, 4)),
             RecordJobInput::provisional_key("s-1", &cut(3, 5))
         );
+    }
+
+    #[test]
+    fn worker_line_tolerates_unknown_and_strips_failed_diagnostic() {
+        let cases = [
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working"}"#,
+                false,
+            ),
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working","retention_stop":null}"#,
+                false,
+            ),
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working","retention_stop":"policy_changed"}"#,
+                true,
+            ),
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}}"#,
+                true,
+            ),
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working","retention_stop":"future_reason"}"#,
+                false,
+            ),
+            (
+                r#"{"event":"progress","job_id":"j-1","kind":"import","message":"Working","retention_stop":{"future_variant":{"detail":1}}}"#,
+                false,
+            ),
+        ];
+        for (raw, expect_some) in cases {
+            let line =
+                WorkerLine::parse(raw).unwrap_or_else(|| panic!("worker line dropped for {raw}"));
+            assert_eq!(line.message.as_deref(), Some("Working"), "{raw}");
+            assert_eq!(line.retention_stop.is_some(), expect_some, "{raw}");
+            let encoded = serde_json::to_string(&line).unwrap();
+            assert!(
+                !encoded.contains("/synthetic/private"),
+                "raw diagnostic leaked in WorkerLine: {encoded}"
+            );
+        }
     }
 }

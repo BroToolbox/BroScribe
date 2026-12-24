@@ -30,6 +30,27 @@ impl Selection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WireId<T> {
+    #[default]
+    Absent,
+    Known(T),
+    Unknown,
+}
+
+fn deserialize_wire_id<'de, D, T>(deserializer: D) -> std::result::Result<WireId<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            None => WireId::Absent,
+            Some(value) => serde_json::from_value(value).map_or(WireId::Unknown, WireId::Known),
+        },
+    )
+}
+
 fn deserialize_known<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -41,15 +62,19 @@ where
 
 fn deserialize_known_vec<'de, D, T>(
     deserializer: D,
-) -> std::result::Result<Vec<Option<T>>, D::Error>
+) -> std::result::Result<Option<Vec<Option<T>>>, D::Error>
 where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    Ok(Vec::<serde_json::Value>::deserialize(deserializer)?
-        .into_iter()
-        .map(|value| serde_json::from_value(value).ok())
-        .collect())
+    Ok(
+        Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.map(|values| {
+            values
+                .into_iter()
+                .map(|value| serde_json::from_value(value).ok())
+                .collect()
+        }),
+    )
 }
 
 #[derive(Clone, Deserialize)]
@@ -59,13 +84,46 @@ struct Report {
     steps: Vec<Step>,
     manual_steps: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_known_vec")]
-    manual_step_ids: Vec<Option<UninstallManualStep>>,
+    manual_step_ids: Option<Vec<Option<UninstallManualStep>>>,
+}
+
+impl Report {
+    fn manual_count(&self) -> usize {
+        self.manual_step_ids
+            .as_ref()
+            .map_or(self.manual_steps.len(), |ids| {
+                ids.len().max(self.manual_steps.len())
+            })
+    }
+
+    fn manual_step(&self, index: usize) -> Option<UninstallManualStep> {
+        match &self.manual_step_ids {
+            Some(ids) => ids.get(index).copied().flatten(),
+            None => self.manual_steps.get(index).and_then(|text| {
+                UninstallManualStep::ALL
+                    .into_iter()
+                    .find(|step| step.english() == text)
+            }),
+        }
+    }
+
+    fn has_unknown_planned_action(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.status == "planned" && step.resolved_action().is_none())
+    }
+
+    fn can_confirm(&self) -> bool {
+        self.ready && self.confirmation.is_some() && !self.has_unknown_planned_action()
+    }
 }
 
 #[derive(Clone, Deserialize)]
 struct Step {
-    #[serde(default, deserialize_with = "deserialize_known")]
-    action_id: Option<UninstallAction>,
+    #[serde(default, deserialize_with = "deserialize_wire_id")]
+    action_id: WireId<UninstallAction>,
+    #[serde(default)]
+    action: String,
     path: Option<String>,
     status: String,
     #[serde(default, deserialize_with = "deserialize_known")]
@@ -162,6 +220,16 @@ fn detail_key(detail: UninstallDetail) -> Key {
 }
 
 impl Step {
+    fn resolved_action(&self) -> Option<UninstallAction> {
+        match self.action_id {
+            WireId::Known(action) => Some(action),
+            WireId::Unknown => None,
+            WireId::Absent => UninstallAction::ALL
+                .into_iter()
+                .find(|action| action.english() == self.action),
+        }
+    }
+
     fn detail_in(&self, locale: Locale) -> Option<String> {
         if let Some(detail) = self.detail_id {
             let key = detail_key(detail);
@@ -183,7 +251,7 @@ impl Step {
                 });
             }
         }
-        let _ = self.detail.as_deref().filter(|s| !s.is_empty())?;
+        self.detail.as_deref().filter(|s| !s.is_empty())?;
         match self.status.as_str() {
             "failed" => Some(
                 self.code
@@ -197,7 +265,9 @@ impl Step {
     }
 
     fn text_in(&self, locale: Locale) -> String {
-        let action_key = self.action_id.map_or(Key::UninstallOther, action_key);
+        let action_key = self
+            .resolved_action()
+            .map_or(Key::UninstallOther, action_key);
         // A skipped removal in the preview means this item will stay.
         // Say so directly, without following "skipped" with a delete command.
         let kept = match (self.status.as_str(), action_key) {
@@ -316,8 +386,7 @@ impl SettingsView {
             let phase = state.phase.clone();
             let applying = matches!(phase, Phase::Applying);
             let preview = matches!(phase, Phase::Loading | Phase::Preview(_));
-            let ready =
-                matches!(&phase, Phase::Preview(report) if report.ready && report.confirmation.is_some());
+            let ready = matches!(&phase, Phase::Preview(report) if report.can_confirm());
             let quit = phase.requires_quit();
             // A failed check or removal asks nothing: only Close is left
             // (round 15: it still asked "Uninstall BroScribe?").
@@ -378,15 +447,18 @@ impl SettingsView {
                         ));
                     }
                     body = body.child(steps);
-                    let manual_count = report.manual_step_ids.len().max(report.manual_steps.len());
-                    for i in 0..manual_count {
+                    for i in 0..report.manual_count() {
                         body = body.child(text_line(
                             ("uninstall-manual", i),
                             Role::Label,
-                            manual_step_in(
-                                locale,
-                                report.manual_step_ids.get(i).copied().flatten(),
-                            ),
+                            manual_step_in(locale, report.manual_step(i)),
+                        ));
+                    }
+                    if report.has_unknown_planned_action() {
+                        body = body.child(text_line(
+                            "uninstall-unknown-plan",
+                            Role::Alert,
+                            i18n::t_in(locale, Key::UninstallUnknownPlan),
                         ));
                     }
                 }
@@ -471,7 +543,8 @@ impl SettingsView {
                     .disabled(!ready)
                     .on_click(move |_, window, cx| {
                         let _ = owner.update(cx, |this, cx| {
-                            if matches!(&this.uninstall.phase, Phase::Preview(report) if report.ready) {
+                            if matches!(&this.uninstall.phase, Phase::Preview(report) if report.can_confirm())
+                            {
                                 this.load_uninstall(true, window, cx);
                             }
                         });
@@ -513,7 +586,12 @@ impl SettingsView {
         });
     }
 
-    fn load_uninstall(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_uninstall(
+        &mut self,
+        apply: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let confirmation = if apply {
             if self.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
                 window.refresh();
@@ -522,6 +600,9 @@ impl SettingsView {
             let Phase::Preview(report) = &self.uninstall.phase else {
                 return;
             };
+            if !report.can_confirm() {
+                return;
+            }
             let Some(token) = &report.confirmation else {
                 return;
             };
@@ -771,10 +852,19 @@ mod tests {
             assert!(line.contains(i18n::t_in(locale, Key::UninstallOther)));
             assert!(!line.contains("/synthetic"));
             assert_eq!(
-                manual_step_in(locale, future.manual_step_ids[0]),
+                manual_step_in(locale, future.manual_step(0)),
                 i18n::t_in(locale, Key::UninstallManual)
             );
         }
+        // Explicit JSON null on manual_step_ids must parse cleanly.
+        let null_manual: Report = serde_json::from_value(serde_json::json!({
+            "ready": true,
+            "manual_steps": [],
+            "manual_step_ids": null,
+            "steps": []
+        }))
+        .unwrap();
+        assert!(null_manual.manual_steps.is_empty());
     }
 
     #[test]
@@ -924,7 +1014,10 @@ mod tests {
         assert!(report.ready);
         assert!(!report.steps.is_empty());
         for step in &report.steps {
-            assert!(step.action_id.is_some(), "missing action_id on step");
+            assert!(
+                matches!(step.action_id, WireId::Known(_)),
+                "missing action_id on step"
+            );
             for locale in Locale::ALL {
                 let text = step.text_in(locale);
                 assert!(

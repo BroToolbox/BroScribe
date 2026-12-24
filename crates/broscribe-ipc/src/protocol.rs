@@ -1238,8 +1238,12 @@ pub struct JobProgress {
     pub fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_stop: Option<Box<broscribe_core::retention::StopReason>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::jobs::deserialize_retention_stop"
+    )]
+    pub retention_stop: Option<crate::jobs::RetentionStop>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2929,5 +2933,53 @@ mod extension_tests {
                 outcome: Ok(serde_json::json!({"note": "ok"})),
             })
         );
+    }
+
+    #[test]
+    fn job_progress_and_state_tolerate_unknown_retention_stop_and_strip_diagnostics() {
+        let shapes = [
+            ("", false),
+            (r#","retention_stop":null"#, false),
+            (r#","retention_stop":"target_changed""#, true),
+            (
+                r#","retention_stop":{"failed":{"code":"io","message":"read /synthetic/private failed"}}"#,
+                true,
+            ),
+            (r#","retention_stop":"future_reason""#, false),
+            (r#","retention_stop":{"future_variant":{"x":1}}"#, false),
+        ];
+        for (extra, expect_some) in shapes {
+            let progress_wire = format!(
+                r#"{{"v":{PROTOCOL_VERSION},"event":"job_progress","job_id":"j-1","kind":"import","phase":"progress","message":"Working"{extra}}}"#
+            );
+            let parsed = ServerMessage::parse(&progress_wire)
+                .unwrap_or_else(|e| panic!("Event::JobProgress failed for {progress_wire}: {e}"));
+            let ServerMessage::Event(Event::JobProgress(progress)) = parsed else {
+                panic!("expected JobProgress");
+            };
+            assert_eq!(progress.message.as_deref(), Some("Working"));
+            assert_eq!(progress.retention_stop.is_some(), expect_some, "{extra}");
+            let reencoded = Event::JobProgress(progress.clone()).to_line().unwrap();
+            assert!(
+                !reencoded.contains("/synthetic/private"),
+                "raw diagnostic leaked in Event::JobProgress: {reencoded}"
+            );
+
+            let state_wire = format!(
+                r#"{{"v":{PROTOCOL_VERSION},"event":"state","pid":42,"version":"test","protocol":{PROTOCOL_VERSION},"library":"/synthetic/lib","recording":null,"jobs":{{"running":{{"job_id":"j-1","kind":"import","phase":"progress","message":"Working"{extra}}},"waiting":0,"deferred":0}},"preview":{{"state":"off"}}}}"#
+            );
+            let parsed_state = ServerMessage::parse(&state_wire)
+                .unwrap_or_else(|e| panic!("Event::State failed for {state_wire}: {e}"));
+            let ServerMessage::Event(Event::State(state)) = parsed_state else {
+                panic!("expected State");
+            };
+            let running = state.jobs.running.as_ref().expect("running job");
+            assert_eq!(running.retention_stop.is_some(), expect_some, "{extra}");
+            let state_encoded = Event::State(state).to_line().unwrap();
+            assert!(
+                !state_encoded.contains("/synthetic/private"),
+                "raw diagnostic leaked in Event::State: {state_encoded}"
+            );
+        }
     }
 }

@@ -174,17 +174,17 @@ impl SidebarPlace {
         i18n::t_in(locale, key)
     }
 
-    pub(super) fn action(self) -> &'static dyn gpui::Action {
+    pub(super) fn action(self) -> Option<&'static dyn gpui::Action> {
         match self {
-            Self::Today => &crate::menu::ShowToday,
-            Self::Meetings => &crate::menu::ShowLibrary,
-            Self::Review => &crate::menu::ShowReviewQueue,
-            Self::Actions => &crate::menu::ShowActionItems,
-            Self::People => &crate::menu::ShowPeople,
-            Self::Live => &crate::menu::ShowLive,
-            Self::Import => &crate::views::library::ImportRecordings,
-            Self::Dictation => &crate::menu::ShowDictation,
-            Self::Activity => &crate::menu::ShowActivity,
+            Self::Today => Some(&crate::menu::ShowToday),
+            Self::Meetings => Some(&crate::menu::ShowLibrary),
+            Self::Review => Some(&crate::menu::ShowReviewQueue),
+            Self::Actions => Some(&crate::menu::ShowActionItems),
+            Self::People => Some(&crate::menu::ShowPeople),
+            Self::Live => Some(&crate::menu::ShowLive),
+            Self::Import => None,
+            Self::Dictation => Some(&crate::menu::ShowDictation),
+            Self::Activity => Some(&crate::menu::ShowActivity),
         }
     }
 
@@ -344,7 +344,7 @@ impl Render for SidebarActivity {
                         .right(px(6.)),
                 )
             })
-            .tooltip(kit::action_tooltip(spoken, SidebarPlace::Activity.action()))
+            .tooltip(kit::action_tooltip(spoken, &crate::menu::ShowActivity))
         } else {
             row.child(div().flex_1().min_w_0().whitespace_normal().child(label))
                 .when(summary.needs_you_count > 0, |el| {
@@ -548,8 +548,10 @@ fn nav_row(index: usize, props: &SidebarProps<'_>, rail: bool, cx: &App) -> AnyE
         });
         if let Some(error) = review_error {
             row.tooltip(kit::title_tooltip(error))
+        } else if let Some(action) = place.action() {
+            row.tooltip(kit::action_tooltip(spoken, action))
         } else {
-            row.tooltip(kit::action_tooltip(spoken, place.action()))
+            row.tooltip(kit::title_tooltip(spoken))
         }
     } else {
         row.child(
@@ -1167,6 +1169,7 @@ mod tests {
         assert_eq!(SidebarPlace::ALL.len(), 9);
         for (idx, place) in SidebarPlace::ALL.iter().enumerate() {
             assert_eq!(SidebarPlace::for_route(&place.route()), Some(idx));
+            assert_eq!(place.action().is_some(), *place != SidebarPlace::Import);
         }
         assert_eq!(
             SidebarPlace::for_route(&Route::meeting(MeetingId::random())),

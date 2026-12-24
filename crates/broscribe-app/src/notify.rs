@@ -349,6 +349,7 @@ pub struct NotificationHost {
 }
 impl EventEmitter<NotificationEvent> for NotificationHost {}
 impl NotificationHost {
+    #[cfg(test)]
     pub fn fallbacks(&self) -> &BTreeMap<String, NotificationRequest> {
         &self.state.fallbacks
     }

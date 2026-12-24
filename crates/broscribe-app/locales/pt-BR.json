@@ -856,6 +856,7 @@
   "uninstall.terminal": "Verificar a pasta atual do terminal",
   "uninstall.title": "Desinstalar o BroScribe?",
   "uninstall.tools": "Remover os registros das ferramentas de IA, o link da CLI e as habilidades",
+  "uninstall.unknown_plan": "Este plano de desinstalação inclui uma etapa desconhecida. Atualize o BroScribe ou execute a CLI correspondente no terminal.",
   "uninstall.unsaved": "Este perfil contém gravações não salvas ou em processamento. Salve-as primeiro. Para excluir os registros de gravação permanentemente, use --remove-data --discard-unsaved no terminal.",
   "uninstall.updating": "Uma atualização está em andamento. Espere terminar antes de desinstalar.",
   "uninstall.validate_app": "Validar a remoção do aplicativo",
