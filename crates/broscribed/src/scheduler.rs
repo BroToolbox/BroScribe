@@ -591,20 +591,17 @@ enum Exit {
     },
 }
 
-/// Ranks the waiting recordings again while a worker runs, and says in `wake`
-/// when that is due next.
-async fn rank_again(s: &Arc<Shared>, wake: &mut Option<Duration>) {
+/// Ranks the waiting recordings again while a worker runs, and says when that
+/// is due next.
+fn rank_again(s: &Arc<Shared>) -> tokio::task::JoinHandle<Option<Duration>> {
     let s = s.clone();
-    let ranked = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (changed, wake) = rerank_queued_stopped(&s);
         if changed {
             s.publish_state();
         }
         wake
-    });
-    if let Ok(next) = ranked.await {
-        *wake = next;
-    }
+    })
 }
 
 async fn sleep_or_pending(wake: Option<Duration>) {
@@ -744,17 +741,17 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                         continue;
                     };
                     let named = |j: &&Job| line.job_id.as_deref() == Some(j.id.as_str());
-                    let job3 = {
+                    let (job3, advanced) = {
                         let mut current = lock(&*current2);
-                        if let Some(next) = batch.iter().find(named)
-                            && next.id != current.0.id
-                        {
+                        let next = batch.iter().find(named);
+                        let next = next.filter(|next| next.id != current.0.id);
+                        if let Some(next) = next {
                             *current = (next.clone(), None);
                         }
                         if line.message.is_some() {
                             current.1 = line.message.clone();
                         }
-                        current.0.clone()
+                        (current.0.clone(), next.is_some())
                     };
                     let failure_attempt = line.failure_attempt.clone().filter(|_| named(&&job3));
                     let s3 = s2.clone();
@@ -776,7 +773,7 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                         );
                     })
                     .await;
-                    if phase == "started" {
+                    if advanced {
                         // The next job of a batch no longer stands before
                         // the recordings.
                         s2.rank_wake.notify_one();
@@ -786,13 +783,15 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
             let outcome = {
                 let mut child_wait = std::pin::pin!(child.wait());
                 let mut rank = false;
-                loop {
+                let mut ranking = None;
+                let outcome = loop {
                     if s.is_recording() {
                         // The worker ends after the job that runs.
                         drop(stdin.take());
                     }
-                    if std::mem::take(&mut rank) {
-                        rank_again(s, &mut next_rank_wake).await;
+                    if rank && ranking.is_none() {
+                        rank = false;
+                        ranking = Some(rank_again(s));
                     }
                     tokio::select! {
                         st = &mut child_wait => {
@@ -800,9 +799,20 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                         }
                         () = s.shutdown.wait() => break WaitOutcome::Shutdown,
                         () = s.rank_wake.notified() => rank = true,
-                        () = sleep_or_pending(next_rank_wake) => rank = true,
+                        () = sleep_or_pending(next_rank_wake), if ranking.is_none() => rank = true,
+                        // Never awaited alone: a recording must be heard.
+                        ranked = async { ranking.as_mut().expect("ranking").await },
+                            if ranking.is_some() =>
+                        {
+                            ranking = None;
+                            next_rank_wake = ranked.unwrap_or(next_rank_wake);
+                        }
                     }
+                };
+                if let Some(ranking) = ranking {
+                    let _ = ranking.await;
                 }
+                outcome
             };
             let exit = match outcome {
                 WaitOutcome::Exited(success) => Exit::Exited(success),
@@ -846,10 +856,11 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
             // A planned stop is no crash: its claim is released without an
             // attempt, and no crash takeover runs.
             Exit::Stopped { pid, token } => {
-                let ended = release_stopped(&s2, &job2.id, pid, token.as_deref());
+                let mut ended = release_stopped(&s2, &job2.id, pid, token.as_deref());
                 // It may have taken the next job of its batch meanwhile.
                 for id in &rest {
-                    release_stopped(&s2, id, pid, None)?;
+                    let released = release_stopped(&s2, id, pid, None);
+                    ended = ended.and_then(|ended| released.map(|_| ended));
                 }
                 ended
             }
@@ -2339,6 +2350,62 @@ pub(crate) mod tests {
             .write(|tx| queue.set_state(tx, &summary, JobState::Done, None))
             .unwrap();
         assert_eq!(chosen(), (later.id, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_recording_ends_a_batch_while_the_queue_is_ranked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = |text| format!(r#"{{"event":"progress","message":"{text}"}}"#);
+        let (up, closed) = (line("up"), line("closed"));
+        let daemon = daemon_with(
+            tmp.path(),
+            script_worker(
+                tmp.path(),
+                &format!("echo '{up}'; cat > /dev/null; echo '{closed}'"),
+                &format!(
+                    "Write-Output '{up}'; [Console]::In.ReadToEnd() | Out-Null; \
+                     Write-Output '{closed}'"
+                ),
+            ),
+        );
+        let s = &daemon.shared;
+        let [job, next] = ["first", "second"].map(|key| enqueue_voice(s, "m-0000a1", key));
+        let mut events = daemon.subscribe();
+        let mut said = async |text: &str| {
+            while let Some(event) = events.next().await {
+                if matches!(event, Event::JobProgress(p) if p.message.as_deref() == Some(text)) {
+                    return;
+                }
+            }
+        };
+        let record = async {
+            said("up").await;
+            // A ranking that has begun stops at this lock.
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let (unlock, may_unlock) = std::sync::mpsc::channel::<()>();
+            let shared = s.clone();
+            let holder = std::thread::spawn(move || {
+                let _waiting = lock(&shared.waiting);
+                locked.send(()).unwrap();
+                let _ = may_unlock.recv();
+            });
+            is_locked.recv().unwrap();
+            let rankings = s.rerank_gen.load(Ordering::Acquire);
+            s.rank_wake.notify_one();
+            while s.rerank_gen.load(Ordering::Acquire) == rankings {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            s.test_recording().store(true, Ordering::Release);
+            s.rank_wake.notify_one();
+            said("closed").await;
+            drop(unlock);
+            holder.join().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(run_job(s, job, vec![next], false), record)
+        })
+        .await
+        .expect("the worker hears of the recording before the ranking ends");
     }
 
     #[tokio::test]

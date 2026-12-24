@@ -621,6 +621,7 @@ pub fn work_queue(
             &job,
             &mut models,
             &mut tried,
+            false,
             emit,
             &mut summary,
         );
@@ -658,7 +659,7 @@ pub fn work_job(
 /// [`work_job`] for each of `ids` in turn, with the models and audio the
 /// earlier ones loaded. Ends after a failed job, or before the next one once
 /// `stop` says so. A later job that may not run now is skipped: cancelled, or
-/// taken by another worker and waiting for its retry.
+/// taken by another worker, even if it waits for its retry by now.
 pub fn work_jobs(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -670,17 +671,10 @@ pub fn work_jobs(
     let queue = Queue::open(env.lib.root())?;
     let mut models = WorkerModels::default();
     let mut summary = WorkerSummary::default();
+    let mut swept = false;
     for (n, id) in ids.iter().enumerate() {
-        if n > 0 {
-            let due = queue
-                .snapshot()?
-                .pending_work(env.probe, &broscribe_core::queue::default_retry_delay);
-            if summary.failed > 0 || stop() {
-                break;
-            }
-            if !due.runnable.contains(id) {
-                continue;
-            }
+        if n > 0 && (summary.failed > 0 || stop()) {
+            break;
         }
         let job = match queue.get(id) {
             Err(Error::NotFound(_)) if ids.len() > 1 => continue,
@@ -692,8 +686,9 @@ pub fn work_jobs(
         if job.is_prepared_import() {
             return recover_and_report_moves(env, opts, std::slice::from_ref(&job), emit);
         }
-        if n == 0 {
+        if !swept {
             discard_abandoned_setup_imports_logged(env);
+            swept = true;
         }
         let before = summary.retention.len();
         dispatch(
@@ -704,6 +699,7 @@ pub fn work_jobs(
             &job,
             &mut models,
             &mut HashSet::from([job.id.clone()]),
+            n > 0,
             emit,
             &mut summary,
         );
@@ -782,7 +778,8 @@ fn retention_failed(job: &Job, e: &Error, emit: EventSink<'_>, summary: &mut Wor
     summary.retention_failures.push(message);
 }
 
-/// Runs one job by kind and reports it.
+/// Runs one job by kind and reports it. `later`: it was chosen with an
+/// earlier job, so a voice job is claimed only if it is still due.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     env: &Env<'_>,
@@ -792,6 +789,7 @@ fn dispatch(
     job: &Job,
     models: &mut WorkerModels,
     tried: &mut HashSet<JobId>,
+    later: bool,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
@@ -818,10 +816,14 @@ fn dispatch(
         kind if broscribe_core::queue::is_import_kind(kind) => with_events(job, emit, |percents| {
             import_job(env, provider, opts, models, queue, job, percents, summary)
         }),
-        CONFIRM_KIND => leased_job(env, provider, opts, models, queue, job, emit, summary),
+        CONFIRM_KIND => leased_job(
+            env, provider, opts, models, queue, job, later, emit, summary,
+        ),
         PLAYBACK_KIND => {
             models.drop_all();
-            leased_job(env, provider, opts, models, queue, job, emit, summary)
+            leased_job(
+                env, provider, opts, models, queue, job, later, emit, summary,
+            )
         }
         VECTORS_KIND => vectors_job(env, opts, models, queue, job, &mut meeting),
         FINALIZE_KIND | PROVISIONAL_KIND => with_events(job, emit, |percents| {
@@ -1672,11 +1674,22 @@ fn leased_job(
     models: &mut WorkerModels,
     queue: &Queue,
     job: &Job,
+    later: bool,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
-    let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
-        return not_claimed(queue, job);
+    let lease = if later {
+        queue.claim_due(env.lib, &job.id, env.probe)?
+    } else {
+        queue.claim(env.lib, &job.id, env.probe)?
+    };
+    let Some(lease) = lease else {
+        // A failure since the batch was chosen is another worker's.
+        return if later {
+            Ok(Outcome::Busy)
+        } else {
+            not_claimed(queue, job)
+        };
     };
     let claimed = lease.claimed_job();
     let mut emit = |event: &WorkerEvent| {
@@ -7789,11 +7802,12 @@ mod follow_up_tests {
         assert_eq!(run(&ids, &models, false), (2, 0));
         assert_eq!(models.0.into_inner(), 2, "once for each batch");
 
-        // Another worker fails the second job while the first runs.
+        // Another worker fails the second job right before its claim.
         [1, 2].into_iter().for_each(name);
         let ids = waiting();
         let mut emit = |event: &WorkerEvent| {
-            if event.event == WorkerEventKind::JobDone {
+            let second = event.job_id.as_deref() == Some(ids[1].as_str());
+            if second && event.event == WorkerEventKind::JobStarted {
                 let lease = queue.claim(&fx.lib, &ids[1], fx.env().probe);
                 let lease = lease.unwrap().unwrap();
                 lease.fail(&fx.lib, "synthetic").unwrap();
@@ -7809,7 +7823,8 @@ mod follow_up_tests {
             &|| false,
             &mut emit,
         );
-        assert_eq!(done.unwrap().done, 1);
+        let done = done.unwrap();
+        assert_eq!((done.done, done.busy, done.failed), (1, 1, 0));
         let attempts = queue.get(&ids[1]).unwrap().attempts;
         assert_eq!(attempts, 1, "it waits for its retry");
     }

@@ -584,6 +584,11 @@ impl Shared {
         &self.stopped
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_recording(&self) -> &AtomicBool {
+        &self.recording
+    }
+
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Acquire)
     }
