@@ -12098,9 +12098,11 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     use std::io::Write as _;
     use std::sync::{Arc, Mutex};
 
+    type DecodeHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     struct HookDecoder {
         inner: SymphoniaDecoder,
-        on_decode: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        on_decode: DecodeHook,
     }
 
     impl MediaDecoder for HookDecoder {
@@ -12133,7 +12135,7 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     }
 
     let mut f = Fixture::new();
-    let decode_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+    let decode_hook: DecodeHook = Arc::new(Mutex::new(None));
     f.deps.decoder = DecoderChain::new(vec![Box::new(HookDecoder {
         inner: SymphoniaDecoder::new(),
         on_decode: Arc::clone(&decode_hook),
