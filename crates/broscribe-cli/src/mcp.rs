@@ -628,7 +628,7 @@ struct FollowUpParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PersonParams {
-    /// Person ID, name or email.
+    /// Person ID/name/email.
     person: String,
 }
 
@@ -708,7 +708,7 @@ struct UnconfirmSpeakerParams {
     /// Expected confirmed person (ID/name/alias/email).
     #[serde(default)]
     person: Option<String>,
-    /// Speaker revision from `get_meeting`.
+    /// From `get_meeting`.
     #[serde(default)]
     revision: Option<String>,
     /// Grouping fence from meeting/review read.
@@ -868,9 +868,9 @@ struct TranscriptParams {
 struct NameSpeakerParams {
     meeting_id: String,
     speaker_id: String,
-    /// Person ID, email, or name (new name creates person).
+    /// Person ID/email/name (new name creates person).
     person: String,
-    /// Speaker revision from `get_meeting`.
+    /// From `get_meeting`.
     revision: Option<String>,
 }
 
