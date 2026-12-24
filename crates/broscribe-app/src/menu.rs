@@ -989,6 +989,9 @@ actions!(
         ShowReviewQueue,
         ShowPeople,
         ShowActionItems,
+        ShowLive,
+        ShowDictation,
+        ShowActivity,
         ShowRecordingControls,
         ShowRecordingControlsFromStatus,
         /// The Live view's Compact: the recording controls, compact.
@@ -1254,6 +1257,9 @@ pub enum AppCommand {
     People,
     ReviewQueue,
     ActionItems,
+    Live,
+    Dictation,
+    Activity,
     RecordingControls,
     RecordingControlsFromStatus,
     /// The recording controls in a layout the Live view asked for.
@@ -2412,6 +2418,9 @@ fn command_menus(state: &NativeMenuState, host: broscribe_platform::HostPlatform
         MenuItem::action(i18n::t_in(locale, Key::NavReview), ShowReviewQueue).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavActions), ShowActionItems).disabled(variant),
         MenuItem::action(i18n::t_in(locale, Key::NavPeople), ShowPeople).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavLive), ShowLive).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavDictation), ShowDictation).disabled(variant),
+        MenuItem::action(i18n::t_in(locale, Key::NavActivity), ShowActivity).disabled(variant),
     ];
 
     use RecordingOperation::*;
@@ -3037,6 +3046,12 @@ pub fn install_app_menu(
     cx.on_action(move |_: &ShowActionItems, cx| action_items(cx));
     let people = send(AppCommand::People);
     cx.on_action(move |_: &ShowPeople, cx| people(cx));
+    let live = send(AppCommand::Live);
+    cx.on_action(move |_: &ShowLive, cx| live(cx));
+    let dictation = send(AppCommand::Dictation);
+    cx.on_action(move |_: &ShowDictation, cx| dictation(cx));
+    let activity = send(AppCommand::Activity);
+    cx.on_action(move |_: &ShowActivity, cx| activity(cx));
     let setup = send(AppCommand::Setup);
     cx.on_action(move |_: &ShowSetupAssistant, cx| setup(cx));
     let updates = send(AppCommand::Updates);
@@ -4476,7 +4491,16 @@ mod tests {
         assert_eq!(
             rows(&state, "Go"),
             [
-                "Back", "Forward", "Today", "Meetings", "Review", "Actions", "People"
+                "Back",
+                "Forward",
+                "Today",
+                "Meetings",
+                "Review",
+                "Actions",
+                "People",
+                "Live",
+                "Dictation",
+                "Activity",
             ]
             .map(|label| (label.to_owned(), ["Back", "Forward"].contains(&label)))
         );

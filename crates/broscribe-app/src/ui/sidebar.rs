@@ -174,6 +174,20 @@ impl SidebarPlace {
         i18n::t_in(locale, key)
     }
 
+    pub(super) fn action(self) -> &'static dyn gpui::Action {
+        match self {
+            Self::Today => &crate::menu::ShowToday,
+            Self::Meetings => &crate::menu::ShowLibrary,
+            Self::Review => &crate::menu::ShowReviewQueue,
+            Self::Actions => &crate::menu::ShowActionItems,
+            Self::People => &crate::menu::ShowPeople,
+            Self::Live => &crate::menu::ShowLive,
+            Self::Import => &crate::views::library::ImportRecordings,
+            Self::Dictation => &crate::menu::ShowDictation,
+            Self::Activity => &crate::menu::ShowActivity,
+        }
+    }
+
     pub(super) fn for_route(route: &Route) -> Option<usize> {
         match crate::ui_state::Section::of(route) {
             crate::ui_state::Section::Today => Some(Self::Today as usize),
@@ -330,7 +344,7 @@ impl Render for SidebarActivity {
                         .right(px(6.)),
                 )
             })
-            .tooltip(kit::title_tooltip(spoken))
+            .tooltip(kit::action_tooltip(spoken, SidebarPlace::Activity.action()))
         } else {
             row.child(div().flex_1().min_w_0().whitespace_normal().child(label))
                 .when(summary.needs_you_count > 0, |el| {
@@ -535,7 +549,7 @@ fn nav_row(index: usize, props: &SidebarProps<'_>, rail: bool, cx: &App) -> AnyE
         if let Some(error) = review_error {
             row.tooltip(kit::title_tooltip(error))
         } else {
-            row.tooltip(kit::title_tooltip(spoken))
+            row.tooltip(kit::action_tooltip(spoken, place.action()))
         }
     } else {
         row.child(

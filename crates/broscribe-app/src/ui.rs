@@ -1375,7 +1375,11 @@ impl MainWindow {
                             people.focus_handle(cx).focus(window, cx);
                         }
                     }
-                    SidebarPlace::Today | SidebarPlace::Actions => {
+                    SidebarPlace::Today
+                    | SidebarPlace::Actions
+                    | SidebarPlace::Live
+                    | SidebarPlace::Dictation
+                    | SidebarPlace::Activity => {
                         this.content_focus.focus(window, cx);
                     }
                     _ => {}
@@ -4812,13 +4816,19 @@ pub fn main_window_command(
                 | AppCommand::Library
                 | AppCommand::ReviewQueue
                 | AppCommand::ActionItems
-                | AppCommand::People => {
+                | AppCommand::People
+                | AppCommand::Live
+                | AppCommand::Dictation
+                | AppCommand::Activity => {
                     let place = match command {
                         AppCommand::Today => SidebarPlace::Today,
                         AppCommand::Library => SidebarPlace::Meetings,
                         AppCommand::ReviewQueue => SidebarPlace::Review,
                         AppCommand::ActionItems => SidebarPlace::Actions,
-                        _ => SidebarPlace::People,
+                        AppCommand::People => SidebarPlace::People,
+                        AppCommand::Live => SidebarPlace::Live,
+                        AppCommand::Dictation => SidebarPlace::Dictation,
+                        _ => SidebarPlace::Activity,
                     };
                     if this.settings_open {
                         this.leave_settings_then(
@@ -12559,6 +12569,28 @@ mod tests {
             assert!(search_focus.is_focused(window));
             assert!(!main.read(cx).content_focus.is_focused(window));
         });
+
+        // Live, Dictation, and Activity commands navigate and focus content.
+        for (command, expected) in [
+            (crate::menu::AppCommand::Live, Route::Live),
+            (crate::menu::AppCommand::Dictation, Route::Dictation),
+            (crate::menu::AppCommand::Activity, Route::Activity),
+        ] {
+            visual.update(|window, cx| {
+                let toolbar_focus = main.read(cx).toolbar_focus.clone();
+                toolbar_focus.focus(window, cx);
+                main_window_command(root_handle, command, cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                assert_eq!(state.read(cx).route(), &expected);
+                assert!(main.read(cx).content_focus.is_focused(window));
+            });
+        }
     }
 
     #[gpui::test]

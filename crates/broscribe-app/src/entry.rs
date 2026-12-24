@@ -83,7 +83,10 @@ impl Shell {
             | AppCommand::Library
             | AppCommand::ReviewQueue
             | AppCommand::ActionItems
-            | AppCommand::People => {
+            | AppCommand::People
+            | AppCommand::Live
+            | AppCommand::Dictation
+            | AppCommand::Activity => {
                 self.show(None, cx);
                 if let Some(window) = self.window {
                     ui::main_window_command(window, command, cx);
