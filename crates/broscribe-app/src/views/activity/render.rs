@@ -1574,7 +1574,7 @@ mod tests {
     #[test]
     fn activity_relabels_cached_job_failures_without_repeating_the_heading() {
         let download = crate::model_catalog::DownloadFailure::new(
-            "Acorn",
+            Some("Acorn"),
             crate::jobs::CliError::answered("io", "/private/synthetic"),
         );
         let label = super::SemanticText::Label {

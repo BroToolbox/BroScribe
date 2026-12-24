@@ -104,6 +104,7 @@ fn list_models_impl(
         provider,
         model: None,
         scope: provider.map(|_| &scope),
+        prompt_file: None,
     };
     let id = &entry.id;
     let parse_err = |why: String| Error::Schema(format!("{id}: model list: {why}"));

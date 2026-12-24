@@ -123,7 +123,7 @@ use crate::jobs::{
     io_cause_key, sentence, unsendable_path,
 };
 use crate::launch::{AgentRecovery, AgentStartStatus};
-use crate::model_catalog::AsrTestState;
+use crate::model_catalog::{AsrTestState, DownloadFailure};
 use crate::state::{AppEvent, AppState, Route, SettingsPage};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, text_line};
@@ -425,7 +425,8 @@ struct DownloadModel {
     name: Option<String>,
     bytes: u64,
     installed: bool,
-    unverified: bool,
+    /// The unverified licence that was accepted for it.
+    accepted_license: Option<String>,
 }
 
 // The registry's proper name while the catalog is unavailable.
@@ -438,23 +439,20 @@ impl DownloadModel {
             name: list.registry_name(&row.id).map(str::to_owned),
             bytes: row.bytes,
             installed: row.installed(),
-            unverified: !row.license_verified,
+            accepted_license: None,
         }
     }
 
     fn linux_ocr(list: &crate::model_catalog::ModelsList) -> Self {
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         match list.rows.iter().find(|row| row.id == LINUX_OCR_MODEL_ID) {
-            Some(row) => Self {
-                unverified: false,
-                ..Self::new(list, row)
-            },
+            Some(row) => Self::new(list, row),
             None => Self {
                 id: LINUX_OCR_MODEL_ID.into(),
                 name: Some(LINUX_OCR_NAME.into()),
                 bytes: LINUX_OCR_MODEL_BYTES,
                 installed: false,
-                unverified: false,
+                accepted_license: None,
             },
         }
     }
@@ -482,7 +480,7 @@ enum DownloadStatus {
     },
     Done(u64),
     Cancelled,
-    Failed(crate::model_catalog::DownloadFailure),
+    Failed(DownloadFailure),
 }
 
 /// Lives in AppState so setup, the main window and Settings can outlive each other.
@@ -777,44 +775,67 @@ impl ModelDownloads {
         if model.installed {
             return false;
         }
-        self.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
+        self.start(state, DownloadPurpose::LinuxOcr, vec![model], || None, cx)
     }
 
     /// Downloads what the active speech profile lacks, for Setup and Settings
-    /// alike. `accepted`: the models whose unverified licence the user just
-    /// accepted; any other one starts nothing.
+    /// alike. `accepted`: each model whose unverified licence the user just
+    /// accepted, with that licence. What stands in the way ends the download
+    /// with its reason, before the first model.
     pub(crate) fn start_speech_profile(
         &mut self,
         state: Entity<AppState>,
-        accepted: &[String],
+        accepted: &[(String, String)],
+        system: Arc<dyn SystemInfo>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (purpose, models) = {
-            let app = state.read(cx);
-            let profile = &app.config().profile;
-            let catalog = app.model_catalog().read(cx);
-            if !catalog.list_matches_profile(profile) {
-                return false;
-            }
-            let Ok(rows) = required_profile_models(catalog.list()) else {
-                return false;
-            };
-            if rows
-                .iter()
-                .any(|row| !row.installed() && !row.license_verified && !accepted.contains(&row.id))
-            {
-                return false;
-            }
-            (
-                DownloadPurpose::SpeechProfile {
-                    fingerprint: profile.speech_profile_fingerprint(),
-                },
-                rows.iter()
-                    .map(|row| DownloadModel::new(catalog.list(), row))
-                    .collect(),
-            )
+        let app = state.read(cx);
+        let profile = &app.config().profile;
+        let catalog = app.model_catalog().read(cx);
+        let list = catalog.list();
+        let Ok(rows) = required_profile_models(list) else {
+            return false;
         };
-        self.start(state, purpose, models, cx)
+        let current = catalog.list_matches_profile(profile);
+        let refuse = |name: Option<&str>, code, why| {
+            DownloadFailure::new(name, crate::jobs::CliError::answered(code, why))
+        };
+        let missing: Vec<_> = rows.iter().filter(|row| !row.installed()).collect();
+        let refused = missing.iter().find_map(|row| {
+            let accepted = row.license_verified
+                || (accepted.iter()).any(|(id, text)| *id == row.id && *text == row.license);
+            let code = match row.platform_supported {
+                false => "unsupported",
+                true if !current || !accepted => "models_changed",
+                true => return None,
+            };
+            let why = format!("{} can't be downloaded now", row.id);
+            Some(refuse(list.registry_name(&row.id), code, why))
+        });
+        let needed = missing.iter().map(|row| row.bytes).sum();
+        let first = (missing.first()).and_then(|row| list.registry_name(&row.id));
+        let first = first.map(str::to_owned);
+        let data_dir = app.paths().data_dir.clone();
+        let check = move || {
+            refused.or_else(|| {
+                let free = system.free_disk_bytes(&data_dir).ok();
+                broscribe_platform::model_download_low_disk(needed, free).then(|| {
+                    let free = free.unwrap_or_default();
+                    let why = format!("{needed} bytes to download, {free} bytes free on this disk");
+                    refuse(first.as_deref(), "disk_low", why)
+                })
+            })
+        };
+        let purpose = DownloadPurpose::SpeechProfile {
+            fingerprint: profile.speech_profile_fingerprint(),
+        };
+        let models = (rows.iter())
+            .map(|row| DownloadModel {
+                accepted_license: (!row.license_verified).then(|| row.license.clone()),
+                ..DownloadModel::new(list, row)
+            })
+            .collect();
+        self.start(state.clone(), purpose, models, check, cx)
     }
 
     fn start(
@@ -822,6 +843,7 @@ impl ModelDownloads {
         state: Entity<AppState>,
         purpose: DownloadPurpose,
         models: Vec<DownloadModel>,
+        check: impl FnOnce() -> Option<DownloadFailure> + Send + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.running()
@@ -857,16 +879,25 @@ impl ModelDownloads {
         self.stop = Some(stop.clone());
         let cli = state.read(cx).cli().clone();
         cx.spawn(async move |this, cx| {
-            let mut end = DownloadStatus::Done(total);
+            let refused = cx.background_executor().spawn(async move { check() });
+            let (mut end, models) = match refused.await {
+                Some(why) => (DownloadStatus::Failed(why), Vec::new()),
+                None => (DownloadStatus::Done(total), models),
+            };
             for model in models.into_iter().filter(|row| !row.installed) {
-                if stop.load(Ordering::SeqCst) {
+                // The set belongs to the profile it was started for.
+                let left = matches!(&purpose, DownloadPurpose::SpeechProfile { fingerprint }
+                if cx.update(|cx| {
+                    state.read(cx).config().profile.speech_profile_fingerprint() != *fingerprint
+                }));
+                if left || stop.load(Ordering::SeqCst) {
                     end = DownloadStatus::Cancelled;
                     break;
                 }
                 let (task, mut progress, pull) = spawn_pull(
                     cli.clone(),
                     model.id,
-                    model.unverified,
+                    model.accepted_license,
                     cx.background_executor(),
                 );
                 if this
@@ -4645,33 +4676,19 @@ impl SetupAssistant {
         if self.model_action_busy(cx) {
             return false;
         }
-        let needed = {
-            let state = self.state.read(cx);
-            let catalog = state.model_catalog().read(cx);
-            if !catalog.list_matches_profile(&state.config().profile) {
-                return false;
-            }
-            setup_models(catalog.list()).map(|rows| {
-                rows.iter()
-                    .filter(|row| !row.installed())
-                    .map(|row| row.bytes)
-                    .sum::<u64>()
-            })
-        };
-        match needed {
-            Ok(needed) if self.low_disk(needed) => false,
-            Ok(_) => {
-                let state = self.state.clone();
-                self.download(cx).clone().update(cx, |downloads, cx| {
-                    downloads.start_speech_profile(state, &[], cx)
-                })
-            }
-            Err(error) => {
-                self.profile_notice = Some(error);
-                cx.notify();
-                false
-            }
+        let app = self.state.read(cx);
+        let catalog = app.model_catalog().read(cx);
+        if catalog.list_matches_profile(&app.config().profile)
+            && let Err(error) = setup_models(catalog.list())
+        {
+            self.profile_notice = Some(error);
+            cx.notify();
+            return false;
         }
+        let (state, system) = (self.state.clone(), self.deps.system.clone());
+        self.download(cx).clone().update(cx, |downloads, cx| {
+            downloads.start_speech_profile(state, &[], system, cx)
+        })
     }
 
     pub(in crate::views::setup) fn download_linux_ocr(&mut self, cx: &mut Context<Self>) -> bool {
@@ -4684,7 +4701,7 @@ impl SetupAssistant {
         }
         let state = self.state.clone();
         self.download(cx).clone().update(cx, |downloads, cx| {
-            downloads.start(state, DownloadPurpose::LinuxOcr, vec![model], cx)
+            downloads.start(state, DownloadPurpose::LinuxOcr, vec![model], || None, cx)
         })
     }
 
@@ -7298,8 +7315,8 @@ mod tests {
                 "Download canceled. Models already downloaded stay installed.",
             ),
             (
-                DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
-                    "Acorn Speech",
+                DownloadStatus::Failed(DownloadFailure::new(
+                    Some("Acorn Speech"),
                     CliError::answered("synthetic", "Network unavailable."),
                 )),
                 "Couldn't download Acorn Speech. Network unavailable. Check your connection, then try again.",
@@ -13318,7 +13335,7 @@ mod tests {
                 d.purpose = Some(DownloadPurpose::SpeechProfile {
                     fingerprint: fp.clone(),
                 });
-                d.set_status(DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new("Acorn", CliError::new("io", "old network error"))), cx);
+                d.set_status(DownloadStatus::Failed(DownloadFailure::new(Some("Acorn"), CliError::new("io", "old network error"))), cx);
             });
             let installed_list = parse_models_list(&serde_json::json!({
                 "active_speech_profile": { "speech_profile_fingerprint": fp },
@@ -13354,8 +13371,8 @@ mod tests {
                         ),
                     ));
                     d.set_linux_ocr_status_for_test(
-                        DownloadStatus::Failed(crate::model_catalog::DownloadFailure::new(
-                            "OCR",
+                        DownloadStatus::Failed(DownloadFailure::new(
+                            Some("OCR"),
                             CliError::new("io", "ocr failed"),
                         )),
                         false,

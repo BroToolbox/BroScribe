@@ -2067,7 +2067,7 @@ mod tests {
             ),
             (
                 DownloadActivity::Failed(crate::model_catalog::DownloadFailure::new(
-                    "Synthetic model",
+                    Some("Synthetic model"),
                     crate::jobs::CliError::new("io", "Synthetic failure"),
                 )),
                 ActivityState::Failed,

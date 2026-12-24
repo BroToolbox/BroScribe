@@ -1394,7 +1394,16 @@ impl CliError {
     /// `io` there is the download (an HTTP error, a checksum mismatch, a
     /// full disk), so it says "The download didn't finish.".
     pub fn download_text_in(&self, locale: Locale) -> String {
-        if self.from_cli && self.code == "io" {
+        // raw-text-allowed: only the two sizes of the CLI's sentence are shown.
+        let mut sizes = (self.message.split(|c: char| !c.is_ascii_digit()))
+            .filter_map(|size| size.parse::<u64>().ok())
+            .map(|size| crate::ui::format::bytes_in(locale, size));
+        if self.code == "disk_low"
+            && let (Some(needed), Some(free)) = (sizes.next(), sizes.next())
+        {
+            let sizes = [("needed", &*needed), ("free", &*free)];
+            i18n::fmt_in(locale, Key::SetupStepsSpaceLow, &sizes)
+        } else if self.from_cli && self.code == "io" {
             i18n::t_in(locale, Key::FeedbackCauseDownload).to_owned()
         } else {
             self.user_text_in(locale)
@@ -1444,6 +1453,7 @@ pub(crate) fn answer_in(locale: Locale, code: &str, message: &str) -> String {
         "not_configured" => Key::FeedbackCauseUnconfigured,
         "mcp_disabled" => Key::FeedbackCauseMcp,
         "unsupported" => Key::FeedbackCauseUnsupported,
+        "models_changed" => Key::FeedbackCauseModelsChanged,
         "invalid_manifest" => Key::FeedbackCauseManifest,
         "account_exists" => Key::FeedbackCauseAccount,
         "model_cache_has_other_files" if locale != Locale::EnUs => Key::FeedbackCauseCacheBusy,

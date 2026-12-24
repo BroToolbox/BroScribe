@@ -4151,6 +4151,7 @@ pub(crate) mod tests {
                             consented_at: Some(broscribe_core::schema::now()),
                             model: Some("synthetic-model".into()),
                             base_url: Some("https://search.example.test/private-path".into()),
+                            ..Default::default()
                         },
                     );
                 }

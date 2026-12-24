@@ -1190,6 +1190,10 @@ pub struct ProviderConfig {
     /// Endpoint for HTTP providers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The accepted consent text named the Word list. Absent from older
+    /// consents: such a provider never receives the list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub word_list: bool,
 }
 
 impl ProviderConfig {
@@ -2197,7 +2201,8 @@ impl Config {
         Ok(normalized)
     }
 
-    fn hotword_text(word: &str) -> Result<Option<&str>> {
+    /// `word` as one line without control characters, trimmed; `None` when empty.
+    pub fn hotword_text(word: &str) -> Result<Option<&str>> {
         if word
             .chars()
             .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
@@ -2871,6 +2876,7 @@ mod tests {
                 ),
                 model: None,
                 base_url: None,
+                ..Default::default()
             },
         );
         c.save(&data).unwrap();

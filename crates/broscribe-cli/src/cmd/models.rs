@@ -743,11 +743,20 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
         ModelsCmd::Pull {
             id,
             allow_unverified_license,
+            expect_license,
             force,
             cancel_on_stdin_eof,
         } => {
             let entry = registry.require(&id)?;
             entry.check_license(allow_unverified_license)?;
+            if !entry.license_verified
+                && expect_license.is_some_and(|accepted| accepted != entry.license)
+            {
+                return Err(Error::Service {
+                    code: "models_changed",
+                    message: format!("the licence of {id} is another one now; review it first"),
+                });
+            }
             super::setup::model_space(&data_dir, [entry], force)?.require_disk()?;
             let mut opts = PullOptions::from_env(allow_unverified_license);
             opts.force = force;
@@ -1426,6 +1435,7 @@ mod tests {
                         consented_at: Some(now()),
                         model: Some("synthetic".into()),
                         base_url: Some("https://search.example.test/v1".into()),
+                        ..Default::default()
                     },
                 );
             }

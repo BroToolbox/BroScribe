@@ -640,10 +640,9 @@ pub(crate) struct DownloadFailure {
 }
 
 impl DownloadFailure {
-    #[cfg(test)]
-    pub(crate) fn new(name: &str, error: CliError) -> Self {
+    pub(crate) fn new(name: Option<&str>, error: CliError) -> Self {
         Self {
-            name: Some(name.into()),
+            name: name.map(str::to_owned),
             error,
         }
     }
@@ -665,10 +664,7 @@ impl PullState {
         match result {
             Ok(_) => PullState::Done,
             Err(e) if e.code == "cancelled" => PullState::Cancelled,
-            Err(e) => PullState::Failed(DownloadFailure {
-                name: name.map(str::to_owned),
-                error: e.clone(),
-            }),
+            Err(e) => PullState::Failed(DownloadFailure::new(name, e.clone())),
         }
     }
 
@@ -688,10 +684,9 @@ pub(crate) fn download_failure_in(locale: Locale, name: &str, error: &CliError) 
     failure_text(
         &i18n::fmt_in(locale, Key::FeedbackModelDownload, &[("name", name)]),
         &error.download_text_in(locale),
-        if error.code == "model_cache_has_other_files" {
-            ""
-        } else {
-            i18n::t_in(locale, Key::FeedbackModelConnection)
+        match &*error.code {
+            "model_cache_has_other_files" | "disk_low" | "unsupported" | "models_changed" => "",
+            _ => i18n::t_in(locale, Key::FeedbackModelConnection),
         },
     )
 }
@@ -806,10 +801,11 @@ impl PullProgress {
     }
 }
 
+/// `accepted_license`: the unverified licence the user accepted for `id`.
 pub(crate) fn spawn_pull(
     cli: CliRunner,
     id: String,
-    allow_unverified_license: bool,
+    accepted_license: Option<String>,
     executor: &BackgroundExecutor,
 ) -> (
     Task<std::result::Result<Value, CliError>>,
@@ -818,21 +814,21 @@ pub(crate) fn spawn_pull(
 ) {
     let cancel = PullCancel::new();
     let (task, progress) =
-        spawn_pull_with_cancel(cli, id, allow_unverified_license, cancel.clone(), executor);
+        spawn_pull_with_cancel(cli, id, accepted_license, cancel.clone(), executor);
     (task, progress, cancel)
 }
 
 pub(crate) fn spawn_pull_with_cancel(
     cli: CliRunner,
     id: String,
-    allow_unverified_license: bool,
+    accepted_license: Option<String>,
     cancel: PullCancel,
     executor: &BackgroundExecutor,
 ) -> (Task<std::result::Result<Value, CliError>>, PullProgress) {
     let progress = PullProgress::new();
     let slot = Arc::clone(&progress.shared);
     let task = executor.spawn(async move {
-        let result = run_pull(&cli, &id, allow_unverified_license, &cancel, &slot);
+        let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
         slot.close();
         result
     });
@@ -842,13 +838,14 @@ pub(crate) fn spawn_pull_with_cancel(
 pub(crate) fn run_pull(
     cli: &CliRunner,
     id: &str,
-    allow_unverified_license: bool,
+    accepted_license: Option<&str>,
     cancel: &PullCancel,
     progress: &Arc<PullProgressSlot>,
 ) -> std::result::Result<Value, CliError> {
     let mut pull = args(["models", "pull", id, "--cancel-on-stdin-eof"]);
-    if allow_unverified_license {
+    if let Some(license) = accepted_license {
         pull.push("--allow-unverified-license".into());
+        pull.push(format!("--expect-license={license}").into());
     }
     let reader = Arc::clone(progress);
     let model = id.to_owned();
@@ -894,7 +891,8 @@ pub(crate) enum AsrTestState {
 
 pub(crate) struct PullRequest {
     pub id: String,
-    pub allow_unverified: bool,
+    /// The unverified licence the user accepted.
+    pub accepted_license: Option<String>,
     pub use_after_role: Option<String>,
 }
 
@@ -1313,7 +1311,7 @@ impl ModelCatalog {
         }
         let PullRequest {
             id,
-            allow_unverified,
+            accepted_license,
             use_after_role,
         } = req;
         if let Some(role) = &use_after_role {
@@ -1356,14 +1354,14 @@ impl ModelCatalog {
         let owner = cx.weak_entity();
         let retry_model = id.clone();
         let retry_role = use_after_role.clone();
-        let retry_action = (!allow_unverified).then(|| {
+        let retry_action = accepted_license.is_none().then(|| {
             Rc::new(move |cx: &mut App| {
                 owner
                     .update(cx, |catalog, cx| {
                         catalog.pull_model(
                             PullRequest {
                                 id: retry_model.clone(),
-                                allow_unverified: false,
+                                accepted_license: None,
                                 use_after_role: retry_role.clone(),
                             },
                             cx,
@@ -1383,11 +1381,12 @@ impl ModelCatalog {
             if let Some(wait_reap) = wait_reap {
                 wait_reap.await;
             }
+            let allow_unverified = accepted_license.is_some();
             let state = if cancel.is_cancelled() {
                 PullState::Cancelled
             } else {
                 let (task, mut progress) =
-                    spawn_pull_with_cancel(cli, id.clone(), allow_unverified, cancel, &executor);
+                    spawn_pull_with_cancel(cli, id.clone(), accepted_license, cancel, &executor);
                 while let Some(pct) = progress.next().await {
                     activity.update(cx, |feed, cx| {
                         feed.update_download(&activity_id, DownloadActivity::Running(Some(pct)), cx)
@@ -2391,7 +2390,7 @@ mod tests {
             let ok = c.pull_model(
                 PullRequest {
                     id: "acorn".into(),
-                    allow_unverified: false,
+                    accepted_license: None,
                     use_after_role: Some("asr".into()),
                 },
                 cx,

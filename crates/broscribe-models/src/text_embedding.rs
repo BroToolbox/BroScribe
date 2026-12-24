@@ -694,7 +694,7 @@ impl HttpEmbedder {
     ) -> Result<std::result::Result<String, u16>> {
         let body =
             json!({ "model": self.http.model, "input": texts, "encoding_format": encoding_format });
-        self.http.post(&body, timeout, scope)
+        self.http.post(|_| body, timeout, scope)
     }
 
     /// One request's vectors, and the reply's top-level `model` when it is a

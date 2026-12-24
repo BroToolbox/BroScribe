@@ -1710,6 +1710,8 @@ pub(crate) enum SettingsCmd {
         languages: Option<Vec<String>>,
     },
     /// Read the saved recognition words. Add words with `setup --words-file`.
+    /// An AI provider turned on with terms that name the word list also
+    /// receives them with each summary and template.
     WordList,
     /// Replace the saved recognition word list in one edit.
     ReplaceWords {
@@ -3012,6 +3014,9 @@ pub(crate) enum ModelsCmd {
         id: String,
         #[arg(long)]
         allow_unverified_license: bool,
+        /// Refuse when the unverified license is no longer this one.
+        #[arg(long, requires = "allow_unverified_license")]
+        expect_license: Option<String>,
         /// Reinstall even when installed.
         #[arg(long)]
         force: bool,

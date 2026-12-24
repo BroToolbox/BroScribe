@@ -4995,8 +4995,8 @@ fn forget_subject(
 /// forgotten followed by a random nonce of that forget (so every forget
 /// changes the bytes, even at an equal or earlier clock reading; tombstones
 /// written before the nonce hold the time only). Names and aliases also
-/// leave their [`names::folded_name`] key. Not a person ID, so
-/// [`Library::list_people`] skips it.
+/// leave their [`names::folded_name`] and [`names::run_key`] keys. Not a
+/// person ID, so [`Library::list_people`] skips it.
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
 pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
@@ -5076,38 +5076,56 @@ pub fn forgotten_since(lib: &Library, key: &str) -> Result<Option<DateTime<Fixed
 /// accents) was last forgotten.
 pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime<FixedOffset>>> {
     let mut latest = None;
-    // The literal and normalised keys also match tombstones that predate
-    // the folded name keys.
-    for key in [
-        fold(name),
-        fold(&names::normalize_name(name)),
-        names::folded_name(name),
-    ] {
+    for key in name_keys(name) {
         latest = latest.max(forgotten_since(lib, &key)?);
     }
     Ok(latest)
 }
 
-/// Whether `text` is, or holds as whole words, the name or an alias of
-/// someone who was forgotten.
-pub fn holds_forgotten_name(lib: &Library, text: &str) -> Result<bool> {
-    if !lib.root().join(FORGOTTEN_DIR).exists() {
-        return Ok(false);
+/// The keys a forgotten person's name may have been recorded under. The
+/// literal and normalised ones match tombstones that predate the folded one.
+fn name_keys(name: &str) -> [String; 3] {
+    [
+        fold(name),
+        fold(&names::normalize_name(name)),
+        names::folded_name(name),
+    ]
+}
+
+/// The names and aliases of everyone who was forgotten in a library, as the
+/// digests that name their tombstones.
+pub struct ForgottenNames(HashSet<std::ffi::OsString>);
+
+impl ForgottenNames {
+    pub fn read(lib: &Library) -> Result<Self> {
+        let entries = crate::cleanup::entries(&lib.root().join(FORGOTTEN_DIR))?;
+        Ok(Self(entries.iter().map(fs::DirEntry::file_name).collect()))
     }
-    // shortcut: a name of up to eight words, raise it if longer ones exist.
-    const NAME_WORDS: usize = 8;
-    let words: Vec<&str> = text.split_whitespace().collect();
-    for start in 0..words.len() {
-        for end in start + 1..=words.len().min(start + NAME_WORDS) {
-            let span = words[start..end].join(" ");
-            for name in [&*span, span.trim_matches(|c: char| !c.is_alphanumeric())] {
-                if name_forgotten_since(lib, name)?.is_some() {
-                    return Ok(true);
-                }
-            }
+
+    /// Whether `text` holds one of them as whole words, whatever stands
+    /// between and around the words.
+    pub fn held_in(&self, text: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
         }
+        let forgotten = |name: &str| {
+            (name_keys(name).into_iter().chain([names::run_key(name)]))
+                .any(|key| self.0.contains(std::ffi::OsStr::new(&key_digest(&key))))
+        };
+        let runs = names::letter_runs(text);
+        runs.iter().enumerate().any(|(i, first)| {
+            runs[i..]
+                .iter()
+                .map(|last| first.start..last.end)
+                .take_while(|name| text[name.clone()].chars().count() <= names::NAME_MAX_CHARS)
+                .any(|name| {
+                    // Older tombstones know "Bea Invented Jr." only by its dot.
+                    let dot = text[name.end..].starts_with('.');
+                    forgotten(&text[name.clone()])
+                        || dot && forgotten(&text[name.start..name.end + 1])
+                })
+        })
     }
-    Ok(false)
 }
 
 /// Writes the person ID's tombstone before removing the profile and
@@ -6916,7 +6934,7 @@ impl HintKeys {
             .chain(
                 self.names
                     .iter()
-                    .map(|name| names::folded_name(name))
+                    .flat_map(|name| [names::folded_name(name), names::run_key(name)])
                     .filter(|name| !name.is_empty())
                     .map(|name| key_digest(&name)),
             )

@@ -235,6 +235,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                     ),
                     model: Some("synthetic-chat".into()),
                     base_url: Some("https://provider.example.invalid/v1".into()),
+                    ..Default::default()
                 },
             )]);
             cfg.detect = DetectConfig {

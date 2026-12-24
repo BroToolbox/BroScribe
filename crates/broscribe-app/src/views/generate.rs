@@ -4837,6 +4837,7 @@ mod tests {
                 consented_at: Some("2026-11-15T00:00:00+00:00".parse().unwrap()),
                 model: Some("configured-x".into()),
                 base_url: None,
+                ..Default::default()
             },
         );
         f.app.update(cx, |s, cx| s.set_config(config, cx));

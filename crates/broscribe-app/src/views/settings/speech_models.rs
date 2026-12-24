@@ -488,18 +488,19 @@ impl SettingsView {
         } else {
             let reason = test_disabled_reason.unwrap_or("");
             let test_focus = self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::Test5s, cx);
-            div().flex().items_center().child(
-                Button::new("settings-speech-test")
-                    .small()
-                    .outline()
-                    .label(i18n::t(Key::SpeechModelsTest5s, cx))
-                    .track_focus(&test_focus)
-                    .map(|button| {
-                        kit::disable_with_reason(button, test_disabled_reason.is_some(), reason, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_settings_asr_test(&active_id_for_click, cx);
-                    })),
+            div().flex().items_center().max_w_full().child(
+                kit::wrapping_action(
+                    Button::new("settings-speech-test").small().outline(),
+                    i18n::t(Key::SpeechModelsTest5s, cx),
+                    kit::CONTROL_SM,
+                )
+                .track_focus(&test_focus)
+                .map(|button| {
+                    kit::disable_with_reason(button, test_disabled_reason.is_some(), reason, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_settings_asr_test(&active_id_for_click, cx);
+                })),
             )
         };
 
@@ -2080,7 +2081,7 @@ mod tests {
                         c.pulls_mut_for_tests().insert(
                             "balanced".into(),
                             PullState::Failed(crate::model_catalog::DownloadFailure::new(
-                                "Balanced",
+                                Some("Balanced"),
                                 crate::jobs::CliError::answered(
                                     "synthetic",
                                     "Network unreachable.",
@@ -2387,6 +2388,7 @@ mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             base_url: Some("https://api.example.test/v1".into()),
             model: Some("text-embedding-3-small".into()),
+            ..Default::default()
         };
         cfg.providers.insert("openai".into(), prov);
 

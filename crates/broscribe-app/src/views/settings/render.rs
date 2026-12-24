@@ -144,13 +144,18 @@ impl SettingsView {
             .w_full()
             .items_stretch()
             .when_some(
-                downloads.percent_for_speech_profile(profile),
+                // Also the set of a profile that was left, until it stops.
+                downloads.percent(),
                 |group, percent| {
-                    let words = i18n::fmt_in(
-                        locale,
-                        Key::SettingsModelsSetupProgress,
-                        &[("percent", &crate::ui::format::percent_in(locale, percent))],
-                    );
+                    let words = if downloads.is_linux_ocr() {
+                        i18n::t_in(locale, Key::SpeechWaitingDownload).to_owned()
+                    } else {
+                        i18n::fmt_in(
+                            locale,
+                            Key::SettingsModelsSetupProgress,
+                            &[("percent", &crate::ui::format::percent_in(locale, percent))],
+                        )
+                    };
                     group
                         .child(kit::status_line(
                             "settings-setup-download",

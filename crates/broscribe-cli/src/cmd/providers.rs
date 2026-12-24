@@ -196,6 +196,7 @@ pub(super) fn configure(ctx: &mut Ctx<'_>, id: &str, address: &str, model: &str)
             }
             provider.enabled = false;
             provider.consented_at = None;
+            provider.word_list = false;
         }
         provider.base_url = Some(address.to_owned());
         provider.model = Some(model.to_owned());
@@ -284,11 +285,12 @@ fn can_use_for_dictation(config: &Config, entry: &ProviderEntry) -> bool {
 }
 
 /// Enables `id` with recorded consent, keeping an earlier consent time;
-/// `true` when anything changed.
+/// `true` when that is new. The text just accepted names the Word list.
 fn grant_consent(config: &mut Config, id: &str) -> bool {
     let pc = config.providers.entry(id.to_owned()).or_default();
     let changed = !pc.is_consented();
     pc.enabled = true;
+    pc.word_list = true;
     if changed {
         pc.consented_at = Some(schema::now());
     }
@@ -302,6 +304,7 @@ fn withdraw_consent(config: &mut Config, id: &str) -> bool {
         Some(pc) if pc.enabled || pc.consented_at.is_some() => {
             pc.enabled = false;
             pc.consented_at = None;
+            pc.word_list = false;
             true
         }
         _ => false,
@@ -389,9 +392,12 @@ pub(super) fn disable(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     let entry = registry.get(id);
     let (config, changed) = Config::update(ctx.data_dir(), |c| {
         ctx.check_request_cancelled()?;
-        // Consent can outlive its provider, and still be withdrawn.
-        if entry.is_none() && c.provider(id).is_none() {
-            registry.require(id)?;
+        // Consent can outlive its provider: then its whole entry goes.
+        if entry.is_none() {
+            return match c.providers.remove(id) {
+                Some(_) => Ok(true),
+                None => registry.require(id).map(|_| false),
+            };
         }
         Ok(withdraw_consent(c, id))
     })?;
@@ -1031,6 +1037,41 @@ mod tests {
         assert!(!typo.exists(), "a config-only command created the library");
     }
 
+    /// Turning a provider on accepts a text that names the Word list. Version
+    /// 0.6.0 left no mark, and turning it on again keeps when it was accepted.
+    #[test]
+    fn turning_a_provider_on_accepts_the_word_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = deps(tmp.path(), Arc::new(FakeSecretStore::default()));
+        let data = resolve_paths(deps.paths.as_ref()).unwrap().data_dir;
+        std::fs::create_dir_all(&data).unwrap();
+        let old =
+            "[providers.claude-cli]\nenabled = true\nconsented_at = \"2026-12-01T10:00:00Z\"\n";
+        std::fs::write(data.join("config.toml"), old).unwrap();
+        let saved = || {
+            Config::load(&data)
+                .unwrap()
+                .provider("claude-cli")
+                .cloned()
+                .unwrap()
+        };
+        let before = saved();
+        assert!(before.is_consented() && !before.word_list);
+        let enable = ["providers", "enable", "claude-cli", "--accept"];
+        let (code, v) = run_json(&deps, &enable);
+        assert_eq!(code, 0, "{v}");
+        assert!(
+            v["consent_text"].as_str().unwrap().contains("word list"),
+            "{v}"
+        );
+        assert!(saved().word_list && saved().consented_at == before.consented_at);
+        assert_eq!(
+            run_json(&deps, &["providers", "disable", "claude-cli"]).0,
+            0
+        );
+        assert!(!saved().word_list);
+    }
+
     /// Consent given to a provider that is gone from the registry can still
     /// be withdrawn, so an entry added later under its ID never inherits it.
     #[test]
@@ -1041,8 +1082,13 @@ mod tests {
         Config::update(&data, |config| Ok(grant_consent(config, "gemini-cli"))).unwrap();
         let (code, v) = run_json(&deps, &["providers", "disable", "gemini-cli"]);
         assert_eq!(code, 0, "{v}");
-        let saved = Config::load(&data).unwrap();
-        assert_eq!(saved.provider("gemini-cli").unwrap().consented_at, None);
+        // No row stays behind that could only be turned off.
+        assert!(
+            Config::load(&data)
+                .unwrap()
+                .provider("gemini-cli")
+                .is_none()
+        );
         let (code, v) = run_json(&deps, &["providers", "disable", "never-listed"]);
         assert_eq!((code, &v["error"]["code"]), (1, &json!("not_found")));
     }

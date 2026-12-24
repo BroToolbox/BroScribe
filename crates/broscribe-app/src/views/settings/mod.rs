@@ -3845,24 +3845,33 @@ impl SettingsView {
             return;
         }
         let state = self.state.clone();
+        let system = self.deps.system.clone();
+        // What each question is about: the model, its name and its licence.
         let unverified: Vec<(String, Option<String>, String)> = {
             let catalog = state.read(cx).model_catalog().read(cx);
-            let Ok(rows) = required_profile_models(catalog.list()) else {
+            let Ok(mut rows) = required_profile_models(catalog.list()) else {
                 return;
             };
+            rows.retain(|row| !row.installed());
+            // Nothing to ask about a set that can't be downloaded.
+            if rows.iter().any(|row| !row.platform_supported) {
+                rows.clear();
+            }
             rows.into_iter()
-                .filter(|row| !row.installed() && !row.license_verified)
+                .filter(|row| !row.license_verified)
                 .map(|row| {
                     let name = catalog.list().registry_name(&row.id).map(str::to_owned);
                     (row.id.clone(), name, row.license.clone())
                 })
                 .collect()
         };
-        let accepted: Vec<String> = unverified.iter().map(|(id, ..)| id.clone()).collect();
+        let accepted: Vec<_> = (unverified.iter())
+            .map(|(id, _, license)| (id.clone(), license.clone()))
+            .collect();
         let start = move |cx: &mut App| {
             let downloads = state.read(cx).model_downloads().clone();
             downloads.update(cx, |downloads, cx| {
-                downloads.start_speech_profile(state.clone(), &accepted, cx)
+                downloads.start_speech_profile(state.clone(), &accepted, system.clone(), cx)
             });
         };
         if unverified.is_empty() {
@@ -3887,7 +3896,7 @@ impl SettingsView {
                 let mut spec = license_dialog(Key::SettingsModelsDownloadAnyway, cx);
                 spec.caveat = Some(kit::confirm_line(
                     "license-confirm-question",
-                    warnings.join(" "),
+                    warnings.join("\n"),
                 ));
                 Some(spec)
             },
@@ -3905,14 +3914,14 @@ impl SettingsView {
     }
 
     #[cfg(test)]
-    fn pull(&mut self, id: String, allow_unverified: bool, cx: &mut Context<Self>) {
-        self.pull_model(id, allow_unverified, None, cx);
+    fn pull(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pull_model(id, None, None, cx);
     }
 
     fn pull_model(
         &mut self,
         id: String,
-        allow_unverified: bool,
+        accepted_license: Option<String>,
         role: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -3921,7 +3930,7 @@ impl SettingsView {
             c.pull_model(
                 crate::model_catalog::PullRequest {
                     id,
-                    allow_unverified,
+                    accepted_license,
                     use_after_role: role,
                 },
                 cx,
@@ -3996,12 +4005,13 @@ impl SettingsView {
         }
         let speaker = role.as_deref() == Some("speaker_embedding");
         if verified && !speaker {
-            self.start_model_action(id, role, installed, false, cx);
+            self.start_model_action(id, role, installed, None, cx);
             return;
         }
         let uncalibrated = speaker && self.state.read(cx).config().thresholds(&id).is_none();
         let use_installed = role.is_some() && installed;
         let accept = cx.weak_entity();
+        let accepted = (!verified).then(|| license.clone());
         kit::confirm_dialog(
             opener,
             window,
@@ -4064,7 +4074,13 @@ impl SettingsView {
             |_, _| true,
             move |_, cx| {
                 let _ = accept.update(cx, |this, cx| {
-                    this.start_model_action(id.clone(), role.clone(), installed, !verified, cx)
+                    this.start_model_action(
+                        id.clone(),
+                        role.clone(),
+                        installed,
+                        accepted.clone(),
+                        cx,
+                    )
                 });
                 true
             },
@@ -4076,7 +4092,7 @@ impl SettingsView {
         id: String,
         role: Option<String>,
         installed: bool,
-        unverified: bool,
+        accepted_license: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let catalog = self.state.read(cx).model_catalog().clone();
@@ -4085,9 +4101,9 @@ impl SettingsView {
         }
         catalog.update(cx, |c, _| c.clear_removal_for(&id));
         if installed && let Some(role) = role {
-            self.use_model(role, id, unverified, None, cx);
+            self.use_model(role, id, accepted_license.is_some(), None, cx);
         } else {
-            self.pull_model(id, unverified, role, cx);
+            self.pull_model(id, accepted_license, role, cx);
         }
     }
 
@@ -6584,7 +6600,7 @@ mod tests {
                 c.pulls_mut_for_tests().insert(
                     "synthetic-asr".into(),
                     PullState::Failed(crate::model_catalog::DownloadFailure::new(
-                        "Synthetic speech model",
+                        Some("Synthetic speech model"),
                         CliError::answered("io", "/synthetic/private/partial: disk full"),
                     )),
                 );
@@ -7470,7 +7486,151 @@ mod tests {
                 .find(|line| line.contains(&format!("models pull {id}")))
                 .unwrap_or_else(|| panic!("{id}: {calls}"));
             assert_eq!(call.contains("--allow-unverified-license"), flag, "{call}");
+            assert_eq!(call.contains("--expect-license="), flag, "{call}");
         }
+    }
+
+    /// Three missing models; `clover` with a licence nobody checked.
+    fn three_missing_models(fingerprint: &str, license: &str, supported: bool) -> Value {
+        serde_json::json!({
+            "active_speech_profile": {"speech_profile_fingerprint": fingerprint},
+            "profile_models": ["acorn", "beech", "clover"],
+            "models": [
+                {"id":"acorn", "display_name":"Acorn", "state":"missing", "bytes":500_000_000, "license_verified":true},
+                {"id":"beech", "display_name":"Beech", "state":"missing", "bytes":500_000_000, "license_verified":true,
+                 "platform_supported":supported},
+                {"id":"clover", "display_name":"Clover", "state":"missing", "bytes":500_000_000,
+                 "license":license, "license_verified":false}
+            ]
+        })
+    }
+
+    /// Settings on Speech models, with a CLI that answers `listed`.
+    struct DownloadAll {
+        state: Entity<AppState>,
+        view: Entity<SettingsView>,
+        listed: Arc<std::sync::Mutex<Value>>,
+        log: PathBuf,
+    }
+
+    impl DownloadAll {
+        fn open<'a>(
+            cx: &'a mut TestAppContext,
+            dir: &Path,
+        ) -> (Self, &'a mut gpui::VisualTestContext) {
+            let log = dir.join("download-commands.log");
+            let listed = Arc::new(std::sync::Mutex::new(serde_json::json!({})));
+            let cli = {
+                let (log, listed) = (log.clone(), listed.clone());
+                TestCli::fake(move |req, _| {
+                    crate::test_support::append_log_line(&log, &req.full_joined());
+                    Ok(listed.lock().unwrap().clone())
+                })
+            };
+            let (state, view, vcx) = settings_root_window_with(cx, dir, Config::default(), cli);
+            view.update_in(vcx, |this, window, cx| {
+                this.set_page(SettingsPage::SpeechModels, window, cx)
+            });
+            vcx.run_until_parked();
+            let page = Self {
+                state,
+                view,
+                listed,
+                log,
+            };
+            (page, vcx)
+        }
+
+        fn list(&self, vcx: &mut gpui::VisualTestContext, license: &str, supported: bool) {
+            self.state.update(vcx, |state, cx| {
+                let fingerprint = state.config().profile.speech_profile_fingerprint();
+                let models = three_missing_models(&fingerprint, license, supported);
+                let list = parse_models_list(&models);
+                *self.listed.lock().unwrap() = models;
+                (state.model_catalog()).update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        }
+
+        fn pulled(&self, id: &str) -> bool {
+            let ran = std::fs::read_to_string(&self.log).unwrap();
+            ran.contains(&format!("models pull {id}"))
+        }
+    }
+
+    #[gpui::test]
+    fn download_all_says_why_nothing_was_downloaded(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, vcx) = DownloadAll::open(cx, dir.path());
+        let refused = |vcx: &mut gpui::VisualTestContext, why: &str| {
+            vcx.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let (role, words) = tree.read(tree.find("transcription-download-result"));
+                assert_eq!(role, "Alert");
+                assert!(words.contains(why), "{words}");
+            });
+            assert!(!page.pulled(""), "nothing may be downloaded");
+        };
+        let click = crate::ui::kit::dialog_gate::click;
+        // One model can't run here: no question about the licence of another.
+        page.list(vcx, "C-1", false);
+        click(vcx, "transcription-download-all", Role::Button);
+        refused(vcx, "Couldn't download Beech. This isn't supported here.");
+        // Another licence arrives while the question about the first is open.
+        page.list(vcx, "C-1", true);
+        click(vcx, "transcription-download-all", Role::Button);
+        page.list(vcx, "C-2", true);
+        click(vcx, "license-accept", Role::Button);
+        refused(
+            vcx,
+            "Couldn't download Clover. The model or its license changed",
+        );
+        // Room for one model is not room for the set.
+        page.view.update(vcx, |view, _| {
+            view.deps.system = Arc::new(broscribe_platform::fakes::FakeSystemInfo {
+                free_disk_bytes: 900_000_000,
+                ..Default::default()
+            });
+        });
+        click(vcx, "transcription-download-all", Role::Button);
+        click(vcx, "license-accept", Role::Button);
+        refused(vcx, "Not enough free space. 1.5 GB needed, 900 MB free");
+    }
+
+    #[gpui::test]
+    fn download_all_stops_after_the_running_model_when_the_profile_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, vcx) = DownloadAll::open(cx, dir.path());
+        let state = page.state.clone();
+        page.list(vcx, "C-1", true);
+        vcx.update(|_, cx| {
+            let downloads = state.read(cx).model_downloads().clone();
+            downloads.update(cx, |downloads, cx| {
+                let accepted = [("clover".to_owned(), "C-1".to_owned())];
+                let system = Arc::new(broscribe_platform::fakes::FakeSystemInfo::default());
+                assert!(downloads.start_speech_profile(state.clone(), &accepted, system, cx));
+            });
+        });
+        while !page.pulled("acorn") {
+            assert!(vcx.executor().tick(), "the first model was never asked for");
+        }
+        state.update(vcx, |state, cx| {
+            let mut config = state.config().clone();
+            config.profile.asr = "another-speech-model".into();
+            state.set_config(config, cx);
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("settings-setup-download");
+            tree.find("settings-setup-cancel");
+        });
+        vcx.run_until_parked();
+        assert!(!page.pulled("beech") && !page.pulled("clover"));
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("settings-setup-cancel").is_empty());
+        });
     }
 
     #[gpui::test]
@@ -7786,6 +7946,7 @@ mod tests {
                 consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
                 model: Some("synthetic-text".into()),
                 base_url: Some("https://embedding.example.test/v1".into()),
+                ..Default::default()
             },
         );
         cfg.providers.insert(
@@ -7795,6 +7956,7 @@ mod tests {
                 consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
                 model: Some("conflict-text".into()),
                 base_url: Some("https://conflict.example.test/v1".into()),
+                ..Default::default()
             },
         );
 
@@ -8282,6 +8444,7 @@ mod tests {
                     consented_at: Some(broscribe_core::schema::now()),
                     model: Some("synthetic-model".into()),
                     base_url: (*id == "openai-http").then(|| "http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
         }
@@ -9682,7 +9845,7 @@ mod tests {
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         window
             .update(cx, |this, _, cx| {
-                this.pull("synthetic-model".into(), false, cx);
+                this.pull("synthetic-model".into(), cx);
                 this.cancel_pull("synthetic-model", cx);
                 assert_eq!(
                     this.state
@@ -9736,7 +9899,7 @@ mod tests {
             Ok(serde_json::json!({"installed": "synthetic-model"}))
         });
         let (task, mut progress, _cancel) =
-            spawn_pull(cli, "synthetic-model".into(), false, &cx.executor());
+            spawn_pull(cli, "synthetic-model".into(), None, &cx.executor());
         // The UI reads no progress until the pull has ended.
         let result = task.await;
         assert!(result.is_ok(), "{result:?}");
@@ -9769,7 +9932,7 @@ echo '{"installed":"synthetic-model"}'"#,
             ),
         );
         let (task, mut progress, _cancel) =
-            spawn_pull(cli, "synthetic-model".into(), false, &cx.executor());
+            spawn_pull(cli, "synthetic-model".into(), None, &cx.executor());
         let result = task.await;
         assert_eq!(result.unwrap()["installed"], "synthetic-model");
         assert_eq!(progress.next().await, Some(42));
@@ -9789,7 +9952,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
         cli.set_output_limit(1024);
         let (task, mut progress, _cancel) =
-            spawn_pull(cli, "synthetic-model".into(), false, &cx.executor());
+            spawn_pull(cli, "synthetic-model".into(), None, &cx.executor());
         let error = task.await.unwrap_err();
         assert_eq!(error.code, "output_too_large");
         assert_eq!(progress.next().await, Some(50));
@@ -9825,7 +9988,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             let run = std::thread::spawn({
                 let cancel = cancel.clone();
                 move || {
-                    let result = run_pull(&cli, "synthetic-model", false, &cancel, &slot);
+                    let result = run_pull(&cli, "synthetic-model", None, &cancel, &slot);
                     slot.close();
                     result
                 }
@@ -13991,6 +14154,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 consented_at,
                 base_url: Some("https://api.example.com/v1".into()),
                 model: Some("example-model".into()),
+                ..Default::default()
             },
         );
         let log_path = dir.path().join("args.log");

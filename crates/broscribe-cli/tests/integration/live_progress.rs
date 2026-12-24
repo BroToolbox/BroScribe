@@ -408,6 +408,7 @@ fn index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors() {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                ..Default::default()
             },
         );
         config.profile.text_embedding = "openai-embeddings".into();

@@ -7159,6 +7159,36 @@ fn import_enrich_is_refused_before_importing_without_a_consented_provider() {
 /// PL10: the enrichment asked for while importing (`--enrich`) is queued as
 /// requested, never `auto` (the worker's `auto_enrich` check cannot drop
 /// it); the one `auto_enrich = new` gives a plain import is automatic.
+/// The licence in `models.toml` can change between the question and the pull.
+#[test]
+fn a_pull_refuses_another_licence_than_the_accepted_one() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.data_dir()).unwrap();
+    std::fs::write(
+        f.data_dir().join("models.toml"),
+        format!(
+            "[[model]]\nid = \"acorn\"\nroles = [\"asr\"]\nruntime = \"onnx\"\n\
+             languages = [\"*\"]\nlicense = \"New terms\"\nlicense_verified = false\n\
+             accepts_hotwords = false\n[[model.files]]\nurl = \"http://127.0.0.1:9/a.onnx\"\n\
+             sha256 = \"{}\"\nbytes = 1\narchive = false\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    for (license, changed) in [("Old terms", true), ("New terms", false)] {
+        let license = format!("--expect-license={license}");
+        let pull = [
+            "models",
+            "pull",
+            "acorn",
+            "--allow-unverified-license",
+            &license,
+        ];
+        let (_, v) = json_fail(&f, &pull);
+        assert_eq!(v["error"]["code"] == "models_changed", changed, "{v}");
+    }
+}
+
 #[test]
 fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
     use broscribe_core::config::{AutoEnrich, ProviderConfig};
@@ -7176,6 +7206,7 @@ fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some("http://127.0.0.1:9/v1".into()),
+                ..Default::default()
             },
         );
         c.save(&dir).unwrap();
@@ -7363,6 +7394,7 @@ fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("synthetic-model".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         },
     );
     config.save(&f.data_dir()).unwrap();
@@ -8921,6 +8953,7 @@ fn interrupted_move_import(f: &Fixture) -> Value {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("synthetic-model".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         },
     );
     c.save(&dir).unwrap();
@@ -9103,6 +9136,7 @@ fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing(
                 consented_at: Some(now()),
                 model: Some("synthetic-search".into()),
                 base_url: Some("https://search.example.invalid/v1".into()),
+                ..Default::default()
             },
         );
         Ok(())
@@ -9278,6 +9312,7 @@ fn recorded_meeting(f: &Fixture, base_url: String) -> String {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(base_url),
+                ..Default::default()
             },
         );
         Ok(())
@@ -10357,6 +10392,7 @@ fn enable_http(f: &Fixture, id: &str, port: u16) {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(format!("http://127.0.0.1:{port}/private-path")),
+                ..Default::default()
             },
         );
         if id == "openai-embeddings" {

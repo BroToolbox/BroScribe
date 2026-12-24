@@ -4273,6 +4273,7 @@ pub(crate) mod tests {
                 consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("invented-model".into()),
+                ..Default::default()
             },
         );
         let state = providers_state_with(cx, dir.path(), Some(config));
@@ -4689,6 +4690,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some(addr.into()),
                 model: Some("synthetic-local".into()),
+                ..Default::default()
             };
             assert!(
                 !is_cloud_destination(&http_row, Some(&pcfg)),
@@ -4753,6 +4755,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4794,6 +4797,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: None,
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4826,6 +4830,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: None,
                     model: None,
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4850,6 +4855,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4871,6 +4877,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             mixed_cfg.providers.insert(
@@ -4880,6 +4887,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: None,
                     model: None,
+                    ..Default::default()
                 },
             );
             providers.update(cx, |v, _| {
@@ -4931,6 +4939,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("https://llm.example.test/v1".into()),
                 model: Some("pinned-legacy".into()),
+                ..Default::default()
             },
         );
         // profile.llm points to a disabled provider -> none_selected attention state.
@@ -5361,6 +5370,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5642,6 +5652,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("old-model".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5727,6 +5738,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5863,6 +5875,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6114,6 +6127,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6344,6 +6358,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6608,6 +6623,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("alpha-1".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6748,6 +6764,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.providers.insert(

@@ -956,6 +956,7 @@ fn consented_http() -> ProviderConfig {
         consented_at: Some(schema::now()),
         model: Some("synthetic-model".into()),
         base_url: Some("http://127.0.0.1:9/v1".into()),
+        ..Default::default()
     }
 }
 
