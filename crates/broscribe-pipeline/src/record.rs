@@ -1546,29 +1546,51 @@ fn publish_pass(
         // a row that has another name of that namesake.
         let people = tx.people_lookup()?;
         let invited = calendar.map_or(&[][..], |events| &events[0].attendees);
+        // A damaged list waits in Activity, but the recording is saved.
+        let leaving = ops::people_leaving(tx.library()).unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "The pending removal list couldn't be read. Saving the recording without it."
+            );
+            Default::default()
+        });
         for participant in &mut meeting.participants {
-            let Some(address) = &participant.email else {
-                continue;
+            let forgotten = |address, name| {
+                let since = meeting.started_at;
+                ops::person_forgotten_since(tx.library(), &leaving, since, address, name)
             };
-            let same = |email: &String| fold(email) == fold(address);
+            let address = participant.email.as_deref();
+            let same = |email: &String| address.is_some_and(|a| fold(email) == fold(a));
             let linked = participant.person_id.as_ref().and_then(|id| people.get(id));
             let by_name = !linked.is_some_and(|person| person.emails.iter().any(same));
+            let own_name = participant.name.as_deref().filter(|_| by_name);
             let guests = invited
                 .iter()
                 .filter(|a| a.email.as_ref().is_some_and(same));
-            let mut forgotten = false;
-            for name in guests.map(|a| &a.name).chain([&participant.name]) {
-                let name = name.as_deref().filter(|_| by_name);
-                forgotten |=
-                    ops::address_forgotten_since(tx.library(), meeting.started_at, address, name)?;
-            }
-            if forgotten {
-                participant.email = None;
-                // Only the invitation linked that person, who is not the user.
-                let only_invited = participant.evidence.iter().all(|e| e == "calendar");
-                if by_name && only_invited && !participant.is_self {
-                    participant.person_id = None;
+            let names = guests.map(|a| a.name.as_deref().filter(|_| by_name));
+            let mut address_gone = false;
+            if address.is_some() {
+                for name in names
+                    .chain([own_name])
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    address_gone |= forgotten(address, name)?;
                 }
+            }
+            // Unless the user chose that person, or is that person.
+            let only = |kinds: &[&str]| {
+                let mut evidence = participant.evidence.iter();
+                evidence.all(|e| kinds.contains(&e.as_str()))
+            };
+            let link_gone = by_name
+                && !participant.is_self
+                && (address_gone && only(&["calendar"])
+                    || only(&["calendar", "roster"]) && forgotten(None, own_name)?);
+            if address_gone {
+                participant.email = None;
+            }
+            if link_gone {
+                participant.person_id = None;
             }
         }
         // The user's latest title for the session, read under the lock that
@@ -4979,17 +5001,24 @@ mod tests {
 
     #[test]
     fn record_final_pass_gives_no_namesake_the_invitation_of_a_forgotten_person() {
-        // The namesake can also be there under another name.
-        for alias in [None, Some("Kim B")] {
+        // The namesake can also be there under another name. The app can also
+        // list the forgotten person, invited with an address or not.
+        let address = Some("kim@two.invalid");
+        for (roster, address) in [
+            (None, address),
+            (Some("Kim B"), address),
+            (Some("Kim Example"), address),
+            (Some("Kim Example"), None),
+        ] {
             let mut fixture = Fixture::new();
             let lib = fixture.lib.clone();
             // Neither profile has an address: the invitation is linked by name.
             let mut kims = ["p-000001", "p-000002"]
                 .map(|id| Person::new(broscribe_core::PersonId::parse(id).unwrap(), "Kim Example"));
-            kims[1].aliases.extend(alias.map(String::from));
+            kims[1].aliases.push("Kim B".into());
             save_people(&lib, &[&kims[0], &kims[1]]);
             let prepare = |dir: &std::path::Path, at| {
-                let guests = vec![attendee("Kim Example", Some("kim@two.invalid"))];
+                let guests = vec![attendee("Kim Example", address)];
                 let google = Some(GOOGLE_AUTHORITY);
                 let events = vec![google_event("Synthetic planning", at, google, guests)];
                 let calendar = broscribe_integrations::CalendarCache { events };
@@ -5003,7 +5032,7 @@ mod tests {
                 };
                 let roster = broscribe_readers::RosterEvent {
                     observed_s: 1.0,
-                    members: alias.map(member).into_iter().collect(),
+                    members: roster.map(member).into_iter().collect(),
                 };
                 let path = dir.join("roster.json");
                 broscribe_core::fsutil::write_json_atomic(&path, &roster).unwrap();
@@ -5016,19 +5045,21 @@ mod tests {
                 let rows: Vec<_> = rows.map(|p| (p.name.unwrap(), p.person_id)).collect();
                 (rows, kept)
             };
-            let there = alias.map(|name| (name.to_owned(), Some(kims[1].id.clone())));
+            let there = roster.filter(|name| *name == "Kim B");
+            let there = there.map(|name| (name.to_owned(), Some(kims[1].id.clone())));
             let guest = |id: Option<&Person>| ("Kim Example".to_owned(), id.map(|p| p.id.clone()));
+            let invited = Vec::from_iter(address.map(String::from));
             let id = record_passes(&mut fixture, prepare, |_, id| {
                 let mut rows = Vec::from_iter(there.clone());
                 rows.push(guest(Some(&kims[0])));
-                assert_eq!(read(id), (rows, vec!["kim@two.invalid".to_owned()]));
+                assert_eq!(read(id), (rows, invited));
                 ops::with_index(&lib, |tx, index| {
                     ops::forget_person(tx, index, kims[0].id.as_str())
                 })
                 .unwrap();
             });
             let rows = vec![there.unwrap_or_else(|| guest(None))];
-            assert_eq!(read(&id), (rows, vec![]));
+            assert_eq!(read(&id), (rows, vec![]), "{roster:?} {address:?}");
         }
     }
 

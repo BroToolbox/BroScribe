@@ -5189,18 +5189,41 @@ fn name_keys(name: &str) -> [String; 3] {
     ]
 }
 
-/// Whether an address in a meeting that started at `since` was forgotten
-/// after it: itself or, for a guest without a profile, with their `name`.
-/// Forgetting only a voice says nothing about an address.
-pub fn address_forgotten_since(
+/// The people an unfinished Forget person is removing, each with the marks it
+/// may not have written yet.
+pub fn people_leaving(lib: &Library) -> Result<BTreeMap<PersonId, BTreeSet<String>>> {
+    let mut leaving = BTreeMap::new();
+    for entry in crate::cleanup::pending_entries(lib.root())? {
+        if let crate::cleanup::Target::Person(id) = entry.target {
+            // inspected: without a profile the ID's mark has the digests
+            let mut keys = HintKeys::new(&id, lib.load_person(&id).ok().as_ref());
+            keys.digests = pending_scrub(lib.root(), &id)?.0;
+            leaving.insert(id, keys.tombstone_digests());
+        }
+    }
+    Ok(leaving)
+}
+
+/// Whether the person with this `address`, or this `name`, was forgotten after
+/// `since` or is one of the [`people_leaving`]. Forgetting only a voice does
+/// not count.
+pub fn person_forgotten_since(
     lib: &Library,
+    leaving: &BTreeMap<PersonId, BTreeSet<String>>,
     since: DateTime<FixedOffset>,
-    address: &str,
+    address: Option<&str>,
     name: Option<&str>,
 ) -> Result<bool> {
     let names = name.map(name_keys).into_iter().flatten();
-    for key in std::iter::once(fold(address)).chain(names) {
-        if person_forgotten_at(lib, &tombstone_path(lib.root(), &key))? >= Some(since) {
+    let keys: BTreeSet<_> = address.map(fold).into_iter().chain(names).collect();
+    for key in keys {
+        // The time first: only a recent mark is compared with every profile's.
+        if leaving
+            .values()
+            .any(|marks| marks.contains(&key_digest(&key)))
+            || forgotten_since(lib, &key)? >= Some(since)
+                && person_forgotten_at(lib, &tombstone_path(lib.root(), &key))? >= Some(since)
+        {
             return Ok(true);
         }
     }
@@ -5208,8 +5231,7 @@ pub fn address_forgotten_since(
 }
 
 /// Whether `mark`, from a version that did not write [`VOICE_ONLY`], is from
-/// forgetting only a voice: the profile it was for is still here, and not
-/// because forgetting the person was interrupted.
+/// forgetting only a voice: the profile it was for is still here.
 fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
     // All marks of one forget have its time and nonce.
     fn forget(mark: &str) -> impl Iterator<Item = &str> {
@@ -5219,8 +5241,7 @@ fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
     for person in lib.list_people()? {
         let own = read_mark(&tombstone_path(lib.root(), person.id.as_str()))?;
         if own.is_some_and(|own| forget(&own).eq(forget(mark))) {
-            let leaving = crate::cleanup::Target::Person(person.id);
-            return Ok(crate::cleanup::pending_entry(lib.root(), &leaving)?.is_none());
+            return Ok(true);
         }
     }
     Ok(false)
@@ -5258,15 +5279,9 @@ fn write_tombstones(
     notes: &BTreeMap<String, String>,
 ) -> Result<()> {
     let dir = root.join(FORGOTTEN_DIR);
-    let id_digest = key_digest(&keys.id);
-    for digest in keys.tombstone_digests() {
-        if digest != id_digest {
-            let note = notes.get(&digest).map_or("", String::as_str);
-            fsutil::write_atomic(&dir.join(digest), format!("{at}{note}\n").as_bytes())?;
-        }
-    }
-    if keys.is_self {
-        fsutil::write_atomic(&tombstone_path(root, "self"), format!("{at}\n").as_bytes())?;
+    for digest in keys.other_marks() {
+        let note = notes.get(&digest).map_or("", String::as_str);
+        fsutil::write_atomic(&dir.join(digest), format!("{at}{note}\n").as_bytes())?;
     }
     Ok(())
 }
@@ -5595,7 +5610,7 @@ fn forget(
             if !anonymise {
                 // Before the ID's mark changes: it tells an old mark of this
                 // voice from the mark of a person.
-                for digest in keys.tombstone_digests() {
+                for digest in keys.other_marks() {
                     let path = root.join(FORGOTTEN_DIR).join(&digest);
                     let person = person_forgotten_at(&lib, &path)?.map_or_else(String::new, |at| {
                         format!(" {PERSON_BEFORE}{}", at.to_rfc3339())
@@ -7064,6 +7079,14 @@ impl HintKeys {
             )
             .chain(self.digests.iter().cloned())
             .collect()
+    }
+
+    /// Every tombstone of a forget but the ID's.
+    fn other_marks(&self) -> BTreeSet<String> {
+        let mut marks = self.tombstone_digests();
+        marks.extend(self.is_self.then(|| key_digest("self")));
+        marks.remove(&key_digest(&self.id));
+        marks
     }
 
     /// The [`SCRUB_PENDING`] list of these keys, with no identity text.

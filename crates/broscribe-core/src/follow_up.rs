@@ -69,11 +69,16 @@ impl FollowUp {
         lib: &crate::Library,
         meeting: &crate::schema::Meeting,
     ) -> Result<Vec<String>> {
+        let leaving = crate::ops::people_leaving(lib)?;
         let forgotten = |address: &str, name: Option<&str>| {
-            crate::ops::address_forgotten_since(lib, meeting.started_at, address, name)
+            let since = meeting.started_at;
+            crate::ops::person_forgotten_since(lib, &leaving, since, Some(address), name)
                 .unwrap_or(true)
         };
-        Ok(offered_addresses(meeting, &lib.people_lookup()?, forgotten))
+        let people = lib.people_lookup()?;
+        let staying = people.iter().filter(|p| !leaving.contains_key(&p.id));
+        let people = crate::render::PeopleLookup::new(staying.cloned());
+        Ok(offered_addresses(meeting, &people, forgotten))
     }
 
     /// Drafts start without recipients. Call this only when the user asks.

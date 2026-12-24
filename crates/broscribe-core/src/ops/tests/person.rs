@@ -1769,6 +1769,19 @@ fn a_forget_takes_the_address_from_every_participant_row_of_the_person() {
         assert_eq!(offered(MB), ["Ana@example.com"]);
         let forget = || with_index(&lib, |tx, index| forget_person(tx, index, ANA));
         if stopped {
+            // At the mark of the ID: the others are still from the voice.
+            let id: &'static str = Box::leak(key_digest(ANA).into_boxed_str());
+            fsutil::FAIL_DIR_SYNC_FOR.set(Some(id));
+            forget().unwrap_err();
+            let address = tombstone_path(lib.root(), "ana@example.com");
+            assert!(fs::read_to_string(address).unwrap().contains(VOICE_ONLY));
+            let leaving = people_leaving(&lib).unwrap();
+            let since = linked.started_at;
+            let gone = |address| person_forgotten_since(&lib, &leaving, since, Some(address), None);
+            assert!(gone("Ana@example.com").unwrap() && !gone("bia@example.com").unwrap());
+            assert_eq!(offered(MA), ["bia@example.com"]);
+            assert!(offered(MB).is_empty());
+
             stop_after("meeting.json");
             forget().unwrap_err();
             // The profile is still there, and so is the address in this row.
@@ -1813,16 +1826,24 @@ fn as_old_marks(lib: &Library) {
 /// invited guest of that name unlinked.
 #[test]
 fn a_guest_forgotten_by_name_is_not_offered() {
+    guest_forgotten_by_name("Ana Example", Person::new(pid(CAI), "Ana Example"));
+    // The user's own marks have one of this name too.
+    let mut me = Person::new(pid(CAI), "Cai Example");
+    me.is_self = true;
+    guest_forgotten_by_name("Self", me);
+}
+
+fn guest_forgotten_by_name(name: &str, namesake: Person) {
     use crate::follow_up::FollowUp;
     let mut invited = meeting(MA, 1, vec![]);
     invited.participants = vec![Participant {
-        name: Some("Ana Example".into()),
+        name: Some(name.into()),
         email: Some("ana@work.example".into()),
         evidence: vec!["calendar".into()],
         ..Default::default()
     }];
-    let ana = |id: &str| (Person::new(pid(id), "Ana Example"), vec![]);
-    let (_tmp, lib) = setup(vec![ana(ANA), ana(CAI)], vec![invited]);
+    let ana = Person::new(pid(ANA), name);
+    let (_tmp, lib) = setup(vec![(ana, vec![]), (namesake, vec![])], vec![invited]);
     let offered = || {
         let meeting = lib.load_meeting(&mid(MA)).unwrap();
         FollowUp::participant_addresses(&lib, &meeting).unwrap()
