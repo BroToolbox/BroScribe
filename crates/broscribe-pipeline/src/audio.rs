@@ -280,11 +280,18 @@ pub fn playback_clip_checked(
     let [source] = tracks.as_slice() else {
         let mix = playback_mix_with(lib, decoders, meeting, verify_owned, stop)?;
         let available = mix.len();
-        if clip.start >= available || (!clamp_end && clip.end > available) {
-            return Ok(None);
-        }
-        let end = clip.end.min(available);
-        return Ok((end > clip.start).then(|| mix[clip.start..end].to_vec()));
+        let end = if clamp_end {
+            if clip.start >= available || clip.end <= clip.start {
+                return Ok(None);
+            }
+            clip.end.min(available)
+        } else {
+            if clip.start > clip.end || clip.end > available {
+                return Ok(None);
+            }
+            clip.end
+        };
+        return Ok(Some(mix[clip.start..end].to_vec()));
     };
     let offset = crate::multitrack::offset_frames(source.offset_s)?;
     let (skip, start) = crate::multitrack::placement(offset, usize::MAX);
@@ -297,10 +304,17 @@ pub fn playback_clip_checked(
             decode_parts_with(decoders, path, Some(source.track_index), parts, skip, stop)
         })?;
     let available_end = start + kept.total().saturating_sub(skip);
-    if clip.start >= available_end || (!clamp_end && clip.end > available_end) {
-        return Ok(None);
-    }
-    let effective_end = clip.end.min(available_end);
+    let effective_end = if clamp_end {
+        if clip.start >= available_end || clip.end <= clip.start {
+            return Ok(None);
+        }
+        clip.end.min(available_end)
+    } else {
+        if clip.start > clip.end || clip.end > available_end {
+            return Ok(None);
+        }
+        clip.end
+    };
     let mut samples = kept.parts.remove(0).1;
     // Silence before a track that starts later.
     let lead_silence = start
