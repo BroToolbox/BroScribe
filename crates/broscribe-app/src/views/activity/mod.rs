@@ -29,7 +29,7 @@ pub(crate) use cleanup::{pending_list_problem_in, pending_removal_label_in, remo
 pub use model::{ActivityGroup, ActivitySummary, effective_core_ranks, summary};
 pub(crate) use model::{
     PendingPhase, PendingRecordingRow, TodayActivitySnapshot, generated_title, generated_title_in,
-    is_active_recording, pending_recordings, shown_items, stopped_tasks_ahead,
+    is_active_recording, pending_recordings, shown_items, stopped_phase_in, stopped_tasks_ahead,
     today_activity_snapshot,
 };
 #[cfg(test)]

@@ -33,7 +33,9 @@ use crate::ui::format::{
 };
 use crate::ui::kit::{DateField, DateFieldEvent};
 use crate::ui::select::OptionItem;
-use crate::views::activity::{PendingPhase, PendingRecordingRow, pending_recordings};
+use crate::views::activity::{
+    PendingPhase, PendingRecordingRow, pending_recordings, stopped_phase_in,
+};
 use broscribe_core::index::{Index, MeetingHit, MeetingOrder, SearchQuery};
 use broscribe_core::schema::Source;
 use broscribe_core::{Error, MeetingId, Result};
@@ -182,11 +184,6 @@ struct WaitingSnapshot {
 
 impl WaitingSnapshot {
     fn from_state(state: &AppState, cx: &App) -> Self {
-        use crate::views::panel::{
-            SaveFailure, is_recovery_placeholder, save_failure, save_failure_text_in,
-        };
-        use broscribe_ipc::{StoppedRecordingState, recording_words};
-
         let locale = i18n::locale(cx);
         let mut rows = pending_recordings(state, cx);
         let feed = state.activity().read(cx);
@@ -227,72 +224,32 @@ impl WaitingSnapshot {
                     continue;
                 }
                 let issue = issues_by_session.get(stopped.session_id.as_str()).copied();
-                let error = match &stopped.state {
-                    StoppedRecordingState::Failed { error }
-                    | StoppedRecordingState::Retrying { error, .. } => error.as_deref(),
-                    _ => None,
-                };
-                let conflict_paths = recording_words::conflicting_folders(error).map(str::to_owned);
-                let phase = match save_failure(&stopped.state, issue) {
-                    Some(SaveFailure::LibraryBlocked { unknown }) => {
-                        PendingPhase::LibraryBlocked { unknown }
+                let (phase, conflict_paths) = stopped_phase_in(
+                    &stopped.state,
+                    issue,
+                    model.job_running,
+                    capture_active,
+                    locale,
+                );
+                if matches!(
+                    phase,
+                    PendingPhase::Failed {
+                        retryable: true,
+                        ..
                     }
-                    Some(SaveFailure::Repair) => PendingPhase::Failed {
-                        retryable: false,
-                        save_failed: true,
-                        cause: Some(save_failure_text_in(SaveFailure::Repair, error, locale)),
-                        missing_model_id: None,
-                    },
-                    Some(failure @ SaveFailure::Automatic { .. }) => PendingPhase::Retrying {
-                        cause: Some(save_failure_text_in(failure, error, locale)),
-                        conflict_paths: conflict_paths.clone(),
-                    },
-                    Some(SaveFailure::Manual) => {
-                        let final_job_id = broscribe_core::queue::JobId::for_key(
-                            broscribe_core::queue::RECORD_FINAL_KIND,
-                            &stopped.session_id,
-                        )
-                        .to_string();
-                        if !feed.can_project_daemon_failure(&final_job_id)
-                            || feed.is_suppressed_failure(&final_job_id, None)
-                            || state.has_dismissed_job_failure(&final_job_id)
-                        {
-                            continue;
-                        }
-                        PendingPhase::Failed {
-                            retryable: true,
-                            save_failed: conflict_paths.is_some()
-                                || broscribe_core::activity::final_save_recovery(error).is_some()
-                                || recording_words::recording_save_conflict(error).is_some(),
-                            cause: Some(save_failure_text_in(SaveFailure::Manual, error, locale)),
-                            missing_model_id: error
-                                .and_then(broscribe_core::activity::model_missing_id)
-                                .map(str::to_owned),
-                        }
+                ) {
+                    let final_job_id = broscribe_core::queue::JobId::for_key(
+                        broscribe_core::queue::RECORD_FINAL_KIND,
+                        &stopped.session_id,
+                    )
+                    .to_string();
+                    if !feed.can_project_daemon_failure(&final_job_id)
+                        || feed.is_suppressed_failure(&final_job_id, None)
+                        || state.has_dismissed_job_failure(&final_job_id)
+                    {
+                        continue;
                     }
-                    None => match stopped.state {
-                        StoppedRecordingState::Queued { ahead } => PendingPhase::Queued {
-                            tasks_ahead: crate::views::activity::stopped_tasks_ahead(
-                                ahead,
-                                None,
-                                model.job_running,
-                                capture_active,
-                            ),
-                        },
-                        StoppedRecordingState::Running { .. } => PendingPhase::Transcribing,
-                        StoppedRecordingState::Retrying { .. }
-                            if is_recovery_placeholder(&stopped.state) =>
-                        {
-                            PendingPhase::Queued { tasks_ahead: None }
-                        }
-                        StoppedRecordingState::Discarding {
-                            ref inspection_error,
-                        } => PendingPhase::Discarding {
-                            blocked: inspection_error.is_some(),
-                        },
-                        _ => continue,
-                    },
-                };
+                }
                 rows.push(PendingRecordingRow {
                     session_id: stopped.session_id.clone(),
                     title: meeting_title(stopped.title.as_deref(), locale).to_owned(),
@@ -1456,9 +1413,10 @@ impl LibraryView {
         &self.choices.apps
     }
 
-    pub(crate) fn show_person_meetings(
+    /// Opens the list from its top with only the filter that `set` chooses.
+    fn show_filtered(
         &mut self,
-        person: &broscribe_core::PersonId,
+        set: impl FnOnce(&mut LibraryFilters),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1468,8 +1426,17 @@ impl LibraryView {
         self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.filters.person = person.to_string();
+        set(&mut self.filters);
         self.search_now(cx);
+    }
+
+    pub(crate) fn show_person_meetings(
+        &mut self,
+        person: &broscribe_core::PersonId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_filtered(|filters| filters.person = person.to_string(), window, cx);
     }
 
     pub(crate) fn show_without_summary(
@@ -1478,15 +1445,14 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_filters(window, cx);
-        self.selected = None;
-        self.selected_id = None;
-        self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
-        self.search_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.filters.date = today.then_some(DateFilter::Today);
-        self.filters.has_summary = Some(false);
-        self.search_now(cx);
+        self.show_filtered(
+            |filters| {
+                filters.date = today.then_some(DateFilter::Today);
+                filters.has_summary = Some(false);
+            },
+            window,
+            cx,
+        );
         self.focus_list(window, cx);
     }
 
@@ -1497,14 +1463,7 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_filters(window, cx);
-        self.selected = None;
-        self.selected_id = None;
-        self.scroll.base_handle().set_offset(point(px(0.), px(0.)));
-        self.search_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.filters.tag = tag;
-        self.search_now(cx);
+        self.show_filtered(|filters| filters.tag = tag, window, cx);
     }
 
     pub fn set_app_filter(&mut self, app: Option<String>, cx: &mut Context<Self>) {
