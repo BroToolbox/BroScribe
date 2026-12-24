@@ -842,23 +842,35 @@ fn render_meeting_md_as(meeting: &Meeting, people: &PeopleLookup, pending: bool)
     out.push_str("---\n\n");
     render_enrichment(&mut out, meeting, people);
     if !meeting.notes.is_empty() || !meeting.bookmarks.is_empty() {
+        enum NoteEntry<'a> {
+            Bookmark(Option<&'a str>),
+            Note(&'a str),
+        }
         out.push_str("## Notes\n\n");
-        let mut notes: Vec<(f64, String)> = meeting
-            .notes
+        let mut entries: Vec<(f64, NoteEntry<'_>)> = meeting
+            .bookmarks
             .iter()
-            .map(|n| (n.at_s, n.text.clone()))
-            .chain(meeting.bookmarks.iter().map(|b| {
-                (
-                    b.at_s,
-                    b.label
-                        .as_ref()
-                        .map_or_else(|| "Bookmark".to_owned(), |l| format!("Bookmark: {l}")),
-                )
-            }))
+            .map(|b| (b.at_s, NoteEntry::Bookmark(b.label.as_deref())))
+            .chain(
+                meeting
+                    .notes
+                    .iter()
+                    .map(|n| (n.at_s, NoteEntry::Note(&n.text))),
+            )
             .collect();
-        notes.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (at_s, text) in notes {
-            out.push_str(&format!("- [{}] {}\n", format_hms(at_s), text));
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (at_s, entry) in entries {
+            match entry {
+                NoteEntry::Bookmark(Some(label)) => {
+                    out.push_str(&format!("- [{}] Bookmark: {label}\n", format_hms(at_s)));
+                }
+                NoteEntry::Bookmark(None) => {
+                    out.push_str(&format!("- [{}] Bookmark\n", format_hms(at_s)));
+                }
+                NoteEntry::Note(text) => {
+                    out.push_str(&format!("- [{}] {text}\n", format_hms(at_s)));
+                }
+            }
         }
         out.push('\n');
     }
@@ -939,7 +951,7 @@ pub(crate) fn transcript_turns_as(
         .zip(attribution)
         .filter(|(s, _)| !s.text.trim().is_empty())
         .collect();
-    segments.sort_by(|a, b| a.0.start.total_cmp(&b.0.start));
+    segments.sort_by(|a, b| crate::transcript::compare_segments(a.0, b.0));
     let shown = |s: &crate::schema::Segment| {
         s.speaker
             .map(|id| crate::ops::effective_speaker(meeting, id))

@@ -285,3 +285,138 @@ fn an_uncertain_overlap_is_in_nobodys_lines() {
         (&None, &None)
     );
 }
+
+#[test]
+fn equal_start_segments_and_tied_markers_keep_one_order_across_outputs() {
+    use crate::export::{ExportFormat, ExportSection, render_export, transcript_lines};
+    use crate::render::NameStyle;
+    use crate::schema::{Bookmark, Note};
+
+    let mut m = sample();
+    // Simulate a split inserting a higher-ID segment before an older segment
+    // on another speaker that starts at the exact same timestamp (4.0s).
+    // Ordering (start, id) puts id 2 (Voice 2) before id 20 (Ana Example),
+    // which also prevents id 2 from merging with id 3 (6.0s, Voice 2).
+    let pos = m.segments.iter().position(|s| s.id == 2).unwrap();
+    m.segments
+        .insert(pos, at(20, "mic", Some(1), 4.0, "Split right half."));
+    // Tied markers at 4.0s: bookmarks (unlabelled + labelled) and two notes.
+    m.bookmarks = vec![
+        Bookmark {
+            at_s: 4.0,
+            label: None,
+        },
+        Bookmark {
+            at_s: 4.0,
+            label: Some("Decision point".into()),
+        },
+    ];
+    m.notes = vec![
+        Note {
+            at_s: 4.0,
+            text: "First note".into(),
+        },
+        Note {
+            at_s: 4.0,
+            text: "Second note".into(),
+        },
+    ];
+
+    let people = PeopleLookup::new(people());
+    let merged = merge_lines(&transcript(&m, &people, &TranscriptFilter::default()));
+    let pos_merged_old = merged
+        .iter()
+        .position(|l| l.segment_ids.contains(&2))
+        .unwrap();
+    let pos_merged_new = merged
+        .iter()
+        .position(|l| l.segment_ids.contains(&20))
+        .unwrap();
+    assert!(
+        pos_merged_old < pos_merged_new,
+        "merged transcript orders lower ID first at equal start times"
+    );
+    assert_eq!(merged[pos_merged_old].segment_ids, vec![2]);
+
+    let md = crate::render::render_meeting_md(&m, &people).unwrap();
+    let exported_md = render_export(
+        &m,
+        &people,
+        &[ExportSection::Notes, ExportSection::Transcript],
+        ExportFormat::Markdown,
+        true,
+    )
+    .unwrap()
+    .content;
+    let plain_lines = transcript_lines(&m, &people, true, NameStyle::Plain);
+
+    // Transcript turns in meeting.md, Markdown export, and plain export all
+    // match the editor's (start, id) order: segment 2 ("pricing") before 20.
+    let md_old = md.find("Voice 2: pricing").unwrap();
+    let md_new = md.find("Ana Example: Split right half.").unwrap();
+    assert!(
+        md_old < md_new,
+        "meeting.md must match editor order at equal start times:\n{md}"
+    );
+    assert!(
+        !md.contains("Voice 2: pricing member says"),
+        "equal-start split must not merge segment 2 with segment 3:\n{md}"
+    );
+
+    let exp_old = exported_md.find("Voice 2: pricing").unwrap();
+    let exp_new = exported_md.find("Ana Example: Split right half.").unwrap();
+    assert!(
+        exp_old < exp_new,
+        "Markdown export must match editor order at equal start times:\n{exported_md}"
+    );
+
+    let plain_old = plain_lines
+        .iter()
+        .position(|l| l.contains("Voice 2: pricing"))
+        .unwrap();
+    let plain_new = plain_lines
+        .iter()
+        .position(|l| l.contains("Ana Example: Split right half."))
+        .unwrap();
+    assert!(
+        plain_old < plain_new,
+        "plain transcript export must match editor order at equal start times: {plain_lines:?}"
+    );
+
+    // Tied markers at 4.0s: bookmarks first, then notes in original order,
+    // agreeing between meeting.md and Markdown export.
+    let md_notes = md
+        .split("## Notes\n\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n## ")
+        .next()
+        .unwrap();
+    let md_marker_lines: Vec<&str> = md_notes.lines().collect();
+    assert_eq!(
+        md_marker_lines,
+        vec![
+            "- [00:00:04] Bookmark",
+            "- [00:00:04] Bookmark: Decision point",
+            "- [00:00:04] First note",
+            "- [00:00:04] Second note",
+        ]
+    );
+    let exp_notes = exported_md
+        .split("## Bookmarks and notes\n\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n## ")
+        .next()
+        .unwrap();
+    let exp_marker_lines: Vec<&str> = exp_notes.lines().collect();
+    assert_eq!(
+        exp_marker_lines,
+        vec![
+            "- 00:04 · Bookmark",
+            "- 00:04 · Bookmark · Decision point",
+            "- 00:04 · Note · First note",
+            "- 00:04 · Note · Second note",
+        ]
+    );
+}

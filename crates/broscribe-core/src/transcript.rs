@@ -517,12 +517,7 @@ pub(crate) fn emptied_edit_attachments(
     }
     let attribution = ops::effective_attribution(meeting);
     let mut all_order: Vec<usize> = (0..meeting.segments.len()).collect();
-    all_order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
-    });
+    all_order.sort_by(|&a, &b| compare_segments(&meeting.segments[a], &meeting.segments[b]));
     let turn_key = |i: usize| {
         let seg = &meeting.segments[i];
         (
@@ -641,18 +636,18 @@ pub fn line_fingerprints(
         .collect()
 }
 
+/// Canonical chronological order of transcript segments: by start time, then ID.
+pub(crate) fn compare_segments(a: &Segment, b: &Segment) -> std::cmp::Ordering {
+    a.start.total_cmp(&b.start).then(a.id.cmp(&b.id))
+}
+
 /// Indices of the non-empty segments of `meeting` in transcript order.
 fn order(meeting: &Meeting) -> Vec<usize> {
     let segs: &[Segment] = &meeting.segments;
     let mut order: Vec<usize> = (0..segs.len())
         .filter(|&i| has_text(&segs[i].text))
         .collect();
-    order.sort_by(|&a, &b| {
-        segs[a]
-            .start
-            .total_cmp(&segs[b].start)
-            .then(segs[a].id.cmp(&segs[b].id))
-    });
+    order.sort_by(|&a, &b| compare_segments(&segs[a], &segs[b]));
     order
 }
 

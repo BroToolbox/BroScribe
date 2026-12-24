@@ -383,10 +383,7 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
         .filter(|&i| include_empty || !meeting.segments[i].text.trim().is_empty())
         .collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
     let key_of = |i: usize| {
         let seg = &meeting.segments[i];
@@ -432,10 +429,7 @@ pub fn line_restore_fingerprints(
         })
         .collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
     order
         .into_iter()
@@ -2054,10 +2048,7 @@ fn attached_empty_segments(
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..meeting.segments.len()).collect();
     order.sort_by(|&a, &b| {
-        meeting.segments[a]
-            .start
-            .total_cmp(&meeting.segments[b].start)
-            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+        crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
     let mut inv_pos = vec![0usize; order.len()];
     for (pos, &seg_idx) in order.iter().enumerate() {
