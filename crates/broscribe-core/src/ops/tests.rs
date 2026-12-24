@@ -8448,6 +8448,47 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
     assert_eq!(shown(), [near, 1.0, 1.0012]);
     assert_eq!(edit(1.0, true, Some(1)), Ok(1));
     assert_eq!(shown(), [near, 1.0012]);
+
+    // So is the very number before.
+    let near = 2.999_999_999_999_999_6;
+    assert_eq!(edit(near, false, None), Ok(1));
+    assert_eq!(edit(3.0, false, None), Ok(1));
+    assert_eq!(edit(3.0, true, Some(1)), Ok(1));
+    assert_eq!(shown()[2..], [near]);
+    assert_eq!(edit(3.0, false, Some(1)), Ok(1));
+    assert_eq!(shown()[2..], [near, 3.0]);
+}
+
+#[test]
+fn a_bookmark_has_the_time_that_the_file_gives_back() {
+    // This one would change with every save.
+    let tiny = 1.667_965_492_991_966_6e-9;
+    let times = (1..20_000).map(|n| f64::from(n) * 0.123_456_789_012_345_6);
+    for at_s in times.chain([tiny, -0.0]) {
+        let saved = bookmark(at_s, None);
+        let text = serde_json::to_string(&saved).unwrap();
+        let read: schema::Bookmark = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.at_s.to_bits(), saved.at_s.to_bits(), "{at_s}");
+    }
+
+    // Another tool wrote a zero with a sign: still the same bookmark.
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    let label = None;
+    m.bookmarks = vec![schema::Bookmark { at_s: -0.0, label }];
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let edit = |remove, copies| {
+        with_index(&lib, |tx, index| {
+            edit_bookmark(tx, index, &mid(MA), &bookmark(0.0, None), remove, copies)
+        })
+        .map(|(mark, copies, _)| (mark.at_s.to_bits(), copies))
+        .map_err(|e| e.code().to_owned())
+    };
+    assert_eq!(edit(false, Some(1)), Err("bookmark_changed".into()));
+    assert_eq!(edit(true, None), Ok((0, 1)));
+    assert_eq!(edit(false, Some(1)), Ok((0, 1)));
+    let marks = lib.load_meeting(&mid(MA)).unwrap().bookmarks;
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].at_s.to_bits(), 0);
 }
 
 // ---- "N speakers to check" ----

@@ -266,12 +266,23 @@ pub fn edit_action(
     Ok(action)
 }
 
+/// A time as `meeting.json` gives it back. Reading can move the last bit, but
+/// only once, except below a microsecond: that is 0, without a sign.
+fn stored_time(at_s: f64) -> f64 {
+    if at_s.abs() < 1e-6 {
+        return 0.0;
+    }
+    let text = serde_json::to_string(&at_s).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(at_s)
+}
+
 /// A bookmark with a typed label, saved on one line and only when it has words.
 pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
     let words = label.unwrap_or_default();
     let words = words.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     let label = (!words.is_empty()).then(|| words.join(" "));
+    let at_s = stored_time(at_s);
     Bookmark { at_s, label }
 }
 
@@ -283,7 +294,9 @@ fn find_bookmark(marks: &[Bookmark], mark: &Bookmark) -> Option<usize> {
         ms(marks[i].at_s) == ms(mark.at_s)
             && bookmark(0.0, marks[i].label.as_deref()).label == mark.label
     });
-    let exact = near.clone().find(|&i| marks[i].at_s == mark.at_s);
+    let exact = near
+        .clone()
+        .find(|&i| stored_time(marks[i].at_s) == mark.at_s);
     exact.or(near.next().filter(|_| near.next().is_none()))
 }
 
@@ -314,10 +327,9 @@ pub fn edit_bookmark(
         None if remove => Some(find_bookmark(marks, mark).ok_or_else(changed)?),
         _ => None,
     };
-    let mark = found.map_or(mark, |at| &marks[at]).clone();
-    // Reading a saved time back can give its neighbour, one bit away.
-    let same =
-        |b: &Bookmark| b.at_s.to_bits().abs_diff(mark.at_s.to_bits()) <= 1 && b.label == mark.label;
+    let mut mark = found.map_or(mark, |at| &marks[at]).clone();
+    mark.at_s = stored_time(mark.at_s);
+    let same = |b: &Bookmark| stored_time(b.at_s) == mark.at_s && b.label == mark.label;
     let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
     if copies.is_some_and(|copies| copies != like) {
         return Err(changed());
