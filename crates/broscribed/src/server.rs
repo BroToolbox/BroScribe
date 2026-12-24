@@ -316,7 +316,7 @@ async fn serve_requests(
                 // A subscription is output-only. EOF wakes it even while idle.
                 _ = read.recv() => return Ok(()),
             } {
-                if watch {
+                if watch && matches!(published.event(), Event::State(_)) {
                     let event = published.event().clone();
                     write.write_line(event_line(event, watch)?).await?;
                 } else {

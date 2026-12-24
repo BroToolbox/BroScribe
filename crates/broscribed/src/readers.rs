@@ -159,8 +159,7 @@ pub(crate) fn resolve_for(s: &Shared, app: Option<&str>, again: bool) -> Option<
 }
 
 /// `again`: the call is under way, so its process is taken only when the mic
-/// alone proves it: one process, by a rule that needs no window title and
-/// means one app (not any of several browsers).
+/// alone proves it: one process, of a rule known to mean one app.
 pub(crate) fn resolve(
     app: &str,
     rules: &DetectRules,
@@ -168,14 +167,12 @@ pub(crate) fn resolve(
     again: bool,
 ) -> Option<(String, u32)> {
     let rule = rules.app(app).or_else(|| rules.app_for_bundle(app))?;
-    let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
-    let reader_of = |native: &str| readers.iter().find(|r| r.matches_app(native));
-    let mut apps = rule.bundle_ids.iter().filter_map(|id| reader_of(id));
-    let app = apps.next()?;
-    if again && (rule.needs_title() || apps.any(|other| other.id != app.id)) {
+    // Only an unchanged built-in rule without a window title is known to.
+    if again && (rule.needs_title() || DetectRules::builtin().ok()?.app(&rule.id) != Some(rule)) {
         return None;
     }
     let users = monitor.mic_users().ok()?;
+    let readers = broscribe_readers::rules::builtin_rules_shared().ok()?;
     let mut found = users.iter().filter_map(|u| {
         let native = rules.resolve_app_bundle(u)?;
         if !rule.matches_bundle(&native) {
@@ -183,7 +180,7 @@ pub(crate) fn resolve(
         }
         // macOS bundle ids, Linux application ids and Windows executable
         // names all select AX/AT-SPI/UIA rules; anything else gets no reader.
-        let reader = reader_of(&native)?;
+        let reader = readers.iter().find(|r| r.matches_app(&native))?;
         Some((reader.id.clone(), u.responsible_pid.unwrap_or(u.pid)))
     });
     let first = found.next()?;
@@ -703,31 +700,36 @@ mod tests {
         }
     }
 
-    /// Looked for again, a call is taken only by a rule that means one app,
-    /// also when a user's own rule for two browsers asks for no title.
+    /// The first look follows any rule, also a user's own with a `*`. The
+    /// second one follows only a built-in rule that means one app.
     #[test]
-    fn a_rule_for_several_apps_is_never_looked_for_again() {
+    fn only_a_builtin_rule_for_one_app_is_looked_for_again() {
         use broscribe_platform::{MicUser, fakes::FakeMicUsageMonitor};
-        let mut rules = broscribe_detect::DetectRules::builtin().unwrap();
-        let own = r#"apps = [{ id = "meet", name = "Meet", policy = "auto",
-            bundle_ids = ["com.google.Chrome", "com.microsoft.edgemac"] }]"#;
-        rules.apply_override(own, "synthetic").unwrap();
-        for (app, native, found) in [
-            ("teams", "com.microsoft.teams2", true),
-            ("zoom", "us.zoom.xos", true),
-            ("discord", "discord.exe", true),
-            ("webex", "CiscoCollabHost.exe", true),
-            ("meet", "com.microsoft.edgemac", false),
-        ] {
+        let builtin = broscribe_detect::DetectRules::builtin().unwrap();
+        let mut own = builtin.clone();
+        let rules = r#"apps = [
+            { id = "zoom", name = "Zoom", policy = "auto", bundle_ids = ["us.zoom.*"] },
+            { id = "meet", name = "Meet", policy = "auto",
+              bundle_ids = ["com.google.Chrome*", "com.microsoft.edgemac"] }]"#;
+        own.apply_override(rules, "synthetic").unwrap();
+        let found = [
+            (&builtin, "teams", "com.microsoft.teams2"),
+            (&builtin, "zoom", "us.zoom.xos"),
+            (&builtin, "discord", "discord.exe"),
+            (&builtin, "webex", "CiscoCollabHost.exe"),
+            (&own, "zoom", "us.zoom.xos"),
+            (&own, "meet", "com.microsoft.edgemac"),
+        ]
+        .map(|(rules, app, native)| {
             let monitor = FakeMicUsageMonitor::new(vec![MicUser {
                 pid: 7,
                 bundle_id: Some(native.into()),
                 ..Default::default()
             }]);
-            let again = resolve(app, &rules, &monitor, true);
-            assert_eq!(again.is_some(), found, "{app}");
-            assert!(resolve(app, &rules, &monitor, false).is_some(), "{app}");
-        }
+            [false, true].map(|again| resolve(app, rules, &monitor, again).is_some())
+        });
+        let (both, first) = ([true, true], [true, false]);
+        assert_eq!(found, [both, both, both, both, first, first]);
     }
 
     #[test]
