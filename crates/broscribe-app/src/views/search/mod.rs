@@ -487,7 +487,7 @@ impl SearchView {
                         if batch.replace || batch.mode.is_some() {
                             view.mode = batch.mode.take();
                         }
-                        view.incomplete = batch.incomplete;
+                        view.incomplete = batch.incomplete || (!batch.replace && view.incomplete);
                         view.depth = depth;
                         if !skip_moments || batch.replace {
                             view.transcript_error = batch.transcript_error.take();
@@ -924,5 +924,40 @@ mod tests {
         assert_eq!(read(&view, &fake, cx, refresh), (0, vec![(0, 100)]));
         let retry = read(&view, &fake, cx, SearchView::retry);
         assert_eq!(retry, (100, vec![(0, 100)]));
+    }
+
+    /// The next page of lines does not bring the note that the first left out.
+    #[gpui::test]
+    fn loading_more_keeps_the_notice_until_a_refresh_finds_the_note(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, fake, cx) = search_view(dir.path(), cx);
+        let library = view.read_with(cx, |view, cx| view.state.read(cx).library().clone());
+        library
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&MeetingId::parse("m-00000a").unwrap())?;
+                meeting.notes_body = Some("Ask about the orbit".into());
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let refresh = |view: &mut SearchView, window: &mut Window, cx: &mut Context<SearchView>| {
+            view.read(Load::Refresh, window, cx);
+        };
+        let shown = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (view.incomplete, view.results.generated.len())
+            })
+        };
+        assert_eq!(read(&view, &fake, cx, refresh).0, 50);
+        assert_eq!(shown(cx), (true, 0));
+        library
+            .write(broscribe_core::index::Index::repair_pending)
+            .unwrap();
+        let more = read(&view, &fake, cx, |view, window, cx| {
+            view.load_more(window, cx)
+        });
+        assert_eq!(more, (100, vec![(50, 50)]));
+        assert_eq!(shown(cx), (true, 0));
+        assert_eq!(read(&view, &fake, cx, refresh).0, 100);
+        assert_eq!(shown(cx), (false, 1));
     }
 }
