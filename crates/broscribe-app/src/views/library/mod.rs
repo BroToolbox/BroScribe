@@ -4236,7 +4236,7 @@ mod tests {
         for (i, title) in titles.iter().enumerate() {
             let started =
                 broscribe_core::schema::now() - chrono::TimeDelta::minutes((i as i64) + 1);
-            let mut meeting = Meeting::new(MeetingId::random(), Source::Import, started);
+            let mut meeting = Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, started);
             meeting.title = Some((*title).into());
             broscribe_core::ops::with_index(&lib, |tx, index| {
                 tx.create_meeting_dir(&meeting)?;

@@ -2013,12 +2013,32 @@ mod cases {
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
         let library = state.read_with(cx, |state, _| state.library().clone());
-        let now = Utc::now();
+        // Anchor at today's local noon so `now - 1 min` stays on the same
+        // local date even when the test runs between 00:00 and 00:01.
+        let local_noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap();
+        let now = local_noon.to_utc();
+        state.update(cx, |state, _| {
+            state.set_clock(move || local_noon.fixed_offset());
+        });
         let occurrence = "a".repeat(64);
-        let mut linked = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        let mut linked = Meeting::new(
+            library.new_meeting_id().unwrap(),
+            Source::Recording,
+            local_noon.fixed_offset(),
+        );
         linked.title = Some("Synthetic briefing".into());
         linked.calendar_occurrence = Some(occurrence.clone());
-        let mut other = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        let mut other = Meeting::new(
+            library.new_meeting_id().unwrap(),
+            Source::Recording,
+            local_noon.fixed_offset(),
+        );
         other.title = linked.title.clone();
         broscribe_core::ops::with_index(&library, |tx, index| {
             for meeting in [&linked, &other] {

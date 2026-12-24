@@ -1260,6 +1260,7 @@ mod tests {
                 .map(drop),
             sample().map(drop),
             crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
+            crate::audio::playback_clip(&fx.lib, &fx.chain, &before.0, 0..16_000).map(drop),
         ] {
             let error = refused.unwrap_err();
             assert!(ops::is_recording_changed(&error), "{error}");

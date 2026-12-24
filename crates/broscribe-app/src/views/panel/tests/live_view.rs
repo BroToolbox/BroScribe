@@ -207,6 +207,9 @@ mod cases {
         }
         assert_eq!(text(visual, "visor-state"), "Recording");
         assert!(!shown(visual, "live-people-strip"));
+        // Freeze the elapsed clock so "Note at MM:SS" cannot tick between Tab laps.
+        h.daemon
+            .update(visual, |daemon, _| daemon.panel.elapsed_anchor = None);
         crate::ui::kit::assert_tab_region(
             visual,
             "Live view while recording",

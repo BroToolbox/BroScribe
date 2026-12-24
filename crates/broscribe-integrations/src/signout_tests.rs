@@ -232,11 +232,13 @@ fn revocation_replies_and_transport_failures_have_stable_outcomes() {
         assert!(google_credential(tmp.path(), secrets.as_ref()).is_none());
     }
 
-    // A network failure: nothing listens on the revocation endpoint.
-    let closed = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        format!("http://{}/revoke", listener.local_addr().unwrap())
-    };
+    // A network failure: keep the loopback port bound and close the accepted
+    // socket without a reply so no other test can race to reuse the port.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed = format!("http://{}/revoke", listener.local_addr().unwrap());
+    let drop_peer = std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
     let server = Server::new(|_| reply(200, json!({})));
     let tmp = tempfile::tempdir().unwrap();
     let secrets = Arc::new(FakeSecretStore::default());
@@ -248,6 +250,7 @@ fn revocation_replies_and_transport_failures_have_stable_outcomes() {
         },
     );
     let done = i.logout_and_revoke(IntegrationId::Google).unwrap();
+    drop_peer.join().unwrap();
     assert_eq!(done.local, Ok(()));
     assert_eq!(done.remote_revocation, failed("transient"));
     assert_eq!(google_state(tmp.path()).status, AccountStatus::SignedOut);
