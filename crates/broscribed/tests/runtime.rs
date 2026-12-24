@@ -2649,3 +2649,127 @@ async fn maintain_index_recovers_hot_vector_journal_and_defers_migration_while_r
         "expected shrink: before={size_before_compact} after={size_after_compact}"
     );
 }
+
+#[tokio::test]
+async fn retention_loop_compacts_on_compact_every_without_spinning_on_poll_every() {
+    use broscribe_core::index::{COMPACT_HEADROOM_BYTES, VectorCache};
+    use broscribe_platform::SystemInfo;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct CountingSystemInfo {
+        free: AtomicU64,
+        calls: AtomicUsize,
+    }
+    impl SystemInfo for CountingSystemInfo {
+        fn chip(&self) -> String {
+            "Fake Chip".into()
+        }
+        fn memory_bytes(&self) -> u64 {
+            16 << 30
+        }
+        fn free_disk_bytes(&self, _path: &Path) -> Result<u64> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.free.load(Ordering::SeqCst))
+        }
+        fn cpu_cores(&self) -> usize {
+            4
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = synthetic_command(tmp.path(), "worker", "exit 0", "exit /b 0");
+    let mut cfg = DaemonConfig::new(
+        tmp.path().join("library"),
+        tmp.path().join("data"),
+        tmp.path().join("cache"),
+        worker,
+    );
+    cfg.data_dir_overridden = true;
+    cfg.poll_every = Duration::from_millis(20);
+    cfg.compact_every = Duration::from_millis(200);
+    cfg.retention_every = Duration::from_secs(60);
+    let admission = Arc::new(
+        broscribe_core::maintenance::ModeLease::acquire(
+            &cfg.data_dir,
+            broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        )
+        .unwrap(),
+    );
+    let d = Daemon::new(cfg, Arc::new(Engine), Arc::new(Probe), admission).unwrap();
+    d.set_setup_devices(
+        Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+        Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
+    );
+    d.set_reader_monitor(Arc::new(
+        broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+    ));
+    d.finish_startup();
+
+    let lib = profile_library(tmp.path());
+    let owned: Vec<(String, Vec<f32>)> = (0..40usize)
+        .map(|i| {
+            let mut v = vec![0.0f32; 1024];
+            v[i % 1024] = 1.0;
+            (format!("h-{i:04}"), v)
+        })
+        .collect();
+    let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+        .iter()
+        .map(|(h, v)| ("m", h.as_str(), v.clone()))
+        .collect();
+    VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+    VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
+    assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+    let size_before = std::fs::metadata(VectorCache::path(lib.root()))
+        .unwrap()
+        .len();
+
+    // Start with low free space so the initial startup pass defers compaction.
+    let info = Arc::new(CountingSystemInfo {
+        free: AtomicU64::new(COMPACT_HEADROOM_BYTES / 2),
+        calls: AtomicUsize::new(0),
+    });
+    d.set_system_info(Arc::clone(&info) as Arc<dyn SystemInfo>);
+    d.start_background();
+
+    // Wait for the startup pass's compaction check.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while info.calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "startup pass did not check compaction"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let calls_after_startup = info.calls.load(Ordering::SeqCst);
+    assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+
+    // Across multiple 20 ms poll_every ticks (< 200 ms compact_every), deferred
+    // compaction must NOT spin or retry on poll_every.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        info.calls.load(Ordering::SeqCst),
+        calls_after_startup,
+        "poll_every ticks must not retry deferred compaction"
+    );
+
+    // Raise free space: compaction must run on the 200 ms compact_every cadence
+    // without waiting 60 s for retention_every.
+    info.free.store(u64::MAX, Ordering::SeqCst);
+    let compact_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while VectorCache::needs_compaction(lib.root()).unwrap() {
+        assert!(
+            std::time::Instant::now() < compact_deadline,
+            "compaction did not fire on compact_every cadence"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let size_after = std::fs::metadata(VectorCache::path(lib.root()))
+        .unwrap()
+        .len();
+    assert!(
+        size_after < size_before,
+        "expected shrink: before={size_before} after={size_after}"
+    );
+    d.finish().await;
+}

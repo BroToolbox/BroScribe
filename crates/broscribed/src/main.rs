@@ -95,8 +95,8 @@ fn main() -> broscribe_core::Result<()> {
             Arc::new(engine),
             Arc::from(NativePlatform::process_probe()),
             admission,
-        )?
-        .with_system_info(system_info);
+        )?;
+        daemon.set_system_info(system_info);
         daemon.start_detection(
             NativePlatform::mic_usage_monitor(),
             NativePlatform::window_inspector(),

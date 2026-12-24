@@ -20,6 +20,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -303,8 +304,7 @@ impl VectorCache {
     /// Whether `.index/vectors.sqlite` has legacy v1 `f32` rows waiting to be
     /// converted to `f16`, or a hot rollback journal needing a read-write open
     /// to replay. Read-only: takes no library lock, never creates files and
-    /// never writes. Returns `false` when only compaction remains; see
-    /// [`Self::needs_compaction`].
+    /// never writes. Returns `false` when only compaction remains.
     pub fn needs_f32_conversion(lib_root: &Path) -> Result<bool> {
         let path = Self::path(lib_root);
         if !path.is_file() {
@@ -348,27 +348,12 @@ impl VectorCache {
     /// Whether `.index/vectors.sqlite` has finished `f32`→`f16` row conversion
     /// and is waiting for idle, headroom-gated compaction. Read-only: takes no
     /// library lock and creates nothing.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn needs_compaction(lib_root: &Path) -> Result<bool> {
-        let path = Self::path(lib_root);
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let conn = match Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(conn) => conn,
-            Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => {
-                return Ok(false);
-            }
-            Err(e) => return Err(db(e)),
-        };
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-        match read_compact_state(&conn) {
-            Ok(state) => Ok(state.is_some()),
-            Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => Ok(false),
-            Err(e) => Err(db(e)),
-        }
+        Ok(matches!(
+            open_compact_state(&Self::path(lib_root), BUSY_TIMEOUT)?,
+            CompactProbe::Ready(..)
+        ))
     }
 
     /// Converts up to `limit` legacy `f32` rows (`length(vector) = dim * 4`)
@@ -387,29 +372,14 @@ impl VectorCache {
         limit: usize,
         cursor: &mut Option<(String, String)>,
     ) -> Result<(usize, bool)> {
-        if limit == 0 {
-            return Ok((0, false));
-        }
-        match meta_get(&self.conn, F32_MIGRATION_KEY)
-            .map_err(db)?
-            .as_deref()
+        if limit == 0
+            || meta_get(&self.conn, F32_MIGRATION_KEY)
+                .map_err(db)?
+                .as_deref()
+                != Some(F32_MIGRATION_ROWS)
         {
-            None | Some(F32_MIGRATION_COMPACT) => {
-                *cursor = None;
-                return Ok((0, false));
-            }
-            Some(F32_MIGRATION_ROWS) => {}
-            Some(_) => {
-                *cursor = None;
-                let t = self
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(db)?;
-                t.execute("DELETE FROM meta WHERE key = ?1", [F32_MIGRATION_KEY])
-                    .map_err(db)?;
-                t.commit().map_err(db)?;
-                return Ok((0, false));
-            }
+            *cursor = None;
+            return Ok((0, false));
         }
 
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -417,36 +387,34 @@ impl VectorCache {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        let mut rows: Vec<(String, String, i64, Vec<u8>)> = {
+        let mut rows: Vec<(String, String, Vec<u8>)> = {
             // Two queries so SQLite uses a PRIMARY KEY seek instead of a scan.
             let (sql, params): (&str, Vec<&dyn rusqlite::ToSql>) = match cursor.as_ref() {
                 Some((cm, ch)) => (
-                    "SELECT model, text_sha256, dim, vector FROM vectors
+                    "SELECT model, text_sha256, vector FROM vectors
                      WHERE (model, text_sha256) > (?1, ?2) AND dim > 0 AND length(vector) = dim * 4
                      ORDER BY model, text_sha256 LIMIT ?3",
                     vec![cm, ch, &fetch_limit],
                 ),
                 None => (
-                    "SELECT model, text_sha256, dim, vector FROM vectors
+                    "SELECT model, text_sha256, vector FROM vectors
                      WHERE dim > 0 AND length(vector) = dim * 4
                      ORDER BY model, text_sha256 LIMIT ?1",
                     vec![&fetch_limit],
                 ),
             };
             let mut stmt = t.prepare_cached(sql).map_err(db)?;
-            stmt.query_map(params.as_slice(), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?
+            stmt.query_map(params.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db)?
         };
 
         let has_more = rows.len() > limit;
         if has_more {
             rows.truncate(limit);
         }
-        let mut converted = 0usize;
+        let converted = rows.len();
         let mut byte_buf = Vec::new();
         let mut last_key: Option<(String, String)> = None;
         {
@@ -455,14 +423,11 @@ impl VectorCache {
                     "UPDATE vectors SET vector = ?3 WHERE model = ?1 AND text_sha256 = ?2",
                 )
                 .map_err(db)?;
-            for (model, hash, dim, blob) in rows {
-                if usize::try_from(dim).ok().and_then(|d| d.checked_mul(4)) == Some(blob.len()) {
-                    f32_blob_to_f16_into(&blob, &mut byte_buf);
-                    update
-                        .execute(params![model, hash, byte_buf.as_slice()])
-                        .map_err(db)?;
-                    converted += 1;
-                }
+            for (model, hash, blob) in rows {
+                f32_blob_to_f16_into(&blob, &mut byte_buf);
+                update
+                    .execute(params![model, hash, byte_buf.as_slice()])
+                    .map_err(db)?;
                 last_key = Some((model, hash));
             }
         }
@@ -499,17 +464,20 @@ impl VectorCache {
             *cursor = None;
             return Ok(0);
         }
+        let interrupted = || Error::Service {
+            code: "interrupted",
+            message: "search vector migration was interrupted; completed batches were kept".into(),
+        };
         let mut total = 0usize;
         let mut batches = 0usize;
         loop {
             if cancelled() {
-                return Err(Error::Service {
-                    code: "interrupted",
-                    message: "search vector migration was interrupted; completed batches were kept"
-                        .into(),
-                });
+                return Err(interrupted());
             }
             let (converted, has_more) = lib.write_batch_turn(|tx| {
+                if cancelled() {
+                    return Err(interrupted());
+                }
                 let Some(mut cache) = Self::open_existing(tx.root())? else {
                     *cursor = None;
                     return Ok((0, false));
@@ -536,10 +504,11 @@ impl VectorCache {
     /// Keeps concurrent read-only searches online throughout, writes zero temp
     /// files to `/tmp` (`temp_store = MEMORY`), checks
     /// `free_disk_bytes >= file_bytes + COMPACT_HEADROOM_BYTES` on `.index/`
-    /// and every path in `extra_space_paths`, and yields cleanly
-    /// (`CompactOutcome::Deferred`) whenever `should_defer()` becomes true,
-    /// another writer takes `.lock`, `revision`/`instance` changes before
-    /// handoff, or Windows denies rename over an active reader.
+    /// and every path in `extra_space_paths`, skips publishing any copy that
+    /// did not shrink, and yields cleanly (`CompactOutcome::Deferred`) whenever
+    /// `should_defer()` becomes true, another writer takes `.lock`,
+    /// `revision`/`instance` changes before handoff, or Windows denies rename
+    /// over an active reader.
     pub fn compact_migrated_cache(
         lib: &Library,
         free_disk_bytes: impl Fn(&Path) -> Result<u64>,
@@ -566,36 +535,13 @@ impl VectorCache {
         before_handoff: impl FnOnce(),
     ) -> Result<CompactOutcome> {
         let path = Self::path(lib.root());
-        if !path.is_file() {
-            return Ok(CompactOutcome::NotNeeded);
-        }
+        let (conn, (before_instance, before_revision, before_page_size)) =
+            match open_compact_state(&path, BUSY_TIMEOUT)? {
+                CompactProbe::Ready(conn, state) => (conn, state),
+                CompactProbe::NotNeeded => return Ok(CompactOutcome::NotNeeded),
+                CompactProbe::Deferred => return Ok(CompactOutcome::Deferred),
+            };
         let index_dir = lib.root().join(paths::INDEX_DIR);
-        // Do NOT pass SQLITE_OPEN_URI so `VACUUM INTO ?1` treats the staging
-        // path strictly as a literal OS path (even with `#`, `?`, `%`, spaces).
-        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = match Connection::open_with_flags(&path, ro_flags) {
-            Ok(conn) => conn,
-            Err(e) if is_readonly_recovery(&e) || is_busy_error(&e) => {
-                return Ok(CompactOutcome::Deferred);
-            }
-            Err(e) if is_ignorable_readonly_error(&e) => return Ok(CompactOutcome::NotNeeded),
-            Err(e) => return Err(db(e)),
-        };
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-
-        let Some((before_instance, before_revision, before_page_size)) =
-            (match read_compact_state(&conn) {
-                Ok(state) => state,
-                Err(e) if is_readonly_recovery(&e) || is_busy_error(&e) => {
-                    return Ok(CompactOutcome::Deferred);
-                }
-                Err(e) if is_ignorable_readonly_error(&e) => return Ok(CompactOutcome::NotNeeded),
-                Err(e) => return Err(db(e)),
-            })
-        else {
-            return Ok(CompactOutcome::NotNeeded);
-        };
-
         let interrupted = || Error::Service {
             code: "interrupted",
             message: "search vector compaction was interrupted".into(),
@@ -630,11 +576,28 @@ impl VectorCache {
             return Ok(CompactOutcome::Deferred);
         };
 
-        conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;")
-            .map_err(db)?;
+        // `synchronous = OFF` avoids holding the SHARED read lock across
+        // `VACUUM INTO`'s commit fsync; `staged` is flushed via `fsutil::sync_file`
+        // after dropping `conn`.
+        conn.execute_batch(
+            "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF;",
+        )
+        .map_err(db)?;
         if before_page_size < 32768 {
-            conn.execute_batch("PRAGMA page_size = 32768;")
+            // 32 KiB WITHOUT ROWID pages hold <= 8,197 B inline; wider rows
+            // (e.g. 4,096-d f16 = 8,192 B + key) would spill a 32 KiB overflow page each.
+            let max_payload: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(length(model) + length(text_sha256) + length(vector)), 0)
+                     FROM vectors",
+                    [],
+                    |r| r.get(0),
+                )
                 .map_err(db)?;
+            if max_payload <= 8000 {
+                conn.execute_batch("PRAGMA page_size = 32768;")
+                    .map_err(db)?;
+            }
         }
         let mut aborted_cancelled = false;
         let mut aborted_deferred = false;
@@ -674,25 +637,13 @@ impl VectorCache {
             return Ok(CompactOutcome::Deferred);
         }
 
-        // Clear `f32_migration` on the staged copy and flush before handoff.
-        {
-            let mut staged_conn = Connection::open_with_flags(
-                &staged.path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(db)?;
-            #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-            staged_conn
-                .execute_batch("PRAGMA synchronous = OFF")
-                .map_err(db)?;
-            let t = staged_conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db)?;
-            t.execute("DELETE FROM meta WHERE key = ?1", [F32_MIGRATION_KEY])
-                .map_err(db)?;
-            t.commit().map_err(db)?;
-        }
-        {
+        // Clear `f32_migration` on the staged copy before checking final size.
+        clear_f32_migration(&staged.path, BUSY_TIMEOUT, true).map_err(db)?;
+        let staged_bytes = fs::metadata(&staged.path)
+            .map_err(|e| Error::io_at(&staged.path, e))?
+            .len();
+        let shrank = staged_bytes < file_bytes;
+        if shrank {
             // Open writable so Windows `FlushFileBuffers` works.
             let f = fs::OpenOptions::new()
                 .write(true)
@@ -709,6 +660,7 @@ impl VectorCache {
         if should_defer() || writer_probe.is_active() {
             return Ok(CompactOutcome::Deferred);
         }
+        drop(writer_probe);
 
         let handoff = lib.write_batch_turn(|tx| {
             if cancelled() {
@@ -718,36 +670,27 @@ impl VectorCache {
                 return Ok(CompactOutcome::Deferred);
             }
             let live_path = Self::path(tx.root());
-            if !live_path.is_file() {
-                return Ok(CompactOutcome::NotNeeded);
-            }
-            let matches = {
-                let check = match Connection::open_with_flags(&live_path, ro_flags) {
-                    Ok(c) => c,
-                    Err(e) if is_readonly_recovery(&e) || is_busy_error(&e) => {
-                        return Ok(CompactOutcome::Deferred);
-                    }
-                    Err(e) if is_ignorable_readonly_error(&e) => {
-                        return Ok(CompactOutcome::NotNeeded);
-                    }
-                    Err(e) => return Err(db(e)),
-                };
-                check.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-                match read_compact_state(&check) {
-                    Ok(Some((inst, rev, _))) => inst == before_instance && rev == before_revision,
-                    Ok(None) => return Ok(CompactOutcome::NotNeeded),
-                    Err(e) if is_readonly_recovery(&e) || is_busy_error(&e) => {
-                        return Ok(CompactOutcome::Deferred);
-                    }
-                    Err(e) if is_ignorable_readonly_error(&e) => {
-                        return Ok(CompactOutcome::NotNeeded);
-                    }
-                    Err(e) => return Err(db(e)),
+            // Duration::ZERO defers immediately on external SQLite locks instead
+            // of holding `.lock` for 5 s; the RO handle drops before rename/write.
+            let matches = match open_compact_state(&live_path, Duration::ZERO)? {
+                CompactProbe::Ready(_check, (inst, rev, _)) => {
+                    inst == before_instance && rev == before_revision
                 }
-                // `check` drops here before `fs::rename` (required on Windows).
+                CompactProbe::NotNeeded => return Ok(CompactOutcome::NotNeeded),
+                CompactProbe::Deferred => return Ok(CompactOutcome::Deferred),
             };
             if !matches {
                 return Ok(CompactOutcome::Deferred);
+            }
+            if !shrank {
+                // Never publish a larger file; clear `f32_migration` in place so
+                // future passes don't retry forever.
+                let no_fsync = cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
+                return match clear_f32_migration(&live_path, Duration::ZERO, no_fsync) {
+                    Ok(()) => Ok(CompactOutcome::NotNeeded),
+                    Err(e) if is_busy_error(&e) => Ok(CompactOutcome::Deferred),
+                    Err(e) => Err(db(e)),
+                };
             }
             match fs::rename(&staged.path, &live_path) {
                 Ok(()) => {
@@ -928,6 +871,14 @@ impl VectorCache {
              BEGIN SELECT RAISE(ABORT, 'simulated conversion error'); END;",
         )
         .unwrap();
+    }
+
+    /// Removes the trigger installed by [`Self::install_update_blocker_for_test`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remove_update_blocker_for_test(lib_root: &Path) {
+        let conn = Connection::open(Self::path(lib_root)).unwrap();
+        conn.execute_batch("DROP TRIGGER IF EXISTS fail_vector_update;")
+            .unwrap();
     }
 }
 
@@ -1286,6 +1237,58 @@ fn read_compact_state(conn: &Connection) -> rusqlite::Result<Option<CompactState
     Ok(Some((instance, revision, page_size)))
 }
 
+enum CompactProbe {
+    Ready(Connection, CompactState),
+    NotNeeded,
+    Deferred,
+}
+
+/// Opens `path` read-only (without `SQLITE_OPEN_URI` so `VACUUM INTO ?1` treats
+/// destinations strictly as literal OS paths) and reads compact state if present.
+fn open_compact_state(path: &Path, busy_timeout: Duration) -> Result<CompactProbe> {
+    if !path.is_file() {
+        return Ok(CompactProbe::NotNeeded);
+    }
+    let classify = |e: rusqlite::Error| -> Result<CompactProbe> {
+        if is_readonly_recovery(&e) || is_busy_error(&e) {
+            Ok(CompactProbe::Deferred)
+        } else if is_ignorable_readonly_error(&e) {
+            Ok(CompactProbe::NotNeeded)
+        } else {
+            Err(db(e))
+        }
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(path, flags) {
+        Ok(conn) => conn,
+        Err(e) => return classify(e),
+    };
+    conn.busy_timeout(busy_timeout).map_err(db)?;
+    match read_compact_state(&conn) {
+        Ok(Some(state)) => Ok(CompactProbe::Ready(conn, state)),
+        Ok(None) => Ok(CompactProbe::NotNeeded),
+        Err(e) => classify(e),
+    }
+}
+
+fn clear_f32_migration(
+    path: &Path,
+    busy_timeout: Duration,
+    sync_off: bool,
+) -> rusqlite::Result<()> {
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(busy_timeout)?;
+    if sync_off {
+        conn.execute_batch("PRAGMA synchronous = OFF")?;
+    }
+    let t = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    t.execute("DELETE FROM meta WHERE key = ?1", [F32_MIGRATION_KEY])?;
+    t.commit()
+}
+
 fn is_readonly_recovery(e: &rusqlite::Error) -> bool {
     e.sqlite_error().is_some_and(|se| {
         matches!(
@@ -1317,11 +1320,8 @@ fn is_busy_error(e: &rusqlite::Error) -> bool {
 fn is_windows_rename_busy(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            return true;
-        }
-        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32).
-        matches!(e.raw_os_error(), Some(5 | 32))
+        // PermissionDenied covers ERROR_ACCESS_DENIED (5); 32 is ERROR_SHARING_VIOLATION.
+        e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
     }
     #[cfg(not(windows))]
     {
@@ -1345,45 +1345,31 @@ struct StagedFile {
 
 impl StagedFile {
     fn create_private(dir: &Path, target_name: &str) -> Result<Self> {
-        for _ in 0..16 {
-            let name = format!(
-                ".{target_name}.tmp-{}-{:08x}",
-                std::process::id(),
-                rand::random::<u32>(),
-            );
-            let path = dir.join(name);
-            let mut options = fs::OpenOptions::new();
-            options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(file) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                            drop(file);
-                            let _ = fs::remove_file(&path);
-                            return Err(Error::io_at(&path, e));
-                        }
-                    }
-                    drop(file);
-                    return Ok(Self { path, armed: true });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Error::io_at(dir, e)),
+        let name = format!(
+            ".{target_name}.tmp-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>(),
+        );
+        let path = dir.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|e| Error::io_at(dir, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(Error::io_at(&path, e));
             }
         }
-        Err(Error::io_at(
-            dir,
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "exhausted attempts creating staged vector cache",
-            ),
-        ))
+        drop(file);
+        Ok(Self { path, armed: true })
     }
 
     fn disarm(&mut self) {
@@ -2523,8 +2509,12 @@ mod tests {
         use crate::index::{CursorRequest, Index, QueryVector, SearchMode, SearchQuery};
 
         let tmp = tempfile::tempdir().unwrap();
-        // Exercise literal OS path handling in VACUUM INTO without SQLITE_OPEN_URI.
+        // Exercise literal OS path handling in VACUUM INTO without SQLITE_OPEN_URI
+        // (`?` is illegal in Windows paths, so include it on Unix only).
+        #[cfg(unix)]
         let lib_root = tmp.path().join("lib #1?% space");
+        #[cfg(not(unix))]
+        let lib_root = tmp.path().join("lib #1% space");
         let lib = Library::open(&lib_root).unwrap();
         for i in 0..3usize {
             let mut m = crate::schema::Meeting::new(
@@ -2721,7 +2711,17 @@ mod tests {
         let (meeting_id, hash) = seed_single_meeting_with_window(&lib);
         let mut unit = vec![0.0f32; 1024];
         unit[0] = 1.0;
-        VectorCache::seed_v1_f32_for_test(lib.root(), &[("m", &hash, unit.clone())]);
+        let mut entries: Vec<(String, String, Vec<f32>)> = vec![("m".into(), hash, unit.clone())];
+        for i in 0..35usize {
+            let mut v = vec![0.0f32; 1024];
+            v[i % 1024] = 1.0;
+            entries.push(("z-pad".into(), format!("pad-{i:04}"), v));
+        }
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = entries
+            .iter()
+            .map(|(m, h, v)| (m.as_str(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
         VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
 
@@ -2767,7 +2767,18 @@ mod tests {
     fn compaction_defers_for_active_writer_and_preserves_pre_handoff_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
-        VectorCache::seed_v1_f32_for_test(lib.root(), &[("m", "h-0001", vec![1.0, 0.0, 0.0, 0.0])]);
+        let owned: Vec<(String, Vec<f32>)> = (0..36usize)
+            .map(|i| {
+                let mut v = vec![0.0f32; 1024];
+                v[i % 1024] = 1.0;
+                (format!("h-{i:04}"), v)
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| ("m", h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
         VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
 
@@ -2835,5 +2846,257 @@ mod tests {
         assert!(cursor.is_none());
         assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
         assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+    }
+
+    #[test]
+    fn compaction_guards_wide_4096d_page_size_and_never_publishes_larger_copy() {
+        // (a) Legacy 4 KiB-page cache with 4,096-d vectors (f16 payload > 8,000 B):
+        //     must NOT promote to 32 KiB pages (would spill 32 KiB overflow pages)
+        //     and must never leave the live file larger than before.
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let path = VectorCache::path(lib.root());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = DELETE;
+                 PRAGMA synchronous = OFF;",
+            )
+            .unwrap();
+            conn.execute_batch(DDL).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES
+                    ('schema_version', '2'),
+                    ('instance', ?1),
+                    ('revision', '5'),
+                    ('f32_migration', 'rows')",
+                ["c".repeat(32)],
+            )
+            .unwrap();
+            let blob = encode_f32_vector(&vec![0.25f32; 4096]);
+            let mut stmt = conn
+                .prepare("INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', ?1, 4096, ?2)")
+                .unwrap();
+            for i in 0..20usize {
+                stmt.execute(params![format!("w-{i:04}"), &blob]).unwrap();
+            }
+        }
+        // Convert rows in place on the 4 KiB DB without triggering open_conn's small-DB vacuum.
+        {
+            let conn = Connection::open(&path).unwrap();
+            let f16_blob = encode_vector(&vec![0.25f32; 4096]);
+            conn.execute("UPDATE vectors SET vector = ?1", [&f16_blob])
+                .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                [F32_MIGRATION_KEY, F32_MIGRATION_COMPACT],
+            )
+            .unwrap();
+        }
+        let bytes_before = fs::metadata(&path).unwrap().len();
+        let outcome =
+            VectorCache::compact_migrated_cache(&lib, |_| Ok(u64::MAX), &[], || false, || false)
+                .unwrap();
+        assert_eq!(outcome, CompactOutcome::Compacted);
+        assert!(!VectorCache::needs_compaction(lib.root()).unwrap());
+        assert!(staged_temps_in(lib.root()).is_empty());
+        let bytes_after = fs::metadata(&path).unwrap().len();
+        assert!(
+            bytes_after <= bytes_before,
+            "4096-d compaction must not grow file: before={bytes_before} after={bytes_after}"
+        );
+        let check = Connection::open(&path).unwrap();
+        let page_size: i64 = check
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            page_size, 4096,
+            "4096-d rows must not promote page_size to 32 KiB"
+        );
+        drop(check);
+
+        // (b) Small already-packed 4 KiB-page cache where promoting to 32 KiB would
+        //     make staged_bytes > file_bytes: clears f32_migration in place, does not
+        //     publish the larger file, preserves revision, and returns NotNeeded.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::open(tmp2.path()).unwrap();
+        let path2 = VectorCache::path(lib2.root());
+        fs::create_dir_all(path2.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path2).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = DELETE;
+                 PRAGMA synchronous = OFF;",
+            )
+            .unwrap();
+            conn.execute_batch(DDL).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES
+                    ('schema_version', '2'),
+                    ('instance', ?1),
+                    ('revision', '9'),
+                    ('f32_migration', 'compact')",
+                ["d".repeat(32)],
+            )
+            .unwrap();
+            let small_blob = encode_vector(&[0.5f32; 16]);
+            conn.execute(
+                "INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', 's-1', 16, ?1)",
+                [&small_blob],
+            )
+            .unwrap();
+        }
+        let small_before = fs::metadata(&path2).unwrap().len();
+        let outcome2 =
+            VectorCache::compact_migrated_cache(&lib2, |_| Ok(u64::MAX), &[], || false, || false)
+                .unwrap();
+        assert_eq!(outcome2, CompactOutcome::NotNeeded);
+        assert!(!VectorCache::needs_compaction(lib2.root()).unwrap());
+        assert!(staged_temps_in(lib2.root()).is_empty());
+        assert_eq!(fs::metadata(&path2).unwrap().len(), small_before);
+        let check2 = Connection::open(&path2).unwrap();
+        assert_eq!(
+            check2
+                .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4096
+        );
+        assert_eq!(meta_get(&check2, "revision").unwrap().as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn convert_f32_in_turns_rechecks_cancel_inside_write_batch_turn() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let owned: Vec<(String, Vec<f32>)> = (0..5usize)
+            .map(|i| (format!("h-{i:04}"), vec![1.0, 0.0, 0.0, 0.0]))
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| ("m", h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+
+        let guard = crate::lock::LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let root = lib.root().to_path_buf();
+        let handle = std::thread::spawn({
+            let cancel = Arc::clone(&cancel);
+            let checks = Arc::clone(&checks);
+            move || {
+                let worker_lib = Library::open_existing(root).unwrap();
+                let mut cursor = None;
+                VectorCache::convert_f32_in_turns(&worker_lib, None, &mut cursor, || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    cancel.load(Ordering::SeqCst)
+                })
+            }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while checks.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not reach lock wait"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel.store(true, Ordering::SeqCst);
+        drop(guard);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.code(), "interrupted");
+        assert_eq!(
+            VectorCache::open(lib.root())
+                .unwrap()
+                .count_non_f16()
+                .unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn compaction_aborts_mid_vacuum_on_defer_and_cancel() {
+        use std::cell::Cell;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let owned: Vec<(String, Vec<f32>)> = (0..400usize)
+            .map(|i| {
+                let mut v = vec![0.0f32; 384];
+                v[i % 384] = 1.0;
+                (format!("h-{i:04}"), v)
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(h, v)| ("m", h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+
+        // 1. Defer triggered inside VACUUM INTO progress handler.
+        let defer_calls = Cell::new(0usize);
+        let saw_staged_defer = Cell::new(false);
+        let outcome = VectorCache::compact_migrated_cache(
+            &lib,
+            |_| Ok(u64::MAX),
+            &[],
+            || {
+                let n = defer_calls.get() + 1;
+                defer_calls.set(n);
+                if n >= 2 {
+                    saw_staged_defer.set(!staged_temps_in(lib.root()).is_empty());
+                    true
+                } else {
+                    false
+                }
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(outcome, CompactOutcome::Deferred);
+        assert!(
+            defer_calls.get() >= 2 && saw_staged_defer.get(),
+            "expected progress handler callback while staged file was open in VACUUM INTO"
+        );
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+        assert!(staged_temps_in(lib.root()).is_empty());
+
+        // 2. Cancellation triggered inside VACUUM INTO progress handler.
+        let cancel_calls = Cell::new(0usize);
+        let saw_staged_cancel = Cell::new(false);
+        let err = VectorCache::compact_migrated_cache(
+            &lib,
+            |_| Ok(u64::MAX),
+            &[],
+            || false,
+            || {
+                let n = cancel_calls.get() + 1;
+                cancel_calls.set(n);
+                if n >= 2 {
+                    saw_staged_cancel.set(!staged_temps_in(lib.root()).is_empty());
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "interrupted");
+        assert!(
+            cancel_calls.get() >= 2 && saw_staged_cancel.get(),
+            "expected progress handler callback while staged file was open in VACUUM INTO"
+        );
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+        assert!(staged_temps_in(lib.root()).is_empty());
     }
 }

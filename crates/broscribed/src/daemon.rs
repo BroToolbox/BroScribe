@@ -97,6 +97,8 @@ pub struct DaemonConfig {
     pub poll_every: Duration,
     /// Retention runs at startup and then at this interval (design §7.2).
     pub retention_every: Duration,
+    /// Idle vector-cache compaction interval (design §8.2; 1 hour).
+    pub compact_every: Duration,
     /// First retry of queueing a stopped recording's final job after it
     /// failed; doubles per attempt, at most hourly.
     pub journal_retry: Duration,
@@ -135,6 +137,7 @@ impl DaemonConfig {
             retry_backoff: Duration::from_secs(10),
             poll_every: Duration::from_secs(30),
             retention_every: broscribe_core::retention::SWEEP_INTERVAL,
+            compact_every: Duration::from_secs(3600),
             journal_retry: Duration::from_secs(30),
             integrations_every: Duration::from_secs(60),
             reminders_every: Duration::from_secs(30),
@@ -1406,11 +1409,6 @@ impl Daemon {
 
     /// Supplies machine facts (free disk space for idle vector-cache
     /// compaction); without it, compaction defers safely.
-    pub fn with_system_info(self, info: Arc<dyn broscribe_platform::SystemInfo>) -> Self {
-        self.set_system_info(info);
-        self
-    }
-
     pub fn set_system_info(&self, info: Arc<dyn broscribe_platform::SystemInfo>) {
         *lock(&self.shared.system_info) = Some(info);
     }
@@ -6700,20 +6698,27 @@ async fn retention_loop(s: Arc<Shared>) {
             compact_vectors(&swept);
         })
         .await;
+        let mut compact_due = tokio::time::Instant::now() + s.cfg.compact_every;
         sweep_due_within(&s, s.cfg.retention_every);
         let due = tokio::time::Instant::now() + s.cfg.retention_every;
         loop {
-            let left = due.saturating_duration_since(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            let left = due.saturating_duration_since(now);
             if left.is_zero() {
                 break;
             }
+            let wait = left
+                .min(s.cfg.poll_every)
+                .min(compact_due.saturating_duration_since(now));
             tokio::select! {
-                () = tokio::time::sleep(left.min(s.cfg.poll_every)) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = s.shutdown.wait() => return,
             }
-            if tokio::time::Instant::now() >= due {
+            let now = tokio::time::Instant::now();
+            if now >= due {
                 break;
             }
+            let do_compact = now >= compact_due;
             // Only an index shown current is checked here: one already
             // pending or failed (unreadable files, a busy library) is
             // repaired again at the next pass, never every poll.
@@ -6726,8 +6731,14 @@ async fn retention_loop(s: Arc<Shared>) {
                 if *lock(&checked.index) == IndexState::Current {
                     maintain_index(&checked);
                 }
+                if do_compact {
+                    compact_vectors(&checked);
+                }
             })
             .await;
+            if do_compact {
+                compact_due = tokio::time::Instant::now() + s.cfg.compact_every;
+            }
         }
     }
 }

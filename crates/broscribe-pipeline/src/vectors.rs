@@ -386,7 +386,6 @@ fn embed_pending(
     if refs.is_empty() {
         return Ok(report);
     }
-    let mut cache = VectorCache::open(lib.root())?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut stale_hashes: HashSet<String> = HashSet::new();
     let mut refs_iter = refs.into_iter().peekable();
@@ -455,9 +454,15 @@ fn embed_pending(
         if batch_meta.is_empty() {
             break;
         }
-        // Re-check live cache presence per bounded batch so vectors written
-        // concurrently after the snapshot are never re-embedded or rewritten.
-        let present = cache.present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?;
+        // Re-check live cache presence on a short-lived handle dropped before
+        // inference so concurrent compaction can replace `vectors.sqlite`
+        // without causing `SQLITE_READONLY_DBMOVED` on write-back.
+        let present = if VectorCache::path(lib.root()).is_file() {
+            VectorCache::open(lib.root())?
+                .present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?
+        } else {
+            HashSet::new()
+        };
         if !present.is_empty() {
             let mut kept_meta = Vec::with_capacity(batch_meta.len());
             let mut kept_texts = Vec::with_capacity(texts.len());
@@ -516,7 +521,11 @@ fn embed_pending(
                     stale += 1;
                 }
             }
-            let stored = cache.insert_owned(tx, &model, accepted)?;
+            let stored = if accepted.is_empty() {
+                0
+            } else {
+                VectorCache::open(tx.root())?.insert_owned(tx, &model, accepted)?
+            };
             Ok((stored, stale))
         })?;
         report.embedded += stored;
@@ -1927,6 +1936,91 @@ mod tests {
             fake.calls(),
             1,
             "only the single missing window should reach the embedder"
+        );
+    }
+
+    #[test]
+    fn embed_pending_survives_concurrent_compaction_during_inference() {
+        use broscribe_core::index::CompactOutcome;
+
+        struct CompactingEmbedder<'a> {
+            lib: &'a Library,
+            calls: AtomicUsize,
+            outcome: std::sync::Mutex<Option<CompactOutcome>>,
+        }
+        impl TextEmbedder for CompactingEmbedder<'_> {
+            fn model_key(&self) -> &str {
+                "fake-text"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                // Run full VACUUM INTO + atomic rename while inference is in flight.
+                let outcome = VectorCache::compact_migrated_cache(
+                    self.lib,
+                    |_| Ok(u64::MAX),
+                    &[],
+                    || false,
+                    || false,
+                )?;
+                *self.outcome.lock().unwrap() = Some(outcome);
+                Ok(vec![vec![1.0; 1024]; texts.len()])
+            }
+        }
+
+        let (_tmp, lib) = setup();
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows("fake-text", None)
+            .unwrap();
+        assert!(pending.len() >= 2);
+        let missing_hash = pending.last().unwrap().text_sha256.clone();
+
+        // Seed all but the last window + 35 padding rows so compaction genuinely shrinks.
+        let mut owned: Vec<(String, String, Vec<f32>)> = pending[..pending.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let mut v = vec![0.0f32; 1024];
+                v[i % 1024] = 1.0;
+                ("fake-text".to_owned(), w.text_sha256.clone(), v)
+            })
+            .collect();
+        for i in 0..35usize {
+            let mut v = vec![0.0f32; 1024];
+            v[(i + 10) % 1024] = 1.0;
+            owned.push(("z-pad".to_owned(), format!("pad-{i:04}"), v));
+        }
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = owned
+            .iter()
+            .map(|(m, h, v)| (m.as_str(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        VectorCache::convert_f32_in_turns(&lib, None, &mut None, || false).unwrap();
+        assert!(VectorCache::needs_compaction(lib.root()).unwrap());
+
+        let embedder = CompactingEmbedder {
+            lib: &lib,
+            calls: AtomicUsize::new(0),
+            outcome: std::sync::Mutex::new(None),
+        };
+        let report = embed_missing(&lib, &embedder, None).unwrap();
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!((report.pending, report.embedded, report.stale), (1, 1, 0));
+        let outcome = embedder.outcome.lock().unwrap().expect("compaction ran");
+        #[cfg(unix)]
+        assert_eq!(outcome, CompactOutcome::Compacted);
+        #[cfg(windows)]
+        assert!(matches!(
+            outcome,
+            CompactOutcome::Compacted | CompactOutcome::Deferred
+        ));
+        let present = VectorCache::open(lib.root())
+            .unwrap()
+            .present("fake-text", [missing_hash.as_str()])
+            .unwrap();
+        assert!(
+            present.contains(&missing_hash),
+            "newly embedded vector must be written to the live compacted cache"
         );
     }
 }

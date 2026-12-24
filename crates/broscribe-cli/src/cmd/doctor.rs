@@ -1403,7 +1403,7 @@ mod tests {
     #[test]
     fn library_repair_index_reports_success_when_vector_migration_fails_and_maps_cancel() {
         use broscribe_core::MeetingId;
-        use broscribe_core::schema::{Meeting, Source};
+        use broscribe_core::schema::{Meeting, Segment, Source};
         use broscribe_platform::fakes::FakePaths;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -1420,18 +1420,43 @@ mod tests {
             broscribe_core::schema::now(),
         );
         meeting.title = Some("Synthetic repair check".into());
+        meeting.segments.push(Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: None,
+            start: 0.0,
+            end: 3.0,
+            text: "Synthetic repair transcript window.".into(),
+            original_text: None,
+            words: vec![],
+            speech_overlap: vec![],
+        });
         lib.write(|tx| {
             tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)
         })
         .unwrap();
+        // Use the real window hash so Index::rebuild -> prune_against_index keeps
+        // the legacy row and the BEFORE UPDATE trigger genuinely fires.
+        let real_hash = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows("m", None)
+            .unwrap()[0]
+            .text_sha256
+            .clone();
+
         // Force a missing index + failing vector migration (non-cancellation error).
         let _ = std::fs::remove_dir_all(lib.root().join(broscribe_core::paths::INDEX_DIR));
-        VectorCache::seed_v1_f32_for_test(lib.root(), &[("m", "h-0001", vec![1.0, 0.0, 0.0, 0.0])]);
+        VectorCache::seed_v1_f32_for_test(
+            lib.root(),
+            &[("m", &real_hash, vec![1.0, 0.0, 0.0, 0.0])],
+        );
         VectorCache::install_update_blocker_for_test(lib.root());
 
         // 1. Non-cancellation vector migration failure still reports the completed
-        //    index repair (`repaired`, `database`, `pending`) with exit 0.
+        //    index repair (`repaired`, `database`, `pending`) with exit 0, and the
+        //    legacy row genuinely failed conversion rather than being pruned away.
         let mut out = Vec::new();
         let mut err = Vec::new();
         let (res, exit_code) = Ctx::scoped(
@@ -1454,15 +1479,45 @@ mod tests {
         assert_eq!(index_scope["repaired"]["rebuilt"]["meetings"], 1);
         assert_eq!(index_scope["database"], "ready");
         assert_eq!(index_scope["pending"]["rebuild"], false);
+        assert!(
+            VectorCache::needs_f32_conversion(lib.root()).unwrap(),
+            "trigger must have fired on the surviving legacy row"
+        );
+        assert_eq!(
+            VectorCache::open(lib.root())
+                .unwrap()
+                .count_non_f16()
+                .unwrap(),
+            1
+        );
 
-        // 2. Request cancellation during vector maintenance maps to `"cancelled"`,
-        //    never `"interrupted"`.
+        // 2. After removing the blocker, request cancellation during conversion
+        //    maps to `"cancelled"`, never `"interrupted"`, leaving the row unconverted.
+        VectorCache::remove_update_blocker_for_test(lib.root());
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let cancel_err = Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
-            ctx.request_cancel = Some(Arc::new(AtomicBool::new(true)));
-            maintain_vectors_after_repair(ctx, &lib).unwrap_err()
-        });
+        let cancel_err = Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                ctx.request_cancel = Some(Arc::new(AtomicBool::new(true)));
+                maintain_vectors_after_repair(ctx, &lib).unwrap_err()
+            },
+        );
         assert_eq!(cancel_err.code(), "cancelled");
+        assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+        // 3. Uncancelled maintenance completes conversion cleanly.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            maintain_vectors_after_repair(ctx, &lib).unwrap();
+        });
+        assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
     }
 }
