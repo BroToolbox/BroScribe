@@ -61,6 +61,34 @@ pub(crate) fn app_init(
     crate::state::AppStateInit::new(paths, config, library, cli, admission).unwrap()
 }
 
+/// Isolated `TempDir` + `AppState` rooted under `dir/{lib,data,cache}` for activity tests.
+pub(crate) fn activity_state(
+    cx: &mut gpui::TestAppContext,
+) -> (tempfile::TempDir, gpui::Entity<crate::state::AppState>) {
+    use gpui::AppContext as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let paths = broscribe_platform::ResolvedPaths {
+        data_dir: data_dir.clone(),
+        cache_dir: dir.path().join("cache"),
+        default_library_dir: dir.path().join("lib"),
+        data_dir_overridden: true,
+        data_dir_from_env: None,
+        library_from_env: None,
+    };
+    let init = app_init(
+        paths,
+        broscribe_core::config::Config::default(),
+        lib,
+        PathBuf::from("/bin/true"),
+    );
+    let state = cx.new(|cx| crate::state::AppState::new(init, cx));
+    (dir, state)
+}
+
 /// [`app_init`] backed by an in-process [`crate::jobs::CliRunner`] fake handler.
 pub(crate) fn app_init_fake(
     paths: broscribe_platform::ResolvedPaths,

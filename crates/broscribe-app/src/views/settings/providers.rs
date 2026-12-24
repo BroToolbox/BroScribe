@@ -5261,6 +5261,137 @@ pub(crate) mod tests {
         std::fs::write(dir.join("models.json"), json.to_string()).unwrap();
     }
 
+    fn http_b_list_payload(has_key: bool, confirmation: Option<&str>) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
+            "purpose": "llm", "enabled": true, "consented": true,
+            "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
+            "has_key": has_key, "detection": {"status": "ready"}
+        });
+        if let Some(grant) = confirmation {
+            entry["provider_confirmation"] = serde_json::json!(grant);
+        }
+        serde_json::json!({"providers": [entry]})
+    }
+
+    struct HttpProviderFixture {
+        dir: tempfile::TempDir,
+        paths: broscribe_platform::ResolvedPaths,
+        config: Config,
+        library: Library,
+        list_path: std::path::PathBuf,
+        models_path: std::path::PathBuf,
+        log_path: std::path::PathBuf,
+        stdin_path: std::path::PathBuf,
+        fail_list: std::path::PathBuf,
+        fail_models: std::path::PathBuf,
+    }
+
+    impl HttpProviderFixture {
+        fn new(
+            model: &str,
+            has_key: bool,
+            confirmation: Option<&str>,
+            models: Option<serde_json::Value>,
+        ) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
+            let mut config = Config::default();
+            config.providers.insert(
+                "http-b".into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    base_url: Some("http://127.0.0.1:11434/v1".into()),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            );
+            config.profile.llm = vec!["http-b".into()];
+            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let list_path = dir.path().join("providers.json");
+            let models_path = dir.path().join("models.json");
+            let log_path = dir.path().join("args.log");
+            let stdin_path = dir.path().join("stdin.bin");
+            let fail_list = dir.path().join("fail-list");
+            let fail_models = dir.path().join("fail-models");
+            std::fs::write(
+                &list_path,
+                http_b_list_payload(has_key, confirmation).to_string(),
+            )
+            .unwrap();
+            if let Some(models) = models {
+                write_models_file(dir.path(), models);
+            }
+            config.save(&paths.data_dir).unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            Self {
+                dir,
+                paths,
+                config,
+                library,
+                list_path,
+                models_path,
+                log_path,
+                stdin_path,
+                fail_list,
+                fail_models,
+            }
+        }
+
+        fn state_with_cli(
+            &self,
+            cx: &mut TestAppContext,
+            cli: super::super::tests::TestCli,
+        ) -> Entity<AppState> {
+            cx.new(|cx| {
+                AppState::new(
+                    cli.into_init(
+                        self.paths.clone(),
+                        self.config.clone(),
+                        self.library.clone(),
+                    ),
+                    cx,
+                )
+            })
+        }
+
+        fn state_with_file_cli(
+            &self,
+            cx: &mut TestAppContext,
+            models_err_code: &'static str,
+            models_err_msg: &'static str,
+        ) -> Entity<AppState> {
+            let list_path = self.list_path.clone();
+            let models_path = self.models_path.clone();
+            let fail_list = self.fail_list.clone();
+            let fail_models = self.fail_models.clone();
+            let cli = super::super::tests::TestCli::fake(move |req, _| {
+                let words = req.words();
+                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+                if second == "list" && fail_list.is_file() {
+                    return Err(crate::jobs::CliError::answered(
+                        "io",
+                        "synthetic list error",
+                    ));
+                }
+                if second == "models" {
+                    if fail_models.is_file() {
+                        return Err(crate::jobs::CliError::answered(
+                            models_err_code,
+                            models_err_msg,
+                        ));
+                    }
+                    let bytes = std::fs::read(&models_path).unwrap();
+                    return crate::test_support::cli_result_raw(0, &bytes);
+                }
+                let bytes = std::fs::read(&list_path).unwrap();
+                crate::test_support::cli_result_raw(0, &bytes)
+            });
+            self.state_with_cli(cx, cli)
+        }
+    }
+
     #[gpui::test]
     fn default_summary_card_states_model_picker_and_refresh(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::{click, draw};
@@ -5448,31 +5579,20 @@ pub(crate) mod tests {
         });
     }
 
-    #[gpui::test]
-    fn default_summary_other_model_flow_and_stale_generation_guard(cx: &mut TestAppContext) {
-        use crate::ui::kit::dialog_gate::{click, draw};
-
-        let dir = tempfile::tempdir().unwrap();
+    fn cli_pair_config_and_list(profile_llm: &[&str]) -> (Config, serde_json::Value) {
         let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
         let mut config = Config::default();
-        config.providers.insert(
-            "cli-a".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.providers.insert(
-            "cli-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.profile.llm = vec!["cli-a".into(), "cli-b".into()];
-
+        for id in ["cli-a", "cli-b"] {
+            config.providers.insert(
+                id.into(),
+                ProviderConfig {
+                    enabled: true,
+                    consented_at,
+                    ..Default::default()
+                },
+            );
+        }
+        config.profile.llm = profile_llm.iter().map(|s| (*s).into()).collect();
         let list_payload = serde_json::json!({"providers": [
             {"id": "cli-a", "name": "CLI Alpha", "runtime": "agent-cli", "purpose": "llm",
              "enabled": true, "consented": true, "detection": {"status": "ready"},
@@ -5481,6 +5601,15 @@ pub(crate) mod tests {
              "enabled": true, "consented": true, "detection": {"status": "ready"},
              "consent_text": "Terms B.", "has_key": null}
         ]});
+        (config, list_payload)
+    }
+
+    #[gpui::test]
+    fn default_summary_other_model_flow_and_stale_generation_guard(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         let log = dir.path().join("args.log");
@@ -5704,68 +5833,15 @@ pub(crate) mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("gpt-4o-mini".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "gpt-4o-mini",
+            true,
+            None,
+            Some(serde_json::json!({"source": "api", "models": [{"id": "old-key-model"}]})),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let fail_list = dir.path().join("fail-list");
-        let fail_models = dir.path().join("fail-models");
-        std::fs::write(&list_path, list_payload.to_string()).unwrap();
-        std::fs::write(&fail_list, b"1").unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "old-key-model"}]}),
-        );
-        config.save(&paths.data_dir).unwrap();
-
-        let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let fail_list = fail_list.clone();
-            let fail_models = fail_models.clone();
-            move |req, _| {
-                let words = req.words();
-                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
-                if second == "list" && fail_list.is_file() {
-                    return Err(crate::jobs::CliError::answered(
-                        "io",
-                        "synthetic list error",
-                    ));
-                }
-                if second == "models" {
-                    if fail_models.is_file() {
-                        return Err(crate::jobs::CliError::answered("io", "401 invalid API key"));
-                    }
-                    let bytes = std::fs::read(&models_path).unwrap();
-                    return crate::test_support::cli_result_raw(0, &bytes);
-                }
-                let bytes = std::fs::read(&list_path).unwrap();
-                crate::test_support::cli_result_raw(0, &bytes)
-            }
-        });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        std::fs::write(&fx.fail_list, b"1").unwrap();
+        let (dir, fail_list, fail_models) = (&fx.dir, &fx.fail_list, &fx.fail_models);
+        let state = fx.state_with_file_cli(cx, "io", "401 invalid API key");
 
         let (view, window) = providers_root(cx, state.clone());
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -5779,7 +5855,7 @@ pub(crate) mod tests {
         });
 
         // Recover `providers list` -> loads `old-key-model`.
-        std::fs::remove_file(&fail_list).unwrap();
+        std::fs::remove_file(fail_list).unwrap();
         view.update_in(&mut visual, |this, _, cx| {
             this.reload(cx);
         });
@@ -5812,7 +5888,7 @@ pub(crate) mod tests {
         });
 
         // Auth failure caches models_error -> `save_http_form` with a new key clears error & reloads.
-        std::fs::write(&fail_models, b"1").unwrap();
+        std::fs::write(fail_models, b"1").unwrap();
         view.update_in(&mut visual, |this, _, cx| {
             this.refresh_default_models(cx);
         });
@@ -5821,7 +5897,7 @@ pub(crate) mod tests {
             assert!(this.models_error.is_some());
         });
 
-        std::fs::remove_file(&fail_models).unwrap();
+        std::fs::remove_file(fail_models).unwrap();
         write_models_file(
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "recovered-model"}]}),
@@ -5854,34 +5930,7 @@ pub(crate) mod tests {
         use crate::ui::kit::dialog_gate::draw;
 
         let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "cli-a".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.providers.insert(
-            "cli-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.profile.llm = vec!["cli-a".into(), "cli-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "cli-a", "name": "CLI Alpha", "runtime": "agent-cli", "purpose": "llm",
-             "enabled": true, "consented": true, "detection": {"status": "ready"},
-             "consent_text": "Terms A.", "has_key": null},
-            {"id": "cli-b", "name": "CLI Beta", "runtime": "agent-cli", "purpose": "llm",
-             "enabled": true, "consented": true, "detection": {"status": "ready"},
-             "consent_text": "Terms B.", "has_key": null}
-        ]});
+        let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
@@ -5986,38 +6035,19 @@ pub(crate) mod tests {
     fn http_setup_is_blocked_during_model_save(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("old-model".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "old-model",
+            true,
+            None,
+            Some(
+                serde_json::json!({"source": "api", "models": [{"id": "old-model"}, {"id": "new-model"}]}),
+            ),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
-        std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "old-model"}, {"id": "new-model"}]}),
-        );
-        config.save(&paths.data_dir).unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let dir = &fx.dir;
+        let cli = synthetic_providers_cli(dir.path(), &fx.paths.data_dir);
+        // synthetic_providers_cli writes a default providers.json; restore the http-b fixture.
+        std::fs::write(&fx.list_path, http_b_list_payload(true, None).to_string()).unwrap();
+        let state = fx.state_with_cli(cx, cli);
 
         let (view, window) = providers_root(cx, state);
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -6072,60 +6102,15 @@ pub(crate) mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("gpt-4o-mini".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "gpt-4o-mini",
+            true,
+            None,
+            Some(serde_json::json!({"source": "api", "models": [{"id": "pre-key-stale"}]})),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let fail_models = dir.path().join("fail-models");
-        std::fs::write(&list_path, list_payload.to_string()).unwrap();
-        std::fs::write(&fail_models, b"1").unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "pre-key-stale"}]}),
-        );
-        config.save(&paths.data_dir).unwrap();
-
-        let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let fail_models = fail_models.clone();
-            move |req, _| {
-                let words = req.words();
-                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
-                if second == "models" {
-                    if fail_models.is_file() {
-                        return Err(crate::jobs::CliError::answered("io", "401 invalid API key"));
-                    }
-                    let bytes = std::fs::read(&models_path).unwrap();
-                    return crate::test_support::cli_result_raw(0, &bytes);
-                }
-                let bytes = std::fs::read(&list_path).unwrap();
-                crate::test_support::cli_result_raw(0, &bytes)
-            }
-        });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        std::fs::write(&fx.fail_models, b"1").unwrap();
+        let (dir, fail_models) = (&fx.dir, &fx.fail_models);
+        let state = fx.state_with_file_cli(cx, "io", "401 invalid API key");
 
         let (settings_view, window) = providers_root(cx, state.clone());
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -6139,7 +6124,7 @@ pub(crate) mod tests {
         });
 
         // Setup updates the API key -> shared revision clears Settings' stale error and fetches fresh models.
-        std::fs::remove_file(&fail_models).unwrap();
+        std::fs::remove_file(fail_models).unwrap();
         write_models_file(
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "fresh-after-setup-key"}]}),
@@ -6209,46 +6194,21 @@ pub(crate) mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("model-a".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "model-a",
+            true,
+            None,
+            Some(
+                serde_json::json!({"source": "api", "models": [{"id": "model-a"}, {"id": "model-b"}]}),
+            ),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let data_dir = paths.data_dir.clone();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let log_path = dir.path().join("args.log");
-        let stdin_path = dir.path().join("stdin.bin");
-        std::fs::write(&list_path, list_payload.to_string()).unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "model-a"}, {"id": "model-b"}]}),
-        );
-        config.save(&data_dir).unwrap();
-
+        let dir = &fx.dir;
+        let data_dir = fx.paths.data_dir.clone();
         let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let log_path = log_path.clone();
-            let stdin_path = stdin_path.clone();
+            let list_path = fx.list_path.clone();
+            let models_path = fx.models_path.clone();
+            let log_path = fx.log_path.clone();
+            let stdin_path = fx.stdin_path.clone();
             let data_dir = data_dir.clone();
             move |req, _| {
                 crate::test_support::append_log_line(&log_path, &req.full_joined());
@@ -6299,8 +6259,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let state = fx.state_with_cli(cx, cli);
 
         let (settings_view, settings_window) = providers_root(cx, state.clone());
         let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
@@ -6461,56 +6420,10 @@ pub(crate) mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("gpt-4o-mini".into()),
-                ..Default::default()
-            },
-        );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let fail_models = dir.path().join("fail-models");
-        std::fs::write(&list_path, list_payload.to_string()).unwrap();
-        std::fs::write(&fail_models, b"1").unwrap();
-        config.save(&paths.data_dir).unwrap();
-
-        let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let fail_models = fail_models.clone();
-            move |req, _| {
-                let words = req.words();
-                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
-                if second == "models" {
-                    if fail_models.is_file() {
-                        return Err(crate::jobs::CliError::answered("io", "401 invalid API key"));
-                    }
-                    let bytes = std::fs::read(&models_path).unwrap();
-                    return crate::test_support::cli_result_raw(0, &bytes);
-                }
-                let bytes = std::fs::read(&list_path).unwrap();
-                crate::test_support::cli_result_raw(0, &bytes)
-            }
-        });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let fx = HttpProviderFixture::new("gpt-4o-mini", true, None, None);
+        std::fs::write(&fx.fail_models, b"1").unwrap();
+        let (dir, fail_models) = (&fx.dir, &fx.fail_models);
+        let state = fx.state_with_file_cli(cx, "io", "401 invalid API key");
 
         let (settings_view, window) = providers_root(cx, state.clone());
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -6530,7 +6443,7 @@ pub(crate) mod tests {
         assert!(state.read_with(cx, |s, _| s.is_provider_writing("http-b")));
 
         // Swap to valid models for the reload, then close/drop the Setup view before the CLI completes.
-        std::fs::remove_file(&fail_models).unwrap();
+        std::fs::remove_file(fail_models).unwrap();
         write_models_file(
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "fresh-after-drop"}]}),
@@ -6564,34 +6477,7 @@ pub(crate) mod tests {
         use crate::ui::kit::dialog_gate::draw;
 
         let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "cli-a".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.providers.insert(
-            "cli-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.profile.llm = vec!["cli-a".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "cli-a", "name": "CLI Alpha", "runtime": "agent-cli", "purpose": "llm",
-             "enabled": true, "consented": true, "detection": {"status": "ready"},
-             "consent_text": "Terms A.", "has_key": null},
-            {"id": "cli-b", "name": "CLI Beta", "runtime": "agent-cli", "purpose": "llm",
-             "enabled": true, "consented": true, "detection": {"status": "ready"},
-             "consent_text": "Terms B.", "has_key": null}
-        ]});
+        let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a"]);
 
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         let list_path = dir.path().join("providers.json");
@@ -6692,48 +6578,21 @@ pub(crate) mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("model-a".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "model-a",
+            false,
+            None,
+            Some(
+                serde_json::json!({"source": "api", "models": [{"id": "model-a"}, {"id": "model-b"}]}),
+            ),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = |has_key: bool| {
-            serde_json::json!({"providers": [
-                {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-                 "purpose": "llm", "enabled": true, "consented": true,
-                 "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-                 "has_key": has_key, "detection": {"status": "ready"}}
-            ]})
-        };
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let data_dir = paths.data_dir.clone();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let log_path = dir.path().join("args.log");
-        let stdin_path = dir.path().join("stdin.bin");
-        std::fs::write(&list_path, list_payload(false).to_string()).unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "model-a"}, {"id": "model-b"}]}),
-        );
-        config.save(&data_dir).unwrap();
-
+        let (dir, stdin_path) = (&fx.dir, &fx.stdin_path);
+        let data_dir = fx.paths.data_dir.clone();
         let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let log_path = log_path.clone();
-            let stdin_path = stdin_path.clone();
+            let list_path = fx.list_path.clone();
+            let models_path = fx.models_path.clone();
+            let log_path = fx.log_path.clone();
+            let stdin_path = fx.stdin_path.clone();
             let data_dir = data_dir.clone();
             move |req, _| {
                 crate::test_support::append_log_line(&log_path, &req.full_joined());
@@ -6782,7 +6641,8 @@ pub(crate) mod tests {
                             }
                         }
                         std::fs::write(&stdin_path, req.stdin.unwrap_or_default()).unwrap();
-                        std::fs::write(&list_path, list_payload(true).to_string()).unwrap();
+                        std::fs::write(&list_path, http_b_list_payload(true, None).to_string())
+                            .unwrap();
                         crate::test_support::cli_result_raw(0, b"{}")
                     }
                     _ => {
@@ -6792,8 +6652,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let state = fx.state_with_cli(cx, cli);
 
         let (settings_view, settings_window) = providers_root(cx, state.clone());
         let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
@@ -6930,7 +6789,7 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            std::fs::read_to_string(&stdin_path).unwrap().trim(),
+            std::fs::read_to_string(stdin_path).unwrap().trim(),
             "sk-review-first"
         );
         setup_view.read_with(cx, |this, _| {
@@ -6957,64 +6816,17 @@ pub(crate) mod tests {
         use crate::ui::kit::dialog_gate::draw;
         use crate::views::generate::{GeneratePanel, ModelChoice};
 
-        let dir = tempfile::tempdir().unwrap();
-        let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
-        config.providers.insert(
-            "http-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                base_url: Some("http://127.0.0.1:11434/v1".into()),
-                model: Some("alpha-1".into()),
-                ..Default::default()
-            },
+        let fx = HttpProviderFixture::new(
+            "alpha-1",
+            true,
+            Some("http-b-grant"),
+            Some(
+                serde_json::json!({"source": "api", "models": [{"id": "alpha-1"}, {"id": "beta-2"}]}),
+            ),
         );
-        config.profile.llm = vec!["http-b".into()];
-
-        let list_payload = serde_json::json!({"providers": [
-            {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-             "purpose": "llm", "enabled": true, "consented": true,
-             "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-             "has_key": true, "provider_confirmation": "http-b-grant",
-             "detection": {"status": "ready"}}
-        ]});
-
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        let list_path = dir.path().join("providers.json");
-        let models_path = dir.path().join("models.json");
-        let fail_models = dir.path().join("fail-models");
-        std::fs::write(&list_path, list_payload.to_string()).unwrap();
-        write_models_file(
-            dir.path(),
-            serde_json::json!({"source": "api", "models": [{"id": "alpha-1"}, {"id": "beta-2"}]}),
-        );
-        config.save(&paths.data_dir).unwrap();
-
-        let cli = super::super::tests::TestCli::fake({
-            let list_path = list_path.clone();
-            let models_path = models_path.clone();
-            let fail_models = fail_models.clone();
-            move |req, _| {
-                let words = req.words();
-                let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
-                if second == "models" {
-                    if fail_models.is_file() {
-                        return Err(crate::jobs::CliError::answered(
-                            "provider_failed",
-                            "temporary server error",
-                        ));
-                    }
-                    let bytes = std::fs::read(&models_path).unwrap();
-                    return crate::test_support::cli_result_raw(0, &bytes);
-                }
-                let bytes = std::fs::read(&list_path).unwrap();
-                crate::test_support::cli_result_raw(0, &bytes)
-            }
-        });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let s = crate::views::person_picker::fixtures::seed(&library);
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let (dir, fail_models) = (&fx.dir, &fx.fail_models);
+        let s = crate::views::person_picker::fixtures::seed(&fx.library);
+        let state = fx.state_with_file_cli(cx, "provider_failed", "temporary server error");
 
         let (settings_view, settings_window) = providers_root(cx, state.clone());
         let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
@@ -7042,7 +6854,7 @@ pub(crate) mod tests {
 
         // A failed Settings refresh keeps the shared list cached so GeneratePanel keeps both
         // options and an actionable Listed choice.
-        std::fs::write(&fail_models, b"1").unwrap();
+        std::fs::write(fail_models, b"1").unwrap();
         settings_view.update_in(&mut settings_visual, |this, _, cx| {
             this.refresh_default_models(cx);
         });
@@ -7066,7 +6878,7 @@ pub(crate) mod tests {
 
         // Once the refresh succeeds with a new list dropping `alpha-1`, Settings clears its error
         // and GeneratePanel reconciles away the removed selection.
-        std::fs::remove_file(&fail_models).unwrap();
+        std::fs::remove_file(fail_models).unwrap();
         write_models_file(
             dir.path(),
             serde_json::json!({"source": "api", "models": [{"id": "beta-2"}]}),

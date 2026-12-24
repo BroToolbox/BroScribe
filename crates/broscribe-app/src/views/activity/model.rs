@@ -3288,35 +3288,8 @@ mod tests {
             DaemonActivitySnapshot, QueueSnapshotState, SavedSessionSnapshot, StoppedSessionPhase,
             StoppedSessionSnapshot,
         };
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
-        use std::path::PathBuf;
-        use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
-        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
+        let (_dir, state) = crate::test_support::activity_state(cx);
         let feed = state.read_with(cx, |s, _| s.activity().clone());
 
         let t0 = broscribe_core::schema::now();
@@ -3772,40 +3745,7 @@ mod tests {
         }
     }
 
-    fn activity_state(
-        cx: &mut gpui::TestAppContext,
-    ) -> (tempfile::TempDir, gpui::Entity<AppState>) {
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
-        use std::path::PathBuf;
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
-        (dir, state)
-    }
+    use crate::test_support::activity_state;
 
     #[gpui::test]
     fn download_progress_and_cached_speech_follow_the_locale(cx: &mut gpui::TestAppContext) {

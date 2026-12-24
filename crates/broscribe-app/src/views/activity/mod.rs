@@ -638,15 +638,10 @@ mod tests {
     use crate::jobs::activity::{
         DaemonActivitySnapshot, QueueSnapshotState, StoppedSessionPhase, StoppedSessionSnapshot,
     };
-    use crate::state::{AppState, AppStateInit};
     use broscribe_core::activity::{
         ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress,
         ActivityState, ActivityVerb,
     };
-    use broscribe_core::config::Config;
-    use broscribe_core::maintenance::ModeLease;
-    use broscribe_platform::ResolvedPaths;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -654,27 +649,7 @@ mod tests {
     fn p3a_model_display_names_revision_notifies_controller_and_stale_dismiss_rejected(
         cx: &mut gpui::TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
+        let (_dir, state) = crate::test_support::activity_state(cx);
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
 
@@ -787,27 +762,7 @@ mod tests {
     fn p3b_announcements_ignore_progress_ticks_and_model_name_resolution_and_localize_live(
         cx: &mut gpui::TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
+        let (_dir, state) = crate::test_support::activity_state(cx);
         let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
         let announcements = cx.new(|cx| ActivityAnnouncements::new(&controller, cx));
         let announces = Arc::new(AtomicUsize::new(0));

@@ -2313,10 +2313,17 @@ mod tests {
             let at = now();
             let path = PathBuf::from("synthetic-failed.wav");
             let sheet_failed = ActivityItem {
-actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-import_path: Some(path.clone()),
-..ActivityItem::new("import-sheet:7", ActivityKind::Import, "Import failed", ActivityState::Failed, "Couldn't import the recording.", at)
-};
+                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+                import_path: Some(path.clone()),
+                ..ActivityItem::new(
+                    "import-sheet:7",
+                    ActivityKind::Import,
+                    "Import failed",
+                    ActivityState::Failed,
+                    "Couldn't import the recording.",
+                    at,
+                )
+            };
             let queue_failed = ActivityItem {
                 id: "j-0123456789abcdef".into(),
                 failure_attempt: Some("queue:3:2026-01-01T00:00:00+00:00".into()),
@@ -2365,34 +2372,12 @@ import_path: Some(path.clone()),
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::jobs::{ApplyOutcome, FailedJob, JobSource, ProgressEvent, ProgressEventKind};
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_core::queue::{MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND};
-        use broscribe_platform::ResolvedPaths;
         use broscribe_platform::fakes::FakeProcessProbe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, state) = crate::test_support::activity_state(cx);
+        // Raw handle without AppStateInit's mode lease so test queue claims bypass profile ownership.
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
 
         // Enqueue a RECORD_FINAL_KIND job and fail it to attempt 4 on disk, then dismiss it.
@@ -2570,37 +2555,13 @@ import_path: Some(path.clone()),
     fn p3a_authority_sync_fast_path_cancels_stale_async_canonicalization(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_ipc::Event;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let lib_dir = dir.path().join("lib");
+        let (dir, state) = crate::test_support::activity_state(cx);
+        let lib = state.read_with(cx, |s, _| s.library().clone());
         let foreign_dir = dir.path().join("other-lib");
         std::fs::create_dir_all(&foreign_dir).unwrap();
-        let lib = Library::open(&lib_dir).unwrap();
         let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: lib_dir.clone(),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let daemon = cx.update(|cx| {
             DaemonClient::detached(
@@ -2662,35 +2623,12 @@ import_path: Some(path.clone()),
     fn p3a_open_canonical_retries_after_io_failure_and_disconnect_reset(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_ipc::Event;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, state) = crate::test_support::activity_state(cx);
+        let lib = state.read_with(cx, |s, _| s.library().clone());
         let lib_dir = dir.path().join("lib");
-        let lib = Library::open(&lib_dir).unwrap();
         let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: lib_dir.clone(),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let daemon = cx.update(|cx| {
             DaemonClient::detached(
@@ -2782,36 +2720,11 @@ import_path: Some(path.clone()),
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
-        use crate::state::{AppState, AppStateInit};
         use broscribe_core::activity::{
             ActivityItem, ActivityKind, ActivitySnapshot, ActivityState,
         };
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let lib = Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
+        let (_dir, state) = crate::test_support::activity_state(cx);
 
         state.update(cx, |s, _| {
             // 1. Untokened failure arrives and is recorded in recent_failures.

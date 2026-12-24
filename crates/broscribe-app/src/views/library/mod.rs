@@ -4358,6 +4358,56 @@ mod tests {
         captured.borrow_mut().take().unwrap()
     }
 
+    fn assert_import_picker_actions(
+        vcx: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<LibraryView>,
+        view: &Entity<LibraryView>,
+    ) {
+        // ImportRecordings action uses files-only options.
+        vcx.update_window(window.into(), |_, window, cx| {
+            let focus = view.read(cx).view_focus.clone();
+            focus.focus(window, cx);
+            window.dispatch_action(Box::new(ImportRecordings), cx);
+        })
+        .unwrap();
+        assert_eq!(
+            take_prompt_options(vcx, None),
+            (true, false, true, Some("Import".into()))
+        );
+
+        // ImportFolder action uses folders-only options.
+        vcx.update_window(window.into(), |_, window, cx| {
+            let focus = view.read(cx).view_focus.clone();
+            focus.focus(window, cx);
+            window.dispatch_action(Box::new(ImportFolder), cx);
+        })
+        .unwrap();
+        assert_eq!(
+            take_prompt_options(vcx, None),
+            (false, true, true, Some("Import".into()))
+        );
+
+        // Dropdown menu items dispatch ImportRecordings and ImportFolder.
+        let split = vcx.debug_bounds("library-import").unwrap();
+        let caret = gpui::point(split.right() - px(6.), split.center().y);
+        vcx.simulate_click(caret, gpui::Modifiers::none());
+        vcx.refresh().unwrap();
+        // The menu opens on its first command, as the design's menus do.
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(
+            take_prompt_options(vcx, None),
+            (true, false, true, Some("Import".into()))
+        );
+
+        vcx.simulate_click(caret, gpui::Modifiers::none());
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("down enter");
+        assert_eq!(
+            take_prompt_options(vcx, None),
+            (false, true, true, Some("Import".into()))
+        );
+    }
+
     #[gpui::test]
     fn import_picker_options_with_mixed_platform_support(cx: &mut gpui::TestAppContext) {
         cx.set_can_select_mixed_files_and_dirs(true);
@@ -4383,49 +4433,7 @@ mod tests {
             (true, false, true, Some("Import".into()))
         );
 
-        // ImportRecordings action uses files-only options.
-        vcx.update_window(window.into(), |_, window, cx| {
-            let focus = view.read(cx).view_focus.clone();
-            focus.focus(window, cx);
-            window.dispatch_action(Box::new(ImportRecordings), cx);
-        })
-        .unwrap();
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (true, false, true, Some("Import".into()))
-        );
-
-        // ImportFolder action uses folders-only options.
-        vcx.update_window(window.into(), |_, window, cx| {
-            let focus = view.read(cx).view_focus.clone();
-            focus.focus(window, cx);
-            window.dispatch_action(Box::new(ImportFolder), cx);
-        })
-        .unwrap();
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (false, true, true, Some("Import".into()))
-        );
-
-        // Dropdown menu items dispatch ImportRecordings and ImportFolder.
-        let split = vcx.debug_bounds("library-import").unwrap();
-        let caret = gpui::point(split.right() - px(6.), split.center().y);
-        vcx.simulate_click(caret, gpui::Modifiers::none());
-        vcx.refresh().unwrap();
-        // The menu opens on its first command, as the design's menus do.
-        vcx.simulate_keystrokes("enter");
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (true, false, true, Some("Import".into()))
-        );
-
-        vcx.simulate_click(caret, gpui::Modifiers::none());
-        vcx.refresh().unwrap();
-        vcx.simulate_keystrokes("down enter");
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (false, true, true, Some("Import".into()))
-        );
+        assert_import_picker_actions(&mut vcx, window, &view);
     }
 
     #[gpui::test]
@@ -4435,50 +4443,7 @@ mod tests {
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.refresh().unwrap();
 
-        // ImportRecordings opens files-only picker.
-        vcx.update_window(window.into(), |_, window, cx| {
-            let focus = view.read(cx).view_focus.clone();
-            focus.focus(window, cx);
-            window.dispatch_action(Box::new(ImportRecordings), cx);
-        })
-        .unwrap();
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (true, false, true, Some("Import".into()))
-        );
-
-        // ImportFolder opens folders-only picker.
-        vcx.update_window(window.into(), |_, window, cx| {
-            let focus = view.read(cx).view_focus.clone();
-            focus.focus(window, cx);
-            window.dispatch_action(Box::new(ImportFolder), cx);
-        })
-        .unwrap();
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (false, true, true, Some("Import".into()))
-        );
-
-        // Dropdown menu items keep files-only and folders-only pickers on
-        // platforms without mixed selection too.
-        let split = vcx.debug_bounds("library-import").unwrap();
-        let caret = gpui::point(split.right() - px(6.), split.center().y);
-        vcx.simulate_click(caret, gpui::Modifiers::none());
-        vcx.refresh().unwrap();
-        // The menu opens on its first command, as the design's menus do.
-        vcx.simulate_keystrokes("enter");
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (true, false, true, Some("Import".into()))
-        );
-
-        vcx.simulate_click(caret, gpui::Modifiers::none());
-        vcx.refresh().unwrap();
-        vcx.simulate_keystrokes("down enter");
-        assert_eq!(
-            take_prompt_options(&mut vcx, None),
-            (false, true, true, Some("Import".into()))
-        );
+        assert_import_picker_actions(&mut vcx, window, &view);
     }
 
     #[gpui::test]
@@ -5005,12 +4970,49 @@ mod tests {
         assert_open(&mut visual, "the More button");
     }
 
+    fn attach_detached_daemon(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+        state: &Entity<AppState>,
+    ) -> Entity<crate::daemon::DaemonClient> {
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                std::sync::Arc::new(crate::daemon::SocketTransport::new(dir.to_path_buf())),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon
+    }
+
+    fn library_state_with_daemon(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+        lib: broscribe_core::Library,
+    ) -> (Entity<AppState>, Entity<crate::daemon::DaemonClient>) {
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+                        dir,
+                    ))
+                    .unwrap(),
+                    broscribe_core::config::Config::default(),
+                    lib,
+                    dir.join("no-cli"),
+                ),
+                cx,
+            )
+        });
+        let daemon = attach_detached_daemon(cx, dir, &state);
+        (state, daemon)
+    }
+
     #[gpui::test]
     fn library_now_uses_the_journal_session_and_deduplicates_its_draft(
         cx: &mut gpui::TestAppContext,
     ) {
         use broscribe_ipc::{RecordingState, StoppedRecording, StoppedRecordingState};
-        use std::sync::Arc;
         let (dir, lib, state, _, _, _) = setup_library_test(cx, &[]);
         let session = "synthetic-session";
         let mut draft = broscribe_core::schema::Meeting::new(
@@ -5021,15 +5023,7 @@ mod tests {
         draft.title = Some("Synthetic draft".into());
         draft.source_id = Some(format!("recording:{session}"));
         draft.processing.status = ProcessingStatus::Provisional;
-        let daemon = cx.update(|cx| {
-            crate::daemon::DaemonClient::detached(
-                Arc::new(crate::daemon::SocketTransport::new(
-                    dir.path().to_path_buf(),
-                )),
-                cx,
-            )
-        });
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let daemon = attach_detached_daemon(cx, dir.path(), &state);
         let window = cx.add_window(|window, cx| LibraryView::new(state.clone(), window, cx));
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         daemon.update(&mut visual, |daemon, cx| {
@@ -5646,29 +5640,7 @@ mod tests {
         let lib = broscribe_core::Library::open(dir.path().join("library")).unwrap();
         lib.write(|tx| broscribe_core::index::Index::rebuild(tx))
             .unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir.path(),
-                    ))
-                    .unwrap(),
-                    broscribe_core::config::Config::default(),
-                    lib.clone(),
-                    dir.path().join("no-cli"),
-                ),
-                cx,
-            )
-        });
-        let daemon = cx.update(|cx| {
-            crate::daemon::DaemonClient::detached(
-                Arc::new(crate::daemon::SocketTransport::new(
-                    dir.path().to_path_buf(),
-                )),
-                cx,
-            )
-        });
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (state, daemon) = library_state_with_daemon(cx, dir.path(), lib.clone());
         daemon.update(cx, |daemon, _| {
             daemon.connected = true;
         });
@@ -5898,7 +5870,6 @@ mod tests {
     ) {
         use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
         use broscribe_ipc::{RecordingState, StoppedRecording, StoppedRecordingState};
-        use std::sync::Arc;
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -5928,29 +5899,7 @@ mod tests {
         })
         .unwrap();
 
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir.path(),
-                    ))
-                    .unwrap(),
-                    broscribe_core::config::Config::default(),
-                    lib.clone(),
-                    dir.path().join("no-cli"),
-                ),
-                cx,
-            )
-        });
-        let daemon = cx.update(|cx| {
-            crate::daemon::DaemonClient::detached(
-                Arc::new(crate::daemon::SocketTransport::new(
-                    dir.path().to_path_buf(),
-                )),
-                cx,
-            )
-        });
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (state, daemon) = library_state_with_daemon(cx, dir.path(), lib.clone());
         daemon.update(cx, |daemon, _| {
             daemon.connected = true;
             daemon.panel.stopped = vec![
@@ -6072,7 +6021,6 @@ mod tests {
     ) {
         use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
         use broscribe_ipc::{RecordingState, StoppedRecording, StoppedRecordingState};
-        use std::sync::Arc;
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -6089,29 +6037,7 @@ mod tests {
         })
         .unwrap();
 
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir.path(),
-                    ))
-                    .unwrap(),
-                    broscribe_core::config::Config::default(),
-                    lib.clone(),
-                    dir.path().join("no-cli"),
-                ),
-                cx,
-            )
-        });
-        let daemon = cx.update(|cx| {
-            crate::daemon::DaemonClient::detached(
-                Arc::new(crate::daemon::SocketTransport::new(
-                    dir.path().to_path_buf(),
-                )),
-                cx,
-            )
-        });
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (state, daemon) = library_state_with_daemon(cx, dir.path(), lib.clone());
         daemon.update(cx, |daemon, _| {
             daemon.connected = true;
         });
@@ -6193,18 +6119,9 @@ mod tests {
     #[gpui::test]
     fn p3c_meetings_waiting_list_tab_reveals_controls(cx: &mut gpui::TestAppContext) {
         use broscribe_ipc::{StoppedRecording, StoppedRecordingState};
-        use std::sync::Arc;
 
         let (dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic workshop"]);
-        let daemon = cx.update(|cx| {
-            crate::daemon::DaemonClient::detached(
-                Arc::new(crate::daemon::SocketTransport::new(
-                    dir.path().to_path_buf(),
-                )),
-                cx,
-            )
-        });
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let daemon = attach_detached_daemon(cx, dir.path(), &state);
         daemon.update(cx, |daemon, _| {
             daemon.connected = true;
             daemon.panel.stopped = (0..8)
