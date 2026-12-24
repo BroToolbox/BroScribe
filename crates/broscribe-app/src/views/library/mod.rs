@@ -3924,6 +3924,7 @@ mod tests {
             &ids,
         );
         let state = cx.new(|cx| AppState::new(init, cx));
+        state.update(cx, |state, cx| state.navigate(Route::Meetings, cx));
         cx.update(crate::ui::theme::init);
         let window = cx.add_window(|window, cx| LibraryView::new(state.clone(), window, cx));
         let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();

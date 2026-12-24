@@ -699,11 +699,12 @@ fn launched(
     state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
     // Dictation shortcuts work in a normal and an accessory launch alike.
     crate::dictation::DictationController::install(&state, cx);
-    let autostart = std::env::current_exe()
+    let autostart: Option<Arc<dyn broscribe_platform::Autostart>> = std::env::current_exe()
         .ok()
         .map(|exe| Arc::from(NativePlatform::autostart(exe)));
-    let agent =
-        cx.new(|cx| AgentStarter::with_autostart(state.clone(), daemon.clone(), autostart, cx));
+    let agent = cx.new(|cx| {
+        AgentStarter::with_autostart(state.clone(), daemon.clone(), autostart.clone(), cx)
+    });
     state.update(cx, |state, _| state.attach_agent_starter(&agent));
     let paths = state.read(cx).paths();
     let profile = paths.data_dir_overridden.then(|| paths.data_dir.clone());
@@ -724,9 +725,12 @@ fn launched(
     let observation_admission = state.read(cx).cli().admission();
     let installed = cx.background_executor().spawn(async move {
         let _admission = observation_admission;
-        let installed = std::env::current_exe()
-            .map_err(|e| broscribe_core::Error::io("locating app", e))
-            .and_then(|exe| NativePlatform::autostart(exe).is_enabled());
+        let installed = match autostart {
+            Some(autostart) => autostart.is_enabled(),
+            None => std::env::current_exe()
+                .map_err(|e| broscribe_core::Error::io("locating app", e))
+                .and_then(|exe| NativePlatform::autostart(exe).is_enabled()),
+        };
         let running = broscribe_platform_native::ipc::Client::connect_daemon(
             &broscribe_platform_native::ipc::Endpoint::new(&data_dir),
             std::time::Duration::from_secs(2),
