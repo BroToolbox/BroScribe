@@ -4,7 +4,57 @@
 //! the setup "Try it" step; `SystemAudioCapture` and `MicUsageMonitor` arrive
 //! with the recorder (M4).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use crate::Result;
+
+/// Minimum interval between repeated microphone `Xrun` warnings.
+const XRUN_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Emits throttled warnings for transient microphone `Xrun` glitches counted
+/// atomically from the audio callback.
+#[derive(Default)]
+pub struct XrunThrottle {
+    last_warned: Option<Instant>,
+}
+
+impl XrunThrottle {
+    /// Returns the pending `Xrun` count to log at `now`, or `None` when none
+    /// occurred or a warning was emitted within the throttle window (unless
+    /// `force` is set for final teardown).
+    fn take_due(&mut self, pending: &AtomicU64, now: Instant, force: bool) -> Option<u64> {
+        if pending.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        if !force
+            && self
+                .last_warned
+                .is_some_and(|last| now.saturating_duration_since(last) < XRUN_WARN_INTERVAL)
+        {
+            return None;
+        }
+        let count = pending.swap(0, Ordering::Relaxed);
+        if count == 0 {
+            return None;
+        }
+        self.last_warned = Some(now);
+        Some(count)
+    }
+
+    /// Logs a throttled warning when `pending` has unreported `Xrun`s.
+    pub fn log(&mut self, pending: &AtomicU64, force: bool) {
+        if pending.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(count) = self.take_due(pending, Instant::now(), force) {
+            tracing::warn!(
+                count,
+                "microphone stream reported transient buffer xrun; continuing capture"
+            );
+        }
+    }
+}
 
 /// Captures the system output (other participants) as one mono track.
 ///
@@ -152,5 +202,34 @@ mod tests {
         let (peak, rms) = levels(&[0.0, -1.0]);
         assert!((peak - 1.0).abs() < 1e-6);
         assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn xrun_throttle_warns_once_coalesces_bursts_and_flushes_on_exit() {
+        let pending = AtomicU64::new(0);
+        let mut throttle = XrunThrottle::default();
+        let start = Instant::now();
+
+        assert_eq!(throttle.take_due(&pending, start, false), None);
+
+        pending.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(throttle.take_due(&pending, start, false), Some(1));
+        assert_eq!(throttle.take_due(&pending, start, false), None);
+
+        pending.fetch_add(4, Ordering::Relaxed);
+        assert_eq!(
+            throttle.take_due(&pending, start + Duration::from_secs(9), false),
+            None
+        );
+
+        let after_window = start + XRUN_WARN_INTERVAL;
+        assert_eq!(throttle.take_due(&pending, after_window, false), Some(4));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+
+        pending.fetch_add(2, Ordering::Relaxed);
+        let soon = after_window + Duration::from_secs(1);
+        assert_eq!(throttle.take_due(&pending, soon, false), None);
+        assert_eq!(throttle.take_due(&pending, soon, true), Some(2));
+        assert_eq!(throttle.take_due(&pending, soon, true), None);
     }
 }

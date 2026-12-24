@@ -31,8 +31,11 @@ actual Windows installation separately.
   recorded or excluded by a broad common ancestor. Exclusion changes apply
   at the next capture start. Launch playback/worker helpers beneath that root.
   Mic delivery uses preallocated timestamped SPSC blocks; user sinks run only
-  on the capture worker, never CPAL's audio callback. An overrun or data
-  discontinuity terminates the segment with an observable failure.
+  on the capture worker, never CPAL's audio callback. Transient CPAL `Xrun`
+  glitches on the microphone stream are counted atomically and logged with a
+  throttled warning without ending capture; every other CPAL stream error, a
+  ring delivery overrun, or a WASAPI process-loopback data discontinuity
+  terminates the segment with an observable failure.
 - `WinWindowInspector` uses `EnumWindows`; process identity is the executable
   path. `WinAppUiReader` uses UI Automation, maps roles to the shared AX
   vocabulary, caps depth/nodes and text fields (16,384 characters), and bounds
