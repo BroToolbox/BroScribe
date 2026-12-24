@@ -477,7 +477,8 @@ fn person_ids_sql(n: usize) -> String {
 const ROW_PARTICIPANT_LIMIT: u32 = 4;
 const REVIEW_CANDIDATE: &str = "s.assignment NOT IN ('confirmed', 'auto')
     OR pp.needs_review = 1 OR (s.assignment = 'auto' AND pp.id IS NULL)";
-const HAS_SUMMARY: &str = "EXISTS (SELECT 1 FROM enrichments e WHERE e.meeting_id = m.id AND length(trim(e.summary)) > 0)";
+const HAS_SUMMARY: &str =
+    "EXISTS (SELECT 1 FROM enrichments e WHERE e.meeting_id = m.id AND has_text(e.summary))";
 
 /// The utterance columns every hit query selects first (`u`, `m`, `p`
 /// aliases, plus `s` for the utterance's shown speaker; see [`hit_joins`]),
@@ -850,7 +851,7 @@ impl Sql {
         if let Some(summary) = q.has_summary {
             let n = self.bind(i64::from(summary));
             self.push(&format!(
-                " AND (m.id IN (SELECT meeting_id FROM enrichments WHERE length(trim(summary)) > 0)) = ?{n}"
+                " AND (m.id IN (SELECT meeting_id FROM enrichments WHERE has_text(summary))) = ?{n}"
             ));
         }
         Ok(())

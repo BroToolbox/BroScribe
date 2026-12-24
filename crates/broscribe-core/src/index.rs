@@ -1676,6 +1676,7 @@ fn open_reader(path: &Path) -> Result<Connection> {
     // Writers checkpoint when they close.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(db)?;
+    schema::register_has_text(&conn).map_err(db)?;
     Ok(conn)
 }
 
@@ -2010,6 +2011,7 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
         conn.execute_batch("PRAGMA synchronous = NORMAL")
             .map_err(db)?;
     }
+    schema::register_has_text(&conn).map_err(db)?;
     Ok(conn)
 }
 

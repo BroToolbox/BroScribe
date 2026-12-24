@@ -2559,6 +2559,92 @@ fn missing_summary_count_uses_meetings_date_boundaries_and_excludes_other_audio(
 }
 
 #[test]
+fn whitespace_only_summaries_do_not_count_as_summaries() {
+    let (_tmp, lib) = setup();
+    let set_summary = |id: &MeetingId, summary: &str, stale: bool| {
+        let mut m = lib.load_meeting(id).unwrap();
+        m.enrichment = Some(crate::schema::Enrichment {
+            provider: "ollama".into(),
+            model: Some("test-model".into()),
+            requested_model: None,
+            model_reported: true,
+            created_at: ts("2026-11-11T10:00:00Z"),
+            revision: "rev-1".into(),
+            attribution_revision: String::new(),
+            instructions: None,
+            template_id: None,
+            template_name: None,
+            line_people: BTreeMap::new(),
+            stale,
+            summary: summary.into(),
+            topics: Vec::new(),
+            keywords: Vec::new(),
+            tags: Vec::new(),
+            decisions: Vec::new(),
+            actions: Vec::new(),
+        });
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    };
+    // M1 has ASCII tab+newline; M2 has Unicode non-breaking space; neither has a summary.
+    set_summary(&mid(M1), "\t\n ", false);
+    set_summary(&mid(M2), "\u{00a0}\u{3000}", false);
+    rebuild(&lib);
+
+    let check = |index: &Index| {
+        assert_eq!(index.count_meetings_without_summary().unwrap(), 2);
+        let with = index
+            .search_meetings(&SearchQuery {
+                has_summary: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            with.is_empty(),
+            "whitespace-only summaries must not match has_summary=true"
+        );
+        let without = index
+            .search_meetings(&SearchQuery {
+                has_summary: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(without.len(), 2);
+        assert!(without.iter().all(|hit| !hit.row.has_summary));
+    };
+    check(&reader(&lib));
+
+    // Legacy / unmigrated layout must agree too.
+    downgrade_to_v11(&lib);
+    let legacy = Index::open_unmigrated(lib.root()).unwrap();
+    check(&legacy);
+    drop(legacy);
+
+    // Stale non-empty summary still counts as having a summary.
+    set_summary(&mid(M1), "  Real summary text  ", true);
+    rebuild(&lib);
+    let index = reader(&lib);
+    assert_eq!(index.count_meetings_without_summary().unwrap(), 1);
+    let with = index
+        .search_meetings(&SearchQuery {
+            has_summary: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(with.len(), 1);
+    assert_eq!(with[0].meeting_id, mid(M1));
+    assert!(with[0].row.has_summary);
+    let without = index
+        .search_meetings(&SearchQuery {
+            has_summary: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(without.len(), 1);
+    assert_eq!(without[0].meeting_id, mid(M2));
+    assert!(!without[0].row.has_summary);
+}
+
+#[test]
 fn import_kind_backfills_legacy_rows_from_files_and_fences_drift() {
     use crate::schema::ImportKind;
     let (_tmp, lib) = setup();
