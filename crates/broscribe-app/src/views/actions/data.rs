@@ -193,7 +193,7 @@ impl Catalog {
             .filter(|item| item.source == ActionSource::Manual)
             .count();
         // New actions may belong to a meeting with no summary or actions yet.
-        let hits = index.action_meetings()?;
+        let hits = index.action_meetings(false)?;
         let mut titles = HashMap::new();
         for hit in &hits {
             *titles

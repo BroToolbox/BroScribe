@@ -1073,18 +1073,19 @@ impl Index {
     }
 
     /// Fetch picker labels in one pass, without building review evidence,
-    /// looking up attendees or loading summaries for every meeting.
-    pub fn action_meetings(&self) -> Result<Vec<ActionMeeting>> {
+    /// looking up attendees or loading summaries for every meeting. `drafts`
+    /// adds the drafts of recordings, which cannot have actions.
+    pub fn action_meetings(&self, drafts: bool) -> Result<Vec<ActionMeeting>> {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT id, title, started_at FROM {} WHERE processing_status != ?1
+                "SELECT id, title, started_at FROM {} WHERE ?1 OR processing_status != ?2
              ORDER BY started_unix DESC, id",
                 self.dated_meetings()
             ))
             .map_err(db)?;
         let mut rows = stmt
-            .query([enum_str(&ProcessingStatus::Provisional)?])
+            .query((drafts, enum_str(&ProcessingStatus::Provisional)?))
             .map_err(db)?;
         let mut choices = Vec::new();
         while let Some(row) = rows.next().map_err(db)? {

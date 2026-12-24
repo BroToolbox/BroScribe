@@ -198,11 +198,11 @@ impl FocusMode {
     }
 
     /// The position of the voice shown among the voices seen ("2 of 7"), with
-    /// `waiting` voices in scope and `skipped` of them skipped: the answered
-    /// and skipped voices come before it.
-    pub fn progress(&self, waiting: usize, skipped: usize) -> (usize, usize) {
+    /// `waiting` voices in scope: the answered and skipped voices come before
+    /// it. [`Self::observe`] leaves only voices in scope among the skipped.
+    pub fn progress(&self, waiting: usize) -> (usize, usize) {
         let total = self.seen.len().max(self.answers.len() + waiting);
-        let done = self.answers.len() + skipped;
+        let done = self.answers.len() + self.skipped.len();
         ((done + 1).min(total.max(1)), total)
     }
 
@@ -1045,7 +1045,7 @@ mod tests {
     fn answered_voices_are_recorded_with_their_intent_and_undo_brings_them_back() {
         let mut focus = FocusMode::new(None);
         focus.observe(&rows(&[1, 2, 3]));
-        assert_eq!(focus.progress(3, 0), (1, 3));
+        assert_eq!(focus.progress(3), (1, 3));
         focus.intend(
             &key(1),
             Outcome::Named(PersonLabel::Name("Ana Example".into())),
@@ -1056,7 +1056,7 @@ mod tests {
             focus.answers()[0].outcome.text_in(Locale::PtBr),
             "Identificada como Ana Example"
         );
-        assert_eq!(focus.progress(2, 0), (2, 3));
+        assert_eq!(focus.progress(2), (2, 3));
         // A recheck named speaker 3 on its own.
         focus.observe(&rows(&[2]));
         assert_eq!(
@@ -1066,7 +1066,7 @@ mod tests {
         // Undo: speaker 1 waits again.
         focus.observe(&rows(&[1, 2]));
         assert_eq!(focus.answers().len(), 1);
-        assert_eq!(focus.progress(2, 0), (2, 3));
+        assert_eq!(focus.progress(2), (2, 3));
     }
 
     #[test]
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(focus.phase(true, first_only, &[]), Phase::Voice(0));
         focus.skip(&key(1));
         assert_eq!(focus.phase(true, indexed(&[1, 2]), &[]), Phase::Voice(1));
-        assert_eq!(focus.progress(2, 1), (2, 2));
+        assert_eq!(focus.progress(2), (2, 2));
         focus.skip(&key(2));
         assert_eq!(focus.phase(true, indexed(&[1, 2]), &[]), Phase::Finished);
         focus.revisit_skipped();

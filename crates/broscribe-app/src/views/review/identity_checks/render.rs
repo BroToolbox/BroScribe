@@ -41,6 +41,65 @@ fn closer_reason(name: &str, score: f32, cx: &gpui::App) -> String {
     )
 }
 
+/// The parts that a doubtful identification and a doubtful sample share.
+#[allow(clippy::too_many_arguments)]
+fn check_row(
+    id: &dyn Fn(&str) -> SharedString,
+    kept: bool,
+    person_name: &str,
+    label: &str,
+    reason: String,
+    closer: Option<(&CloserPerson, &ChoiceLabel)>,
+    actions: Div,
+    cx: &gpui::App,
+) -> impl gpui::IntoElement + use<> {
+    let heading = if kept {
+        format!("{person_name} · {label}")
+    } else {
+        label.to_owned()
+    };
+    div()
+        .id(id("row"))
+        .when(kept, |el| el.role(Role::ListItem))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(text_line(id("label"), Role::Label, heading))
+        .child(text_line(id("reason"), Role::Label, reason))
+        .children(closer.map(|(closer, profile)| {
+            let name = profile.text_in(i18n::locale(cx));
+            text_line(
+                id("closer"),
+                Role::Label,
+                closer_reason(&name, closer.score, cx),
+            )
+        }))
+        .child(actions.flex().flex_wrap().items_center().gap_2())
+}
+
+fn meeting_link(
+    id: SharedString,
+    label: &str,
+    meeting: MeetingId,
+    enabled: bool,
+    cx: &Context<ReviewView>,
+) -> impl gpui::IntoElement + use<> {
+    button(
+        id,
+        i18n::t(Key::ReviewOpenMeeting, cx),
+        enabled,
+        cx,
+        move |this: &mut ReviewView, _, cx| {
+            this.playback.stop(&this.state, cx);
+            this.state.update(cx, |state, cx| {
+                state.navigate(Route::meeting(meeting.clone()), cx)
+            });
+        },
+    )
+    .link()
+    .accessibility_label(i18n::fmt(Key::ReviewOpenFor, &[("label", label)], cx))
+}
+
 impl ReviewView {
     // The unnamed self and a saved profile can acquire the same display name
     // when the app language changes. Resolve both sides with the same peers.
@@ -325,11 +384,6 @@ impl ReviewView {
         let id = |part: &str| SharedString::from(format!("{key}/{part}"));
         let voice = CheckLabel::Voice(decision.speaker_id, check.meeting_title.clone());
         let label = voice.text_in(locale);
-        let heading_label = if kept {
-            format!("{person_name} · {label}")
-        } else {
-            label.clone()
-        };
         let name_check = check.clone();
         let name_trigger = button(
             id("name"),
@@ -343,192 +397,158 @@ impl ReviewView {
         .outline()
         .accessibility_label(format!("{} {label}", i18n::t(Key::ReviewName, cx)));
 
-        div()
-            .id(id("row"))
-            .when(kept, |el| el.role(Role::ListItem))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(text_line(id("label"), Role::Label, heading_label))
-            .child(text_line(
-                id("reason"),
-                Role::Label,
-                similarity_reason(check.recordings_below_floor, check.reference_recordings, cx),
-            ))
-            .children(closer.map(|(closer, profile)| {
-                text_line(
-                    id("closer"),
-                    Role::Label,
-                    closer_reason(&profile.text_in(locale), closer.score, cx),
-                )
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        check
-                            .occurrence_sample
-                            .as_ref()
-                            .and_then(|src| clip_of(person, src))
-                            .map(|clip| {
-                                self.check_sample(
-                                    id("occurrence"),
-                                    i18n::t(Key::ReviewCheckPlay, cx),
-                                    clip,
-                                    cx,
-                                )
-                            }),
-                    )
-                    .children(
-                        check
-                            .reference_clip
-                            .clone()
-                            .or_else(|| clip_of(person, &check.reference_sample))
-                            .map(|clip| {
-                                self.check_sample(
-                                    id("reference"),
-                                    i18n::t(Key::ReviewCheckCompare, cx),
-                                    clip,
-                                    cx,
-                                )
-                            }),
-                    )
-                    .children(closer.map(|(closer, target)| {
-                        let decision = decision.clone();
-                        let fence = fence.clone();
-                        let meeting_title = check.meeting_title.clone();
-                        let target_id = closer.person_id.as_str().to_owned();
-                        let picked_name = target.clone();
-                        let target_name = target.text_in(locale);
-                        let aria = i18n::fmt(
-                            Key::ReviewChangeVoice,
-                            &[("target_name", &target_name), ("label", &label)],
+        let actions = div()
+            .children(
+                check
+                    .occurrence_sample
+                    .as_ref()
+                    .and_then(|src| clip_of(person, src))
+                    .map(|clip| {
+                        self.check_sample(
+                            id("occurrence"),
+                            i18n::t(Key::ReviewCheckPlay, cx),
+                            clip,
                             cx,
-                        );
-                        button(
-                            id("change-closer"),
-                            i18n::fmt(Key::ReviewChangeTo, &[("target_name", &target_name)], cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.rename_identity_check(
-                                    decision.clone(),
-                                    fence.clone(),
-                                    meeting_title.clone(),
-                                    target_id.clone(),
-                                    picked_name.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
                         )
-                        .outline()
-                        .accessibility_label(aria)
-                    }))
-                    .child(self.check_naming_trigger(&decision, name_trigger, window, cx))
-                    .child({
-                        let decision = decision.clone();
-                        let fence = fence.clone();
-                        let profile = profile.clone();
-                        let voice = voice.clone();
-                        let aria = i18n::fmt(
-                            Key::ReviewRemoveConfirmation,
-                            &[("person_name", person_name), ("label", &label)],
-                            cx,
-                        );
-                        button(
-                            id("not-person"),
-                            i18n::fmt(Key::ReviewNotPerson, &[("person_name", person_name)], cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.unconfirm_identity_check(
-                                    decision.clone(),
-                                    fence.clone(),
-                                    profile.clone(),
-                                    voice.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(aria)
-                    })
-                    .child(if kept {
-                        let meeting_id = decision.meeting_id.clone();
-                        let speaker_id = decision.speaker_id;
-                        let label_for_reopen = voice.clone();
-                        button(
-                            id("reopen"),
-                            i18n::t(Key::ReviewReopen, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.reopen_identification(
-                                    person_id.clone(),
-                                    Some(meeting_id.clone()),
-                                    Some(speaker_id),
-                                    label_for_reopen.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(i18n::fmt(
-                            Key::ReviewReopenFor,
-                            &[("label", &label)],
-                            cx,
-                        ))
-                    } else {
-                        let decision = decision.clone();
-                        let label_for_keep = voice.clone();
-                        button(
-                            id("keep"),
-                            i18n::t(Key::ReviewKeepId, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.keep_identification(
-                                    decision.clone(),
-                                    label_for_keep.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(i18n::fmt(
-                            Key::ReviewKeepFor,
-                            &[("label", &label)],
-                            cx,
-                        ))
-                    })
-                    .child(
-                        button(
-                            id("meeting"),
-                            i18n::t(Key::ReviewOpenMeeting, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.navigate(Route::meeting(meeting.clone()), cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .accessibility_label(i18n::fmt(
-                            Key::ReviewOpenFor,
-                            &[("label", &label)],
-                            cx,
-                        )),
-                    ),
+                    }),
             )
+            .children(
+                check
+                    .reference_clip
+                    .clone()
+                    .or_else(|| clip_of(person, &check.reference_sample))
+                    .map(|clip| {
+                        self.check_sample(
+                            id("reference"),
+                            i18n::t(Key::ReviewCheckCompare, cx),
+                            clip,
+                            cx,
+                        )
+                    }),
+            )
+            .children(closer.map(|(closer, target)| {
+                let decision = decision.clone();
+                let fence = fence.clone();
+                let meeting_title = check.meeting_title.clone();
+                let target_id = closer.person_id.as_str().to_owned();
+                let picked_name = target.clone();
+                let target_name = target.text_in(locale);
+                let aria = i18n::fmt(
+                    Key::ReviewChangeVoice,
+                    &[("target_name", &target_name), ("label", &label)],
+                    cx,
+                );
+                button(
+                    id("change-closer"),
+                    i18n::fmt(Key::ReviewChangeTo, &[("target_name", &target_name)], cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.rename_identity_check(
+                            decision.clone(),
+                            fence.clone(),
+                            meeting_title.clone(),
+                            target_id.clone(),
+                            picked_name.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(aria)
+            }))
+            .child(self.check_naming_trigger(&decision, name_trigger, window, cx))
+            .child({
+                let decision = decision.clone();
+                let fence = fence.clone();
+                let profile = profile.clone();
+                let voice = voice.clone();
+                let aria = i18n::fmt(
+                    Key::ReviewRemoveConfirmation,
+                    &[("person_name", person_name), ("label", &label)],
+                    cx,
+                );
+                button(
+                    id("not-person"),
+                    i18n::fmt(Key::ReviewNotPerson, &[("person_name", person_name)], cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.unconfirm_identity_check(
+                            decision.clone(),
+                            fence.clone(),
+                            profile.clone(),
+                            voice.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(aria)
+            })
+            .child(if kept {
+                let meeting_id = decision.meeting_id.clone();
+                let speaker_id = decision.speaker_id;
+                let label_for_reopen = voice.clone();
+                button(
+                    id("reopen"),
+                    i18n::t(Key::ReviewReopen, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.reopen_identification(
+                            person_id.clone(),
+                            Some(meeting_id.clone()),
+                            Some(speaker_id),
+                            label_for_reopen.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(i18n::fmt(
+                    Key::ReviewReopenFor,
+                    &[("label", &label)],
+                    cx,
+                ))
+            } else {
+                let decision = decision.clone();
+                let label_for_keep = voice.clone();
+                button(
+                    id("keep"),
+                    i18n::t(Key::ReviewKeepId, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.keep_identification(
+                            decision.clone(),
+                            label_for_keep.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(i18n::fmt(
+                    Key::ReviewKeepFor,
+                    &[("label", &label)],
+                    cx,
+                ))
+            })
+            .child(meeting_link(id("meeting"), &label, meeting, enabled, cx));
+        check_row(
+            &id,
+            kept,
+            person_name,
+            &label,
+            similarity_reason(check.recordings_below_floor, check.reference_recordings, cx),
+            closer,
+            actions,
+            cx,
+        )
     }
 
     fn render_sample_outlier(
@@ -556,192 +576,145 @@ impl ReviewView {
             has_meeting: outlier.source.meeting_id.is_some(),
         };
         let label = sample.text_in(locale);
-        let heading_label = if kept {
-            format!("{person_name} · {label}")
-        } else {
-            label.clone()
-        };
         let meeting = outlier.source.meeting_id.clone();
         let decision = outlier.decision();
-        div()
-            .id(id("row"))
-            .when(kept, |el| el.role(Role::ListItem))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(text_line(id("label"), Role::Label, heading_label))
-            .child(text_line(
-                id("reason"),
-                Role::Label,
-                similarity_reason(
-                    outlier.recordings_below_floor,
-                    outlier.reference_recordings,
-                    cx,
-                ),
-            ))
-            .children(closer.map(|(closer, profile)| {
-                text_line(
-                    id("closer"),
-                    Role::Label,
-                    closer_reason(&profile.text_in(locale), closer.score, cx),
-                )
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(
-                        outlier
-                            .source_clip
-                            .clone()
-                            .or_else(|| clip_of(person, &outlier.source))
-                            .map(|clip| {
-                                self.check_sample(
-                                    id("sample"),
-                                    i18n::t(Key::ReviewPlay, cx),
-                                    clip,
-                                    cx,
-                                )
-                            }),
-                    )
-                    .children(
-                        outlier
-                            .reference_clip
-                            .clone()
-                            .or_else(|| clip_of(person, &outlier.reference_sample))
-                            .map(|clip| {
-                                self.check_sample(
-                                    id("reference"),
-                                    i18n::t(Key::ReviewCheckCompare, cx),
-                                    clip,
-                                    cx,
-                                )
-                            }),
-                    )
-                    .child(if kept {
-                        let reopen_person = person_id.clone();
-                        let reopen_sample = sample_id.clone();
-                        let reopen_label = sample.clone();
-                        let aria = i18n::fmt(
-                            Key::ReviewReopenSample,
-                            &[("label", &label), ("person_name", person_name)],
-                            cx,
-                        );
-                        button(
-                            id("reopen"),
-                            i18n::t(Key::ReviewReopen, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.reopen_sample_outlier(
-                                    reopen_person.clone(),
-                                    reopen_sample.clone(),
-                                    reopen_label.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(aria)
-                    } else {
-                        let keep_label = sample.clone();
-                        let aria = i18n::fmt(
-                            Key::ReviewKeepSampleFor,
-                            &[("label", &label), ("person_name", person_name)],
-                            cx,
-                        );
-                        button(
-                            id("keep"),
-                            i18n::t(Key::ReviewKeepSample, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.keep_outlier_sample(
-                                    decision.clone(),
-                                    keep_label.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(aria)
-                    })
-                    .child({
-                        let person_id = person_id.clone();
-                        let sample_id = sample_id.clone();
-                        let profile = profile.clone();
-                        let aria = i18n::fmt(
-                            Key::ReviewRemoveSampleFor,
-                            &[("label", &label), ("person_name", person_name)],
-                            cx,
-                        );
-                        button(
-                            id("remove"),
-                            i18n::t(Key::ReviewRemoveSample, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, window, cx| {
-                                this.remove_outlier_sample(
-                                    person_id.clone(),
-                                    sample_id.clone(),
-                                    profile.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )
-                        .outline()
-                        .accessibility_label(aria)
-                    })
-                    .child(
-                        button(
-                            id("person"),
-                            i18n::t(Key::ReviewOpenPerson, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.navigate(
-                                        Route::People {
-                                            person: Some(person_id.clone()),
-                                        },
-                                        cx,
-                                    )
-                                });
-                            },
-                        )
-                        .link()
-                        .accessibility_label(i18n::fmt(
-                            Key::ReviewOpenPersonFor,
-                            &[("person_name", person_name)],
-                            cx,
-                        )),
-                    )
-                    .children(meeting.map(|meeting_id| {
-                        button(
-                            id("meeting"),
-                            i18n::t(Key::ReviewOpenMeeting, cx),
-                            enabled,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.playback.stop(&this.state, cx);
-                                this.state.update(cx, |state, cx| {
-                                    state.navigate(Route::meeting(meeting_id.clone()), cx)
-                                });
-                            },
-                        )
-                        .link()
-                        .accessibility_label(i18n::fmt(
-                            Key::ReviewOpenFor,
-                            &[("label", &label)],
-                            cx,
-                        ))
-                    })),
+        let actions = div()
+            .children(
+                outlier
+                    .source_clip
+                    .clone()
+                    .or_else(|| clip_of(person, &outlier.source))
+                    .map(|clip| {
+                        self.check_sample(id("sample"), i18n::t(Key::ReviewPlay, cx), clip, cx)
+                    }),
             )
+            .children(
+                outlier
+                    .reference_clip
+                    .clone()
+                    .or_else(|| clip_of(person, &outlier.reference_sample))
+                    .map(|clip| {
+                        self.check_sample(
+                            id("reference"),
+                            i18n::t(Key::ReviewCheckCompare, cx),
+                            clip,
+                            cx,
+                        )
+                    }),
+            )
+            .child(if kept {
+                let reopen_person = person_id.clone();
+                let reopen_sample = sample_id.clone();
+                let reopen_label = sample.clone();
+                let aria = i18n::fmt(
+                    Key::ReviewReopenSample,
+                    &[("label", &label), ("person_name", person_name)],
+                    cx,
+                );
+                button(
+                    id("reopen"),
+                    i18n::t(Key::ReviewReopen, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.reopen_sample_outlier(
+                            reopen_person.clone(),
+                            reopen_sample.clone(),
+                            reopen_label.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(aria)
+            } else {
+                let keep_label = sample.clone();
+                let aria = i18n::fmt(
+                    Key::ReviewKeepSampleFor,
+                    &[("label", &label), ("person_name", person_name)],
+                    cx,
+                );
+                button(
+                    id("keep"),
+                    i18n::t(Key::ReviewKeepSample, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.keep_outlier_sample(decision.clone(), keep_label.clone(), window, cx);
+                    },
+                )
+                .outline()
+                .accessibility_label(aria)
+            })
+            .child({
+                let person_id = person_id.clone();
+                let sample_id = sample_id.clone();
+                let profile = profile.clone();
+                let aria = i18n::fmt(
+                    Key::ReviewRemoveSampleFor,
+                    &[("label", &label), ("person_name", person_name)],
+                    cx,
+                );
+                button(
+                    id("remove"),
+                    i18n::t(Key::ReviewRemoveSample, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, window, cx| {
+                        this.remove_outlier_sample(
+                            person_id.clone(),
+                            sample_id.clone(),
+                            profile.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .outline()
+                .accessibility_label(aria)
+            })
+            .child(
+                button(
+                    id("person"),
+                    i18n::t(Key::ReviewOpenPerson, cx),
+                    enabled,
+                    cx,
+                    move |this: &mut Self, _, cx| {
+                        this.playback.stop(&this.state, cx);
+                        this.state.update(cx, |state, cx| {
+                            state.navigate(
+                                Route::People {
+                                    person: Some(person_id.clone()),
+                                },
+                                cx,
+                            )
+                        });
+                    },
+                )
+                .link()
+                .accessibility_label(i18n::fmt(
+                    Key::ReviewOpenPersonFor,
+                    &[("person_name", person_name)],
+                    cx,
+                )),
+            )
+            .children(
+                meeting.map(|meeting| meeting_link(id("meeting"), &label, meeting, enabled, cx)),
+            );
+        check_row(
+            &id,
+            kept,
+            person_name,
+            &label,
+            similarity_reason(
+                outlier.recordings_below_floor,
+                outlier.reference_recordings,
+                cx,
+            ),
+            closer,
+            actions,
+            cx,
+        )
     }
 }

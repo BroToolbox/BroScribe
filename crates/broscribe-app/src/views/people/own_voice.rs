@@ -137,7 +137,7 @@ impl PeopleView {
         let lib = self.state.read(cx).library().clone();
         let work = cx
             .background_executor()
-            .spawn(async move { Index::open_readonly(lib.root())?.action_meetings() });
+            .spawn(async move { Index::open_readonly(lib.root())?.action_meetings(true) });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |view, cx| {

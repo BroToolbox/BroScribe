@@ -1856,19 +1856,6 @@ fn self_profile_voice_dialog_cancels_and_returns_keyboard_focus(cx: &mut TestApp
     me.is_self = true;
     let other = Person::new(PersonId::random(), "Robin Fiction");
     save_people(&lib, &[&me, &other]);
-    // A draft of a recording still running is not offered as a saved meeting.
-    let mut draft = Meeting::new(
-        MeetingId::random(),
-        Source::Recording,
-        broscribe_core::schema::now(),
-    );
-    draft.processing.status = ProcessingStatus::Provisional;
-    ops::with_index(&lib, |tx, index| {
-        tx.create_meeting_dir(&draft)?;
-        tx.save_meeting(&draft)?;
-        index.upsert_meeting(tx, &draft)
-    })
-    .unwrap();
     let app = state(dir.path(), lib, dir.path().join("unused"), cx);
     let (people, window) = mounted(&app, cx);
     cx.run_until_parked();
@@ -1917,6 +1904,62 @@ fn self_profile_voice_dialog_cancels_and_returns_keyboard_focus(cx: &mut TestApp
         assert!(draw_and_read(window, cx).all("own-voice-title").is_empty());
         assert!(people.read(cx).own_voice_focus.is_focused(window));
     });
+}
+
+/// The final processing carries a name given in a draft over to the meeting.
+#[gpui::test]
+fn own_voice_comes_from_a_draft_or_a_finished_meeting(cx: &mut TestAppContext) {
+    use broscribe_core::schema::{Centroid, Speaker, Track, TrackRole};
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let mut me = Person::new(PersonId::random(), "Erin Fiction");
+    me.is_self = true;
+    save_people(&lib, &[&me]);
+    let kinds = [
+        ("Synthetic draft", ProcessingStatus::Provisional, 1),
+        ("Synthetic planning", ProcessingStatus::Done, 2),
+    ];
+    for (title, status, voice) in kinds {
+        let mut meeting = Meeting::new(
+            MeetingId::random(),
+            Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some(title.into());
+        meeting.setup = Some("in_person".into());
+        meeting.processing.status = status;
+        meeting.tracks.push(Track {
+            id: "mic".into(),
+            role: TrackRole::Mic,
+        });
+        let mut speaker = Speaker::new(broscribe_core::SpeakerId::new(voice).unwrap(), "mic");
+        speaker.centroid = Some(Centroid::new("synthetic-model", &[1., 0.], 2));
+        meeting.speakers.push(speaker);
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+    }
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(860.)));
+    select(&people, &me, &mut visual);
+    people.update_in(&mut visual, |view, window, cx| {
+        view.open_own_voice(window, cx)
+    });
+    visual.run_until_parked();
+    for (title, _, voice) in kinds {
+        click(&mut visual, "own-voice-meeting", Role::ComboBox);
+        visual.simulate_input(title);
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        let choice = tree.read(tree.find("own-voice-choose-0"));
+        assert_eq!(choice, ("RadioButton", format!("Voice {voice}").as_str()));
+    }
 }
 
 #[gpui::test]
@@ -2710,6 +2753,25 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
         .unwrap();
     people.update(&mut visual, |view, cx| view.reload(cx));
     visual.run_until_parked();
+
+    // Keep it again and reopen it in the list of kept decisions, where it comes
+    // after the kept identification, which stays.
+    click(&mut visual, "sample-keep-0", Role::Button);
+    visual.run_until_parked();
+    let scroll = people.read_with(&visual, |v, _| v.detail_scroll.clone());
+    for id in [
+        "person-kept-identifications-toggle",
+        "person-kept-reopen-1",
+        "person-kept-identifications-toggle",
+    ] {
+        scroll.set_offset(-scroll.max_offset());
+        click(&mut visual, id, Role::Button);
+        visual.run_until_parked();
+    }
+    scroll.set_offset(Default::default());
+    let after_reopen_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert!(after_reopen_sample.kept_sample_outliers.is_empty());
+    assert_eq!(after_reopen_sample.kept.len(), 1);
 
     // Simulate an active profile-edit undo AND then remove a sample; keyboard Cmd-Z
     // must undo the newer sample removal (not the older profile edit).
