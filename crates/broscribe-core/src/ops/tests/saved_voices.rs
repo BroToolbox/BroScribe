@@ -397,6 +397,46 @@ fn a_kept_hint_opens_again_when_its_owner_is_confirmed() {
     assert!(keep(&lib, &first, MODEL).is_err());
 }
 
+/// Undo gives back exactly what a removal took: a sample its meeting
+/// contradicts, its copy on an earlier voice model and the Keep on it.
+#[test]
+fn undo_returns_a_removed_sample_its_meeting_contradicts() {
+    let m = mixed_meeting();
+    let ana = pid(ANA);
+    for (kind, left) in [(VoiceprintKind::Confirmation, 1), (VoiceprintKind::Auto, 0)] {
+        // Bia's line at 64-66 s is inside.
+        let sample = source(&m, kind, 60.0, 70.0);
+        let (_tmp, lib) = library(&m, &[sample.clone(), sample]);
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&ana)?;
+            prints.embeddings[0].model = "earlier".into();
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        keep(&lib, &only_sample(&lib, MODEL), MODEL).unwrap();
+        let saved = || {
+            let prints = lib.load_voiceprints(&ana).unwrap();
+            let kept = identity_checks::read_kept(&lib, &ana).unwrap();
+            (prints, kept)
+        };
+        let before = saved();
+        let (_, undo) = with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, _| {
+                remove_voice_sample(tx, &ana, "vp-01")
+            })
+        })
+        .unwrap();
+        assert_eq!(saved().0.embeddings.len(), left, "{kind:?}");
+        let mut undo = undo.unwrap();
+        undo.replay(&lib, false).unwrap();
+        assert_eq!(saved().0.embeddings, before.0.embeddings, "{kind:?}");
+        assert_eq!(saved().1, before.1, "{kind:?}");
+        assert!(only_sample(&lib, MODEL).kept);
+        undo.replay(&lib, true).unwrap();
+        assert_eq!(saved().0.embeddings.len(), left, "{kind:?}");
+    }
+}
+
 /// Removing a hint takes along its copy on another voice model, but never a
 /// sample that can be another voice at the same seconds.
 #[test]
@@ -443,6 +483,101 @@ fn only_the_same_audio_goes_with_a_removed_hint() {
         let left = lib.load_voiceprints(&ana).unwrap().embeddings;
         assert_eq!(left.len(), 1 - copies, "{kind:?} {tracks:?}");
     }
+}
+
+/// A sample can also sound like nobody Ana's other recordings hold. One Keep
+/// answers both checks, or neither.
+#[test]
+fn one_keep_answers_both_checks_of_a_sample_or_neither() {
+    let mut m = mixed_meeting();
+    let mut sources = vec![source(&m, VoiceprintKind::Confirmation, 60.0, 70.0)];
+    for id in [MB, MC, MD] {
+        let mut elsewhere = source(&m, VoiceprintKind::Confirmation, 0.0, 2.0);
+        elsewhere.meeting_id = Some(mid(id));
+        sources.push(elsewhere);
+    }
+    let (_tmp, lib) = library(&m, &sources);
+    let ana = pid(ANA);
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&ana)?;
+        prints.embeddings[0].vector_b64 = schema::encode_vector(&basis(1));
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let shown = || {
+        let sound = identity_checks(&lib, None, &config)
+            .unwrap()
+            .sample_outliers;
+        let saved = check_saved_voices(&lib, None, MODEL).unwrap().samples;
+        let saved = saved.into_iter().find(|s| s.sample_id == "vp-00").unwrap();
+        let saved = SampleOutlierDecision {
+            person_id: ana.clone(),
+            sample_id: saved.sample_id,
+            revision: saved.revision.unwrap(),
+        };
+        [sound[0].decision(), saved]
+    };
+    let keep = |decisions: &[SampleOutlierDecision]| {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, _| {
+                keep_sample(tx, decisions, &config)
+            })
+        })
+    };
+    let kept = || identity_checks::read_kept(&lib, &ana).unwrap().len();
+
+    let old = shown();
+    give_line(&mut m, 7, BIA);
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    assert_eq!(old[0], shown()[0]);
+    assert!(keep(&old).is_err());
+    assert_eq!(kept(), 0);
+    // Remove asks for both as well, and that neither was kept meanwhile.
+    let [sound, line] = shown();
+    let open =
+        |decisions: &[SampleOutlierDecision]| check_sample_open(&lib, decisions, &config).is_ok();
+    let both = [sound.clone(), line.clone()];
+    assert!(open(&both) && !open(&old));
+    for one in [&sound, &line] {
+        let mut undo = keep(std::slice::from_ref(one)).unwrap().1.unwrap();
+        assert!(!open(&both));
+        undo.replay(&lib, false).unwrap();
+    }
+    let mut undo = keep(&both).unwrap().1.unwrap();
+    assert_eq!(kept(), 2);
+    undo.replay(&lib, false).unwrap();
+    assert_eq!(kept(), 0);
+    // With a reference less nothing sounds different any more.
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&ana)?;
+        prints.embeddings.pop();
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    assert!(!open(&both) && open(&[line]));
+}
+
+#[test]
+fn a_meeting_that_cannot_be_read_is_counted_and_one_that_is_gone_is_not() {
+    let m = mixed_meeting();
+    let sample = source(&m, VoiceprintKind::Confirmation, 10.0, 20.0);
+    let mut gone = sample.clone();
+    gone.meeting_id = Some(mid(MB));
+    let (_tmp, lib) = library(&m, &[sample.clone(), sample, gone]);
+    let found = || {
+        let found = check_saved_voices(&lib, None, MODEL).unwrap();
+        (
+            found.checked,
+            found.samples.len(),
+            found.unreadable_meetings,
+        )
+    };
+    assert_eq!(found(), (2, 1, 0));
+    let dirs = lib.list_meeting_dirs().unwrap();
+    std::fs::write(dirs[0].join("meeting.json"), "{").unwrap();
+    assert_eq!(found(), (0, 3, 1));
 }
 
 #[test]
@@ -493,6 +628,15 @@ fn saved_voices_read_each_meeting_once_and_keep_only_its_own() {
     let before = meeting_reads();
     let found = check_saved_voices(&lib, None, MODEL).unwrap().samples;
     assert_eq!((found.len(), meeting_reads() - before), (4, 2));
+    let before = meeting_reads();
+    let stopped = check_saved_voices_while(&lib, None, MODEL, || {
+        let wanted = meeting_reads() == before;
+        wanted
+            .then_some(())
+            .ok_or(Error::Internal("stopped".into()))
+    });
+    assert!(stopped.is_err());
+    assert_eq!(meeting_reads() - before, 1);
     let decision = SampleOutlierDecision {
         person_id: found[0].person_id.clone(),
         sample_id: found[0].sample_id.clone(),

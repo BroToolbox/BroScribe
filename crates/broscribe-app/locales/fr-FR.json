@@ -2589,6 +2589,7 @@
   "feedback.cause.reauth": "Reconnectez-vous à votre compte.",
   "feedback.cause.recording_changed": "Le fichier de l’enregistrement a été remplacé. Remettez l’original en place ou importez le nouveau.",
   "feedback.cause.refusal": "BroScribe n’a pas pu traiter cette demande.",
+  "feedback.cause.sample_changed": "L’échantillon de voix ou les données de la vérification ont changé. Vérifiez à nouveau.",
   "feedback.cause.search_changed": "L’autorisation de recherche a changé. Vérifiez les réglages de recherche et réessayez.",
   "feedback.cause.settings": "Impossible de lire le fichier de réglages de BroScribe. Corrigez-le ou supprimez-le, puis réessayez.",
   "feedback.cause.tool_failed": "L’outil en ligne de commande de BroScribe n’a pas démarré.",
@@ -5082,6 +5083,9 @@
   "people.list.title": "Nouvelle personne",
   "people.list.import": "Importer des contacts…",
   "people.list.import_hint": "Importe uniquement les noms et adresses e-mail d’un fichier vCard (.vcf) ou CSV.",
+  "people.list.check_voices": "Vérifier les voix enregistrées",
+  "people.list.check_voices_hint": "Compare les échantillons de voix avec leurs réunions. Rien ne change sans votre décision.",
+  "people.list.stop_check": "Arrêter la vérification",
   "people.list.people": {
     "one": "{n} personne",
     "other": "{n} personnes"
@@ -5102,6 +5106,14 @@
   "people.list.empty_body": "Les personnes apparaissent ici quand vous identifiez une voix ou importez une réunion avec des participants.",
   "people.list.incomplete": "L’index doit être mis à jour. Des contacts ou des renseignements peuvent manquer.",
   "people.list.no_voice": "Aucune voix",
+  "people.list.voices_to_check": {
+    "one": "{n} échantillon à vérifier",
+    "other": "{n} échantillons à vérifier"
+  },
+  "people.list.voices_unchecked": {
+    "one": "{n} échantillon non vérifié",
+    "other": "{n} échantillons non vérifiés"
+  },
   "people.list.you": "Vous",
   "people.list.me": "Moi",
   "people.list.speech": "{time} de parole",
@@ -5258,6 +5270,12 @@
   "people.section.missing_audio": "Audio indisponible",
   "people.section.unconfirmed": "Non confirmé",
   "people.section.different": "Voix différente",
+  "people.section.to_check": "À vérifier",
+  "people.section.unchecked": "Non vérifié",
+  "people.section.unchecked_reason": "Impossible de vérifier cet échantillon. Sa réunion, son enregistrement ou son intervenant n’est plus connu.",
+  "people.section.other_voice": "Une autre personne parle peut-être de {from} à {to}.",
+  "people.section.pause": "Pas de parole claire de cette personne de {from} à {to}.",
+  "people.section.play_part": "Écouter l’extrait",
   "people.section.sample_action": "{action} l’échantillon · {description}",
   "people.section.keep_sample": "Garder l’échantillon",
   "people.section.remove_sample": "Retirer l’échantillon",
@@ -5346,6 +5364,21 @@
   "people.state.sample_restored": "Échantillon de voix restauré.",
   "people.state.undo_remove_failed": "Impossible d’annuler la suppression de l’échantillon de voix.",
   "people.state.removed": "Échantillon de voix supprimé. Vérification des autres intervenants.",
+  "people.state.removed_meeting": "Échantillon de voix supprimé. Rien d’autre ne change dans la réunion. Tant que l’enregistrement est disponible, nommer à nouveau l’intervenant enregistre un nouvel échantillon.",
+  "people.state.checking_voices": "Vérification des voix enregistrées…",
+  "people.state.check_voices_failed": "Impossible de vérifier les voix enregistrées.",
+  "people.state.voices_checked": {
+    "one": "{n} échantillon de voix vérifié.",
+    "other": "{n} échantillons de voix vérifiés."
+  },
+  "people.state.voices_open": {
+    "one": "{n} peut contenir la parole d’une autre personne ou une longue pause.",
+    "other": "{n} peuvent contenir la parole d’une autre personne ou une longue pause."
+  },
+  "people.state.voices_unchecked": {
+    "one": "{n} n’a pas pu être vérifié.",
+    "other": "{n} n’ont pas pu être vérifiés."
+  },
   "people.state.reopen_failed": "Impossible de rouvrir l’identification.",
   "people.state.already_open": "La vérification était déjà ouverte.",
   "people.state.reopened": {

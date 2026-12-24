@@ -117,6 +117,14 @@ impl PeopleView {
         })
     }
 
+    fn voices_status(&self, cx: &App) -> Option<(StatusKind, String)> {
+        if self.voice_check.is_some() {
+            let words = i18n::t(Key::PeopleStateCheckingVoices, cx);
+            return Some((StatusKind::Pending, words.into()));
+        }
+        Some(sections::voices_checked(self.saved_voices.as_ref()?, cx))
+    }
+
     pub(super) fn render_list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // At Large text sizes and on small windows, let each record use
@@ -273,6 +281,26 @@ impl PeopleView {
                                     .aria_label(i18n::t(Key::PeopleListQuery, cx)),
                             ),
                     )
+                    .child({
+                        let label = if self.voice_check.is_some() {
+                            Key::PeopleListStopCheck
+                        } else {
+                            Key::PeopleListCheckVoices
+                        };
+                        Button::new("people-check-voices")
+                            .label(i18n::t(label, cx))
+                            .small()
+                            .ghost()
+                            .tooltip(i18n::t(Key::PeopleListCheckVoicesHint, cx))
+                            .tab_stop(true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // Taking a running check stops it.
+                                if this.voice_check.take().is_none() {
+                                    this.check_saved_voices(None, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
                     .child(self.contacts_import_control(false, cx)),
             )
             .child(
@@ -283,6 +311,9 @@ impl PeopleView {
                         pane.child(self.contacts_result(result, cx))
                     })
                     .children(self.message_status(cx).map(|status| status.w_full()))
+                    .children(self.voices_status(cx).map(|(kind, words)| {
+                        kit::status_line("people-voices-checked", kind, words, cx).w_full()
+                    }))
                     .when(self.record_after_forget, |pane| {
                         pane.child(self.record_voice_button("person-record-after-forget", cx))
                     })
@@ -317,7 +348,9 @@ impl PeopleView {
                             )
                             .w_full(),
                         )
-                    }),
+                    })
+                    // A gap below the last message, and nothing without one.
+                    .child(div()),
             )
             .when(!compact, |pane| pane.child(columns))
             .when(
@@ -355,7 +388,23 @@ impl PeopleView {
             .first()
             .map_or_else(|| i18n::t(Key::PeopleSectionNoEmail, cx), String::as_str);
         let meetings = i18n::plural(PluralKey::PeopleListMeetings, person.meetings.into(), cx);
-        let samples = if row.enrolled {
+        let found = self.saved_voices.iter().flatten().flat_map(|v| &v.samples);
+        let found = found.filter(|s| s.person_id == person.id);
+        let count = |of: fn(&ops::SavedVoice) -> bool| found.clone().filter(|s| of(s)).count();
+        let checked = [
+            (PluralKey::PeopleListVoicesToCheck, count(sections::is_open)),
+            (
+                PluralKey::PeopleListVoicesUnchecked,
+                count(sections::is_unchecked),
+            ),
+        ];
+        let checked = checked.into_iter().filter(|&(_, n)| n > 0);
+        let checked: Vec<_> = checked
+            .map(|(key, n)| i18n::plural(key, n as u64, cx))
+            .collect();
+        let samples = if !checked.is_empty() {
+            checked.join(", ")
+        } else if row.enrolled {
             i18n::t(Key::PeopleSectionEnrollment, cx).to_owned()
         } else if row.voice_samples == 0 {
             i18n::t(Key::PeopleListNoVoice, cx).to_owned()

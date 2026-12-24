@@ -581,8 +581,12 @@ fn saved_voice_scope(model: &str) -> String {
     format!("saved-voice/{model}")
 }
 
+/// Why a decision on a sample is refused when its doubt is no longer the one
+/// shown.
+pub const SAMPLE_CHANGED: &str = "The voice sample or its evidence changed. Check it again.";
+
 pub(super) fn sample_changed() -> Error {
-    Error::InvalidInput("The voice sample or its evidence changed. Check it again.".into())
+    Error::InvalidInput(SAMPLE_CHANGED.into())
 }
 
 /// Immutable meeting-side inputs to the confirmed-name comparison. The
@@ -2074,15 +2078,68 @@ pub fn keep_sample_outlier(
     decision: &SampleOutlierDecision,
     config: &Config,
 ) -> Result<()> {
+    keep_sample(tx, std::slice::from_ref(decision), config)
+}
+
+/// Keeps one sample with every decision shown on it, in one write. Nothing is
+/// saved when one of them no longer applies.
+pub fn keep_sample(
+    tx: &mut WriteTx<'_>,
+    decisions: &[SampleOutlierDecision],
+    config: &Config,
+) -> Result<()> {
     let lib = tx.library().clone();
-    super::check_profile_write(&lib, &decision.person_id)?;
+    let Some(person) = decisions.first().map(|d| &d.person_id) else {
+        return Ok(());
+    };
+    super::check_profile_write(&lib, person)?;
+    let mut kept = read_kept(&lib, person)?;
+    let before = kept.clone();
+    for decision in decisions {
+        if decision.person_id != *person {
+            return Err(sample_changed());
+        }
+        let (key, value, _) = kept_entry(&lib, decision, config)?;
+        kept.insert(key, value);
+    }
+    if kept == before {
+        return Ok(());
+    }
+    if let Some(edit) = &mut tx.review_edit {
+        edit.person(&lib, person)?;
+    }
+    write_kept(tx, person, &kept)
+}
+
+/// Refuses when one of the `decisions` shown on a sample no longer applies or
+/// was kept meanwhile.
+pub fn check_sample_open(
+    lib: &Library,
+    decisions: &[SampleOutlierDecision],
+    config: &Config,
+) -> Result<()> {
+    for decision in decisions {
+        if kept_entry(lib, decision, config)?.2 {
+            return Err(sample_changed());
+        }
+    }
+    Ok(())
+}
+
+/// How keeping `decision` is saved and whether it is kept already, refused
+/// when it was shown for other evidence.
+fn kept_entry(
+    lib: &Library,
+    decision: &SampleOutlierDecision,
+    config: &Config,
+) -> Result<(String, KeptValue, bool)> {
     let model = &config.profile.speaker_embedding;
     if (decision.revision).starts_with(super::saved_voices::REVISION) {
-        return super::saved_voices::keep(tx, decision, model);
+        return super::saved_voices::kept_entry(lib, decision, model);
     }
     let below = config.identity_checks.similarity_floor;
     let profile = load_profile(
-        &lib,
+        lib,
         &decision.person_id,
         model,
         Some(below),
@@ -2098,17 +2155,8 @@ pub fn keep_sample_outlier(
     else {
         return Err(sample_changed());
     };
-    let mut kept_map = (*profile.kept).clone();
-    let skey = sample_key(&decision.sample_id, model);
-    let previous_kept = kept_map.remove(&skey);
-    let profile_without_key = Profile {
-        name: profile.name.clone(),
-        data: Arc::clone(&profile.data),
-        kept: Arc::new(kept_map.clone()),
-        kept_unreadable: false,
-    };
     let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
-        &lib,
+        lib,
         model,
         None,
         true,
@@ -2132,12 +2180,12 @@ pub fn keep_sample_outlier(
         .unwrap_or_default();
     let mut names = BTreeMap::new();
     let current = evaluate_sample_outlier(
-        &lib,
+        lib,
         &decision.person_id,
         print,
         vector,
         *query_norm,
-        &profile_without_key,
+        &profile,
         &all_profiles,
         &rejected,
         &mut names,
@@ -2145,23 +2193,15 @@ pub fn keep_sample_outlier(
         config,
         &mut |_| None,
     )?;
-    let Some((outlier, base_revision, _)) =
+    let Some((outlier, base_revision, is_kept)) =
         current.filter(|(outlier, _, _)| outlier.revision == decision.revision)
     else {
         return Err(sample_changed());
     };
-    let next_kept = KeptValue::from_parts(
-        base_revision,
-        outlier.closer_person.map(|closer| closer.person_id),
-    );
-    if previous_kept.as_ref() == Some(&next_kept) {
-        return Ok(());
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, &decision.person_id)?;
-    }
-    kept_map.insert(skey, next_kept);
-    write_kept(tx, &decision.person_id, &kept_map)
+    let closer = outlier.closer_person.map(|closer| closer.person_id);
+    let key = sample_key(&decision.sample_id, model);
+    let value = KeptValue::from_parts(base_revision, closer);
+    Ok((key, value, is_kept))
 }
 
 /// Reopen one kept identification (when `meeting_id` and `speaker_id` are

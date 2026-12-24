@@ -12,7 +12,7 @@ use super::{
     review_voice_files::read_person_name, sample_of_speaker, transcript_edits as ranges,
 };
 use crate::{
-    Library, MeetingId, PersonId, Result, SpeakerId, WriteTx,
+    Error, Library, MeetingId, PersonId, Result, SpeakerId,
     schema::{
         Assignment, Meeting, Speaker, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
     },
@@ -59,6 +59,8 @@ pub struct SavedVoices {
     pub samples: Vec<SavedVoice>,
     /// Samples compared with their meeting, those without a doubt included.
     pub checked: usize,
+    /// Meetings of samples that are there but cannot be read.
+    pub unreadable_meetings: usize,
     pub unreadable_profiles: usize,
 }
 
@@ -86,6 +88,17 @@ pub fn check_saved_voices(
     person: Option<&PersonId>,
     model: &str,
 ) -> Result<SavedVoices> {
+    check_saved_voices_while(lib, person, model, || Ok(()))
+}
+
+/// [`check_saved_voices`], ended by an error of `go_on` before the next
+/// profile or meeting.
+pub fn check_saved_voices_while(
+    lib: &Library,
+    person: Option<&PersonId>,
+    model: &str,
+    go_on: impl Fn() -> Result<()>,
+) -> Result<SavedVoices> {
     let mut out = SavedVoices::default();
     let mut people = Vec::new();
     // By meeting, so that each is read once and one is held at a time.
@@ -95,6 +108,7 @@ pub fn check_saved_voices(
         None => checks::active_person_ids(lib)?,
     };
     for id in ids {
+        go_on()?;
         match load(lib, &id, model) {
             Ok((profile, prints)) => {
                 for print in prints {
@@ -107,10 +121,20 @@ pub fn check_saved_voices(
             Err(_) => out.unreadable_profiles += 1,
         }
     }
+    if by_meeting.is_empty() {
+        return Ok(out);
+    }
     let lookup = lib.meeting_lookup_tolerant()?;
     for (id, prints) in by_meeting {
-        let meeting = id.and_then(|id| lookup.load_without_words(&id).ok());
-        let meeting = meeting.map(scene);
+        go_on()?;
+        let meeting = match id.map(|id| lookup.load_without_words(&id)) {
+            Some(Ok(meeting)) => Some(scene(meeting)),
+            None | Some(Err(Error::NotFound(_))) => None,
+            Some(Err(_)) => {
+                out.unreadable_meetings += 1;
+                None
+            }
+        };
         for (ix, print) in prints {
             let found = examine(meeting.as_ref(), &people[ix], &print)?;
             out.checked += usize::from(found.as_ref().is_none_or(|f| f.revision.is_some()));
@@ -290,31 +314,21 @@ fn seconds(ranges: &[[f64; 2]]) -> f64 {
     ranges.iter().map(|[a, b]| b - a).sum()
 }
 
-/// Keeps a sample with the doubt `decision` was shown. Reads only that sample
-/// and its meeting.
-pub(super) fn keep(
-    tx: &mut WriteTx<'_>,
+/// How keeping the doubt of `decision` is saved and whether it is kept
+/// already. Reads only that sample and its meeting.
+pub(super) fn kept_entry(
+    lib: &Library,
     decision: &SampleOutlierDecision,
     model: &str,
-) -> Result<()> {
-    let lib = tx.library().clone();
-    let person = &decision.person_id;
-    let (mut profile, prints) = load(&lib, person, model)?;
+) -> Result<(String, checks::KeptValue, bool)> {
+    let (profile, prints) = load(lib, &decision.person_id, model)?;
     let print = prints.iter().find(|p| p.id == decision.sample_id);
     let print = print.ok_or_else(checks::sample_changed)?;
     let id = print.source.meeting_id.as_ref();
     let meeting = id.and_then(|id| lib.load_meeting_without_words(id).ok());
-    let meeting = meeting.map(scene);
-    let found = examine(meeting.as_ref(), &profile, print)?;
+    let found = examine(meeting.map(scene).as_ref(), &profile, print)?;
     let shown = |f: &SavedVoice| f.revision.as_ref() == Some(&decision.revision);
     let found = found.filter(shown).ok_or_else(checks::sample_changed)?;
-    if found.kept {
-        return Ok(());
-    }
-    if let Some(edit) = &mut tx.review_edit {
-        edit.person(&lib, person)?;
-    }
     let (key, value) = checks::saved_voice_entry(print, &decision.revision);
-    profile.2.insert(key, value);
-    checks::write_kept(tx, person, &profile.2)
+    Ok((key, value, found.kept))
 }
