@@ -28,7 +28,7 @@ pub(crate) fn v1() -> u32 {
 }
 
 /// `schema` error when a `meeting.json` was written by a newer BroScribe.
-pub fn check_schema_version(version: u32) -> Result<()> {
+fn check_schema_version(version: u32) -> Result<()> {
     check_version(version, SCHEMA_VERSION)
 }
 

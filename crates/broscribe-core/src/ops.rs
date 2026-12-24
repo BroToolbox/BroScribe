@@ -624,10 +624,10 @@ fn processed_meeting(tx: &WriteTx<'_>, meeting_id: &MeetingId, what: &str) -> Re
 }
 
 /// Longest meeting title accepted, in characters.
-pub const TITLE_MAX_CHARS: usize = 200;
+const TITLE_MAX_CHARS: usize = 200;
 
 /// A title as the user typed it, trimmed: non-empty, one line, at most
-/// [`TITLE_MAX_CHARS`] characters.
+/// 200 characters.
 pub fn validate_title(title: &str) -> Result<String> {
     let title = title.trim();
     if title.is_empty() {

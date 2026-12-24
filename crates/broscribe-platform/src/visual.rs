@@ -19,18 +19,18 @@ pub const LINUX_OCR_MODEL_ID: &str = "ocrs-latin";
 pub const LINUX_OCR_MODEL_BYTES: u64 = 2_518_158 + 9_713_787;
 
 /// Minimum spacing between two window captures (~0.5 fps).
-pub const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(1800);
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_millis(1800);
 /// Minimum spacing between two OCR invocations.
-pub const MIN_OCR_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_OCR_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an OCR nameplate result is cached per scoped tile key.
-pub const OCR_CACHE_TTL: Duration = Duration::from_secs(60);
+const OCR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Maximum cached tile entries. It bounds how many unnamed tiles take turns
 /// at OCR ([`VisualCache`]); no supported meeting app shows more than 49.
-pub const CACHE_CAP: usize = 256;
+const CACHE_CAP: usize = 256;
 /// Backoff after consecutive capture failures.
-pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 /// Maximum consecutive failures before backing off.
-pub const MAX_FAILURES: u32 = 3;
+const MAX_FAILURES: u32 = 3;
 
 /// Reason an in-memory visual capture pass aborted before producing results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,17 +45,17 @@ pub enum CaptureAbort {
 /// quantized screen-space geometry (4 pt grid) so reordered tiles or new
 /// windows never inherit a stale participant name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TileCacheKey {
-    pub pid: u32,
-    pub tile_id: String,
-    pub qx: i32,
-    pub qy: i32,
-    pub qw: i32,
-    pub qh: i32,
+struct TileCacheKey {
+    pid: u32,
+    tile_id: String,
+    qx: i32,
+    qy: i32,
+    qw: i32,
+    qh: i32,
 }
 
 impl TileCacheKey {
-    pub fn of(pid: u32, query: &VisualTileQuery) -> Self {
+    fn of(pid: u32, query: &VisualTileQuery) -> Self {
         let q = |v: f64| (v / 4.0).round() as i32;
         Self {
             pid,
@@ -388,7 +388,7 @@ fn cached_throttle_results(
 }
 
 /// Computes the standard speaking-badge region inside a tile in screen points.
-pub fn badge_crop(tile: AxRect, explicit: Option<AxRect>) -> AxRect {
+fn badge_crop(tile: AxRect, explicit: Option<AxRect>) -> AxRect {
     if let Some(badge) = explicit.filter(AxRect::is_valid) {
         return AxRect {
             x: badge.x - 3.0,
@@ -406,7 +406,7 @@ pub fn badge_crop(tile: AxRect, explicit: Option<AxRect>) -> AxRect {
 }
 
 /// Computes the lower-left nameplate crop of a tile for local OCR.
-pub fn nameplate_crop(tile: AxRect) -> AxRect {
+fn nameplate_crop(tile: AxRect) -> AxRect {
     let height = (tile.height / 3.0).clamp(16.0, 44.0).min(tile.height);
     let width = (tile.width * 0.75).max(32.0).min(tile.width);
     AxRect {
@@ -419,7 +419,7 @@ pub fn nameplate_crop(tile: AxRect) -> AxRect {
 
 /// Converts a screen-coordinate crop rect into window-local coordinates clipped
 /// to `window_frame`. Returns `None` if the intersection is empty.
-pub fn to_window_local(screen_crop: AxRect, window_frame: AxRect) -> Option<AxRect> {
+fn to_window_local(screen_crop: AxRect, window_frame: AxRect) -> Option<AxRect> {
     let x0 = screen_crop.x.max(window_frame.x);
     let y0 = screen_crop.y.max(window_frame.y);
     let x1 = screen_crop.max_x().min(window_frame.max_x());

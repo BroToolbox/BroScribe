@@ -20,52 +20,52 @@ use crate::{ActiveSpeakerEvent, ActivitySignal, RosterMember, SpeakerActivityEve
 /// `ReaderHost::HEARTBEAT_S` (1.5 s, ~2.0 s effective on a 1 Hz tick) plus
 /// scheduling jitter so continuous unchanged speech on a quiet observed window
 /// never fragments.
-pub const HOLD_SPEAKING_S: f64 = 3.0;
+const HOLD_SPEAKING_S: f64 = 3.0;
 /// Hysteresis hold for `present` intervals (seconds).
-pub const HOLD_PRESENT_S: f64 = 4.5;
+const HOLD_PRESENT_S: f64 = 4.5;
 /// Coarse checkpoint spacing for emitting open speaking/active interval updates
 /// (seconds), keeping crash durability without per-tick journal churn.
-pub const SPEAKING_CHECKPOINT_S: f64 = 4.0;
+const SPEAKING_CHECKPOINT_S: f64 = 4.0;
 /// Coarse checkpoint spacing for emitting open presence interval updates
 /// (seconds), bounded so short calls still persist presence before stop.
-pub const PRESENT_CHECKPOINT_S: f64 = 10.0;
+const PRESENT_CHECKPOINT_S: f64 = 10.0;
 /// Minimum cumulative readable presence before publishing a participant's
 /// presence intervals (seconds).
 pub const ROSTER_MIN_CREDIT_S: f64 = 2.0;
 /// Prefix identifying anonymous/generic remote occupants tracked solely to
 /// prevent false sole-visible presence inferences.
-pub const ANONYMOUS_OCCUPANT_PREFIX: &str = "\0anon:";
+const ANONYMOUS_OCCUPANT_PREFIX: &str = "\0anon:";
 /// Elapsed seconds with remote roster visibility and zero speaking/active cues
 /// before raising a selector-health warning.
-pub const SILENT_SELECTOR_WARN_S: f64 = 180.0;
+const SILENT_SELECTOR_WARN_S: f64 = 180.0;
 
 /// Maximum ingested speaking/active intervals per session.
-pub const MAX_ACTIVITY_INTERVALS: usize = 20_000;
+const MAX_ACTIVITY_INTERVALS: usize = 20_000;
 /// Maximum ingested presence intervals per session.
-pub const MAX_PRESENCE_INTERVALS: usize = 20_000;
+const MAX_PRESENCE_INTERVALS: usize = 20_000;
 /// Maximum duration of a single interval (12 hours).
-pub const MAX_INTERVAL_DURATION_S: f64 = 12.0 * 3600.0;
+const MAX_INTERVAL_DURATION_S: f64 = 12.0 * 3600.0;
 
 /// Padding applied around UI speaking/active intervals before lag subtraction.
-pub const PAD_BEFORE_S: f64 = 0.3;
-pub const PAD_AFTER_S: f64 = 1.0;
+const PAD_BEFORE_S: f64 = 0.3;
+const PAD_AFTER_S: f64 = 1.0;
 
 /// Minimum total UI speaking/active duration required to run lag calibration.
-pub const LAG_MIN_UI_S: f64 = 60.0;
+const LAG_MIN_UI_S: f64 = 60.0;
 /// Candidate UI display-lag shifts tested during calibration (seconds).
 const LAG_SHIFTS: [f64; 11] = [-0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
 /// Voting thresholds for interval-to-cluster naming.
-pub const VOTE_MIN_EVIDENCE_S: f64 = 8.0;
-pub const VOTE_MIN_DOMINANCE: f64 = 0.80;
-pub const VOTE_MIN_LEAD_S: f64 = 2.0;
-pub const VOTE_LEAD_RATIO: f64 = 0.50;
+const VOTE_MIN_EVIDENCE_S: f64 = 8.0;
+const VOTE_MIN_DOMINANCE: f64 = 0.80;
+const VOTE_MIN_LEAD_S: f64 = 2.0;
+const VOTE_LEAD_RATIO: f64 = 0.50;
 
 /// Behavioural self-exclusion thresholds (UI speaker overlapping local mic).
-pub const SELF_MIC_MIN_OVERLAP_S: f64 = 3.0;
-pub const SELF_MIC_RATIO: f64 = 2.0;
+const SELF_MIC_MIN_OVERLAP_S: f64 = 3.0;
+const SELF_MIC_RATIO: f64 = 2.0;
 /// Minimum remote speech share required for a cluster to be eligible.
-pub const MIN_REMOTE_SPEECH_FRACTION: f64 = 0.50;
+const MIN_REMOTE_SPEECH_FRACTION: f64 = 0.50;
 
 const SELF_PRONOUNS: &[&str] = &["you", "me", "voce", "eu", "vous", "moi", "ich"];
 
