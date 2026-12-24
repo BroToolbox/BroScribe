@@ -139,10 +139,7 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.translation.submitting
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
-        {
+        if self.translation.submitting || self.line_edit.is_some() {
             return;
         }
         let Some(data) = &self.data else {
@@ -216,20 +213,14 @@ impl MeetingView {
             )
             .compact()
             .disabled(
-                self.translation.submitting
-                    || self.transcript_split_edit.is_some()
-                    || self.transcript_text_edit.is_some()
-                    || self.busy.is_some(),
+                self.translation.submitting || self.line_edit.is_some() || self.busy.is_some(),
             ),
         )
     }
 
     pub(super) fn translation_status(&self, cx: &Context<Self>) -> Option<Div> {
         let lang = &self.translation.language;
-        if lang.is_empty()
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
-        {
+        if lang.is_empty() || self.line_edit.is_some() {
             return None;
         }
         let mut row = div()
@@ -330,8 +321,7 @@ impl MeetingView {
         if self.translation.language != lang
             || self.busy.is_some()
             || self.translation.submitting
-            || self.transcript_text_edit.is_some()
-            || self.transcript_split_edit.is_some()
+            || self.line_edit.is_some()
             || self
                 .translation
                 .lines
@@ -538,7 +528,7 @@ mod tests {
                 .clear();
             view.select_translation("fr", window, cx);
             view.open_transcript_text_edit(0, window, cx);
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             edit.textarea.update(cx, |input, cx| {
                 input.set_value("Synthetic correction", window, cx)
             });
@@ -550,7 +540,7 @@ mod tests {
             assert!(view.translation_status(cx).is_none());
             view.queue_translation("fr", "stale", window, cx);
             assert!(!view.translation.submitting);
-            let edit = view.transcript_text_edit.as_ref().unwrap();
+            let edit = view.line_edit.as_ref().unwrap().text().unwrap();
             assert_eq!(
                 edit.textarea.read(cx).value().as_str(),
                 "Synthetic correction"
@@ -558,7 +548,7 @@ mod tests {
             // Another line can open its picker while this edit defers translation.
             view.start_line_naming(1, window, cx);
             assert!(view.naming.is_some());
-            view.cancel_transcript_text_edit(window, cx);
+            view.cancel_line_edit(window, cx);
             assert!(view.naming.is_none());
             assert!(view.translation.text(0, "").starts_with("Traduction"));
             view.start_line_naming(0, window, cx);
@@ -566,7 +556,7 @@ mod tests {
             view.open_transcript_split_edit(0, window, cx);
             view.preview_merge(0, window, cx);
             view.bookmark_line(0, window, cx);
-            assert!(view.transcript_split_edit.is_none() && view.transcript_text_edit.is_none());
+            assert!(view.line_edit.is_none());
             assert!(view.pending_merge.is_none() && view.naming.is_none());
             assert!(view.bookmark_dialog.is_none());
         });
