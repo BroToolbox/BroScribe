@@ -660,8 +660,14 @@ impl MainWindow {
                     if let crate::state::AppEvent::MeetingDeleted(id) = event
                         && this.state.read(cx).route().selected_meeting() == Some(id)
                     {
+                        let neighbours = this
+                            .meeting
+                            .as_ref()
+                            .filter(|(shown, _)| shown == id)
+                            .map(|(_, view)| view.read(cx).neighbours())
+                            .unwrap_or_default();
                         this.library.update(cx, |library, cx| {
-                            library.select_after_deleting(id, cx);
+                            library.select_after_deleting(id, neighbours, cx);
                         });
                         this.back
                             .retain(|entry| entry.route.selected_meeting() != Some(id));

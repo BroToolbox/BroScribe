@@ -8483,7 +8483,6 @@ mod tests {
         // 2. Future/unknown planned action_id with a real confirmation token must disable
         //    Confirm and refuse apply.
         let dir2 = tempfile::tempdir().unwrap();
-        let log2 = dir2.path().join("args.log");
         let unknown = serde_json::json!({
             "ready": true,
             "confirmation": "synthetic-unknown-token",
@@ -8498,13 +8497,7 @@ mod tests {
                 }
             ]
         });
-        let cli2 = {
-            let log = log2.clone();
-            TestCli::fake(move |req, _| {
-                crate::test_support::append_log_line(&log, &req.full_joined());
-                Ok(unknown.clone())
-            })
-        };
+        let cli2 = TestCli::fake(move |_, _| Ok(unknown.clone()));
         let (_, view2, vcx2) = settings_root_window_with(cx, dir2.path(), Config::default(), cli2);
         vcx2.update(|window, cx| {
             view2.update(cx, |this, cx| {
@@ -8545,10 +8538,9 @@ mod tests {
         vcx2.update(|window, cx| {
             view2.update(cx, |this, cx| this.load_uninstall(true, window, cx));
         });
-        vcx2.run_until_parked();
         assert!(
-            !cli_log(dir2.path()).contains("uninstall --yes"),
-            "apply must refuse unknown planned actions"
+            !view2.read_with(vcx2, |view, _| view.uninstall_applying()),
+            "apply must refuse unknown planned actions without entering Applying"
         );
     }
 

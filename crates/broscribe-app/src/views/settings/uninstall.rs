@@ -43,12 +43,8 @@ where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    Ok(
-        match Option::<serde_json::Value>::deserialize(deserializer)? {
-            None => WireId::Absent,
-            Some(value) => serde_json::from_value(value).map_or(WireId::Unknown, WireId::Known),
-        },
-    )
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).map_or(WireId::Unknown, WireId::Known))
 }
 
 fn deserialize_known<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -67,14 +63,13 @@ where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    Ok(
-        Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.map(|values| {
-            values
-                .into_iter()
-                .map(|value| serde_json::from_value(value).ok())
-                .collect()
-        }),
-    )
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(Some(
+        values
+            .into_iter()
+            .map(|value| serde_json::from_value(value).ok())
+            .collect(),
+    ))
 }
 
 #[derive(Clone, Deserialize)]
@@ -586,6 +581,11 @@ impl SettingsView {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn uninstall_applying(&self) -> bool {
+        matches!(self.uninstall.phase, Phase::Applying)
+    }
+
     pub(super) fn load_uninstall(
         &mut self,
         apply: bool,
@@ -856,15 +856,32 @@ mod tests {
                 i18n::t_in(locale, Key::UninstallManual)
             );
         }
-        // Explicit JSON null on manual_step_ids must parse cleanly.
-        let null_manual: Report = serde_json::from_value(serde_json::json!({
+        // Explicit JSON null on action_id or manual_step_ids must parse cleanly
+        // without reviving legacy English matching, and must block Confirm when planned.
+        let null_ids: Report = serde_json::from_value(serde_json::json!({
             "ready": true,
-            "manual_steps": [],
+            "confirmation": "synthetic-null-token",
+            "manual_steps": ["Review permissions"],
             "manual_step_ids": null,
-            "steps": []
+            "steps": [{
+                "status": "planned",
+                "action_id": null,
+                "action": "Remove library",
+                "path": "/synthetic/library"
+            }]
         }))
         .unwrap();
-        assert!(null_manual.manual_steps.is_empty());
+        assert_eq!(null_ids.steps[0].action_id, WireId::Unknown);
+        assert_eq!(null_ids.steps[0].resolved_action(), None);
+        assert!(null_ids.has_unknown_planned_action());
+        assert!(!null_ids.can_confirm());
+        assert_eq!(null_ids.manual_step(0), None);
+        for locale in Locale::ALL {
+            assert_eq!(
+                manual_step_in(locale, null_ids.manual_step(0)),
+                i18n::t_in(locale, Key::UninstallManual)
+            );
+        }
     }
 
     #[test]

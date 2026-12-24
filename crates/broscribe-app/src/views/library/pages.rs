@@ -328,11 +328,9 @@ impl MeetingSearch {
     /// Stops the read in flight (killing its CLI child); its result is
     /// never applied.
     pub fn cancel(&mut self) {
-        let in_flight = self.loading.take().is_some();
+        self.loading = None;
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::SeqCst);
-            self.generation += 1;
-        } else if in_flight {
             self.generation += 1;
         }
     }

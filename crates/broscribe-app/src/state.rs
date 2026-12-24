@@ -3249,8 +3249,12 @@ impl AppState {
         let changed = self
             .last_index
             .as_ref()
-            // The first page may still be in flight from an older snapshot.
-            .map_or_else(|| self.search.generation() > 0, |last| *last != next);
+            // The first page may still be in flight from an older snapshot, or
+            // deferred while Today/Review already read counts from it.
+            .map_or_else(
+                || self.search.generation() > 0 || self.search_refresh_pending,
+                |last| *last != next,
+            );
         self.last_index = Some(next);
         if changed {
             self.library_changed(
@@ -4046,6 +4050,44 @@ mod tests {
         assert!(observe(cx) > generation);
         state.read_with(cx, |s, _| {
             assert_eq!(s.search().results()[0].title.as_deref(), Some("After"))
+        });
+
+        // On Today with a deferred Meetings search (generation == 0), initial
+        // reconcile_index must still refresh Today/Review counts without starting Meetings search.
+        let today_dir = tempfile::tempdir().unwrap();
+        let today_state = new_state(cx, today_dir.path());
+        today_state.update(cx, |s, cx| s.refresh_all(cx));
+        cx.run_until_parked();
+        let today_lib = today_state.read_with(cx, |s, _| s.library().clone());
+        let today_root = today_lib.root().to_owned();
+        let m2 = Meeting::new(
+            today_lib.new_meeting_id().unwrap(),
+            Source::Import,
+            schema::now(),
+        );
+        broscribe_core::ops::with_index(&today_lib, |tx, index| {
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            index.upsert_meeting(tx, &m2)
+        })
+        .unwrap();
+        let rev = Index::open_unmigrated(&today_root)
+            .unwrap()
+            .read_revision()
+            .unwrap();
+        let before_rev = today_state.read_with(cx, |s, _| s.meetings_revision());
+        let refreshed = today_state.update(cx, |s, cx| {
+            s.reconcile_index(today_root.clone(), Some(rev), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            refreshed,
+            "initial reconcile_index on Today must refresh when search is deferred"
+        );
+        today_state.read_with(cx, |s, _| {
+            assert_eq!(s.search().generation(), 0);
+            assert!(s.meetings_revision() > before_rev);
+            assert_eq!(s.meetings_count(), Some(1));
         });
     }
 

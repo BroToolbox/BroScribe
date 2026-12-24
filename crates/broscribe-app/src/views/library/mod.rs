@@ -773,7 +773,7 @@ pub struct LibraryView {
     filters_open: bool,
     focus_first_filter: bool,
     selected_id: Option<MeetingId>,
-    pending_delete_selection: Option<MeetingId>,
+    pending_delete_selection: Option<(MeetingId, [Option<MeetingId>; 2])>,
     scroll: VirtualListScrollHandle,
     sizes: Rc<Vec<Size<Pixels>>>,
     measured: Option<(Pixels, bool, bool)>,
@@ -1420,9 +1420,14 @@ impl LibraryView {
         !self.rows.is_empty()
     }
 
-    pub(crate) fn select_after_deleting(&mut self, id: &MeetingId, cx: &mut Context<Self>) {
+    pub(crate) fn select_after_deleting(
+        &mut self,
+        id: &MeetingId,
+        neighbours: [Option<MeetingId>; 2],
+        cx: &mut Context<Self>,
+    ) {
         if self.rows.is_empty() {
-            self.pending_delete_selection = Some(id.clone());
+            self.pending_delete_selection = Some((id.clone(), neighbours));
             self.selected = None;
             self.selected_id = None;
             cx.notify();
@@ -1821,10 +1826,14 @@ impl LibraryView {
                 self.selected_id = self.selected.and_then(meeting_at);
             }
             if search.lists_current_query()
-                && let Some(deleted_id) = self.pending_delete_selection.take()
+                && let Some((deleted_id, neighbours)) = self.pending_delete_selection.take()
             {
                 let row = meeting_row(&self.rows, hits, &deleted_id);
-                self.selected = next_meeting_row(&self.rows, row, true)
+                self.selected = neighbours
+                    .iter()
+                    .flatten()
+                    .find_map(|id| meeting_row(&self.rows, hits, id))
+                    .or_else(|| next_meeting_row(&self.rows, row, true))
                     .or_else(|| row.and_then(|row| next_meeting_row(&self.rows, Some(row), false)));
                 self.selected_id = self.selected.and_then(meeting_at);
             }
