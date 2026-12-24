@@ -326,14 +326,26 @@ impl ImportSheet {
         }
     }
 
-    pub(super) fn update_result_find(&mut self, cx: &mut Context<Self>) {
-        let raw = self.result_find.read(cx).value();
-        let query = broscribe_core::names::fold_search_text(&raw);
-        let locale = i18n::locale(cx);
-        let Flow::Result {
+    fn reveal_result_find(&mut self) {
+        if let Flow::Result {
             lines, first, find, ..
         } = &mut self.flow
-        else {
+            && let Some(target) = find.active_line()
+        {
+            let page_start = (target / RESULT_PAGE) * RESULT_PAGE;
+            if page_start < lines.len() && *first != page_start {
+                *first = page_start;
+                self.text_scroll.set_offset(Default::default());
+            }
+            self.text_scroll.scroll_to_item(target - *first);
+        }
+    }
+
+    pub(super) fn update_result_find(&mut self, cx: &mut Context<Self>) {
+        let raw = self.result_find.read(cx).value();
+        let query = broscribe_core::names::fold_search_text(raw.trim());
+        let locale = i18n::locale(cx);
+        let Flow::Result { lines, find, .. } = &mut self.flow else {
             return;
         };
         let previous = find.active_line();
@@ -365,22 +377,13 @@ impl ImportSheet {
                 .and_then(|line_ix| find.hits.iter().position(|&hit| hit == line_ix))
                 .unwrap_or(0);
             find.index = Some(index);
-            let target = find.hits[index];
-            let page_start = (target / RESULT_PAGE) * RESULT_PAGE;
-            if *first != page_start {
-                *first = page_start;
-                self.text_scroll.set_offset(Default::default());
-            }
-            self.text_scroll.scroll_to_item(target - *first);
+            self.reveal_result_find();
         }
         cx.notify();
     }
 
     pub(super) fn step_result_find(&mut self, next: bool, cx: &mut Context<Self>) {
-        let Flow::Result {
-            lines, first, find, ..
-        } = &mut self.flow
-        else {
+        let Flow::Result { find, .. } = &mut self.flow else {
             return;
         };
         let len = find.hits.len();
@@ -394,13 +397,7 @@ impl ImportSheet {
             (None, false) => len - 1,
         };
         find.index = Some(index);
-        let target = find.hits[index];
-        let page_start = (target / RESULT_PAGE) * RESULT_PAGE;
-        if page_start < lines.len() && *first != page_start {
-            *first = page_start;
-            self.text_scroll.set_offset(Default::default());
-        }
-        self.text_scroll.scroll_to_item(target - *first);
+        self.reveal_result_find();
         cx.notify();
     }
 }

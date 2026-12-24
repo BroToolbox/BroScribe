@@ -2852,8 +2852,13 @@ mod tests {
         })
         .unwrap();
         let now = broscribe_core::schema::now();
+        let special_topic = "Q4 100% / C++ & 'café'";
         let topics = [
-            vec!["Renewal pricing".to_owned()],
+            vec![
+                "   ".to_owned(),
+                "Renewal pricing".to_owned(),
+                special_topic.to_owned(),
+            ],
             vec!["Enterprise renewal pricing Q4".to_owned()],
             vec!["Release notes".to_owned()],
         ];
@@ -3023,6 +3028,52 @@ mod tests {
             state.read_with(visual, |state, _| state.search().results().len()),
             3
         );
+
+        // Special-character topic chip escapes SQL LIKE wildcards, punctuation, quotes, and accents.
+        state.update(visual, |s, cx| {
+            s.navigate(crate::state::Route::meeting(ids[0].clone()), cx)
+        });
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let meeting = main.read(cx).meeting_view().unwrap().clone();
+            meeting.update(cx, |view, cx| view.open_about_topics_for_test(cx));
+        });
+        let special_point = visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("overview-topic-link-2").is_empty(),
+                "whitespace-only topic must be filtered out"
+            );
+            assert_eq!(
+                tree.read(tree.find("overview-topic-link-1")),
+                (
+                    "Link",
+                    "Show meetings with topics containing Q4 100% / C++ & 'café'"
+                )
+            );
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|part| part.to_string() == "overview-topic-link-1")
+                })
+                .expect("special topic link bounds")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(special_point, gpui::Modifiers::none());
+        visual.run_until_parked();
+        state.read_with(visual, |state, _| {
+            assert_eq!(state.route(), &crate::state::Route::Meetings);
+            let found: Vec<_> = state
+                .search()
+                .results()
+                .iter()
+                .map(|h| h.meeting_id.clone())
+                .collect();
+            assert_eq!(found, vec![ids[0].clone()]);
+        });
     }
 
     fn largest_meetings_window<'a>(

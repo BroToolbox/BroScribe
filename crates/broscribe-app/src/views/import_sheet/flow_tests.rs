@@ -26,6 +26,10 @@ fn click(visual: &mut VisualTestContext, id: &str) {
 }
 
 fn prepare(spec: &Value, kind: ImportKind) -> Value {
+    prepare_with(spec, kind, |_| {})
+}
+
+fn prepare_with(spec: &Value, kind: ImportKind, edit: impl FnOnce(&mut Meeting)) -> Value {
     let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
     m.import_kind = kind;
     for i in 0..28 {
@@ -52,6 +56,7 @@ fn prepare(spec: &Value, kind: ImportKind) -> Value {
         m.segments[3].track = "mic".into();
         m.segments[3].speaker = Some(mic);
     }
+    edit(&mut m);
     let file = json!({"meeting":m,"sha256":"abc","bytes":42});
     std::fs::write(spec["out"].as_str().unwrap(), file.to_string()).unwrap();
     json!({"out":spec["out"],"sha256":"abc","bytes":42})
@@ -618,30 +623,11 @@ fn temporary_result_find_matches_folded_text_across_pages_and_clears_on_reset(
             return Ok(json!({}));
         }
         let spec: Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
-        let mut m = Meeting::new(MeetingId::random(), Source::Import, now());
-        m.import_kind = ImportKind::OtherAudio;
-        for i in 0..28 {
-            let text = match i {
-                2 => "Opening café briefing".to_owned(),
-                26 => "Follow-up CAFE budget".to_owned(),
-                27 => "Final Café sign-off".to_owned(),
-                _ => format!("Synthetic line {i}"),
-            };
-            m.segments.push(Segment {
-                id: i,
-                track: "track".into(),
-                speaker: None,
-                start: i as f64,
-                end: i as f64 + 1.,
-                text,
-                original_text: None,
-                words: vec![],
-                speech_overlap: vec![],
-            });
-        }
-        let file = json!({"meeting": m, "sha256": "abc", "bytes": 42});
-        std::fs::write(spec["out"].as_str().unwrap(), file.to_string()).unwrap();
-        Ok(json!({"out": spec["out"], "sha256": "abc", "bytes": 42}))
+        Ok(prepare_with(&spec, ImportKind::OtherAudio, |m| {
+            m.segments[2].text = "Opening café briefing".into();
+            m.segments[26].text = "Follow-up CAFE budget".into();
+            m.segments[27].text = "Final Café sign-off".into();
+        }))
     });
     let before_ids = lib.list_meeting_ids().unwrap();
     let (sheet, visual) = kit::root_window(cx, 1280., 1100., |window, cx| {
@@ -703,6 +689,37 @@ fn temporary_result_find_matches_folded_text_across_pages_and_clears_on_reset(
         let tree = ui::a11y_tree::draw_and_read(window, cx);
         assert_eq!(tree.read(tree.find("import-find-status")).1, "2 of 3");
     });
+
+    // Leading/trailing spaces trim like MeetingView::update_find; whitespace-only produces no status.
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("  cafe  ", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "2 of 3");
+    });
+    find_input.update_in(visual, |input, window, cx| {
+        input.replace_all("budget ", window, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = ui::a11y_tree::draw_and_read(window, cx);
+        assert_eq!(tree.read(tree.find("import-find-status")).1, "1 of 1");
+    });
+    for blank in [" ", "   "] {
+        find_input.update_in(visual, |input, window, cx| {
+            input.replace_all(blank, window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("import-find-status").is_empty(),
+                "blank query {blank:?} must not match or show No matches"
+            );
+        });
+    }
 
     // No-match query shows status and disables step buttons.
     find_input.update_in(visual, |input, window, cx| {

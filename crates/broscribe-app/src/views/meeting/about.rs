@@ -280,7 +280,9 @@ impl MeetingView {
                         result.map_or(0, |result| result.actions.len())
                             + data.linked_actions.unwrap_or(0),
                     ),
-                    Section::Topics => result.map(|result| result.topics.len()),
+                    Section::Topics => {
+                        result.map(|result| overview::visible_topics(result).count())
+                    }
                     _ => None,
                 }
                 .filter(|count| *count > 0);

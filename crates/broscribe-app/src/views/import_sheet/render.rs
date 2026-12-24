@@ -4,7 +4,7 @@ use super::*;
 use crate::i18n::{PluralKey, t};
 use crate::ui::{Spoken as _, brand::brand, icons};
 use broscribe_core::export::ExportFormat;
-use gpui::{AnyElement, assets::IconName, rems};
+use gpui::{AnyElement, StyledText, assets::IconName, px, rems};
 use kit::{ActionStyle, ActionVariant, StatusKind};
 
 fn row() -> Div {
@@ -948,21 +948,34 @@ impl ImportSheet {
             } else {
                 words.clone()
             };
+            let word_element = if !find.query.is_empty() && (is_current_match || is_match) {
+                let style = crate::ui::rich_text::find_hit_style(cx);
+                let ranges = broscribe_core::names::folded_match_ranges(&words, &find.query);
+                StyledText::new(words)
+                    .with_highlights(ranges.into_iter().map(|range| (range, style)))
+                    .into_any_element()
+            } else {
+                words.into_any_element()
+            };
             text = text.child(
                 div()
+                    .relative()
                     .flex()
                     .gap(kit::SPACE_2)
+                    .px(kit::SPACE_2)
+                    .py_0p5()
+                    .rounded(kit::RADIUS_SMALL)
                     .when(is_current_match, |row| {
-                        row.px(kit::SPACE_1)
-                            .py_0p5()
-                            .rounded(kit::RADIUS_SMALL)
-                            .bg(cx.theme().list_active)
-                    })
-                    .when(is_match, |row| {
-                        row.px(kit::SPACE_1)
-                            .py_0p5()
-                            .rounded(kit::RADIUS_SMALL)
-                            .bg(cx.theme().muted)
+                        row.bg(cx.theme().list_active).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0p5()
+                                .bottom_0p5()
+                                .w(px(3.))
+                                .rounded_full()
+                                .bg(brand(cx).selection_mark),
+                        )
                     })
                     .child(
                         text_line(("import-timestamp", index), Role::Label, line.timestamp())
@@ -977,7 +990,7 @@ impl ImportSheet {
                             .min_w_0()
                             .whitespace_normal()
                             .text_role(TextRole::Body)
-                            .child(words),
+                            .child(word_element),
                     ),
             );
         }
