@@ -20,8 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use broscribe_core::config::{Config, ProviderConsent, SearchDestination};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::{
-    Index, PendingWindowRef, QueryVector, RebuildReport, SearchMode, SearchQuery,
-    VECTOR_F32_MIGRATION_BATCH, VectorCache,
+    Index, PendingWindowRef, QueryVector, RebuildReport, SearchMode, SearchQuery, VectorCache,
 };
 use broscribe_core::{Error, Library, MeetingId, Result};
 use broscribe_models::llm::http::api_key_secret;
@@ -294,10 +293,49 @@ impl Default for EmbeddingApproval<'_> {
     }
 }
 
-fn convert_legacy_vectors(lib: &Library, cancelled: Option<&AtomicBool>) -> Result<usize> {
-    VectorCache::convert_f32_in_turns(lib, VECTOR_F32_MIGRATION_BATCH, || {
+fn is_cancellation(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Service {
+            code: "interrupted" | "cancelled",
+            ..
+        }
+    )
+}
+
+fn convert_legacy_vectors(lib: &Library, cancelled: Option<&AtomicBool>) -> Result<()> {
+    let mut cursor = None;
+    match VectorCache::convert_f32_in_turns(lib, None, &mut cursor, || {
         cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst))
-    })
+    }) {
+        Ok(_) => Ok(()),
+        Err(err) if is_cancellation(&err) => Err(err),
+        Err(err) => {
+            tracing::warn!(code = err.code(), "converting legacy f32 vectors to f16");
+            Ok(())
+        }
+    }
+}
+
+fn compact_legacy_vectors(
+    lib: &Library,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    match VectorCache::compact_migrated_cache(
+        lib,
+        free_disk_bytes,
+        &[],
+        || false,
+        || cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)),
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) if is_cancellation(&err) => Err(err),
+        Err(err) => {
+            tracing::warn!(code = err.code(), "compacting migrated vector cache");
+            Ok(())
+        }
+    }
 }
 
 pub(crate) fn embed_missing_bound(
@@ -306,18 +344,7 @@ pub(crate) fn embed_missing_bound(
     meeting: Option<&MeetingId>,
     approval: EmbeddingApproval<'_>,
 ) -> Result<VectorReport> {
-    if let Err(err) = convert_legacy_vectors(lib, approval.cancelled) {
-        if matches!(
-            err,
-            Error::Service {
-                code: "interrupted" | "cancelled",
-                ..
-            }
-        ) {
-            return Err(err);
-        }
-        tracing::warn!(code = err.code(), "converting legacy f32 vectors to f16");
-    }
+    convert_legacy_vectors(lib, approval.cancelled)?;
     let snapshot = PendingEmbeddings::read(lib, embedder.model_key(), meeting)?;
     embed_pending(lib, embedder, snapshot, approval)
 }
@@ -764,6 +791,7 @@ fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<R
         snapshot,
         SearchApproval::LocalOnly,
         None,
+        |_| Ok(u64::MAX),
     )
 }
 
@@ -772,6 +800,7 @@ fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<R
 pub fn rebuild_index_checked(
     lib: &Library,
     cancelled: Option<&AtomicBool>,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
     admit: impl FnOnce() -> Result<(Option<TextModel>, String)>,
 ) -> Result<RebuildOutcome> {
     let (index, snapshot, model, approval) =
@@ -787,6 +816,7 @@ pub fn rebuild_index_checked(
         snapshot,
         SearchApproval::RebuildBound(&approval),
         cancelled,
+        free_disk_bytes,
     )
 }
 
@@ -806,23 +836,13 @@ fn complete_rebuild(
     snapshot: Option<Result<PendingEmbeddings>>,
     approval: SearchApproval<'_>,
     cancelled: Option<&AtomicBool>,
+    free_disk_bytes: impl Fn(&Path) -> Result<u64>,
 ) -> Result<RebuildOutcome> {
     let mut out = RebuildOutcome {
         index,
         ..RebuildOutcome::default()
     };
-    if let Err(err) = convert_legacy_vectors(lib, cancelled) {
-        match err {
-            Error::Service {
-                code: "interrupted" | "cancelled",
-                ..
-            } => return Err(err),
-            err => {
-                out.vectors_error = Some(err.to_string());
-                return Ok(out);
-            }
-        }
-    }
+    convert_legacy_vectors(lib, cancelled)?;
     if let Some((e, snapshot)) = embedder.zip(snapshot) {
         let approval = EmbeddingApproval {
             approval,
@@ -831,15 +851,11 @@ fn complete_rebuild(
         };
         match snapshot.and_then(|snapshot| embed_pending(lib, e, snapshot, approval)) {
             Ok(r) => out.vectors = Some(r),
-            Err(
-                err @ Error::Service {
-                    code: "interrupted" | "cancelled",
-                    ..
-                },
-            ) => return Err(err),
+            Err(err) if is_cancellation(&err) => return Err(err),
             Err(err) => out.vectors_error = Some(err.to_string()),
         }
     }
+    compact_legacy_vectors(lib, free_disk_bytes, cancelled)?;
     Ok(out)
 }
 
@@ -1643,16 +1659,21 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicUsize::new(0));
-        let err = rebuild_index_checked(&lib, Some(&cancel), || {
-            let confirmation = SearchDestination::local().preview()?.token;
-            Ok((
-                Some(TextModel::Ready(Box::new(CancellingEmbedder {
-                    cancel: Arc::clone(&cancel),
-                    calls: Arc::clone(&calls),
-                }))),
-                confirmation,
-            ))
-        })
+        let err = rebuild_index_checked(
+            &lib,
+            Some(&cancel),
+            |_| Ok(u64::MAX),
+            || {
+                let confirmation = SearchDestination::local().preview()?.token;
+                Ok((
+                    Some(TextModel::Ready(Box::new(CancellingEmbedder {
+                        cancel: Arc::clone(&cancel),
+                        calls: Arc::clone(&calls),
+                    }))),
+                    confirmation,
+                ))
+            },
+        )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1853,6 +1874,7 @@ mod tests {
         assert!(out.vectors.is_none());
         assert!(out.vectors_error.is_none());
         assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+        assert!(!VectorCache::needs_compaction(lib.root()).unwrap());
 
         let cache = VectorCache::open(lib.root()).unwrap();
         assert_eq!(cache.schema_version().unwrap().as_deref(), Some("2"));
@@ -1862,5 +1884,49 @@ mod tests {
             &query("marketing budget", SearchMode::Semantic, &fake),
         );
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn complete_rebuild_embeds_missing_windows_despite_vector_migration_failure() {
+        let (_tmp, lib) = setup();
+        let fake = FakeTextEmbedder::new("fake-text", 384);
+        let pending = Index::open_readonly(lib.root())
+            .unwrap()
+            .pending_windows(fake.model_key(), None)
+            .unwrap();
+        assert!(pending.len() >= 2);
+        // Seed all but the last window as legacy v1 f32 vectors, then force
+        // `UPDATE vectors` (used by f32->f16 conversion) to fail with a
+        // non-cancellation database error while fresh `INSERT`s still succeed.
+        let cached: Vec<(String, Vec<f32>)> = pending[..pending.len() - 1]
+            .iter()
+            .map(|w| (w.text_sha256.clone(), fake.vector(&w.text)))
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<f32>)> = cached
+            .iter()
+            .map(|(h, v)| (fake.model_key(), h.as_str(), v.clone()))
+            .collect();
+        VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+        VectorCache::install_update_blocker_for_test(lib.root());
+
+        let (index, snapshot) = lib.write(|tx| rebuild_snapshot(tx, Some(&fake))).unwrap();
+        let out = complete_rebuild(
+            &lib,
+            index,
+            Some(&fake),
+            snapshot,
+            SearchApproval::LocalOnly,
+            None,
+            |_| Err(Error::Internal("disk stats unavailable".into())),
+        )
+        .unwrap();
+        assert!(out.vectors_error.is_none());
+        let report = out.vectors.expect("embed_pending must still run");
+        assert_eq!((report.pending, report.embedded, report.stale), (1, 1, 0));
+        assert_eq!(
+            fake.calls(),
+            1,
+            "only the single missing window should reach the embedder"
+        );
     }
 }

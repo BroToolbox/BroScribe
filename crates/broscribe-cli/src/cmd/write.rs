@@ -1110,8 +1110,12 @@ pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&s
         }
     };
     let mut model_error = None;
-    let outcome =
-        broscribe_pipeline::vectors::rebuild_index_checked(&lib, Some(cancel.as_ref()), || {
+    let system = broscribe_platform_native::NativePlatform::system_info();
+    let outcome = broscribe_pipeline::vectors::rebuild_index_checked(
+        &lib,
+        Some(cancel.as_ref()),
+        |path| system.free_disk_bytes(path),
+        || {
             ctx.check_request_cancelled()?;
             if cancel.load(Ordering::SeqCst) {
                 return Err(Error::Service {
@@ -1131,7 +1135,8 @@ pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&s
             .map_err(|error| model_error = Some(error))
             .ok();
             Ok((model, bound))
-        })?;
+        },
+    )?;
     if let Some(error) = model_error {
         ctx.note(format!("note: no search vectors: {error}"));
     }

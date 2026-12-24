@@ -440,6 +440,8 @@ pub(crate) struct Shared {
     /// without sending a failure notification again after restart.
     rebuilt_stopped: Mutex<HashSet<String>>,
     index: Mutex<IndexState>,
+    system_info: Mutex<Option<Arc<dyn broscribe_platform::SystemInfo>>>,
+    vector_migration_cursor: Mutex<Option<(String, String)>>,
     /// Last issued client connection ID.
     connections: AtomicU64,
     /// The queue scheduler task; [`Daemon::finish`] awaits it, so a worker
@@ -1353,6 +1355,8 @@ impl Daemon {
                 journal_ops: Mutex::new(()),
                 rebuilt_stopped: Mutex::new(HashSet::new()),
                 index: Mutex::new(IndexState::Checking),
+                system_info: Mutex::new(None),
+                vector_migration_cursor: Mutex::new(None),
                 connections: AtomicU64::new(0),
                 scheduler_task: Mutex::new(None),
                 waiting: Mutex::new(HashMap::new()),
@@ -1400,10 +1404,27 @@ impl Daemon {
         });
     }
 
+    /// Supplies machine facts (free disk space for idle vector-cache
+    /// compaction); without it, compaction defers safely.
+    pub fn with_system_info(self, info: Arc<dyn broscribe_platform::SystemInfo>) -> Self {
+        self.set_system_info(info);
+        self
+    }
+
+    pub fn set_system_info(&self, info: Arc<dyn broscribe_platform::SystemInfo>) {
+        *lock(&self.shared.system_info) = Some(info);
+    }
+
     /// One periodic index pass ([`maintain_index`]), as the retention loop
     /// runs it. Blocking.
     pub fn maintain_index(&self) {
         maintain_index(&self.shared);
+    }
+
+    /// One idle vector-cache compaction pass ([`compact_vectors`]), as the
+    /// hourly retention loop runs it. Blocking.
+    pub fn compact_vectors(&self) {
+        compact_vectors(&self.shared);
     }
 
     pub fn state(&self) -> DaemonState {
@@ -6170,6 +6191,14 @@ fn retire_absent_discards(s: &Arc<Shared>) {
     }
 }
 
+/// Cap per `maintain_index` tick (~8,192 rows) so multi-GB libraries convert
+/// steadily in O(N) total time without stalling housekeeping.
+const DAEMON_VECTOR_BATCHES_PER_TICK: usize = 16;
+
+fn capture_busy(s: &Shared) -> bool {
+    s.is_recording() || s.checking_audio.load(Ordering::Acquire)
+}
+
 /// The periodic index pass: repairs the index unless the on-disk verdict
 /// (marks, database presence and completeness, read without a lock and
 /// never creating anything) says it is current and this agent already
@@ -6177,25 +6206,71 @@ fn retire_absent_discards(s: &Arc<Shared>) {
 /// process (a CLI write that crashed or found the library busy) left, and
 /// a missing or incomplete database of a nonempty library, are read from
 /// disk, never only from what this agent last saw. Publishes a changed
-/// state.
+/// state. Runs bounded legacy `f32`→`f16` vector conversion afterwards when
+/// idle (never while recording, and never running `VACUUM` compaction here).
 fn maintain_index(s: &Arc<Shared>) {
     retire_absent_discards(s);
-    if let Err(error) = broscribe_core::index::VectorCache::convert_f32_in_turns(
-        &s.lib,
-        broscribe_core::index::VECTOR_F32_MIGRATION_BATCH,
-        || s.shutdown.is_triggered(),
-    ) {
-        tracing::warn!(code = error.code(), "converting legacy f32 vectors to f16");
-    }
     let current = broscribe_core::index::Index::health_for(&s.lib)
         .is_ok_and(|health| !health.needs_maintenance());
     let before = lock(&s.index).clone();
-    if current && before == IndexState::Current {
+    if !(current && before == IndexState::Current) {
+        repair_index(s);
+        if *lock(&s.index) != before {
+            s.publish_state();
+        }
+    }
+    if capture_busy(s) || s.shutdown.is_triggered() {
         return;
     }
-    repair_index(s);
-    if *lock(&s.index) != before {
-        s.publish_state();
+    let mut cursor = lock(&s.vector_migration_cursor).take();
+    let res = broscribe_core::index::VectorCache::convert_f32_in_turns(
+        &s.lib,
+        Some(DAEMON_VECTOR_BATCHES_PER_TICK),
+        &mut cursor,
+        || s.shutdown.is_triggered() || capture_busy(s),
+    );
+    match res {
+        Ok(_) => *lock(&s.vector_migration_cursor) = cursor,
+        Err(error) => {
+            *lock(&s.vector_migration_cursor) = None;
+            if !matches!(
+                error,
+                Error::Service {
+                    code: "interrupted",
+                    ..
+                }
+            ) {
+                tracing::warn!(code = error.code(), "converting legacy f32 vectors to f16");
+            }
+        }
+    }
+}
+
+/// Hourly idle vector-cache compaction pass: reclaims space after `f32`→`f16`
+/// conversion when not recording and when both `.index/` and the capture
+/// journal volume have sufficient headroom.
+fn compact_vectors(s: &Arc<Shared>) {
+    if capture_busy(s) || s.shutdown.is_triggered() {
+        return;
+    }
+    let Some(info) = lock(&s.system_info).clone() else {
+        return;
+    };
+    let journal_root = s.cfg.journal_root();
+    if let Err(error) = broscribe_core::index::VectorCache::compact_migrated_cache(
+        &s.lib,
+        |path| info.free_disk_bytes(path),
+        &[journal_root.as_path()],
+        || capture_busy(s),
+        || s.shutdown.is_triggered(),
+    ) && !matches!(
+        error,
+        Error::Service {
+            code: "interrupted",
+            ..
+        }
+    ) {
+        tracing::warn!(code = error.code(), "compacting migrated vector cache");
     }
 }
 
@@ -6622,6 +6697,7 @@ async fn retention_loop(s: Arc<Shared>) {
             // Report legacy markers and sweep abandoned atomic-write temporaries.
             maintain_lifecycle(&swept);
             maintain_index(&swept);
+            compact_vectors(&swept);
         })
         .await;
         sweep_due_within(&s, s.cfg.retention_every);

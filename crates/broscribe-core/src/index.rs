@@ -84,7 +84,7 @@ pub use search::{
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub use search::{fused_ranking_calls, reset_fused_ranking_calls};
-pub use vectors::{VECTOR_F32_MIGRATION_BATCH, VECTORS_DB, VectorCache};
+pub use vectors::{COMPACT_HEADROOM_BYTES, CompactOutcome, VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::manual_actions::{self, ManualAction};

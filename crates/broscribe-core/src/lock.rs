@@ -50,6 +50,37 @@ impl LibraryLock {
     }
 }
 
+/// Non-blocking probe for whether a writer holds `<library>/.lock`.
+/// Opens the existing lock file read-only without creating it.
+pub(crate) struct WriterProbe {
+    path: std::path::PathBuf,
+    file: Option<File>,
+}
+
+impl WriterProbe {
+    pub(crate) fn new(root: &Path) -> Self {
+        let path = root.join(paths::LOCK_FILE);
+        let file = OpenOptions::new().read(true).open(&path).ok();
+        Self { path, file }
+    }
+
+    pub(crate) fn is_active(&mut self) -> bool {
+        if self.file.is_none() {
+            self.file = OpenOptions::new().read(true).open(&self.path).ok();
+        }
+        let Some(file) = &self.file else {
+            return false;
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) | Err(TryLockError::Error(_)) => true,
+        }
+    }
+}
+
 /// Lease bookkeeping lock on `<library>/.queue/.lock`, separate from the
 /// library lock so heartbeats and fresh claims can run during library writes.
 ///
@@ -246,6 +277,19 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(200));
         drop(guard);
         LibraryLock::acquire(dir.path(), Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn writer_probe_observes_library_lock_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut probe = WriterProbe::new(dir.path());
+        assert!(!probe.is_active());
+        assert!(!dir.path().join(paths::LOCK_FILE).exists());
+
+        let guard = LibraryLock::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(probe.is_active());
+        drop(guard);
+        assert!(!probe.is_active());
     }
 
     #[test]

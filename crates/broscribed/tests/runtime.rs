@@ -2495,3 +2495,157 @@ async fn current_thread_runtime_smoke_covers_background_status_subscribe_and_acc
     drop(sub);
     d.finish().await;
 }
+
+#[tokio::test]
+async fn maintain_index_recovers_hot_vector_journal_and_defers_migration_while_recording() {
+    use broscribe_core::index::{
+        COMPACT_HEADROOM_BYTES, Index, QueryVector, SearchMode, SearchQuery, VectorCache,
+    };
+    use broscribe_core::schema::{Meeting, Segment, Source};
+    use broscribe_platform::fakes::FakeSystemInfo;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = daemon(tmp.path());
+    let lib = profile_library(tmp.path());
+
+    // 1. Seed a meeting and a genuine hot rollback journal on vectors.sqlite.
+    let mut m = Meeting::new(
+        broscribe_core::MeetingId::parse("m-000001").unwrap(),
+        Source::Import,
+        broscribe_core::schema::now(),
+    );
+    m.title = Some("Budget planning review".into());
+    m.segments.push(Segment {
+        id: 1,
+        track: "system".into(),
+        speaker: None,
+        start: 0.0,
+        end: 3.0,
+        text: "Quarterly budget approved for Lisbon office.".into(),
+        original_text: None,
+        words: vec![],
+        speech_overlap: vec![],
+    });
+    lib.write(|tx| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        Index::rebuild(tx)
+    })
+    .unwrap();
+    let hash = Index::open_readonly(lib.root())
+        .unwrap()
+        .pending_windows("m", None)
+        .unwrap()[0]
+        .text_sha256
+        .clone();
+    let mut unit = vec![0.0f32; 1024];
+    unit[0] = 1.0;
+    VectorCache::seed_hot_rollback_journal_for_test(
+        lib.root(),
+        &[("m", &hash, unit.clone())],
+        true,
+    );
+    assert!(!Index::open_readonly(lib.root()).unwrap().vectors_attached());
+
+    // `maintain_index` recovers the hot journal so semantic search answers again.
+    d.maintain_index();
+    let idx = Index::open_readonly(lib.root()).unwrap();
+    assert!(idx.vectors_attached());
+    let hits = idx
+        .search(&SearchQuery {
+            text: Some("budget".into()),
+            mode: SearchMode::Semantic,
+            query_vector: Some(QueryVector {
+                model: "m".into(),
+                vector: unit.clone(),
+            }),
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    drop(idx);
+
+    // 2. Seed legacy v1 f32 vectors AND delete broscribe.sqlite (stale index),
+    //    then start a live recording.
+    let mut v1_entries: Vec<(String, String, Vec<f32>)> = vec![("m".into(), hash, unit)];
+    for i in 0..35usize {
+        let mut v = vec![0.0f32; 1024];
+        v[i % 1024] = 1.0;
+        v1_entries.push(("z-pad".into(), format!("pad-{i:04}"), v));
+    }
+    let borrowed: Vec<(&str, &str, Vec<f32>)> = v1_entries
+        .iter()
+        .map(|(m, h, v)| (m.as_str(), h.as_str(), v.clone()))
+        .collect();
+    VectorCache::seed_v1_f32_for_test(lib.root(), &borrowed);
+    let _ = std::fs::remove_file(Index::path(lib.root()));
+    assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+    let started = d
+        .handle(Request::new(Call::RecordStart(Default::default())))
+        .await;
+    assert!(started.outcome.is_ok());
+
+    // While recording: maintain_index STILL repairs the stale index, but does
+    // NOT convert f32 vectors and compact_vectors does NOT compact.
+    d.set_system_info(Arc::new(FakeSystemInfo::default()));
+    d.maintain_index();
+    assert_eq!(d.state().index, IndexState::Current);
+    assert!(Index::path(lib.root()).is_file());
+    assert!(
+        VectorCache::needs_f32_conversion(lib.root()).unwrap(),
+        "vector conversion must not run while recording"
+    );
+    d.compact_vectors();
+    assert!(VectorCache::needs_f32_conversion(lib.root()).unwrap());
+
+    // Stop recording: now maintain_index converts f32->f16, sets compact flag,
+    // and does NOT run compaction even with low disk space.
+    let stopped = d.handle(stop_active(&d)).await;
+    assert!(stopped.outcome.is_ok());
+    let size_before_compact = std::fs::metadata(VectorCache::path(lib.root()))
+        .unwrap()
+        .len();
+    d.set_system_info(Arc::new(FakeSystemInfo {
+        free_disk_bytes: COMPACT_HEADROOM_BYTES / 2,
+        ..FakeSystemInfo::default()
+    }));
+    d.maintain_index();
+    assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+    assert!(
+        VectorCache::needs_compaction(lib.root()).unwrap(),
+        "maintain_index must leave compaction to the hourly pass"
+    );
+
+    // 3. Hourly compaction defers on low FakeSystemInfo free space, defers while
+    //    recording even with ample free space, and compacts once idle with headroom.
+    d.compact_vectors();
+    assert!(
+        VectorCache::needs_compaction(lib.root()).unwrap(),
+        "compaction must defer when free_disk_bytes < file + 1 GiB"
+    );
+    d.set_system_info(Arc::new(FakeSystemInfo {
+        free_disk_bytes: size_before_compact + COMPACT_HEADROOM_BYTES + 1024,
+        ..FakeSystemInfo::default()
+    }));
+    let started_again = d
+        .handle(Request::new(Call::RecordStart(Default::default())))
+        .await;
+    assert!(started_again.outcome.is_ok());
+    d.compact_vectors();
+    assert!(
+        VectorCache::needs_compaction(lib.root()).unwrap(),
+        "compaction must defer while recording even with ample free space"
+    );
+    let stopped_again = d.handle(stop_active(&d)).await;
+    assert!(stopped_again.outcome.is_ok());
+    d.compact_vectors();
+    assert!(!VectorCache::needs_compaction(lib.root()).unwrap());
+    let size_after_compact = std::fs::metadata(VectorCache::path(lib.root()))
+        .unwrap()
+        .len();
+    assert!(
+        size_after_compact < size_before_compact,
+        "expected shrink: before={size_before_compact} after={size_after_compact}"
+    );
+}
