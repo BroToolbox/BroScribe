@@ -305,7 +305,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         checks,
         json!({
             "alerts": [], "groups": [], "compared": 0, "unreadable_meetings": 0,
-            "saved_voices": {"samples": [], "checked": 0, "unreadable_profiles": 0}
+            "saved_voices": {"samples": [], "checked": 0, "unreadable_meetings": 0, "unreadable_profiles": 0}
         })
     );
 

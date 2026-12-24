@@ -534,10 +534,50 @@ fn one_keep_answers_both_checks_of_a_sample_or_neither() {
     assert_eq!(old[0], shown()[0]);
     assert!(keep(&old).is_err());
     assert_eq!(kept(), 0);
-    let mut undo = keep(&shown()).unwrap().1.unwrap();
+    // Remove asks for both as well, and that neither was kept meanwhile.
+    let [sound, line] = shown();
+    let open =
+        |decisions: &[SampleOutlierDecision]| check_sample_open(&lib, decisions, &config).is_ok();
+    let both = [sound.clone(), line.clone()];
+    assert!(open(&both) && !open(&old));
+    for one in [&sound, &line] {
+        let mut undo = keep(std::slice::from_ref(one)).unwrap().1.unwrap();
+        assert!(!open(&both));
+        undo.replay(&lib, false).unwrap();
+    }
+    let mut undo = keep(&both).unwrap().1.unwrap();
     assert_eq!(kept(), 2);
     undo.replay(&lib, false).unwrap();
     assert_eq!(kept(), 0);
+    // With a reference less nothing sounds different any more.
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&ana)?;
+        prints.embeddings.pop();
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    assert!(!open(&both) && open(&[line]));
+}
+
+#[test]
+fn a_meeting_that_cannot_be_read_is_counted_and_one_that_is_gone_is_not() {
+    let m = mixed_meeting();
+    let sample = source(&m, VoiceprintKind::Confirmation, 10.0, 20.0);
+    let mut gone = sample.clone();
+    gone.meeting_id = Some(mid(MB));
+    let (_tmp, lib) = library(&m, &[sample.clone(), sample, gone]);
+    let found = || {
+        let found = check_saved_voices(&lib, None, MODEL).unwrap();
+        (
+            found.checked,
+            found.samples.len(),
+            found.unreadable_meetings,
+        )
+    };
+    assert_eq!(found(), (2, 1, 0));
+    let dirs = lib.list_meeting_dirs().unwrap();
+    std::fs::write(dirs[0].join("meeting.json"), "{").unwrap();
+    assert_eq!(found(), (0, 3, 1));
 }
 
 #[test]

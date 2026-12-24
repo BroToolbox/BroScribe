@@ -2589,6 +2589,7 @@
   "feedback.cause.reauth": "Entre novamente na sua conta.",
   "feedback.cause.recording_changed": "O arquivo da gravação foi substituído. Coloque o original de volta ou importe o novo.",
   "feedback.cause.refusal": "O BroScribe não conseguiu concluir a solicitação.",
+  "feedback.cause.sample_changed": "A amostra de voz ou os dados da verificação mudaram. Verifique de novo.",
   "feedback.cause.search_changed": "A autorização da busca mudou. Revise as configurações de busca e tente novamente.",
   "feedback.cause.settings": "Não foi possível ler o arquivo de configurações do BroScribe. Corrija ou remova o arquivo e tente novamente.",
   "feedback.cause.tool_failed": "O BroScribe não conseguiu iniciar a ferramenta de linha de comando.",
@@ -5363,7 +5364,7 @@
   "people.state.sample_restored": "Amostra de voz restaurada.",
   "people.state.undo_remove_failed": "Não foi possível desfazer a remoção da amostra de voz.",
   "people.state.removed": "Amostra de voz removida. Verificando os outros falantes.",
-  "people.state.removed_meeting": "Amostra de voz removida. A gravação e o nome continuam. Para aprender com ela de novo, nomeie o falante outra vez na reunião.",
+  "people.state.removed_meeting": "Amostra de voz removida. Nada mais muda na reunião. Enquanto a gravação estiver disponível, nomear o falante outra vez salva uma nova amostra.",
   "people.state.checking_voices": "Verificando vozes salvas…",
   "people.state.check_voices_failed": "Não foi possível verificar as vozes salvas.",
   "people.state.voices_checked": {

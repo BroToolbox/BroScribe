@@ -48,18 +48,23 @@ pub(super) fn voices_checked(result: &Result<ops::SavedVoices>, cx: &App) -> (St
             let unchecked = found.samples.iter().filter(|s| is_unchecked(s)).count();
             let words = |key, n: usize| i18n::plural(key, n as u64, cx);
             let mut all = vec![words(PluralKey::PeopleStateVoicesChecked, found.checked)];
-            let unreadable = found.unreadable_profiles;
             if found.checked > 0 {
                 all.push(words(PluralKey::PeopleStateVoicesOpen, open));
             }
             if unchecked > 0 {
                 all.push(words(PluralKey::PeopleStateVoicesUnchecked, unchecked));
             }
-            if unreadable > 0 {
-                all.push(words(PluralKey::PeopleSectionSkippedProfiles, unreadable));
+            let (meetings, profiles) = (found.unreadable_meetings, found.unreadable_profiles);
+            for (key, n) in [
+                (PluralKey::PeopleSectionSkippedMeetings, meetings),
+                (PluralKey::PeopleSectionSkippedProfiles, profiles),
+            ] {
+                if n > 0 {
+                    all.push(crate::jobs::sentence(&words(key, n)));
+                }
             }
-            // One that cannot be checked is nothing to act on.
-            let kind = match open + unreadable {
+            // One of unknown origin is nothing to act on.
+            let kind = match open + meetings + profiles {
                 0 => StatusKind::Done,
                 _ => StatusKind::Attention,
             };
@@ -180,10 +185,9 @@ impl PeopleView {
                     )
                 })
                 .children(detail.saved_voices.as_ref().and_then(|result| {
-                    let quiet = matches!(result, Ok(found) if !found.samples.iter().any(is_open));
                     let (kind, words) = voices_checked(result, cx);
                     let line = kit::status_line("person-voices-checked", kind, words, cx);
-                    (!quiet).then(|| line.w_full())
+                    (kind != StatusKind::Done).then(|| line.w_full())
                 }))
         };
         section
@@ -1258,7 +1262,8 @@ impl PeopleView {
             })
         });
         let outlier = sample.outlier.iter().map(|outlier| outlier.decision());
-        let decisions: Vec<_> = outlier.chain(saved.clone()).collect();
+        let decisions: Vec<_> = outlier.chain(saved).collect();
+        let shown = decisions.clone();
         let keep_outlier = (!decisions.is_empty()).then(|| {
             let person_id = person_id.clone();
             button(
@@ -1295,7 +1300,7 @@ impl PeopleView {
                     this.remove_sample(
                         remove_person.clone(),
                         remove_sample_id.clone(),
-                        saved.clone(),
+                        shown.clone(),
                         in_meeting,
                         window,
                         cx,

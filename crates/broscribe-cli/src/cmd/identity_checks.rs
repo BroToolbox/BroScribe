@@ -197,10 +197,14 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 checks.unreadable_meetings
             )?;
         }
-        let saved = found.saved_voices.unreadable_profiles;
-        for (n, check) in [(checks.unreadable_profiles, "names"), (saved, "saved samples")] {
+        let saved = &found.saved_voices;
+        for (n, what, check) in [
+            (checks.unreadable_profiles, "profiles", "names"),
+            (saved.unreadable_profiles, "profiles", "saved samples"),
+            (saved.unreadable_meetings, "meetings", "saved samples"),
+        ] {
             if n > 0 {
-                writeln!(out, "{n} profiles could not be read to check {check}.")?;
+                writeln!(out, "{n} {what} could not be read to check {check}.")?;
             }
         }
         Ok(())

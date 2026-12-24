@@ -63,8 +63,8 @@ pub(crate) use identity_review::GroupEvidence;
 
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
-    RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
-    check_sample_decision, identity_checks, identity_checks_for_person_indexed,
+    RemoveSampleOutcome, RemoveSamplePreview, SAMPLE_CHANGED, SampleOutlier, SampleOutlierDecision,
+    check_sample_open, identity_checks, identity_checks_for_person_indexed,
     identity_checks_indexed, identity_checks_indexed_with_clips, is_live_auto_sample,
     is_live_auto_sample_in_meeting, keep_identification, keep_sample, keep_sample_outlier,
     remove_voice_sample, remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,

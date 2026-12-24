@@ -2646,6 +2646,7 @@
   "feedback.cause.reauth": "You need to sign in again.",
   "feedback.cause.recording_changed": "The recording file was replaced. Put the original back, or import the new one.",
   "feedback.cause.refusal": "BroScribe couldn't complete this request.",
+  "feedback.cause.sample_changed": "The voice sample or its evidence changed. Check it again.",
   "feedback.cause.search_changed": "Search approval changed. Review Search settings and try again.",
   "feedback.cause.settings": "BroScribe's settings file can't be read. Fix or remove it, then try again.",
   "feedback.cause.tool_failed": "BroScribe's command-line tool couldn't start.",
@@ -5570,7 +5571,7 @@
   "people.state.sample_restored": "Voice sample restored.",
   "people.state.undo_remove_failed": "Couldn't undo removing the voice sample.",
   "people.state.removed": "Voice sample removed. Checking other speakers.",
-  "people.state.removed_meeting": "Voice sample removed. The recording and the name stay. To learn from it again, name the speaker again in the meeting.",
+  "people.state.removed_meeting": "Voice sample removed. Nothing else in the meeting changes. While its recording is available, naming the speaker again saves a new sample.",
   "people.state.checking_voices": "Checking saved voices…",
   "people.state.check_voices_failed": "Couldn’t check saved voices.",
   "people.state.voices_checked": {

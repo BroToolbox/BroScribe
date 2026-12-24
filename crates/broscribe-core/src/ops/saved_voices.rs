@@ -12,7 +12,7 @@ use super::{
     review_voice_files::read_person_name, sample_of_speaker, transcript_edits as ranges,
 };
 use crate::{
-    Library, MeetingId, PersonId, Result, SpeakerId,
+    Error, Library, MeetingId, PersonId, Result, SpeakerId,
     schema::{
         Assignment, Meeting, Speaker, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
     },
@@ -59,6 +59,8 @@ pub struct SavedVoices {
     pub samples: Vec<SavedVoice>,
     /// Samples compared with their meeting, those without a doubt included.
     pub checked: usize,
+    /// Meetings of samples that are there but cannot be read.
+    pub unreadable_meetings: usize,
     pub unreadable_profiles: usize,
 }
 
@@ -125,8 +127,14 @@ pub fn check_saved_voices_while(
     let lookup = lib.meeting_lookup_tolerant()?;
     for (id, prints) in by_meeting {
         go_on()?;
-        let meeting = id.and_then(|id| lookup.load_without_words(&id).ok());
-        let meeting = meeting.map(scene);
+        let meeting = match id.map(|id| lookup.load_without_words(&id)) {
+            Some(Ok(meeting)) => Some(scene(meeting)),
+            None | Some(Err(Error::NotFound(_))) => None,
+            Some(Err(_)) => {
+                out.unreadable_meetings += 1;
+                None
+            }
+        };
         for (ix, print) in prints {
             let found = examine(meeting.as_ref(), &people[ix], &print)?;
             out.checked += usize::from(found.as_ref().is_none_or(|f| f.revision.is_some()));
@@ -306,21 +314,21 @@ fn seconds(ranges: &[[f64; 2]]) -> f64 {
     ranges.iter().map(|[a, b]| b - a).sum()
 }
 
-/// How keeping the doubt of `decision` is saved. Reads only that sample and
-/// its meeting.
+/// How keeping the doubt of `decision` is saved and whether it is kept
+/// already. Reads only that sample and its meeting.
 pub(super) fn kept_entry(
     lib: &Library,
     decision: &SampleOutlierDecision,
     model: &str,
-) -> Result<(String, checks::KeptValue)> {
+) -> Result<(String, checks::KeptValue, bool)> {
     let (profile, prints) = load(lib, &decision.person_id, model)?;
     let print = prints.iter().find(|p| p.id == decision.sample_id);
     let print = print.ok_or_else(checks::sample_changed)?;
     let id = print.source.meeting_id.as_ref();
     let meeting = id.and_then(|id| lib.load_meeting_without_words(id).ok());
     let found = examine(meeting.map(scene).as_ref(), &profile, print)?;
-    if found.and_then(|f| f.revision).as_ref() != Some(&decision.revision) {
-        return Err(checks::sample_changed());
-    }
-    Ok(checks::saved_voice_entry(print, &decision.revision))
+    let shown = |f: &SavedVoice| f.revision.as_ref() == Some(&decision.revision);
+    let found = found.filter(shown).ok_or_else(checks::sample_changed)?;
+    let (key, value) = checks::saved_voice_entry(print, &decision.revision);
+    Ok((key, value, found.kept))
 }

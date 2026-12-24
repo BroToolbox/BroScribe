@@ -2610,6 +2610,7 @@ impl PeopleView {
                             ImageSource::Image(image).remove_asset(cx);
                         }
                         view.people = people;
+                        view.match_saved_voices(cx);
                         view.index_contacts(cx);
                         // Invalidate any lazy photo batch spawned while the
                         // previous list was still visible during reload.
@@ -2767,6 +2768,7 @@ impl PeopleView {
         self.detail_error = None;
         self.detail_loading = false;
         self.detail_generation += 1;
+        self.detail_voice_check = None;
         if let Some(cancel) = &self.detail_reader {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2885,16 +2887,7 @@ impl PeopleView {
         let scroll = self.list_scroll.logical_scroll_top();
         self.visible_rows =
             person_picker::matching_people(&self.people_index, &self.search.read(cx).value());
-        // Every reload and every answer of a check comes by here. Only people
-        // listed now keep an entry, so a removal, Forget, a merge or a late
-        // answer leaves no count or name behind.
-        if self.voices_model != self.state.read(cx).config().profile.speaker_embedding {
-            self.saved_voices = None;
-        }
-        if let Some(Ok(found)) = &mut self.saved_voices {
-            let listed = self.people.iter().filter(|row| row.voice_samples > 0);
-            let listed: HashSet<_> = listed.map(|row| &row.summary.id).collect();
-            found.samples.retain(|s| listed.contains(&s.person_id));
+        if let Some(Ok(found)) = &self.saved_voices {
             let open = found.samples.iter().filter(|s| sections::is_open(s));
             let open: HashSet<_> = open.map(|s| &s.person_id).collect();
             self.visible_rows.sort_by_key(|&ix| {
@@ -2908,6 +2901,26 @@ impl PeopleView {
                 item_ix: scroll.item_ix.min(self.visible_rows.len() - 1),
                 ..scroll
             });
+        }
+    }
+
+    /// Fits the check of everyone to a list just read, and its answer to the
+    /// list shown. The answer for one person is newer than the list and stays.
+    fn match_saved_voices(&mut self, cx: &App) {
+        let Some(Ok(found)) = self.saved_voices.as_mut().filter(|_| !self.list_loading) else {
+            return;
+        };
+        let current = self.voices_model == self.state.read(cx).config().profile.speaker_embedding;
+        let samples = self.people.iter();
+        let samples: HashMap<_, _> = samples
+            .map(|row| (&row.summary.id, row.voice_samples))
+            .collect();
+        if current && (found.samples.iter()).all(|s| samples.contains_key(&s.person_id)) {
+            found.samples.retain(|s| samples[&s.person_id] > 0);
+        } else {
+            // The samples of someone merged went elsewhere: no total is better
+            // than a wrong one.
+            self.saved_voices = None;
         }
     }
 
@@ -3419,6 +3432,7 @@ impl PeopleView {
                 } else {
                     view.voice_check = None;
                     view.saved_voices = Some(result);
+                    view.match_saved_voices(cx);
                     view.filter_rows(cx);
                     // It may have read this profile before the last decision.
                     let open = view.detail.as_ref().map(|d| d.person.id.clone());
@@ -3667,17 +3681,16 @@ impl PeopleView {
                             view.state
                                 .update(cx, |state, cx| state.refresh_review_count(cx));
                         }
-                        view.reload(cx);
                     }
                     Err(error) => {
                         if view.selected.as_ref() == Some(&person_id) {
                             view.message = Some(PeopleMessage::Failed(fail_prefix, error));
                             view.message_kind = StatusKind::Failed;
                         }
-                        // Show what it was refused for.
-                        view.reload(cx);
                     }
                 }
+                // Also after a refusal, to show what it was refused for.
+                view.reload(cx);
                 cx.notify();
             });
         })
@@ -3685,12 +3698,12 @@ impl PeopleView {
         cx.notify();
     }
 
-    /// `shown` is the doubt the user saw on the row, which must still stand.
+    /// `shown` are the doubts the user saw on the row, which must still be open.
     pub(super) fn remove_sample(
         &mut self,
         person_id: PersonId,
         sample_id: String,
-        shown: Option<ops::SampleOutlierDecision>,
+        shown: Vec<ops::SampleOutlierDecision>,
         in_meeting: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3703,9 +3716,7 @@ impl PeopleView {
                 let model = &config.profile.speaker_embedding;
                 let (outcome, edit) = ops::with_index(&lib, |tx, index| {
                     ops::record_review_edit(tx, index, model, |tx, _| {
-                        if let Some(shown) = &shown {
-                            ops::check_sample_decision(tx.library(), shown, &config)?;
-                        }
+                        ops::check_sample_open(tx.library(), &shown, &config)?;
                         ops::remove_voice_sample(tx, &target_person, &sample_id)
                     })
                 })?;

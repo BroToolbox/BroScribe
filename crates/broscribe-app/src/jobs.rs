@@ -1507,6 +1507,7 @@ pub(crate) fn known_refusal(message: &str) -> Option<Key> {
             Key::MeetingFailureTranscriptChanged
         }
         LIBRARY_SOURCE_REFUSED => Key::FeedbackCauseLibrarySource,
+        broscribe_core::ops::SAMPLE_CHANGED => Key::FeedbackCauseSampleChanged,
         _ if message
             .trim_end_matches('.')
             .ends_with(broscribe_core::ops::RECORDING_CHANGED) =>
@@ -3147,6 +3148,11 @@ mod tests {
             ] {
                 assert_eq!(text, i18n::t_in(locale, Key::FeedbackCauseRecordingChanged));
             }
+            let sample = Error::InvalidInput(broscribe_core::ops::SAMPLE_CHANGED.into());
+            assert_eq!(
+                core_user_text_in(locale, &sample),
+                i18n::t_in(locale, Key::FeedbackCauseSampleChanged)
+            );
             let private = r"C:\Users\Synthetic Name\private.wav: os error 77";
             let file = CliError::answered("io", private);
             let tool = CliError::new("io", private);

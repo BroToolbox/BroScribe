@@ -2685,6 +2685,19 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     let after_undo_keep_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
     assert!(after_undo_keep_sample.kept_sample_outliers.is_empty());
 
+    // Kept in another window meanwhile: the old Remove is refused.
+    let outlier = after_undo_keep_sample.sample_outliers[0].decision();
+    lib.write(|tx| ops::keep_sample_outlier(tx, &outlier, &config))
+        .unwrap();
+    click(&mut visual, "sample-remove-0", Role::Button);
+    people.read_with(&visual, |view, _| {
+        assert_eq!(view.message_kind, StatusKind::Failed)
+    });
+    lib.write(|tx| ops::reopen_sample_outlier(tx, &person.id, &outlier.sample_id, &model))
+        .unwrap();
+    people.update(&mut visual, |view, cx| view.reload(cx));
+    visual.run_until_parked();
+
     // Simulate an active profile-edit undo AND then remove a sample; keyboard Cmd-Z
     // must undo the newer sample removal (not the older profile edit).
     let sample_id_0 = people.read_with(&visual, |view, _| {
@@ -3128,6 +3141,16 @@ fn saved_voices_fixture(dir: &Path) -> (Library, Person, Person) {
     (lib, ana, zoe)
 }
 
+/// Leaves Zoe only the sample to check.
+fn keep_only_the_doubt(lib: &Library, zoe: &Person) {
+    lib.write(|tx| {
+        let mut prints = tx.library().load_voiceprints(&zoe.id)?;
+        prints.embeddings.retain(|p| p.id == "vp-doubt");
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+}
+
 fn voices_page(
     dir: &Path,
     lib: &Library,
@@ -3314,10 +3337,26 @@ fn saved_voices_are_checked_on_request_and_decided_on_the_person(cx: &mut TestAp
     });
     let message = people.read_with(&visual, |view, cx| view.message.as_ref().unwrap().text(cx));
     assert!(
-        message.contains("name the speaker again in the meeting"),
+        message.contains("Nothing else in the meeting changes."),
         "{message}"
     );
     assert_eq!(lib.load_voiceprints(&zoe.id).unwrap().embeddings.len(), 6);
+
+    // A meeting that is there but cannot be read is something to look at.
+    let dirs = lib.list_meeting_dirs().unwrap();
+    std::fs::write(dirs[0].join("meeting.json"), "{").unwrap();
+    people.update(&mut visual, |view, cx| view.check_saved_voices(None, cx));
+    visual.run_until_parked();
+    people.read_with(&visual, |view, cx| {
+        for found in [
+            &view.saved_voices,
+            &view.detail.as_ref().unwrap().saved_voices,
+        ] {
+            let (kind, words) = sections::voices_checked(found.as_ref().unwrap(), cx);
+            assert_eq!(kind, StatusKind::Attention, "{words}");
+            assert!(words.contains("1 meeting could not be checked."), "{words}");
+        }
+    });
 }
 
 /// The check goes on while another page is open, and its result waits.
@@ -3352,15 +3391,18 @@ fn a_check_of_saved_voices_outlives_leaving_the_page(cx: &mut TestAppContext) {
 /// the list, and an older answer does not bring them back.
 #[gpui::test]
 fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
-    for way in ["remove", "forget voice", "forget person", "another model"] {
+    for way in [
+        "remove",
+        "forget voice",
+        "forget person",
+        "merge",
+        "another model",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (lib, ana, zoe) = saved_voices_fixture(dir.path());
-        lib.write(|tx| {
-            let mut prints = tx.library().load_voiceprints(&zoe.id)?;
-            prints.embeddings.retain(|p| p.id == "vp-doubt");
-            tx.save_voiceprints(&prints)
-        })
-        .unwrap();
+        keep_only_the_doubt(&lib, &zoe);
+        let second = Person::new(PersonId::parse("p-000003").unwrap(), "Zoe Second");
+        save_people(&lib, &[&second]);
         let (app, people, mut visual) = voices_page(dir.path(), &lib, cx);
         click(&mut visual, "people-check-voices", Role::Button);
         assert_eq!(samples_to_check(&people, &visual), 1);
@@ -3382,6 +3424,23 @@ fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
                 .unwrap();
                 app.set_config(config, cx);
             }),
+            "merge" => {
+                let model = broscribe_core::config::Config::default();
+                let model = model.profile.speaker_embedding;
+                let pair = ops::PersonPair::new(second.id.clone(), zoe.id.clone());
+                let request = ops::MergePeople {
+                    keep: second.id.clone(),
+                    source: zoe.id.clone(),
+                    revision: ops::preview_person_merge(&lib, &pair, &model)
+                        .unwrap()
+                        .revision,
+                };
+                ops::with_index(&lib, |tx, index| {
+                    ops::merge_people(tx, index, &request, &model, None)
+                })
+                .unwrap();
+                people.update(&mut visual, |view, cx| view.reload(cx));
+            }
             _ => {
                 let kind = if way == "forget voice" {
                     ForgetKind::Voice
@@ -3393,8 +3452,13 @@ fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
             }
         }
         visual.run_until_parked();
+        // Who is no longer listed may have left samples to someone else, and a
+        // total without them would be wrong.
+        let cleared = !matches!(way, "remove" | "forget voice");
         people.read_with(&visual, |view, _| {
-            let shown = view.detail.iter().flat_map(|d| &d.saved_voices).flatten();
+            assert_eq!(view.saved_voices.is_none(), cleared, "{way}");
+            let mine = view.detail.iter().filter(|d| d.person.id == zoe.id);
+            let shown = mine.flat_map(|d| &d.saved_voices).flatten();
             assert!(
                 !shown.flat_map(|v| &v.samples).any(sections::is_open),
                 "{way}"
@@ -3402,15 +3466,36 @@ fn no_count_of_saved_voices_outlives_its_samples(cx: &mut TestAppContext) {
         });
         select(&people, &ana, &mut visual);
         people.update(&mut visual, |view, cx| {
-            if way == "another model" {
-                assert!(view.saved_voices.is_none());
-            }
             view.saved_voices = Some(Ok(old));
-            view.filter_rows(cx);
+            view.match_saved_voices(cx);
             let left = view.saved_voices.iter().flatten().flat_map(|v| &v.samples);
             assert!(!left.into_iter().any(|s| s.person_id == zoe.id), "{way}");
         });
     }
+}
+
+/// After Undo the profile can answer before the list is read again.
+#[gpui::test]
+fn the_answer_for_one_person_is_newer_than_the_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, _, zoe) = saved_voices_fixture(dir.path());
+    keep_only_the_doubt(&lib, &zoe);
+    let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
+    click(&mut visual, "people-check-voices", Role::Button);
+    select(&people, &zoe, &mut visual);
+    let prints = lib.load_voiceprints(&zoe.id).unwrap();
+    click(&mut visual, "sample-remove-0", Role::Button);
+    assert_eq!(samples_to_check(&people, &visual), 0);
+
+    lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+    people.update(&mut visual, |view, cx| {
+        view.check_saved_voices(Some(zoe.id.clone()), cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(samples_to_check(&people, &visual), 1);
+    people.update(&mut visual, |view, cx| view.reload(cx));
+    visual.run_until_parked();
+    assert_eq!(samples_to_check(&people, &visual), 1);
 }
 
 /// Enter on Keep or Remove takes the button away. Undo from the keyboard
@@ -3441,34 +3526,47 @@ fn undo_works_after_a_keyboard_decision_on_a_saved_voice(cx: &mut TestAppContext
     }
 }
 
-/// Remove acts on the doubt that was shown, not on a sample that is fine now.
+/// Remove acts on the doubt that was shown, not on a sample that is fine now
+/// or that was kept in another window.
 #[gpui::test]
 fn a_saved_voice_whose_doubt_is_gone_is_not_removed(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (lib, _, zoe) = saved_voices_fixture(dir.path());
-    let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
-    select(&people, &zoe, &mut visual);
-    let samples = || lib.load_voiceprints(&zoe.id).unwrap().embeddings.len();
-    // The line is corrected back in another window.
-    let model = broscribe_core::config::Config::default();
-    let model = model.profile.speaker_embedding;
-    let dirs = lib.list_meeting_dirs().unwrap();
-    let meeting = lib.load_meeting_at(&dirs[0]).unwrap();
-    ops::with_index(&lib, |tx, index| {
-        let line = [ops::segment_fingerprint(&meeting.segments[1])];
-        ops::set_utterance_people(tx, index, &meeting.id, &line, None, &model)
-    })
-    .unwrap();
-    click(&mut visual, "sample-remove-6", Role::Button);
-    assert_eq!(samples(), 7);
-    people.read_with(&visual, |view, _| {
-        assert_eq!(view.message_kind, StatusKind::Failed);
-        assert!(view.detail.as_ref().unwrap().doubt("vp-doubt").is_none());
-    });
-    // The row shows no doubt any more. Now it is an ordinary removal.
-    click(&mut visual, "person-more-samples", Role::Button);
-    click(&mut visual, "sample-remove-6", Role::Button);
-    assert_eq!(samples(), 6);
+    for way in ["corrected", "kept"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, _, zoe) = saved_voices_fixture(dir.path());
+        let (_, people, mut visual) = voices_page(dir.path(), &lib, cx);
+        select(&people, &zoe, &mut visual);
+        let samples = || lib.load_voiceprints(&zoe.id).unwrap().embeddings.len();
+        let config = broscribe_core::config::Config::default();
+        let model = &config.profile.speaker_embedding;
+        if way == "corrected" {
+            let dirs = lib.list_meeting_dirs().unwrap();
+            let meeting = lib.load_meeting_at(&dirs[0]).unwrap();
+            ops::with_index(&lib, |tx, index| {
+                let line = [ops::segment_fingerprint(&meeting.segments[1])];
+                ops::set_utterance_people(tx, index, &meeting.id, &line, None, model)
+            })
+            .unwrap();
+        } else {
+            let found = ops::check_saved_voices(&lib, Some(&zoe.id), model).unwrap();
+            let decision = ops::SampleOutlierDecision {
+                person_id: zoe.id.clone(),
+                sample_id: found.samples[0].sample_id.clone(),
+                revision: found.samples[0].revision.clone().unwrap(),
+            };
+            lib.write(|tx| ops::keep_sample(tx, &[decision], &config))
+                .unwrap();
+        }
+        click(&mut visual, "sample-remove-6", Role::Button);
+        assert_eq!(samples(), 7, "{way}");
+        people.read_with(&visual, |view, _| {
+            assert_eq!(view.message_kind, StatusKind::Failed);
+            assert!(view.detail.as_ref().unwrap().doubt("vp-doubt").is_none());
+        });
+        // The row shows no doubt any more. Now it is an ordinary removal.
+        click(&mut visual, "person-more-samples", Role::Button);
+        click(&mut visual, "sample-remove-6", Role::Button);
+        assert_eq!(samples(), 6, "{way}");
+    }
 }
 
 /// The long Play label goes above the text instead of squeezing it.

@@ -2589,6 +2589,7 @@
   "feedback.cause.reauth": "Reconnectez-vous à votre compte.",
   "feedback.cause.recording_changed": "Le fichier de l’enregistrement a été remplacé. Remettez l’original en place ou importez le nouveau.",
   "feedback.cause.refusal": "BroScribe n’a pas pu traiter cette demande.",
+  "feedback.cause.sample_changed": "L’échantillon de voix ou les données de la vérification ont changé. Vérifiez à nouveau.",
   "feedback.cause.search_changed": "L’autorisation de recherche a changé. Vérifiez les réglages de recherche et réessayez.",
   "feedback.cause.settings": "Impossible de lire le fichier de réglages de BroScribe. Corrigez-le ou supprimez-le, puis réessayez.",
   "feedback.cause.tool_failed": "L’outil en ligne de commande de BroScribe n’a pas démarré.",
@@ -5363,7 +5364,7 @@
   "people.state.sample_restored": "Échantillon de voix restauré.",
   "people.state.undo_remove_failed": "Impossible d’annuler la suppression de l’échantillon de voix.",
   "people.state.removed": "Échantillon de voix supprimé. Vérification des autres intervenants.",
-  "people.state.removed_meeting": "Échantillon de voix supprimé. L’enregistrement et le nom restent. Pour réapprendre à partir de cet enregistrement, nommez à nouveau l’intervenant dans la réunion.",
+  "people.state.removed_meeting": "Échantillon de voix supprimé. Rien d’autre ne change dans la réunion. Tant que l’enregistrement est disponible, nommer à nouveau l’intervenant enregistre un nouvel échantillon.",
   "people.state.checking_voices": "Vérification des voix enregistrées…",
   "people.state.check_voices_failed": "Impossible de vérifier les voix enregistrées.",
   "people.state.voices_checked": {

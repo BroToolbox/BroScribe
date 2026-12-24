@@ -581,8 +581,12 @@ fn saved_voice_scope(model: &str) -> String {
     format!("saved-voice/{model}")
 }
 
+/// Why a decision on a sample is refused when its doubt is no longer the one
+/// shown.
+pub const SAMPLE_CHANGED: &str = "The voice sample or its evidence changed. Check it again.";
+
 pub(super) fn sample_changed() -> Error {
-    Error::InvalidInput("The voice sample or its evidence changed. Check it again.".into())
+    Error::InvalidInput(SAMPLE_CHANGED.into())
 }
 
 /// Immutable meeting-side inputs to the confirmed-name comparison. The
@@ -2095,7 +2099,7 @@ pub fn keep_sample(
         if decision.person_id != *person {
             return Err(sample_changed());
         }
-        let (key, value) = kept_entry(&lib, decision, config)?;
+        let (key, value, _) = kept_entry(&lib, decision, config)?;
         kept.insert(key, value);
     }
     if kept == before {
@@ -2107,22 +2111,28 @@ pub fn keep_sample(
     write_kept(tx, person, &kept)
 }
 
-/// Whether `decision` still describes the sample as it was shown.
-pub fn check_sample_decision(
+/// Refuses when one of the `decisions` shown on a sample no longer applies or
+/// was kept meanwhile.
+pub fn check_sample_open(
     lib: &Library,
-    decision: &SampleOutlierDecision,
+    decisions: &[SampleOutlierDecision],
     config: &Config,
 ) -> Result<()> {
-    kept_entry(lib, decision, config).map(drop)
+    for decision in decisions {
+        if kept_entry(lib, decision, config)?.2 {
+            return Err(sample_changed());
+        }
+    }
+    Ok(())
 }
 
-/// How keeping `decision` is saved, refused when it was shown for other
-/// evidence.
+/// How keeping `decision` is saved and whether it is kept already, refused
+/// when it was shown for other evidence.
 fn kept_entry(
     lib: &Library,
     decision: &SampleOutlierDecision,
     config: &Config,
-) -> Result<(String, KeptValue)> {
+) -> Result<(String, KeptValue, bool)> {
     let model = &config.profile.speaker_embedding;
     if (decision.revision).starts_with(super::saved_voices::REVISION) {
         return super::saved_voices::kept_entry(lib, decision, model);
@@ -2183,14 +2193,15 @@ fn kept_entry(
         config,
         &mut |_| None,
     )?;
-    let Some((outlier, base_revision, _)) =
+    let Some((outlier, base_revision, is_kept)) =
         current.filter(|(outlier, _, _)| outlier.revision == decision.revision)
     else {
         return Err(sample_changed());
     };
     let closer = outlier.closer_person.map(|closer| closer.person_id);
     let key = sample_key(&decision.sample_id, model);
-    Ok((key, KeptValue::from_parts(base_revision, closer)))
+    let value = KeptValue::from_parts(base_revision, closer);
+    Ok((key, value, is_kept))
 }
 
 /// Reopen one kept identification (when `meeting_id` and `speaker_id` are

@@ -348,7 +348,9 @@ impl PeopleView {
                             )
                             .w_full(),
                         )
-                    }),
+                    })
+                    // A gap below the last message, and nothing without one.
+                    .child(div()),
             )
             .when(!compact, |pane| pane.child(columns))
             .when(
