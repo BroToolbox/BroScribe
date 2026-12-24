@@ -441,13 +441,14 @@ enum WorkerJob {
     },
 }
 
-/// The query vector a semantic or hybrid page was ranked with, kept under
-/// the cursor of the page after it.
+/// The query vector and fused ranking a semantic or hybrid page was ranked
+/// with, kept under the cursor of the page after it.
 #[derive(Clone)]
 struct KeptVector {
     mode: SearchMode,
     vector: QueryVector,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// The last [`QUERY_VECTORS`] kept vectors, oldest dropped first. Without
@@ -3510,6 +3511,7 @@ struct PreparedSearch {
     q: SearchQuery,
     page: Option<CursorRequest>,
     note: Option<String>,
+    ranking: Option<Arc<broscribe_core::index::FusedRanking>>,
 }
 
 /// Parses the search, its relative dates resolved at `now` (a continuation:
@@ -3535,7 +3537,7 @@ fn prepare_search(
     let (page, at) = page_at(p.filters.page_size, p.filters.cursor.as_deref(), now)?;
     let mut q = search_query(&p.filters, p.meeting_id.as_deref(), page.is_some(), at)?;
     let requested = p.mode.map(Into::into);
-    let note = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
+    let (note, ranking) = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
         let model = text_models.get_or_load(config, data_dir, secrets, execution)?;
         let reused = page
             .as_ref()
@@ -3552,15 +3554,23 @@ fn prepare_search(
             Some(k) => {
                 q.mode = k.mode;
                 q.query_vector = Some(k.vector);
-                k.note
+                (k.note, k.ranking)
             }
-            None => vectors::prepare_search(lib, &model, &mut q, requested)?,
+            None => (
+                vectors::prepare_search(lib, &model, &mut q, requested)?,
+                None,
+            ),
         }
     } else {
         q.mode = SearchMode::Keyword;
-        None
+        (None, None)
     };
-    Ok(PreparedSearch { q, page, note })
+    Ok(PreparedSearch {
+        q,
+        page,
+        note,
+        ranking,
+    })
 }
 
 fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<Value> {
@@ -3574,7 +3584,8 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
             json!({ "results": results })
         }
         Some(page) => {
-            let page = index.search_page(&s.q, page)?;
+            let (page, fresh_ranking) =
+                index.search_page_cached(&s.q, page, s.ranking.as_deref())?;
             if let (Some(cursor), Some(vector)) = (&page.next_cursor, &s.q.query_vector) {
                 kept.keep(
                     cursor.clone(),
@@ -3582,6 +3593,7 @@ fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<
                         mode: s.q.mode,
                         vector: vector.clone(),
                         note: s.note.clone(),
+                        ranking: fresh_ranking.map(Arc::new).or(s.ranking),
                     },
                 );
             }
@@ -6173,5 +6185,122 @@ mod tests {
                 "Updated utterance text"
             );
         });
+    }
+
+    #[test]
+    fn read_search_caches_fused_ranking_across_pages() {
+        use broscribe_core::index::{QueryVector, VectorCache};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let id = MeetingId::parse("m-000011").unwrap();
+        let mut m = broscribe_core::schema::Meeting::new(
+            id.clone(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        for (i, text) in [
+            "budget alpha window",
+            "budget beta window",
+            "budget gamma window",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.segments.push(broscribe_core::schema::Segment {
+                original_text: None,
+                speech_overlap: Vec::new(),
+                id: i as u32,
+                track: "mic".into(),
+                speaker: Some(SpeakerId::new((i as u32 % 2) + 1).unwrap()),
+                start: (i as f64) * 5.0,
+                end: (i as f64) * 5.0 + 3.0,
+                text: text.into(),
+                words: Vec::new(),
+            });
+        }
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)
+        })
+        .unwrap();
+        let ro = Index::open_readonly(lib.root()).unwrap();
+        let pending = ro.pending_windows("m", None).unwrap();
+        assert_eq!(pending.len(), 3);
+        let mut cache = VectorCache::open(lib.root()).unwrap();
+        lib.write(|tx| {
+            cache.insert_owned(
+                tx,
+                "m",
+                vec![
+                    (pending[0].text_sha256.clone(), vec![1.0, 0.0]),
+                    (pending[1].text_sha256.clone(), vec![0.8, 0.6]),
+                    (pending[2].text_sha256.clone(), vec![0.6, 0.8]),
+                ],
+            )
+        })
+        .unwrap();
+
+        let kept = QueryVectors::default();
+        let base_q = SearchQuery {
+            text: Some("budget".into()),
+            mode: SearchMode::Hybrid,
+            query_vector: Some(QueryVector {
+                model: "m".into(),
+                vector: vec![1.0, 0.0],
+            }),
+            ..SearchQuery::default()
+        };
+        let expected: Vec<u32> = Index::open_readonly(lib.root())
+            .unwrap()
+            .search(&base_q)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.segment_id)
+            .collect();
+        assert_eq!(expected.len(), 3);
+
+        #[cfg(debug_assertions)]
+        broscribe_core::index::reset_fused_ranking_calls();
+        let mut seen = Vec::new();
+        let mut cursor: Option<PageCursor> = None;
+        for _ in 0..3 {
+            let page = match cursor.take() {
+                None => CursorRequest::first(1),
+                Some(c) => CursorRequest::after(c, 1),
+            };
+            let mut q = base_q.clone();
+            let ranking = if let Some(after) = &page.after {
+                let reused = kept.get(after, "m").expect("kept vector for cursor");
+                q.mode = reused.mode;
+                q.query_vector = Some(reused.vector);
+                reused.ranking
+            } else {
+                None
+            };
+            let index = Index::open_readonly(lib.root()).unwrap();
+            let reply = read_search(
+                &index,
+                &kept,
+                PreparedSearch {
+                    q,
+                    page: Some(page),
+                    note: None,
+                    ranking,
+                },
+            )
+            .unwrap();
+            let results = reply["results"].as_array().unwrap();
+            assert_eq!(results.len(), 1);
+            seen.push(results[0]["segment_id"].as_u64().unwrap() as u32);
+            cursor = reply["next_cursor"]
+                .as_str()
+                .map(|s| PageCursor::parse(s).unwrap());
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, expected);
+        #[cfg(debug_assertions)]
+        assert_eq!(broscribe_core::index::fused_ranking_calls(), 1);
     }
 }

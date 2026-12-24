@@ -956,3 +956,91 @@ fn generated_items_keep_their_meetings_names_and_topics() {
     assert_eq!(total, 2);
     assert_eq!(preview, [actions[0].clone(), actions[5].clone()]);
 }
+
+#[test]
+fn search_page_cached_reuses_ranking_across_pages_and_invalidates_on_mismatch() {
+    let (_tmp, lib) = paging_library();
+    cache_vectors(&lib);
+    let r = reader(&lib);
+
+    for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+        let q = SearchQuery {
+            text: Some("budget".into()),
+            mode,
+            query_vector: Some(QueryVector {
+                model: "m".into(),
+                vector: vec![1.0, 0.0],
+            }),
+            ..SearchQuery::default()
+        };
+        let expected = r.search(&q).unwrap();
+        assert!(expected.len() >= 4);
+
+        reset_fused_ranking_calls();
+        let mut items = Vec::new();
+        let mut cursor = None;
+        let mut cached: Option<FusedRanking> = None;
+        let mut page_sizes = [2usize, 1, 3, 2].into_iter();
+        loop {
+            let size = page_sizes.next().unwrap_or(2);
+            let req = match cursor.take() {
+                None => CursorRequest::first(size),
+                Some(c) => CursorRequest::after(c, size),
+            };
+            let (page, fresh) = r.search_page_cached(&q, &req, cached.as_ref()).unwrap();
+            if cached.is_none() && page.next_cursor.is_some() {
+                assert!(fresh.is_some(), "first page should return a ranking");
+                cached = fresh;
+            } else {
+                assert!(fresh.is_none(), "later/last page must not recompute");
+            }
+            items.extend(page.items);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(items, expected);
+        assert_eq!(fused_ranking_calls(), 1);
+
+        // Passing a ranking from another filter falls back and recomputes.
+        let filtered = SearchQuery {
+            tag: Some("even".into()),
+            ..q.clone()
+        };
+        let (filtered_page, fresh) = r
+            .search_page_cached(&filtered, &CursorRequest::first(2), cached.as_ref())
+            .unwrap();
+        assert_eq!(fused_ranking_calls(), 2);
+        assert!(!filtered_page.items.is_empty());
+        assert_eq!(filtered_page.next_cursor.is_some(), fresh.is_some());
+    }
+
+    // Mutating the vector cache invalidates the cached ranking on a fresh page 1.
+    let q = SearchQuery {
+        text: Some("budget".into()),
+        mode: SearchMode::Semantic,
+        query_vector: Some(QueryVector {
+            model: "m".into(),
+            vector: vec![1.0, 0.0],
+        }),
+        ..SearchQuery::default()
+    };
+    reset_fused_ranking_calls();
+    let (_, ranking) = r
+        .search_page_cached(&q, &CursorRequest::first(2), None)
+        .unwrap();
+    let ranking = ranking.expect("more pages follow");
+    assert_eq!(fused_ranking_calls(), 1);
+    drop(r);
+
+    let mut cache = VectorCache::open(lib.root()).unwrap();
+    lib.write(|tx| cache.insert(tx, "other", &[("z".into(), vec![1.0])]))
+        .unwrap();
+    let r = reader(&lib);
+    let (_, refreshed) = r
+        .search_page_cached(&q, &CursorRequest::first(2), Some(&ranking))
+        .unwrap();
+    assert_eq!(fused_ranking_calls(), 2);
+    assert!(refreshed.is_some());
+}

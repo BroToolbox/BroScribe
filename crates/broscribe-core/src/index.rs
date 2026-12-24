@@ -73,11 +73,14 @@ pub use page::{
 };
 pub use schema::INDEX_SCHEMA_VERSION;
 pub use search::{
-    ActionMeeting, CatalogCursor, CatalogPage, MeetingHit, MeetingOrder, MeetingParticipant,
-    MeetingRowDetails, MetadataMatch, PendingWindow, PendingWindowRef, PersonMeetingCandidate,
-    PersonRelation, PersonSearchHit, PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode,
-    SearchQuery, SharedMeeting, fts_query,
+    ActionMeeting, CatalogCursor, CatalogPage, FusedRanking, MeetingHit, MeetingOrder,
+    MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindow, PendingWindowRef,
+    PersonMeetingCandidate, PersonRelation, PersonSearchHit, PersonSummary, QueryVector,
+    ReviewItem, SearchHit, SearchMode, SearchQuery, SharedMeeting, fts_query,
 };
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub use search::{fused_ranking_calls, reset_fused_ranking_calls};
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
