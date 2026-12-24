@@ -850,8 +850,22 @@ pub(super) fn recording_access(
 }
 
 pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
-    // A refused name or invalid language list stops setup before the library or config changes.
+    // A refused name, invalid language, or invalid language list stops setup
+    // before the library or config changes.
     admit_me_name(a.name.as_deref())?;
+    let lang = match a.lang.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) if l.eq_ignore_ascii_case("auto") => {
+            a.auto_language = true;
+            None
+        }
+        Some(l) if broscribe_core::config::valid_recording_language_tag(l) => Some(l.to_owned()),
+        Some(_) => {
+            return Err(Error::InvalidInput(
+                "Use a language such as en or pt-BR, or --auto-language.".into(),
+            ));
+        }
+        None => None,
+    };
     let mut preferred_languages = a
         .preferred_languages
         .as_deref()
@@ -898,21 +912,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // Every config write below reloads the file under the data directory's
     // config lock and applies only what this step sets, so settings written
     // meanwhile (by the app or another command) survive.
-    let lang = a
-        .lang
-        .as_deref()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            if broscribe_core::config::valid_recording_language_tag(l) {
-                Ok(l.to_owned())
-            } else {
-                Err(Error::InvalidInput(
-                    "Use a language such as en or pt-BR, or --auto-language.".into(),
-                ))
-            }
-        })
-        .transpose()?;
     let words = match a.words.take() {
         Some(words) => Some(
             words

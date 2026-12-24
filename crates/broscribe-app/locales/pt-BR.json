@@ -1446,6 +1446,7 @@
   "setup.email_hint": "ana@example.com",
   "setup.frame.access_checking": "Permissões para gravar · verificando…",
   "setup.frame.access_required": "Para configurar as permissões de gravação, é preciso ter o BroScribe Agent e responder a cada solicitação de acesso ao áudio.",
+  "setup.frame.access_unavailable": "Permissões para gravar · status indisponível",
   "setup.frame.actions": "Ações de configuração",
   "setup.frame.agent_running": "BroScribe Agent · em execução",
   "setup.frame.agent_stopped": "BroScribe Agent · parado",

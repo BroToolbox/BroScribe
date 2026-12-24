@@ -139,6 +139,11 @@ impl AudioCheck for DeviceAudioCheck {
             .tempfile_in(cache_dir)
             .map_err(|e| Error::io_at(cache_dir, e))?;
         write_wav(wav.as_file_mut(), &played, RATE)?;
+        let mut player = (self.player)();
+        let prepared = player
+            .prepare(wav.path())
+            .and_then(|prep| prep.run())
+            .map_err(|e| Error::Internal(format!("test playback: {e}")))?;
         let (send, receive) = mpsc::sync_channel(256);
         let overflow = Arc::new(AtomicBool::new(false));
         let dropped = overflow.clone();
@@ -153,9 +158,8 @@ impl AudioCheck for DeviceAudioCheck {
                 }),
             )
             .map_err(|e| Error::Internal(format!("microphone: {e}")))?;
-        let mut player = (self.player)();
         let played_at = Instant::now();
-        if let Err(e) = player.play(wav.path(), 0.0, Some(seconds)) {
+        if let Err(e) = player.play_prepared(prepared, 0.0, Some(seconds)) {
             let _ = session.stop();
             return Err(Error::Internal(format!("test playback: {e}")));
         }
@@ -431,6 +435,136 @@ mod tests {
         assert!(
             (delay - 25.0).abs() < 1.0,
             "expected ~25.0 ms without fractional drift, got {delay:.2} ms ({report:?})"
+        );
+    }
+
+    #[test]
+    fn daemon_audio_check_prepares_player_before_starting_mic() {
+        let seconds = 0.25;
+        let mut spec = TestSignalSpec::new(16_000);
+        spec.lead_silence_s = seconds * 0.1;
+        spec.chirp_s = seconds * 0.45;
+        spec.noise_s = seconds * 0.3;
+        spec.tail_silence_s = seconds * 0.15;
+        let played = test_signal(&spec);
+        let delay_samples = 400usize; // 25.0 ms at 16 kHz
+        let mut echo = vec![0.0f32; delay_samples];
+        echo.extend(played.iter().map(|s| s * 0.1));
+
+        let sink_slot: Arc<std::sync::Mutex<Option<MicSink>>> = Default::default();
+        let mic_early = Arc::new(AtomicBool::new(false));
+
+        struct DelayedMic(Arc<std::sync::Mutex<Option<MicSink>>>);
+        impl MicCapture for DelayedMic {
+            fn devices(&self) -> broscribe_platform::Result<Vec<AudioDevice>> {
+                Ok(Vec::new())
+            }
+            fn start(
+                &self,
+                _: Option<&str>,
+                sink: MicSink,
+            ) -> broscribe_platform::Result<Box<dyn CaptureSession>> {
+                *self.0.lock().unwrap() = Some(sink);
+                Ok(Box::new(Capture))
+            }
+        }
+        struct SlowPreparePlayer {
+            requests: broscribe_platform::player::PlaybackRequests,
+            sink: Arc<std::sync::Mutex<Option<MicSink>>>,
+            mic_early: Arc<AtomicBool>,
+            echo: Vec<f32>,
+        }
+        impl AudioPlayer for SlowPreparePlayer {
+            fn can_play_natively(&self, _: &Path) -> bool {
+                true
+            }
+            fn prepare(
+                &mut self,
+                path: &Path,
+            ) -> broscribe_platform::Result<broscribe_platform::player::PlaybackPreparation>
+            {
+                let sink = self.sink.clone();
+                let mic_early = self.mic_early.clone();
+                Ok(self.requests.begin(
+                    path,
+                    broscribe_platform::player::PREPARE_TIMEOUT,
+                    Box::new(move |_, _| {
+                        std::thread::sleep(Duration::from_millis(40));
+                        if sink.lock().unwrap().is_some() {
+                            mic_early.store(true, Ordering::SeqCst);
+                        }
+                        Ok(broscribe_platform::player::ProbedPlayback {
+                            tracks: vec![0],
+                            duration_s: None,
+                        })
+                    }),
+                ))
+            }
+            fn play_prepared(
+                &mut self,
+                prepared: broscribe_platform::player::PreparedPlayback,
+                _: f64,
+                _: Option<f64>,
+            ) -> broscribe_platform::Result<()> {
+                self.requests.accept(&prepared)?;
+                let start = Instant::now();
+                let mut guard = self.sink.lock().unwrap();
+                let sink = guard.as_mut().expect("mic sink registered");
+                for (i, block) in self.echo.chunks(256).enumerate() {
+                    let mut chunk = MicChunk::new(block.to_vec(), 16_000);
+                    chunk.host_time =
+                        Some(start + Duration::from_secs_f64((i * 256) as f64 / 16_000.0));
+                    sink(chunk);
+                }
+                Ok(())
+            }
+            fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
+                broscribe_platform::player::check_rate(rate)
+            }
+            fn pause(&mut self) {}
+            fn resume(&mut self) -> broscribe_platform::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.requests.supersede();
+            }
+            fn position_s(&self) -> Option<f64> {
+                Some(0.0)
+            }
+            fn is_playing(&self) -> bool {
+                true
+            }
+            fn poll(&mut self) -> PlayerState {
+                PlayerState::Playing { position_s: 0.0 }
+            }
+        }
+
+        let sink_for_player = sink_slot.clone();
+        let early_for_player = mic_early.clone();
+        let devices = DeviceAudioCheck {
+            mic: Arc::new(DelayedMic(sink_slot)),
+            devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+            player: Arc::new(move || {
+                Box::new(SlowPreparePlayer {
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    sink: sink_for_player.clone(),
+                    mic_early: early_for_player.clone(),
+                    echo: echo.clone(),
+                })
+            }),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let report = devices
+            .run(seconds, tmp.path(), None, &mut |_, _| {})
+            .unwrap();
+        assert!(
+            !mic_early.load(Ordering::SeqCst),
+            "daemon audio check must not start mic before prepare finishes"
+        );
+        let delay = report.delay_ms.expect("measurable delay");
+        assert!(
+            (delay - 25.0).abs() < 5.0,
+            "40 ms prepare must not shift measured delay (got {delay:.2} ms): {report:?}"
         );
     }
 }

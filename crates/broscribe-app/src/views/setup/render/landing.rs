@@ -257,10 +257,22 @@ impl SetupAssistant {
                     ));
                 }
                 Some(Err(error)) => {
+                    let message = if matches!(
+                        error,
+                        SetupCause::Label(
+                            Key::FeedbackAgentStartPermissions
+                                | Key::FeedbackAgentInstallPermissions
+                                | Key::FeedbackAgentStartPrompt
+                        )
+                    ) {
+                        i18n::t(Key::SetupFrameAccessUnavailable, cx).to_owned()
+                    } else {
+                        error.text_in(i18n::locale(cx))
+                    };
                     status = status.child(
                         kit::retry_line(
                             "setup-ready-permissions-error",
-                            error.text_in(i18n::locale(cx)),
+                            message,
                             cx,
                             |this, _, cx| {
                                 if !this.permission_request_pending {

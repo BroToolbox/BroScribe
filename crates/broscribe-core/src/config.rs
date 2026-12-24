@@ -1826,6 +1826,19 @@ impl Config {
         Ok(())
     }
 
+    /// `default_language` when it fits live recording frames, warning and
+    /// returning `None` if an older or hand-edited config holds an invalid or
+    /// oversized tag.
+    pub fn usable_default_language(&self) -> Option<String> {
+        self.default_language.clone().filter(|language| {
+            let valid = valid_recording_language_tag(language);
+            if !valid {
+                tracing::warn!("config.toml default_language is not a language tag; ignoring it");
+            }
+            valid
+        })
+    }
+
     /// Explicitly configured preferred languages (empty when not set yet).
     pub fn preferred_languages(&self) -> &[String] {
         self.preferred_languages

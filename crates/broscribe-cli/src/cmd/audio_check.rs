@@ -174,7 +174,6 @@ fn measure(ctx: &mut Ctx<'_>, mic: Option<&str>) -> Result<Value> {
         mic,
         NativePlatform::audio_player(),
         NativePlatform::device_info().as_ref(),
-        Duration::from_millis(500),
     )
 }
 
@@ -183,7 +182,6 @@ fn measure_standalone(
     mic: Option<&str>,
     mut player: Box<dyn broscribe_platform::AudioPlayer>,
     devices: &dyn DeviceInfo,
-    tail_wait: Duration,
 ) -> Result<Value> {
     const RATE: u32 = 16_000;
     let played = test_signal(&TestSignalSpec::new(RATE));
@@ -193,6 +191,11 @@ fn measure_standalone(
         .tempfile()
         .map_err(|e| Error::io("creating audio check signal", e))?;
     broscribe_pipeline::worker::write_wav_16k(temp.path(), &played)?;
+    let prepared = player.prepare(temp.path())?.run()?;
+    if let Err(err) = ctx.check_request_cancelled() {
+        player.stop();
+        return Err(err);
+    }
     let (send, receive) = mpsc::sync_channel::<MicChunk>(256);
     let overflow = Arc::new(AtomicBool::new(false));
     let dropped = overflow.clone();
@@ -205,7 +208,7 @@ fn measure_standalone(
         }),
     )?;
     let played_at = Instant::now();
-    if let Err(err) = player.play(temp.path(), 0.0, None) {
+    if let Err(err) = player.play_prepared(prepared, 0.0, None) {
         let _ = session.stop();
         return Err(err);
     }
@@ -243,16 +246,6 @@ fn measure_standalone(
             player.stop();
             session.stop()?;
             return Err(Error::InvalidInput("audio check playback timed out".into()));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let tail_end = Instant::now() + tail_wait;
-    while Instant::now() < tail_end {
-        drain(&mut chunks, &mut count);
-        if let Err(err) = ctx.check_request_cancelled() {
-            player.stop();
-            let _ = session.stop();
-            return Err(err);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -431,14 +424,10 @@ mod tests {
         )
     }
 
-    fn invoke_with(
+    fn test_deps(
         root: &std::path::Path,
-        mic: broscribe_platform::fakes::FakeMicCapture,
-        save: bool,
-        handling: Option<EchoHandlingArg>,
-        get_pair: impl FnMut(Option<&str>) -> Result<(DeviceDetails, DeviceDetails)>,
-        measure: impl FnOnce(&mut Ctx<'_>, Option<&str>) -> Result<Value>,
-    ) -> (Result<()>, String) {
+        mic: Box<dyn MicCapture>,
+    ) -> (crate::Deps, broscribe_platform::ResolvedPaths) {
         use broscribe_platform::fakes::{
             FakeAutostart, FakeBrowserLauncher, FakePaths, FakeProcessProbe,
             FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
@@ -447,18 +436,18 @@ mod tests {
             clock: crate::system_clock(),
             paths: Box::new(FakePaths::new(root)),
             updates: crate::UpdateDeps::with_transport(
-                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    std::path::Path::new(&root).join("install"),
+                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
+                    root.join("install"),
                     "synthetic-test-target",
                 )),
-                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
+                Arc::new(broscribe_updates::FakeTransport::default()),
             ),
             models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
             decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
                 broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
             )]),
             process: Box::new(FakeProcessProbe::new(std::process::id())),
-            mic: Box::new(mic),
+            mic,
             secrets: Arc::new(FakeSecretStore::default()),
             browser: Arc::new(FakeBrowserLauncher::default()),
             agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
@@ -477,6 +466,18 @@ mod tests {
         paths.cache_dir = root.join("cache");
         paths.library_from_env = None;
         paths.default_library_dir = root.join("library");
+        (deps, paths)
+    }
+
+    fn invoke_with(
+        root: &std::path::Path,
+        mic: broscribe_platform::fakes::FakeMicCapture,
+        save: bool,
+        handling: Option<EchoHandlingArg>,
+        get_pair: impl FnMut(Option<&str>) -> Result<(DeviceDetails, DeviceDetails)>,
+        measure: impl FnOnce(&mut Ctx<'_>, Option<&str>) -> Result<Value>,
+    ) -> (Result<()>, String) {
+        let (deps, paths) = test_deps(root, Box::new(mic));
         let mut out = Vec::new();
         let mut err = Vec::new();
         let result = Ctx::scoped(
@@ -844,6 +845,8 @@ mod tests {
         build_chunks: Option<Box<dyn FnOnce(Instant) -> Vec<MicChunk> + Send>>,
         pending: std::collections::VecDeque<MicChunk>,
         burst: bool,
+        prepare_delay: Duration,
+        mic_started_during_prepare: Arc<AtomicBool>,
     }
 
     impl broscribe_platform::AudioPlayer for TriggerPlayer {
@@ -854,10 +857,19 @@ mod tests {
             &mut self,
             path: &std::path::Path,
         ) -> broscribe_platform::Result<broscribe_platform::player::PlaybackPreparation> {
+            let delay = self.prepare_delay;
+            let sink = self.sink.clone();
+            let mic_early = self.mic_started_during_prepare.clone();
             Ok(self.requests.begin(
                 path,
                 broscribe_platform::player::PREPARE_TIMEOUT,
-                Box::new(|_, _| {
+                Box::new(move |_, _| {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    if sink.lock().unwrap().is_some() {
+                        mic_early.store(true, Ordering::SeqCst);
+                    }
                     Ok(broscribe_platform::player::ProbedPlayback {
                         tracks: vec![0],
                         duration_s: None,
@@ -921,59 +933,27 @@ mod tests {
     fn run_standalone_case(
         rate: u32,
         burst: bool,
+        prepare_delay: Duration,
         build: impl FnOnce(Instant) -> Vec<MicChunk> + Send + 'static,
-    ) -> Result<Value> {
-        use broscribe_platform::fakes::{
-            FakeAutostart, FakeBrowserLauncher, FakePaths, FakeProcessProbe,
-            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
+    ) -> (Result<Value>, bool) {
         let dir = tempfile::tempdir().unwrap();
         let sink: Arc<Mutex<Option<broscribe_platform::MicSink>>> = Arc::new(Mutex::new(None));
         let sink_for_player = sink.clone();
-        let deps = crate::Deps {
-            clock: crate::system_clock(),
-            paths: Box::new(FakePaths::new(dir.path())),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    dir.path().join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
-            decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
-                broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
-            )]),
-            process: Box::new(FakeProcessProbe::new(std::process::id())),
-            mic: Box::new(DrivenMic { rate, sink }),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(dir.path()),
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
-        };
-        let mut paths =
-            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
-        paths.data_dir = dir.path().join("data");
-        paths.cache_dir = dir.path().join("cache");
-        paths.library_from_env = None;
-        paths.default_library_dir = dir.path().join("library");
+        let mic_early = Arc::new(AtomicBool::new(false));
+        let (deps, paths) = test_deps(dir.path(), Box::new(DrivenMic { rate, sink }));
         let player = Box::new(TriggerPlayer {
             requests: broscribe_platform::player::PlaybackRequests::new(),
             sink: sink_for_player,
             build_chunks: Some(Box::new(build)),
             pending: std::collections::VecDeque::new(),
             burst,
+            prepare_delay,
+            mic_started_during_prepare: mic_early.clone(),
         });
         let devices = system();
         let mut out = Vec::new();
         let mut err = Vec::new();
-        Ctx::scoped(
+        let result = Ctx::scoped(
             &deps,
             true,
             Some(dir.path().join("library")),
@@ -981,8 +961,9 @@ mod tests {
             None,
             &mut out,
             &mut err,
-            |ctx| measure_standalone(ctx, None, player, &devices, Duration::ZERO),
-        )
+            |ctx| measure_standalone(ctx, None, player, &devices),
+        );
+        (result, mic_early.load(Ordering::SeqCst))
     }
 
     #[test]
@@ -993,13 +974,14 @@ mod tests {
         let delay_48k = 1_200usize; // 25.0 ms
         let mut echo_48k = vec![0.0f32; delay_48k];
         echo_48k.extend(at_48k.iter().map(|s| s * 0.1));
-        let value = run_standalone_case(48_000, false, move |_| {
+        let (value, mic_early) = run_standalone_case(48_000, false, Duration::ZERO, move |_| {
             echo_48k
                 .chunks(512)
                 .map(|block| MicChunk::new(block.to_vec(), 48_000))
                 .collect()
-        })
-        .unwrap();
+        });
+        let value = value.unwrap();
+        assert!(!mic_early);
         let delay = value["delay_ms"].as_f64().expect("measurable 48k delay");
         assert!(
             (delay - 25.0).abs() < 1.0,
@@ -1011,7 +993,7 @@ mod tests {
         let delay_44k = (0.025 * 44_100.0_f64).round() as usize;
         let mut echo_44k = vec![0.0f32; delay_44k];
         echo_44k.extend(at_44k.iter().map(|s| s * 0.1));
-        let value = run_standalone_case(44_100, false, move |played_at| {
+        let (value, _) = run_standalone_case(44_100, false, Duration::ZERO, move |played_at| {
             let mut out = Vec::new();
             // 80 ms of pre-roll before playback starts.
             let pre_roll = (0.080 * 44_100.0_f64) as usize;
@@ -1035,8 +1017,8 @@ mod tests {
                 offset += len;
             }
             out
-        })
-        .unwrap();
+        });
+        let value = value.unwrap();
         let delay = value["delay_ms"].as_f64().expect("measurable 44.1k delay");
         assert!(
             (delay - 25.0).abs() < 1.0,
@@ -1044,11 +1026,46 @@ mod tests {
         );
 
         // 3. Overrun of the bounded callback channel is reported instead of silently truncating.
-        let overrun = run_standalone_case(48_000, true, |_| {
+        let (overrun, _) = run_standalone_case(48_000, true, Duration::ZERO, |_| {
             (0..300)
                 .map(|_| MicChunk::new(vec![0.0; 16], 48_000))
                 .collect()
         });
         assert!(overrun.is_err(), "expected capture overrun error");
+    }
+
+    #[test]
+    fn standalone_audio_check_prepares_player_before_starting_mic() {
+        let played = test_signal(&TestSignalSpec::new(16_000));
+        let delay_samples = 400usize; // 25.0 ms at 16 kHz
+        let mut echo = vec![0.0f32; delay_samples];
+        echo.extend(played.iter().map(|s| s * 0.1));
+        let (value, mic_early) = run_standalone_case(
+            16_000,
+            false,
+            Duration::from_millis(40),
+            move |play_started| {
+                echo.chunks(512)
+                    .enumerate()
+                    .map(|(i, block)| {
+                        let mut chunk = MicChunk::new(block.to_vec(), 16_000);
+                        chunk.host_time = Some(
+                            play_started + Duration::from_secs_f64((i * 512) as f64 / 16_000.0),
+                        );
+                        chunk
+                    })
+                    .collect()
+            },
+        );
+        assert!(
+            !mic_early,
+            "microphone must not start until player preparation completes"
+        );
+        let value = value.unwrap();
+        let delay = value["delay_ms"].as_f64().expect("measurable delay");
+        assert!(
+            (delay - 25.0).abs() < 5.0,
+            "40 ms player preparation must not shift measured delay (got {delay:.2} ms): {value}"
+        );
     }
 }

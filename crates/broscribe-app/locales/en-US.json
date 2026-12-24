@@ -1446,6 +1446,7 @@
   "setup.email_hint": "ana@example.com",
   "setup.frame.access_checking": "Recording access · checking…",
   "setup.frame.access_required": "Recording access needs BroScribe Agent and an answer for each audio permission.",
+  "setup.frame.access_unavailable": "Recording access · status unavailable",
   "setup.frame.actions": "Setup actions",
   "setup.frame.agent_running": "BroScribe Agent · running",
   "setup.frame.agent_stopped": "BroScribe Agent · not running",

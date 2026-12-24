@@ -1416,6 +1416,19 @@ fn default_language_enforces_recording_byte_limit() {
         max_len
     );
 
+    // Rejecting invalid --lang in a fresh data dir must not create the library.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_deps = fixture(fresh.path());
+    let (code, _, _) = command(
+        &fresh_deps,
+        &["setup", "--non-interactive", "--lang", &too_long],
+    );
+    assert_ne!(code, 0, "65-byte setup --lang must be rejected");
+    assert!(
+        !fresh.path().join("library").exists(),
+        "invalid setup --lang must fail before creating the library"
+    );
+
     let (code, _, _) = command(&deps, &["setup", "--non-interactive", "--lang", &too_long]);
     assert_ne!(code, 0, "65-byte setup --lang must be rejected");
     assert_eq!(
@@ -1426,4 +1439,10 @@ fn default_language_enforces_recording_byte_limit() {
     let (code, value, _) = command(&deps, &["setup", "--non-interactive", "--lang", &max_len]);
     assert_eq!(code, 0, "{value}");
     assert_eq!(value["language"], max_len);
+
+    // v0.6.0 compatibility: `--lang auto` (any case) maps to auto-detect.
+    let (code, value, _) = command(&deps, &["setup", "--non-interactive", "--lang", "AUTO"]);
+    assert_eq!(code, 0, "{value}");
+    assert!(value["language"].is_null(), "{value}");
+    assert!(command(&deps, &["settings", "default-language"]).1["default_language"].is_null());
 }

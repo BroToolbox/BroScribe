@@ -741,17 +741,11 @@ fn run_recording(
     let mut changes = manifest.languages.clone();
     changes.sort_by_key(|l| l.at_ns);
     let languages = session_language_spans(
-        manifest.meta.language.clone().or_else(|| {
-            env.config.default_language.clone().filter(|language| {
-                let valid = broscribe_core::config::valid_recording_language_tag(language);
-                if !valid {
-                    tracing::warn!(
-                        "config.toml default_language is not a language tag; ignoring it"
-                    );
-                }
-                valid
-            })
-        }),
+        manifest
+            .meta
+            .language
+            .clone()
+            .or_else(|| env.config.usable_default_language()),
         changes.into_iter().map(|change| {
             (
                 timeline.time_map.recording_s(change.at_ns).min(duration),

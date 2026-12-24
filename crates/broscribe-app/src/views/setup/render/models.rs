@@ -615,44 +615,39 @@ impl SetupAssistant {
                 if !downloads.is_linux_ocr() {
                     return None;
                 }
-                match &downloads.status {
+                let (kind, text) = match &downloads.status {
                     DownloadStatus::Running { percent, total } => {
-                        Some(self.render_download_running(target, downloads, *percent, *total, cx))
+                        return Some(
+                            self.render_download_running(target, downloads, *percent, *total, cx),
+                        );
                     }
-                    DownloadStatus::Cancelled | DownloadStatus::Failed(_) => {
-                        let (kind, text) = match &downloads.status {
-                            DownloadStatus::Cancelled => (
-                                Attention,
-                                i18n::t(Key::SetupStepsOcrCanceled, cx).to_owned(),
-                            ),
-                            DownloadStatus::Failed(message) => {
-                                (Failed, message.words_in(i18n::locale(cx)))
-                            }
-                            _ => return None,
-                        };
-                        let retry_disabled =
-                            self.busy || downloads.running() || catalog.has_action_in_flight();
-                        Some(
-                            body.child(kit::status_line(
-                                "setup-linux-ocr-download-state",
-                                kind,
-                                text,
-                                cx,
-                            ))
-                            .child(kit::focus_target(
-                                Button::new("setup-linux-ocr-retry")
-                                    .outline()
-                                    .label(i18n::t(Key::SpeechRetry, cx))
-                                    .tab_stop(true)
-                                    .disabled(retry_disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download_linux_ocr(cx);
-                                    })),
-                            )),
-                        )
-                    }
-                    DownloadStatus::Idle | DownloadStatus::Done(_) => None,
-                }
+                    DownloadStatus::Cancelled => (
+                        Attention,
+                        i18n::t(Key::SetupStepsOcrCanceled, cx).to_owned(),
+                    ),
+                    DownloadStatus::Failed(message) => (Failed, message.words_in(i18n::locale(cx))),
+                    DownloadStatus::Idle | DownloadStatus::Done(_) => return None,
+                };
+                let retry_disabled =
+                    self.busy || downloads.running() || catalog.has_action_in_flight();
+                Some(
+                    body.child(kit::status_line(
+                        "setup-linux-ocr-download-state",
+                        kind,
+                        text,
+                        cx,
+                    ))
+                    .child(kit::focus_target(
+                        Button::new("setup-linux-ocr-retry")
+                            .outline()
+                            .label(i18n::t(Key::SpeechRetry, cx))
+                            .tab_stop(true)
+                            .disabled(retry_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.download_linux_ocr(cx);
+                            })),
+                    )),
+                )
             }
         }
     }

@@ -4828,13 +4828,7 @@ fn open_session(
     let config = config_or_default(&s.cfg.data_dir);
     let language = match &params.language {
         Some(language) => Some(language.clone()),
-        None => config.default_language.clone().filter(|language| {
-            let valid = valid_language(language);
-            if !valid {
-                tracing::warn!("config.toml default_language is not a language tag; ignoring it");
-            }
-            valid
-        }),
+        None => config.usable_default_language(),
     };
     let devices = lock(&s.devices).clone();
     let mic = lock(&s.sample_mic).clone();
