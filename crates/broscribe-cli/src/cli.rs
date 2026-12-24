@@ -1510,6 +1510,10 @@ pub(crate) enum ProvidersCmd {
         /// Require the origin displayed in the consent dialog.
         #[arg(long, requires = "accept")]
         expect_origin: Option<String>,
+        /// Require the consent text displayed in the consent dialog, as
+        /// `providers list` gives it.
+        #[arg(long, value_name = "TEXT", requires = "accept")]
+        expect_consent: Option<String>,
     },
     /// Disable a provider and withdraw its consent.
     Disable { id: String },
@@ -1743,6 +1747,8 @@ pub(crate) enum SettingsCmd {
         languages: Option<Vec<String>>,
     },
     /// Read the saved recognition words. Add words with `setup --words-file`.
+    /// An AI provider turned on with terms that name the word list also
+    /// receives them with each summary and template.
     WordList,
     /// Replace the saved recognition word list in one edit.
     ReplaceWords {
@@ -1764,8 +1770,8 @@ pub(crate) enum SettingsCmd {
         /// Single imported recordings.
         value: Option<OnOff>,
         /// Meetings you record: once each is saved, its date, transcript,
-        /// timestamped notes and bookmarks go to your AI provider without
-        /// asking again.
+        /// timestamped notes and bookmarks go to your AI provider with your
+        /// word list, without asking again.
         #[arg(long, value_name = "ON|OFF")]
         recorded: Option<OnOff>,
         /// Require the providers this command reported
@@ -3046,6 +3052,9 @@ pub(crate) enum ModelsCmd {
         id: String,
         #[arg(long)]
         allow_unverified_license: bool,
+        /// Refuse when the unverified license is no longer this one.
+        #[arg(long, requires = "allow_unverified_license")]
+        expect_license: Option<String>,
         /// Reinstall even when installed.
         #[arg(long)]
         force: bool,

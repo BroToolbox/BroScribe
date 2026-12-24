@@ -701,6 +701,7 @@ fn settings_lane_configuration_round_trips_through_json() {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some("http://127.0.0.1:9/v1".into()),
+                ..Default::default()
             },
         );
         Ok(())

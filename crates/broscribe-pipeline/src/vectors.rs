@@ -1319,6 +1319,7 @@ mod tests {
                 consented_at: Some(broscribe_core::schema::now()),
                 base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
                 model: Some("synthetic-search".into()),
+                ..Default::default()
             },
         );
         config.save(&data).unwrap();

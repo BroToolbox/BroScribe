@@ -1351,6 +1351,7 @@ impl Server {
                 action: ModelsCmd::Pull {
                     id: p.id,
                     allow_unverified_license: false,
+                    expect_license: None,
                     force: p.force,
                     cancel_on_stdin_eof: false,
                 },

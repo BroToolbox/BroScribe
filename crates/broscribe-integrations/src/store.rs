@@ -418,6 +418,9 @@ pub fn cached_photos<'p, K, T>(
     mut load: impl FnMut(&Path) -> Option<T>,
 ) -> Vec<(K, T)> {
     let roots = photo_roots(data_dir);
+    if roots.is_empty() {
+        return Vec::new();
+    }
     let mut loaded = Vec::new();
     for (key, person_id) in people {
         let Ok(name) = photo_file_name(person_id) else {
@@ -512,6 +515,14 @@ pub(crate) fn photo_file_name(person_id: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::tests::cached_photo;
+
+    #[test]
+    fn without_an_authorized_folder_no_person_is_looked_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let everyone =
+            std::iter::from_fn(|| -> Option<((), &str)> { panic!("nobody has a cached photo") });
+        assert!(cached_photos(tmp.path(), everyone, |_| Some(())).is_empty());
+    }
 
     #[test]
     #[cfg(unix)]

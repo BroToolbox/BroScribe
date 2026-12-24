@@ -273,13 +273,7 @@ impl SettingsView {
                                 .outline()
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pull_model(
-                                        LINUX_OCR_MODEL_ID.into(),
-                                        false,
-                                        None,
-                                        false,
-                                        cx,
-                                    );
+                                    this.pull_model(LINUX_OCR_MODEL_ID.into(), None, None, cx);
                                 })),
                         ),
                 );

@@ -113,6 +113,16 @@ fn md(markdown: &str) -> Value {
     json!({ "markdown": markdown })
 }
 
+/// [`run_template`] that succeeds.
+pub(crate) fn run(
+    env: &Env<'_>,
+    providers: &[&dyn LlmProvider],
+    meeting_id: &MeetingId,
+    template: &Template,
+) -> TemplateOutcome {
+    run_template(env, providers, meeting_id, template, None, DEFAULT_TIMEOUT).unwrap()
+}
+
 /// One template run without a job or interruption.
 fn run_template(
     env: &Env<'_>,
@@ -596,6 +606,7 @@ fn consented_http() -> ProviderConfig {
         consented_at: Some(schema::now()),
         model: Some("synthetic-model".into()),
         base_url: Some("http://127.0.0.1:9/v1".into()),
+        ..Default::default()
     }
 }
 
@@ -787,6 +798,54 @@ fn long_templates_reduce_in_bounded_levels_and_publish_the_document() {
     );
     assert!(!r.stale && !out.stale);
     assert_eq!(out.attempts.len(), 13);
+}
+
+/// What a provider wrote with the Word list is as private as the list.
+#[test]
+fn notes_made_with_the_word_list_never_reach_a_provider_without_it() {
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, long_segments(2));
+    let template = builtin(&fx, "meddic");
+    for listed in [true, false] {
+        // The first one writes the notes of both parts, then stops answering.
+        let mut first = FakeLlm::new("first");
+        if listed {
+            first = first.with_word_list();
+        }
+        let second = FakeLlm::new("second");
+        for _ in 0..2 {
+            first.push_reply(md("- Zylophor was discussed"));
+        }
+        for _ in 0..3 {
+            second.push_reply(md("- Something was discussed"));
+        }
+        let env = fx.env();
+        let providers: [&dyn LlmProvider; 2] = [&first, &second];
+        let out = run_template(&env, &providers, &id, &template, None, DEFAULT_TIMEOUT).unwrap();
+        assert_eq!((out.provider.as_str(), first.calls()), ("second", 4));
+        let sent = second.prompts();
+        assert_eq!(sent.len(), if listed { 3 } else { 1 });
+        let told = sent.iter().any(|prompt| prompt.contains("Zylophor"));
+        assert_eq!(told, !listed);
+        // Every call is reported, and the one that was refused.
+        let calls = |id: &str| out.attempts.iter().filter(|a| a.provider == id).count();
+        assert_eq!(
+            (calls("first"), calls("second")),
+            (4, if listed { 4 } else { 1 })
+        );
+        // `second` has nothing left to say either: both reasons are told.
+        if listed {
+            for _ in 0..2 {
+                first.push_reply(md("- Zylophor was discussed"));
+            }
+            let why = run_template(&env, &providers, &id, &template, None, DEFAULT_TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            for id in ["first", "second"] {
+                assert!(why.contains(&format!("{id}: no scripted reply")), "{why}");
+            }
+        }
+    }
 }
 
 #[test]

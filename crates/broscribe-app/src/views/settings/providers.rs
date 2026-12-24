@@ -53,8 +53,6 @@ use super::render::{
 };
 use crate::views::settings::{args, muted, outcome, reload_config, row};
 
-const AGY_CLI_ID: &str = "agy-cli";
-const GEMINI_CLI_ID: &str = "gemini-cli";
 const MODEL_CHOICE_DEFAULT: &str = " broscribe:default";
 const MODEL_CHOICE_OTHER: &str = " broscribe:other";
 const PURPOSE_LLM: &str = "llm";
@@ -67,15 +65,6 @@ fn is_llm_provider(row: &ProviderRow) -> bool {
 
 fn is_search_provider(row: &ProviderRow) -> bool {
     row.purpose.as_deref() == Some(PURPOSE_SEARCH)
-}
-
-fn hide_legacy_gemini_cli(row: &ProviderRow, agy_present: bool, config: &Config) -> bool {
-    agy_present
-        && row.id == GEMINI_CLI_ID
-        && row.not_installed()
-        && !row.enabled
-        && !row.consented
-        && config.provider(GEMINI_CLI_ID).is_none()
 }
 
 fn configured_model<'a>(config: &'a Config, id: &str) -> Option<&'a str> {
@@ -462,6 +451,8 @@ pub struct ProvidersView {
     /// The provider whose consent text is shown, awaiting an explicit answer.
     consent_for: Option<String>,
     consent_origin: Option<String>,
+    /// The registry's text as the open question shows it.
+    consent_text: Option<String>,
     /// The commands running, by provider.
     running: BTreeMap<String, Vec<ProviderOp>>,
     /// The last outcome of each control, by provider.
@@ -605,6 +596,7 @@ impl ProvidersView {
             last_state_snapshot,
             consent_for: None,
             consent_origin: None,
+            consent_text: None,
             running: BTreeMap::new(),
             results: BTreeMap::new(),
             _state_observer,
@@ -1263,9 +1255,8 @@ impl ProvidersView {
     ) {
         self.reset_drafts(cx);
         let id = provider.id.clone();
-        self.request_consent(id.clone(), cx);
-        let consent_origin = effective_origin(provider, self.state.read(cx).config());
-        self.consent_origin = consent_origin.clone();
+        self.ask_consent(provider, cx);
+        let consent_origin = self.consent_origin.clone();
         let provider = provider.clone();
         let cancel = cx.weak_entity();
         let accept = cancel.clone();
@@ -1706,7 +1697,8 @@ impl ProvidersView {
             if let Some(key) = key
                 && result.is_ok()
             {
-                let set_key_args = provider_args(VERB_SET_KEY, &id, expected_origin.as_deref());
+                let set_key_args =
+                    provider_args(VERB_SET_KEY, &id, expected_origin.as_deref(), None);
                 result = cli
                     .run_with_stdin(
                         set_key_args,
@@ -1810,19 +1802,22 @@ impl ProvidersView {
         cx.notify();
     }
 
-    /// Shows the registry's consent text for `id` (or why it cannot be
-    /// enabled); nothing is enabled until [`Self::accept_consent`].
-    pub fn request_consent(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Asks for consent to what `row` shows (or why it cannot be enabled);
+    /// nothing is enabled until [`Self::accept_consent`].
+    fn ask_consent(&mut self, row: &ProviderRow, cx: &mut Context<Self>) {
         // A new action on the consent control: its last outcome goes, so
         // the dialog never sits above an older line with its own words.
-        self.results.remove(&(id.clone(), ProviderControl::Consent));
-        self.consent_origin = self
-            .rows
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| effective_origin(row, self.state.read(cx).config()));
-        self.consent_for = Some(id);
+        (self.results).remove(&(row.id.clone(), ProviderControl::Consent));
+        self.consent_origin = effective_origin(row, self.state.read(cx).config());
+        self.consent_text = row.consent_text.clone();
+        self.consent_for = Some(row.id.clone());
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn request_consent(&mut self, id: String, cx: &mut Context<Self>) {
+        let row = self.rows.iter().find(|row| row.id == id).unwrap().clone();
+        self.ask_consent(&row, cx);
     }
 
     pub fn decline_consent(&mut self, cx: &mut Context<Self>) {
@@ -1838,7 +1833,7 @@ impl ProvidersView {
             return;
         }
         self.consent_for = None;
-        if self.registry_consent(&id).is_none() {
+        let Some(consent) = self.consent_text.take() else {
             self.tell(
                 id,
                 ProviderControl::Consent,
@@ -1846,7 +1841,7 @@ impl ProvidersView {
             );
             cx.notify();
             return;
-        }
+        };
         let origin = self.consent_origin.take();
         if origin.is_none() && self.rows.iter().any(|row| row.id == id && row.http) {
             self.tell(
@@ -1859,7 +1854,7 @@ impl ProvidersView {
             cx.notify();
             return;
         }
-        let command = provider_args(VERB_ENABLE, &id, origin.as_deref());
+        let command = provider_args(VERB_ENABLE, &id, origin.as_deref(), Some(&consent));
         self.run_command(ProviderOp::Enable, id, command, cx);
     }
 
@@ -1872,19 +1867,11 @@ impl ProvidersView {
         self.run(ProviderOp::Test, id, cx);
     }
 
-    /// The registry consent text shown before enabling `id`, if the list has it.
-    fn registry_consent(&self, id: &str) -> Option<&str> {
-        self.rows
-            .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.consent_text.as_deref())
-    }
-
     /// Runs `providers <verb> <id>`. Refused while a conflicting command of
     /// the same provider runs ([`ProviderOp::may_start`]); other providers
     /// stay usable.
     fn run(&mut self, op: ProviderOp, id: String, cx: &mut Context<Self>) {
-        let command = provider_args(op.verb(), &id, None);
+        let command = provider_args(op.verb(), &id, None, None);
         self.run_command(op, id, command, cx);
     }
 
@@ -2107,16 +2094,15 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
     } else {
         Key::SettingsProvidersTermsAgent
     };
-    // Two stock entries describe their destination instead of naming a
+    // The HTTP entries describe their destination instead of naming a
     // company. Preserve all proper names and custom registry values.
+    let server = Key::SettingsProvidersTermsServer;
     let wording = |lang| {
-        let destination = [
-            Key::SettingsProvidersTermsServer,
-            Key::SettingsProvidersTermsOpencode,
-        ]
-        .into_iter()
-        .find(|key| i18n::t_in(Locale::EnUs, *key) == vendor)
-        .map_or(vendor, |key| i18n::t_in(lang, key));
+        let destination = if i18n::t_in(Locale::EnUs, server) == vendor {
+            i18n::t_in(lang, server)
+        } else {
+            vendor
+        };
         let mut text = i18n::fmt_in(
             lang,
             key,
@@ -2151,11 +2137,16 @@ fn consent_words_in(locale: Locale, provider: &ProviderRow, terms: &str) -> Stri
     )
 }
 
-/// `providers <verb> <id>`; enabling states the human's acceptance.
-fn provider_args(verb: &str, id: &str, origin: Option<&str>) -> Vec<OsString> {
+/// `providers <verb> <id>`; enabling states which text the human accepted.
+fn provider_args(
+    verb: &str,
+    id: &str,
+    origin: Option<&str>,
+    accepted: Option<&str>,
+) -> Vec<OsString> {
     let mut options = Vec::new();
-    if verb == VERB_ENABLE {
-        options.push("--accept");
+    if let Some(text) = accepted {
+        options.extend(["--accept", "--expect-consent", text]);
     }
     if let Some(origin) = origin {
         options.extend(["--expect-origin", origin]);
@@ -2274,13 +2265,15 @@ impl ProviderCause {
             let refusal = message
                 .strip_prefix("consent required: ")
                 .unwrap_or(message);
-            return Self::Label(
-                if refusal == "the provider server changed; review its consent again" {
+            return Self::Label(match refusal {
+                "the provider server changed; review its consent again" => {
                     Key::SettingsProvidersReviewConsent
-                } else {
-                    Key::FeedbackCauseConsent
-                },
-            );
+                }
+                "what the provider receives changed; review its consent again" => {
+                    Key::FeedbackCauseProviderChanged
+                }
+                _ => Key::FeedbackCauseConsent,
+            });
         }
         // Keep only the code and origin for the shared, localized causes.
         Self::Command(CliError {
@@ -2493,14 +2486,9 @@ impl Render for ProvidersView {
             ));
         }
         let rows = self.visible_rows(&config);
-        let all_summaries: Vec<_> = rows.iter().filter(|row| !is_search_provider(row)).collect();
-        let agy_present = all_summaries.iter().any(|row| row.id == AGY_CLI_ID);
-        let summaries: Vec<_> = all_summaries
-            .into_iter()
-            .filter(|row| !hide_legacy_gemini_cli(row, agy_present, &config))
-            .collect();
-        let (missing, available): (Vec<_>, Vec<_>) =
-            summaries.into_iter().partition(|row| row.not_installed());
+        let (missing, available): (Vec<_>, Vec<_>) = (rows.iter())
+            .filter(|row| !is_search_provider(row))
+            .partition(|row| row.not_installed());
 
         if self.shows_default_card() {
             group = group.child(self.render_default_summary_card(locale, &config, cx));
@@ -3357,7 +3345,6 @@ pub(crate) mod tests {
                 assert_ne!(shown, terms);
                 assert!(shown.contains(&entry.name));
                 let recipient = match entry.id.as_str() {
-                    "opencode-cli" => i18n::t_in(locale, Key::SettingsProvidersTermsOpencode),
                     "openai-http" | "openai-embeddings" => {
                         i18n::t_in(locale, Key::SettingsProvidersTermsServer)
                     }
@@ -3894,19 +3881,28 @@ pub(crate) mod tests {
 
         // Only an accepted enable states acceptance.
         assert_eq!(
-            provider_args("enable", "agent", None),
-            args(["providers", "enable", "agent", "--accept"])
+            provider_args("enable", "agent", None, Some("Terms.")),
+            args([
+                "providers",
+                "enable",
+                "agent",
+                "--accept",
+                "--expect-consent",
+                "Terms."
+            ])
         );
         assert_eq!(
-            provider_args("disable", "agent", None),
+            provider_args("disable", "agent", None, None),
             args(["providers", "disable", "agent"])
         );
         assert_eq!(
-            provider_args("enable", "--", Some("https://example.test")),
+            provider_args("enable", "--", Some("https://example.test"), Some("Terms.")),
             args([
                 "providers",
                 "enable",
                 "--accept",
+                "--expect-consent",
+                "Terms.",
                 "--expect-origin",
                 "https://example.test",
                 "--",
@@ -3964,6 +3960,11 @@ pub(crate) mod tests {
                 (
                     "consent_required",
                     broscribe_core::publication::PROVIDER_APPROVAL_CHANGED,
+                    Key::FeedbackCauseProviderChanged,
+                ),
+                (
+                    "consent_required",
+                    "consent required: what the provider receives changed; review its consent again",
                     Key::FeedbackCauseProviderChanged,
                 ),
             ] {
@@ -4286,6 +4287,7 @@ pub(crate) mod tests {
                 consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("invented-model".into()),
+                ..Default::default()
             },
         );
         let state = providers_state_with(cx, dir.path(), Some(config));
@@ -4596,6 +4598,10 @@ pub(crate) mod tests {
         window
             .update(cx, |this, _, cx| {
                 this.request_consent(AGENT.into(), cx);
+                // The registry changes while the question is open. The human
+                // answers what it shows, and the command line compares.
+                let row = this.rows.iter_mut().find(|row| row.id == AGENT);
+                row.unwrap().consent_text = Some("Other terms.".into());
                 this.accept_consent(AGENT.into(), cx);
                 assert_eq!(this.running(AGENT), [ProviderOp::Enable]);
             })
@@ -4603,8 +4609,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let log = args_log(dir.path());
         assert_eq!(
-            log.matches(&format!("--json providers enable {AGENT} --accept\n"))
-                .count(),
+            log.matches(&format!(
+                "--json providers enable {AGENT} --accept --expect-consent Synthetic registry terms.\n"
+            ))
+            .count(),
             1,
             "{log}"
         );
@@ -4702,6 +4710,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some(addr.into()),
                 model: Some("synthetic-local".into()),
+                ..Default::default()
             };
             assert!(
                 !is_cloud_destination(&http_row, Some(&pcfg)),
@@ -4766,6 +4775,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4807,6 +4817,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: None,
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4839,6 +4850,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: None,
                     model: None,
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4863,6 +4875,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -4884,6 +4897,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: Some("https://api.example.com/v1".into()),
                     model: Some("embed-1".into()),
+                    ..Default::default()
                 },
             );
             mixed_cfg.providers.insert(
@@ -4893,6 +4907,7 @@ pub(crate) mod tests {
                     consented_at,
                     base_url: None,
                     model: None,
+                    ..Default::default()
                 },
             );
             providers.update(cx, |v, _| {
@@ -4944,6 +4959,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("https://llm.example.test/v1".into()),
                 model: Some("pinned-legacy".into()),
+                ..Default::default()
             },
         );
         // profile.llm points to a disabled provider -> none_selected attention state.
@@ -5359,90 +5375,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn legacy_gemini_cli_hidden_only_when_agy_present_and_unconfigured(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = providers_state(cx, dir.path());
-
-        let render_names = |cx: &mut TestAppContext,
-                            providers_json: serde_json::Value,
-                            config: Config|
-         -> Vec<String> {
-            std::fs::write(
-                dir.path().join("providers.json"),
-                providers_json.to_string(),
-            )
-            .unwrap();
-            state.update(cx, |s, cx| s.set_config(config, cx));
-            let window = providers_window(cx, &state, ProviderScope::All);
-            let spoken = window
-                .update(cx, |this, window, cx| {
-                    this.show_missing = true;
-                    crate::ui::spoken_log::while_building(|| Render::render(this, window, cx)).1
-                })
-                .unwrap();
-            spoken
-                .into_iter()
-                .filter(|(id, role, _)| id.starts_with("provider-name-") && *role == Role::Label)
-                .map(|(id, _, _)| id)
-                .collect()
-        };
-
-        // Case 1: agy-cli present + gemini-cli not_installed & unconfigured -> gemini-cli hidden.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{AGY_CLI_ID}")));
-        assert!(!ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 2: agy-cli present + gemini-cli ready -> gemini-cli shown.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 3: agy-cli present + gemini-cli not_installed BUT configured in config.providers -> shown.
-        let mut cfg = Config::default();
-        cfg.providers
-            .insert(GEMINI_CLI_ID.into(), ProviderConfig::default());
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": AGY_CLI_ID, "name": "Antigravity CLI", "purpose": "llm",
-                 "detection": {"status": "ready"}},
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            cfg,
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-
-        // Case 4: agy-cli absent + gemini-cli not_installed -> shown.
-        let ids = render_names(
-            cx,
-            serde_json::json!({"providers": [
-                {"id": GEMINI_CLI_ID, "name": "Gemini CLI", "purpose": "llm",
-                 "detection": {"status": "not_installed"}}
-            ]}),
-            Config::default(),
-        );
-        assert!(ids.contains(&format!("provider-name-{GEMINI_CLI_ID}")));
-    }
-
-    #[gpui::test]
     fn http_key_change_invalidates_model_cache_and_error_and_list_error_hides_default_card(
         cx: &mut TestAppContext,
     ) {
@@ -5458,6 +5390,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5739,6 +5672,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("old-model".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5824,6 +5758,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -5960,6 +5895,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6211,6 +6147,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("gpt-4o-mini".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6441,6 +6378,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6705,6 +6643,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("alpha-1".into()),
+                ..Default::default()
             },
         );
         config.profile.llm = vec!["http-b".into()];
@@ -6845,6 +6784,7 @@ pub(crate) mod tests {
                 consented_at,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 model: Some("model-a".into()),
+                ..Default::default()
             },
         );
         config.providers.insert(

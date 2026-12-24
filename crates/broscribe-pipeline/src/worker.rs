@@ -3769,6 +3769,7 @@ endpoint = "embeddings"
                     consented_at: Some("2026-11-14T00:00:00Z".parse().unwrap()),
                     model: Some("shadow".into()),
                     base_url: Some("http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
             Ok(())
@@ -6372,6 +6373,7 @@ mod record_worker_tests {
                 consented_at: Some(schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(base_url),
+                ..Default::default()
             },
         );
         fx.config.templates.auto = vec!["bant".into()];
@@ -6818,6 +6820,7 @@ mod follow_up_tests {
                     consented_at: Some(schema::now()),
                     model: Some("synthetic-model".into()),
                     base_url: Some("http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
             let _search = remote_search(&mut fx);
@@ -6944,6 +6947,7 @@ mod follow_up_tests {
                 consented_at: Some(schema::now()),
                 base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
                 model: Some("synthetic-search".into()),
+                ..Default::default()
             },
         );
         fx.config.save(fx._tmp.path()).unwrap();
@@ -7250,6 +7254,7 @@ mod follow_up_tests {
                     consented_at: Some(schema::now()),
                     model: Some("synthetic-model".into()),
                     base_url: Some("http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
             fx.config.save(fx._tmp.path()).unwrap();
@@ -7276,6 +7281,7 @@ mod follow_up_tests {
                     consented_at: Some(schema::now()),
                     model: Some("synthetic-model".into()),
                     base_url: Some("http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
             fx.config.save(fx._tmp.path()).unwrap();
@@ -7315,6 +7321,7 @@ mod follow_up_tests {
                     consented_at: Some(schema::now()),
                     model: Some("synthetic-model".into()),
                     base_url: Some("http://127.0.0.1:9/v1".into()),
+                    ..Default::default()
                 },
             );
             fx.config.save(fx._tmp.path()).unwrap();
@@ -7507,6 +7514,7 @@ mod follow_up_tests {
                 consented_at: Some(schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                ..Default::default()
             },
         );
         fx.config.save(fx._tmp.path()).unwrap();

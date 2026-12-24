@@ -202,6 +202,7 @@ fn retry_expect_providers_refuses_when_destination_changes() {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("model-v1".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         },
     );
     cfg.save(&data).unwrap();

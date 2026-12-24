@@ -265,10 +265,12 @@ pub(super) struct PromptApproval<'a> {
     pub provider: Option<&'a crate::outbound::OutboundProvider>,
     pub model: Option<&'a str>,
     pub scope: Option<&'a crate::outbound::RequestScope<'a>>,
+    /// The file that carries the prompt, when stdin does not.
+    pub prompt_file: Option<&'a Path>,
 }
 
 impl PromptApproval<'_> {
-    pub(super) fn handoff<T>(&self, send: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn handoff<T>(&self, send: impl FnOnce(&str) -> Result<T>) -> Result<T> {
         crate::outbound::provider_dispatch(self.provider, self.model, self.scope, send)
     }
 }
@@ -315,9 +317,23 @@ fn run_inner(
         cmd.spawn()
             .map_err(|e| Error::io(format!("starting {name}"), e))
     };
-    // The provider can act at startup, even before reading a piped prompt.
+    // The provider can act at startup, even before reading a piped prompt, so
+    // the prompt is completed before the start.
+    let mut stdin_bytes = spec.stdin.map(<[u8]>::to_vec);
     let mut child = match approval {
-        Some(approval) => approval.handoff(spawn),
+        Some(approval) => approval.handoff(|ending| {
+            if let Some(file) = approval.prompt_file.filter(|_| !ending.is_empty()) {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(file)
+                    .and_then(|mut file| file.write_all(ending.as_bytes()))
+                    .map_err(|e| Error::io_at(file, e))?;
+            }
+            if let Some(bytes) = &mut stdin_bytes {
+                bytes.extend_from_slice(ending.as_bytes());
+            }
+            spawn()
+        }),
         None => spawn(),
     }?;
     let mut handle = match tree.attach(&child) {
@@ -374,9 +390,8 @@ fn run_inner(
     // open), report whether every byte was delivered, and stop the wait at
     // once when the write fails.
     let stdin_failed = Arc::new(AtomicBool::new(false));
-    let delivered = match (spec.stdin, child.stdin.take()) {
+    let delivered = match (stdin_bytes, child.stdin.take()) {
         (Some(bytes), Some(mut stdin)) => {
-            let bytes = bytes.to_vec();
             let failed = Arc::clone(&stdin_failed);
             let (done_tx, done_rx) = mpsc::channel::<bool>();
             std::thread::spawn(move || {
@@ -734,11 +749,13 @@ mod tests {
             job: None,
             auto: AutoApproval::Manual,
             cancelled: None,
+            from_word_list: false,
         };
         let approval = PromptApproval {
             provider: Some(&provider),
             model: None,
             scope: Some(&scope),
+            prompt_file: None,
         };
         let (tree, execution) = crate::execution::test_context();
         let marker = data.path().join("started");

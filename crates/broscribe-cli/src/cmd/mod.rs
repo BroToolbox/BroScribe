@@ -639,7 +639,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 id,
                 accept,
                 expect_origin,
-            } => providers::enable(ctx, &id, accept, expect_origin.as_deref()),
+                expect_consent,
+            } => {
+                let (origin, consent) = (expect_origin.as_deref(), expect_consent.as_deref());
+                providers::enable(ctx, &id, accept, origin, consent)
+            }
             ProvidersCmd::Disable { id } => providers::disable(ctx, &id),
             ProvidersCmd::Test { id } => providers::test(ctx, &id),
             ProvidersCmd::SetKey { id, expect_origin } => {

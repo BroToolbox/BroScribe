@@ -2043,6 +2043,62 @@ fn forget_is_pending_on_an_unreadable_meeting_and_changes_nothing() {
 }
 
 #[test]
+fn a_forgotten_name_is_found_whatever_stands_around_its_words() {
+    let mut bea = Person::new(pid(BIA), "Bea Invented");
+    let long = ["Ab".repeat(30), "Cd".repeat(30)];
+    bea.aliases = vec![
+        long.join(" "),
+        "Jean-Luc O'Exemple".into(),
+        "One Two Three Four Five Six Seven Eight Nine".into(),
+        "Sample, Mary-Ann".into(),
+    ];
+    let (_tmp, lib) = setup(vec![(bea, Vec::new())], Vec::new());
+    let holds = |text: &str| ForgottenNames::read(&lib).unwrap().held_in(text);
+    assert!(!holds("Bea Invented"), "nobody was forgotten yet");
+    with_index(&lib, |tx, idx| forget_person(tx, idx, "Bea Invented")).unwrap();
+    // As versions without the letter key left them.
+    for old in ["ana exemple jr.", "@bea_acorn"] {
+        let old = tombstone_path(lib.root(), old);
+        fs::write(old, schema::now().to_rfc3339()).unwrap();
+    }
+    for text in [
+        &format!("Bea{}Invented", " ".repeat(190)),
+        // Signs do not count towards the length of a name.
+        &long.join(&"-".repeat(90)),
+        &format!("Bea{}Invented", "-".repeat(190)),
+        // Too much to compare: as if it held one.
+        &"x ".repeat(101),
+        &"-".repeat(4_000),
+        "@bea_acorn",
+        "Juniper (@Bea_Acorn)!",
+        "Mary Ann Sample",
+        "Sample Mary Ann",
+        "bea  invented",
+        "Bea Invented's team",
+        "Bea Invented\u{2019}s team",
+        "Acorn/Bea Invented",
+        "Acorn(Bea Invented)",
+        "Bea-Invented\u{2014}CFO",
+        "Invented, Bea",
+        "Jean Luc O\u{2019}Exemple",
+        "the one two three four five six seven eight nine plan",
+        "projet d\u{2019}Ana Exemple Jr.",
+    ] {
+        assert!(holds(text), "{text}");
+    }
+    for text in [
+        "Beatrice Invented",
+        "Bea Inventedly",
+        "Invented Labs",
+        "Ana",
+        "@bea",
+        &format!("Bea{}Sample", "-".repeat(90)),
+    ] {
+        assert!(!holds(text), "{text}");
+    }
+}
+
+#[test]
 fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     let mut ana = Person::new(pid(ANA), "Ana Example");
     ana.emails.push("Ana@Example.com".into());

@@ -28,32 +28,110 @@ pub fn api_key_secret(provider_id: &str) -> String {
     format!("provider/{provider_id}/api_key")
 }
 
-pub struct OpenAiHttpProvider {
-    id: String,
-    url: String,
-    model: String,
+/// One configured OpenAI-compatible endpoint: how chat and embedding requests
+/// alike are sent.
+pub(crate) struct JsonEndpoint {
+    pub id: String,
+    pub url: String,
+    pub model: String,
     api_key: Option<String>,
     /// The context's shared connection pool and TLS strategy. Each request sets
     /// socket-I/O budgets; synchronous OS verification can outlive those timers.
     agent: ureq::Agent,
-    outbound: Option<OutboundProvider>,
-    /// Set after the server rejects `response_format: json_schema` with 400/422
-    /// and falls back to `json_object`, so subsequent chunks/retries skip the
-    /// failed `json_schema` upload.
-    json_schema_unsupported: AtomicBool,
+    pub outbound: Option<OutboundProvider>,
     /// Maximum compressed and decompressed reply size in bytes.
-    reply_limit: u64,
+    pub reply_limit: u64,
 }
 
-impl std::fmt::Debug for OpenAiHttpProvider {
+impl std::fmt::Debug for JsonEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenAiHttpProvider")
+        f.debug_struct("JsonEndpoint")
             .field("id", &self.id)
             .field("url", &self.url)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
+}
+
+impl JsonEndpoint {
+    /// Refuses unless `base_url` and a valid model are set; `model` (this run
+    /// only) replaces the configured one. An `https` server needs a successful
+    /// initial trust probe; without it this fails with
+    /// `trust_store_unavailable` before anything connects. Native evaluation
+    /// errors arrive later as sanitized transfer errors, without fallback.
+    pub fn new(
+        entry: &ProviderEntry,
+        config: &ProviderConfig,
+        endpoint: &str,
+        model: Option<&str>,
+        api_key: Option<String>,
+        execution: &ExecutionContext,
+        reply_limit: u64,
+    ) -> Result<Self> {
+        let base = base_url(entry, config)?;
+        let model = model
+            .or(config.model.as_deref().filter(|m| !m.trim().is_empty()))
+            .ok_or_else(|| Error::InvalidInput(format!("provider {} needs model", entry.id)))?;
+        validate_model_name(model)?;
+        let url = endpoint_url(base, endpoint)?;
+        let agent = execution.http_agent(&url)?.clone();
+        Ok(Self {
+            id: entry.id.clone(),
+            url,
+            model: model.to_owned(),
+            api_key: api_key.filter(|k| !k.is_empty()),
+            agent,
+            outbound: None,
+            reply_limit,
+        })
+    }
+
+    /// Sends one request through the outbound gate, without redirects. The
+    /// body of a 2xx reply (bounding both compressed and decompressed bytes),
+    /// or the status of another one. Transport errors name the provider only:
+    /// ureq messages may carry the URL. `body` gets what the gate says the
+    /// prompt must end with.
+    pub fn post(
+        &self,
+        body: impl FnOnce(&str) -> Value,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<std::result::Result<String, u16>> {
+        let mut req = self
+            .agent
+            .post(&self.url)
+            .config()
+            .max_redirects(0)
+            .https_only(crate::http::is_https(&self.url))
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        // An interrupted search index keeps the batch it already paid for.
+        let check_cancelled = || match scope {
+            None | Some(RequestScope::Windows { .. }) => Ok(()),
+            Some(scope) => scope.check_cancelled(),
+        };
+        let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, |ending| {
+            Ok(req.send(body(ending).to_string()))
+        })?;
+        check_cancelled()?;
+        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
+        check_cancelled()?;
+        reply
+    }
+}
+
+#[derive(Debug)]
+pub struct OpenAiHttpProvider {
+    http: JsonEndpoint,
+    /// Set after the server rejects `response_format: json_schema` with 400/422
+    /// and falls back to `json_object`, so subsequent chunks/retries skip the
+    /// failed `json_schema` upload.
+    json_schema_unsupported: AtomicBool,
 }
 
 pub fn http_endpoint_is_local(base_url: &str) -> Result<bool> {
@@ -74,12 +152,8 @@ pub fn endpoint_url(base_url: &str, endpoint: &str) -> Result<String> {
 pub use broscribe_core::provider_address::normalized_origin;
 
 impl OpenAiHttpProvider {
-    /// Refuses unless the provider is enabled with consent and `base_url`
-    /// and a model are set. `model` (this run only) replaces the configured
-    /// one; either must pass [`validate_model_name`]. An `https` server
-    /// needs a successful initial trust probe; without it this fails with
-    /// `trust_store_unavailable` before anything connects. Native evaluation
-    /// errors arrive later as sanitized transfer errors, without fallback.
+    /// Refuses unless the provider is enabled with consent and
+    /// [`JsonEndpoint::new`] accepts its settings.
     pub(super) fn new(
         entry: &ProviderEntry,
         config: &ProviderConfig,
@@ -96,66 +170,23 @@ impl OpenAiHttpProvider {
         }
         entry.require_llm()?;
         let endpoint = entry.endpoint.as_deref().unwrap_or_default();
-        let base = base_url(entry, config)?;
-        let model = match model {
-            Some(m) => m.to_owned(),
-            None => config
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
-                .ok_or_else(|| Error::InvalidInput(format!("provider {} needs model", entry.id)))?,
-        };
-        validate_model_name(&model)?;
-        let url = endpoint_url(base, endpoint)?;
-        let agent = execution.http_agent(&url)?.clone();
         Ok(Self {
-            id: entry.id.clone(),
-            url,
-            model,
-            api_key: api_key.filter(|k| !k.is_empty()),
-            agent,
-            outbound: None,
+            http: JsonEndpoint::new(
+                entry,
+                config,
+                endpoint,
+                model,
+                api_key,
+                execution,
+                MAX_REPLY_BYTES,
+            )?,
             json_schema_unsupported: AtomicBool::new(false),
-            reply_limit: MAX_REPLY_BYTES,
         })
     }
 
     pub(super) fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
-        self.outbound = Some(outbound);
+        self.http.outbound = Some(outbound);
         self
-    }
-
-    fn post(
-        &self,
-        body: &Value,
-        timeout: Duration,
-        scope: Option<&RequestScope<'_>>,
-    ) -> Result<std::result::Result<String, u16>> {
-        let body = serde_json::to_string(body)
-            .map_err(|e| Error::Internal(format!("serialising the request: {e}")))?;
-        let mut req = self
-            .agent
-            .post(&self.url)
-            .config()
-            .max_redirects(0)
-            .https_only(crate::http::is_https(&self.url))
-            .timeout_global(Some(timeout))
-            .build()
-            .header("Content-Type", "application/json");
-        if let Some(key) = &self.api_key {
-            req = req.header("Authorization", &format!("Bearer {key}"));
-        }
-        let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
-            Ok(req.send(body))
-        })?;
-        if let Some(scope) = scope {
-            scope.check_cancelled()?;
-        }
-        let reply = read_reply_with_limit(&self.id, sent, self.reply_limit);
-        if let Some(scope) = scope {
-            scope.check_cancelled()?;
-        }
-        reply
     }
 }
 
@@ -233,32 +264,6 @@ pub(super) enum ModelsHttpReply {
     },
 }
 
-/// Parses a single RFC 9110 entity-tag (`"..."` or `W/"..."`), rejecting
-/// wildcards (`*`), whitespace/CTLs, internal `"`, and duplicate `ETag` headers.
-fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
-    let mut iter = headers.get_all("etag").iter();
-    let first = iter.next()?;
-    if iter.next().is_some() {
-        return None;
-    }
-    let raw = first.to_str().ok()?.trim();
-    if raw.len() > 512 {
-        return None;
-    }
-    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
-    if opaque.len() >= 2
-        && opaque.starts_with('"')
-        && opaque.ends_with('"')
-        && opaque[1..opaque.len() - 1]
-            .bytes()
-            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
-    {
-        Some(raw.to_owned())
-    } else {
-        None
-    }
-}
-
 /// Whether any `Cache-Control` response header contains the `no-store`
 /// directive (or is non-UTF-8, failing closed against caching).
 fn has_cache_control_no_store(headers: &ureq::http::HeaderMap) -> bool {
@@ -303,13 +308,13 @@ pub(super) fn get_models(
     if let Some(etag) = if_none_match {
         req = req.header("If-None-Match", etag);
     }
-    let sent = approval.handoff(|| Ok(req.call()))?;
+    let sent = approval.handoff(|_| Ok(req.call()))?;
     let mut resp = sent.map_err(|e| {
         Error::Inference(format!("{}: request failed ({})", entry.id, error_kind(&e)))
     })?;
     let status = resp.status().as_u16();
     let etag_present = resp.headers().contains_key("etag");
-    let etag = header_etag(resp.headers());
+    let etag = crate::http::header_etag(resp.headers());
     let no_store = has_cache_control_no_store(resp.headers());
     if status == 304
         && let Some(sent_etag) = if_none_match
@@ -403,11 +408,15 @@ fn reply_content(id: &str, text: &str, scope: Option<&RequestScope<'_>>) -> Resu
 
 impl LlmProvider for OpenAiHttpProvider {
     fn id(&self) -> &str {
-        &self.id
+        &self.http.id
     }
 
     fn model(&self) -> Option<&str> {
-        Some(&self.model)
+        Some(&self.http.model)
+    }
+
+    fn word_list(&self) -> bool {
+        (self.http.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
     }
 
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
@@ -435,36 +444,41 @@ impl OpenAiHttpProvider {
     ) -> Result<Completion> {
         let started = std::time::Instant::now();
         let use_structured = !self.json_schema_unsupported.load(Ordering::Relaxed);
+        let body = |ending: &str, structured| {
+            request_body(
+                &self.http.model,
+                &format!("{prompt}{ending}"),
+                schema,
+                structured,
+            )
+        };
         let mut used_fallback = false;
-        let text = match self.post(
-            &request_body(&self.model, prompt, schema, use_structured),
-            timeout,
-            scope,
-        )? {
+        let text = match self
+            .http
+            .post(|ending| body(ending, use_structured), timeout, scope)?
+        {
             Ok(text) => text,
             // Servers without structured outputs reject `json_schema`.
-            // Re-run `provider_dispatch` inside `self.post` before retrying.
+            // Re-run `provider_dispatch` inside `post` before retrying.
             Err(400 | 422) if use_structured => {
                 let left = timeout.saturating_sub(started.elapsed());
-                match self.post(
-                    &request_body(&self.model, prompt, schema, false),
-                    left,
-                    scope,
-                )? {
+                match self.http.post(|ending| body(ending, false), left, scope)? {
                     Ok(text) => {
                         used_fallback = true;
                         text
                     }
                     Err(status) => {
-                        return Err(Error::Inference(format!("{}: HTTP {status}", self.id)));
+                        return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
                     }
                 }
             }
-            Err(status) => return Err(Error::Inference(format!("{}: HTTP {status}", self.id))),
+            Err(status) => {
+                return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
+            }
         };
-        let mut reply = reply_content(&self.id, &text, scope)?;
+        let mut reply = reply_content(&self.http.id, &text, scope)?;
         check_reply(&mut reply.value, schema)
-            .map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
+            .map_err(|e| Error::Schema(format!("{}: {e}", self.http.id)))?;
         if used_fallback {
             self.json_schema_unsupported.store(true, Ordering::Relaxed);
         }
@@ -555,6 +569,7 @@ pub(crate) mod tests {
             consented_at: None,
             model: Some("m".into()),
             base_url: Some("http://localhost:1/v1".into()),
+            ..Default::default()
         };
         assert!(OpenAiHttpProvider::new(e, &cfg, None, None, &x).is_err());
         cfg.consented_at = Some(broscribe_core::schema::now());
@@ -580,6 +595,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("m".into()),
             base_url: Some(base.into()),
+            ..Default::default()
         };
         let unavailable = ctx();
         let err =
@@ -615,6 +631,7 @@ pub(crate) mod tests {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some(bad.into()),
                 base_url: Some("http://localhost:1/v1".into()),
+                ..Default::default()
             };
             let err = OpenAiHttpProvider::new(e, &cfg, None, None, &ctx()).unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{bad:?}");
@@ -629,6 +646,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("configured".into()),
             base_url: Some("http://localhost:1/v1".into()),
+            ..Default::default()
         };
         let e = reg.get("openai-http").unwrap();
         let x = ctx();
@@ -646,6 +664,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("m".into()),
             base_url: Some("http://localhost:1/v1".into()),
+            ..Default::default()
         };
         let p = OpenAiHttpProvider::new(
             reg.get("openai-http").unwrap(),
@@ -726,6 +745,7 @@ pub(crate) mod tests {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(base),
+                ..Default::default()
             },
         );
         config.save(profile.path()).unwrap();
@@ -776,6 +796,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("synthetic".into()),
             base_url: Some(base),
+            ..Default::default()
         };
         let provider =
             OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
@@ -802,6 +823,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("local-model".into()),
             base_url: Some(base),
+            ..Default::default()
         };
         let p = OpenAiHttpProvider::new(
             reg.get("openai-http").unwrap(),
@@ -840,6 +862,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("local-model".into()),
             base_url: Some(base),
+            ..Default::default()
         };
         let p = OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
             .unwrap();
@@ -924,6 +947,7 @@ pub(crate) mod tests {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("local-model".into()),
                 base_url: Some(base),
+                ..Default::default()
             };
             let p =
                 OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
@@ -976,6 +1000,7 @@ pub(crate) mod tests {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("local-model".into()),
                 base_url: Some(base),
+                ..Default::default()
             };
             let p =
                 OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
@@ -1014,6 +1039,7 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("local-model".into()),
             base_url: Some(base),
+            ..Default::default()
         };
         let p = OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
             .unwrap();
@@ -1046,11 +1072,12 @@ pub(crate) mod tests {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("local-model".into()),
             base_url: Some(base),
+            ..Default::default()
         };
         let mut p =
             OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
                 .unwrap();
-        p.reply_limit = 4096;
+        p.http.reply_limit = 4096;
         let err = p
             .complete_json("synthetic prompt", &json!({}), Duration::from_secs(10))
             .unwrap_err();
@@ -1061,6 +1088,7 @@ pub(crate) mod tests {
 
     #[test]
     fn header_etag_enforces_rfc9110_syntax() {
+        use crate::http::header_etag;
         for (raw, want) in [
             ("\"models-v1\"", Some("\"models-v1\"")),
             ("W/\"models-v1\"", Some("W/\"models-v1\"")),

@@ -572,6 +572,7 @@ mod tests {
                     action: ModelsCmd::Pull {
                         id: Config::default().profile.vad,
                         allow_unverified_license: false,
+                        expect_license: None,
                         force: true,
                         cancel_on_stdin_eof: false,
                     },

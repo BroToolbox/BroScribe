@@ -232,6 +232,8 @@ impl AgentCliProvider {
                 provider: self.outbound.as_ref(),
                 model: self.model.as_deref(),
                 scope,
+                prompt_file: (self.entry.prompt_transport == PromptTransport::File)
+                    .then_some(&files.prompt),
             },
         )?;
         // stderr may echo the prompt: report only its size.
@@ -392,6 +394,10 @@ impl LlmProvider for AgentCliProvider {
 
     fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    fn word_list(&self) -> bool {
+        (self.outbound.as_ref()).is_some_and(OutboundProvider::word_list)
     }
 
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
@@ -959,6 +965,79 @@ printf '{"summary":"ok"}' > "$of"
         }
 
         #[test]
+        fn both_prompt_transports_end_with_the_word_list() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (library, meeting) =
+                crate::outbound::tests::library_with_bea(&tmp.path().join("library"));
+            let log = tmp.path().join("log").display().to_string();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                &format!("{STDIN_HELP}\n  --prompt-file <f>"),
+                &format!(
+                    "[ \"$1\" = --prompt-file ] && cat \"$2\" > {log}/stdin\n\
+                     echo '{{\"summary\":\"ok\"}}'"
+                ),
+            );
+            for (transport, args) in [
+                ("stdin", "[{ flag = \"--tools\", need = \"safety\" }]"),
+                (
+                    "file",
+                    "[{ flag = \"--prompt-file\", values = [\"{prompt_file}\"], need = \"required\" }]",
+                ),
+            ] {
+                std::fs::write(
+                    tmp.path().join(crate::registry::USER_REGISTRY_FILE),
+                    format!(
+                        "[[provider]]\nid = \"fake-cli\"\nname = \"Fake\"\nvendor = \"Nobody\"\n\
+                         runtime = \"agent-cli\"\nbinary = \"fakecli\"\n\
+                         prompt_transport = \"{transport}\"\nargs = {args}\n"
+                    ),
+                )
+                .unwrap();
+                let (config, ()) = broscribe_core::config::Config::update(tmp.path(), |config| {
+                    config.hotwords = vec!["Juniper".into()];
+                    let mut provider = consented();
+                    provider.word_list = true;
+                    config.providers.insert("fake-cli".into(), provider);
+                    Ok(())
+                })
+                .unwrap();
+                let registry = ProviderRegistry::load(tmp.path()).unwrap();
+                let provider = crate::llm::open_provider(
+                    registry.require("fake-cli").unwrap(),
+                    &config,
+                    &search,
+                    None,
+                    None,
+                    &ctx(),
+                    tmp.path(),
+                    crate::outbound::Selection::Explicit,
+                )
+                .unwrap();
+                let scope = RequestScope::Transcript {
+                    library: &library,
+                    snapshot: &meeting,
+                    job: None,
+                    auto: crate::outbound::AutoApproval::Manual,
+                    cancelled: None,
+                    from_word_list: false,
+                };
+                provider
+                    .complete_scoped(SECRET, &schema(), Duration::from_secs(20), &scope)
+                    .unwrap();
+                let log = tmp.path().join("log");
+                let prompt = std::fs::read_to_string(log.join("stdin")).unwrap();
+                assert!(prompt.starts_with(SECRET), "{transport}: {prompt}");
+                let end = "\n<vocabulary>\nJuniper\n</vocabulary>\n";
+                assert!(prompt.ends_with(end), "{transport}: {prompt}");
+                assert!(provider.word_list(), "{transport}");
+                let argv = std::fs::read_to_string(log.join("argv")).unwrap();
+                assert!(!argv.contains("Juniper"), "{argv}");
+            }
+        }
+
+        #[test]
         fn missing_safety_flag_refuses() {
             let tmp = tempfile::tempdir().unwrap();
             let search = fake_cli(tmp.path(), "fakecli", "  -p\n  --json-schema <s>", "true");
@@ -971,14 +1050,16 @@ printf '{"summary":"ok"}' > "$of"
         #[test]
         fn unverified_transport_refused_even_when_installed() {
             let tmp = tempfile::tempdir().unwrap();
-            let search = fake_cli(tmp.path(), "agy", "  --print\n  --sandbox", "true");
-            let reg = ProviderRegistry::builtin().unwrap();
-            let agy = reg.get("agy-cli").unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "true");
+            // Nothing built in is unverified; `models.toml` can name such a CLI.
+            let mut unverified = entry(STDIN_ENTRY);
+            unverified.prompt_transport = PromptTransport::Unverified;
             let x = ctx();
-            let d = detect(agy, &search, &x);
+            let d = detect(&unverified, &search, &x);
             assert_eq!(d.status, Availability::Refused);
-            assert_eq!(d.version.as_deref(), Some("agy 9.9.9"));
-            let err = AgentCliProvider::new(agy, &consented(), &search, None, &x).unwrap_err();
+            assert_eq!(d.version.as_deref(), Some("fakecli 9.9.9"));
+            let err =
+                AgentCliProvider::new(&unverified, &consented(), &search, None, &x).unwrap_err();
             assert!(err.to_string().contains("refused"), "{err}");
             assert!(
                 !tmp.path().join("log/argv").exists(),

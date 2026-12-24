@@ -104,6 +104,7 @@ fn list_models_impl(
         provider,
         model: None,
         scope: provider.map(|_| &scope),
+        prompt_file: None,
     };
     let id = &entry.id;
     let parse_err = |why: String| Error::Schema(format!("{id}: model list: {why}"));
@@ -833,8 +834,10 @@ Options:
     fn no_listing_is_source_none() {
         let reg = ProviderRegistry::builtin().unwrap();
         let (_, execution) = crate::execution::test_context();
+        let mut unlisted = reg.get("grok-cli").unwrap().clone();
+        unlisted.models = None;
         let list = list_models(
-            reg.get("gemini-cli").unwrap(),
+            &unlisted,
             &consented(),
             &SearchPaths::default(),
             None,

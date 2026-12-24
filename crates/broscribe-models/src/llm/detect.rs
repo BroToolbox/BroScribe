@@ -631,11 +631,11 @@ mod tests {
     }
 
     #[test]
-    fn unverified_and_missing_are_refused() {
+    fn a_missing_cli_is_not_installed() {
         let reg = ProviderRegistry::builtin().unwrap();
         let empty = SearchPaths::new(vec![]);
         let (tree, execution) = crate::execution::test_context();
-        let d = detect(reg.get("agy-cli").unwrap(), &empty, &execution);
+        let d = detect(reg.get("grok-cli").unwrap(), &empty, &execution);
         assert_eq!(tree.prepared.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(d.status, Availability::NotInstalled);
         assert!(!d.status.usable());

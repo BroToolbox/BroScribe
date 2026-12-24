@@ -26,7 +26,7 @@
 //!   `import --enrich`) never becomes automatic.
 //! - Replies are checked with [`check_enrichment`] (speaker references must
 //!   exist) and retried / passed to the next provider by
-//!   [`complete_with_fallback`]. All of this runs outside the library lock.
+//!   [`complete_or_note`]. All of this runs outside the library lock.
 //! - The commit re-reads the meeting under the lock: the enrichment is
 //!   replaced except user-set action statuses, which are carried over to the
 //!   matching new action or kept as `stale`; user tags and removals are never
@@ -74,7 +74,7 @@ use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::reply::{ReplyAction, ReplyDecision, ReplyStatus};
 use broscribe_models::llm::{
     Attempt, ChainOutput, DEFAULT_TIMEOUT, EnrichmentReply, LlmProvider, ProviderRegistry,
-    ProviderRuntime, ReplyContext, api_key_secret, check_enrichment, complete_with_fallback,
+    ProviderRuntime, ReplyContext, api_key_secret, check_enrichment, complete_or_note,
     enrichment_schema, open_provider,
 };
 use broscribe_models::outbound::{
@@ -1037,7 +1037,7 @@ fn enrich_published(
     let instructions = instructions.map(str::trim).filter(|i| !i.is_empty());
     let template_body = template.map(|t| t.body.trim());
     let meeting = env.lib.load_meeting(meeting_id)?;
-    let scope = RequestScope::Transcript {
+    let scope = |from_word_list| RequestScope::Transcript {
         library: env.lib,
         snapshot: &meeting,
         job: lease.map(|lease| JobApproval {
@@ -1046,6 +1046,7 @@ fn enrich_published(
         }),
         auto,
         cancelled,
+        from_word_list,
     };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
@@ -1067,9 +1068,10 @@ fn enrich_published(
     let schema = enrichment_schema();
     let check = |v: &Value| check_enrichment(v, &ctx);
     // A failure after an interruption is the interruption.
-    let complete = |prompt: &str| {
+    let complete = |providers: &[&dyn LlmProvider], prompt: &str, listed, failed: &mut _| {
         go_on()?;
-        complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
+        let scope = scope(listed);
+        complete_or_note(providers, prompt, &schema, timeout, &scope, failed, check)
             .map_err(|e| go_on().err().unwrap_or(e))
     };
 
@@ -1094,54 +1096,35 @@ fn enrich_published(
             template_body,
             &day,
         );
-        go_on()?;
-        complete(&prompt)?
+        complete(providers, &prompt, false, &mut attempts)?
     } else {
-        let mut parts = Vec::with_capacity(chunks.len());
-        for (i, chunk) in chunks.iter().enumerate() {
-            let part = Part {
-                index: i + 1,
-                count: chunks.len(),
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-            };
-            let prompt = transcript_prompt(
-                &chunk.text,
-                &chunk.notes,
-                language.as_deref(),
-                Some(part),
-                with_labels,
-                instructions,
-                template_body,
-                &day,
-            );
-            go_on()?;
-            let out = complete(&prompt)?;
-            attempts.extend(out.attempts);
-            issues.extend(out.issues);
-            parts.push(Spanned {
-                from_s: chunk.from_s,
-                to_s: chunk.to_s,
-                value: out.value,
-            });
-        }
-        // Each level's replies are checked like the map's; the final one's
-        // provider and model are what the stored enrichment records.
-        reduce_levels(
-            parts,
+        map_reduce(
+            providers,
+            &chunks,
+            complete,
+            |chunk, part| {
+                transcript_prompt(
+                    &chunk.text,
+                    &chunk.notes,
+                    language.as_deref(),
+                    Some(part),
+                    with_labels,
+                    instructions,
+                    template_body,
+                    &day,
+                )
+            },
             |reply: &EnrichmentReply| {
                 serde_json::to_string(&CompactReply::from_reply(reply)).map_or(0, |s| s.len())
             },
             |parts, stage| {
-                let prompt = reduce_prompt(
+                reduce_prompt(
                     parts,
                     stage,
                     language.as_deref(),
                     instructions,
                     template_body,
-                )?;
-                go_on()?;
-                complete(&prompt)
+                )
             },
             &mut attempts,
             &mut issues,
@@ -1654,6 +1637,73 @@ pub(crate) fn reduce_batches(
     out
 }
 
+/// Asks for notes of every chunk and merges them ([`reduce_levels`]). Each
+/// reply is checked alike; the final one's provider and model are what the
+/// stored result records. The send gate keeps notes made with the Word list
+/// from a provider that may not have it: when the others fail, such a
+/// provider starts again from the transcript.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_reduce<T>(
+    providers: &[&dyn LlmProvider],
+    chunks: &[Chunk],
+    complete: impl Fn(&[&dyn LlmProvider], &str, bool, &mut Vec<Attempt>) -> Result<ChainOutput<T>>,
+    map_prompt: impl Fn(&Chunk, Part) -> String,
+    size: impl Fn(&T) -> usize,
+    reduce_prompt: impl Fn(&[Spanned<T>], Reduce) -> Result<String>,
+    attempts: &mut Vec<Attempt>,
+    issues: &mut Vec<String>,
+) -> Result<ChainOutput<T>> {
+    let mut writers = providers.to_vec();
+    // Why the earlier round failed, for an error that ends the next one.
+    let mut before = String::new();
+    loop {
+        // Whether the notes that nobody could merge were made with the list.
+        let mut kept = false;
+        let mut failed = Vec::new();
+        let mut pass = || {
+            let mut listed = false;
+            let mut parts = Vec::with_capacity(chunks.len());
+            for (i, chunk) in chunks.iter().enumerate() {
+                let part = Part {
+                    index: i + 1,
+                    count: chunks.len(),
+                    from_s: chunk.from_s,
+                    to_s: chunk.to_s,
+                };
+                let out = complete(&writers, &map_prompt(chunk, part), false, &mut failed)?;
+                listed |= out.word_list;
+                attempts.extend(out.attempts);
+                issues.extend(out.issues);
+                parts.push(Spanned {
+                    from_s: chunk.from_s,
+                    to_s: chunk.to_s,
+                    value: out.value,
+                });
+            }
+            let reduce = |parts: &[Spanned<T>], stage| {
+                kept = listed;
+                let prompt = reduce_prompt(parts, stage)?;
+                let out = complete(&writers, &prompt, listed, &mut failed)?;
+                listed |= out.word_list;
+                Ok(out)
+            };
+            reduce_levels(parts, &size, reduce, attempts, issues)
+        };
+        let done = pass();
+        attempts.extend(failed);
+        let Err(Error::Inference(why)) = done else {
+            return done;
+        };
+        before.push_str(&why);
+        writers.retain(|p| !p.word_list());
+        if !kept || writers.is_empty() {
+            return Err(Error::Inference(before));
+        }
+        *issues = vec![before.clone()];
+        before.push_str("; without the Word list: ");
+    }
+}
+
 /// Reduces `parts` (in time order, at least one) level by level: while
 /// [`reduce_batches`] needs more than one call, each group of two or more
 /// is merged by `reduce` into notes of its span ([`Reduce::Span`]); then
@@ -2100,6 +2150,7 @@ const WRAPPER_TAGS: &[&str] = &[
     "notes",
     "preferences",
     "template",
+    "vocabulary",
     "instructions",
     "parts",
     "segments",
@@ -3730,6 +3781,7 @@ pub(crate) mod tests {
             consented_at: Some(schema::now()),
             model: Some("synthetic-model".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         }
     }
 
@@ -3896,11 +3948,18 @@ pub(crate) mod tests {
         content: &Value,
         asked: impl Fn() + Send + 'static,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let body = json!({
-            "choices": [{"message": {"role": "assistant", "content": content.to_string()}}]
+        let content = content.clone();
+        serve_chat_by(move |_| {
+            asked();
+            content.clone()
         })
-        .to_string();
+    }
+
+    /// [`serve_chat_counted`], with an answer to each request's body.
+    fn serve_chat_by(
+        mut answer: impl FnMut(&str) -> Value + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3922,7 +3981,9 @@ pub(crate) mod tests {
                 }
                 let mut request = vec![0u8; len];
                 let _ = reader.read_exact(&mut request);
-                asked();
+                let content = answer(&String::from_utf8_lossy(&request)).to_string();
+                let message = json!({"role": "assistant", "content": content});
+                let body = json!({"choices": [{"message": message}]}).to_string();
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -5323,6 +5384,120 @@ endpoint = "chat/completions"
     const FINAL_REDUCE: &str = "one summary of the whole meeting";
 
     #[test]
+    fn summary_notes_made_with_the_word_list_stay_with_providers_that_have_it() {
+        let fx = Fixture::new();
+        let id = add_long_meeting(&fx, 2);
+        let old = FakeLlm::new("old");
+        let first = FakeLlm::new("first").with_word_list();
+        let other = FakeLlm::new("other").with_word_list();
+        let says = |summary: &str| {
+            json!({"summary": summary, "topics": [], "keywords": [], "tags": [],
+                   "decisions": [], "actions": []})
+        };
+        for _ in 0..2 {
+            first.push_reply(says("Zylophor was discussed."));
+        }
+        other.push_reply(says("The whole meeting."));
+        let out = enrich(&fx.env(), &[&first, &old, &other], &id).unwrap();
+        assert_eq!(out.provider, "other");
+        assert_eq!((old.calls(), other.calls()), (0, 1));
+        assert!(other.prompts()[0].contains("Zylophor"));
+    }
+
+    /// The first server has the Word list and stops answering. The second one
+    /// loses the list before it is its turn to merge the first one's notes,
+    /// or never had it: then the first one loses it between a reply that is
+    /// kept and the retry that fails.
+    #[test]
+    fn a_withdrawn_word_list_takes_the_notes_made_with_it_along() {
+        const ENTRY: &str = "[[provider]]\nid = \"local-http\"\nname = \"Second\"\n\
+            vendor = \"Nobody\"\nruntime = \"openai-compatible-http\"\n\
+            endpoint = \"chat/completions\"\n";
+        let withdrawn = ["local-http", "openai-http"];
+        for (withdrawn, template) in withdrawn.into_iter().flat_map(|w| [(w, false), (w, true)]) {
+            let retried = withdrawn == "openai-http";
+            let fx = Fixture::new();
+            let id = add_long_meeting(&fx, 2);
+            let data = fx.input.clone();
+            std::fs::write(data.join("models.toml"), ENTRY).unwrap();
+            let says = move |text: &str| match template {
+                true => json!({"markdown": text}),
+                false => json!({"summary": text, "topics": [], "keywords": [], "tags": [],
+                                "decisions": [], "actions": []}),
+            };
+            let withdraw = {
+                let data = data.clone();
+                move || {
+                    Config::update(&data, |config| {
+                        config.providers.get_mut(withdrawn).unwrap().word_list = false;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            };
+            let mut parts = 0;
+            let (first, _) = serve_chat_by(move |request| {
+                parts += 1;
+                if parts <= if retried { 1 } else { 2 } {
+                    assert!(request.contains("<vocabulary>\\nZylophor"), "{request}");
+                    if retried {
+                        withdraw();
+                        return says("{{S9}} mentioned Zylophor.");
+                    }
+                    return says("Zylophor was discussed.");
+                }
+                withdraw();
+                json!("nothing useful")
+            });
+            let (told, sent) = std::sync::mpsc::channel();
+            let (second, _) = serve_chat_by(move |request| {
+                told.send(request.to_owned()).unwrap();
+                says("Something was discussed.")
+            });
+            let (config, ()) = Config::update(&data, |config| {
+                config.hotwords = vec!["Zylophor".into()];
+                config.profile.llm = vec!["openai-http".into(), "local-http".into()];
+                for (id, base) in [("openai-http", &first), ("local-http", &second)] {
+                    let provider = ProviderConfig {
+                        base_url: Some(base.clone()),
+                        word_list: id == "openai-http" || !retried,
+                        ..consented_http()
+                    };
+                    config.providers.insert(id.into(), provider);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (open, refused) = open_llm_providers_at(
+                &config,
+                &ProviderRegistry::load(&data).unwrap(),
+                &SearchPaths::new(Vec::new()),
+                &broscribe_platform::fakes::FakeSecretStore::default(),
+                None,
+                None,
+                &crate::testutil::execution(),
+                &data,
+            )
+            .unwrap();
+            assert_eq!((open.len(), refused.len()), (2, 0));
+            let open: Vec<&dyn LlmProvider> = open.iter().map(|p| &**p).collect();
+            let by = if template {
+                let what = templates::get(&data, "meddic").unwrap();
+                crate::template::tests::run(&fx.env(), &open, &id, &what).provider
+            } else {
+                enrich(&fx.env(), &open, &id).unwrap().provider
+            };
+            assert_eq!(by, "local-http");
+            let sent: Vec<String> = sent.try_iter().collect();
+            // Both parts and the merge, from the transcript.
+            assert_eq!(sent.len(), if retried { 4 } else { 3 });
+            for request in sent {
+                assert!(!request.contains("Zylophor"), "{request}");
+            }
+        }
+    }
+
+    #[test]
     fn long_meetings_reduce_in_bounded_levels_and_publish_the_final_reply() {
         let fx = Fixture::new();
         let id = add_long_meeting(&fx, 10);
@@ -5660,6 +5835,7 @@ endpoint = "chat/completions"
                         outcome: "ok".into(),
                     }],
                     issues: vec![format!("issue {}", calls.len())],
+                    word_list: false,
                 })
             },
             &mut attempts,

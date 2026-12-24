@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::future::Shared;
-use gpui::{App, AsyncApp, BackgroundExecutor, Context, Entity, Task, WeakEntity};
+use gpui::{App, BackgroundExecutor, Context, Entity, Task, WeakEntity};
 use serde_json::Value;
 
 use crate::i18n::{self, Key, Locale};
@@ -25,7 +25,7 @@ use crate::jobs::{ChildKind, CliError, CliRunner, failure_text, sentence};
 use crate::state::AppState;
 use crate::ui::format::bytes_in;
 use crate::ui::kit::StatusKind;
-use crate::views::settings::{SettingsView, args, role_label_in};
+use crate::views::settings::{args, role_label_in};
 use crate::views::setup::ModelDownloads;
 
 /// Debounce delay coalescing rapid watcher/activation refreshes.
@@ -92,6 +92,18 @@ pub(crate) struct ModelRow {
 impl ModelRow {
     pub fn installed(&self) -> bool {
         self.state == INSTALLED
+    }
+
+    /// The runtime's label, or its ID where the registry gives none.
+    pub(crate) fn runtime_name(&self) -> Option<&str> {
+        (self.runtime_label.as_deref().filter(|s| !s.is_empty()))
+            .or(Some(self.runtime.as_str()).filter(|s| !s.is_empty()))
+    }
+
+    /// Whether to show the model as a poor choice: it can't run here, or its
+    /// [`fit_score`] for the user's languages is low.
+    pub(crate) fn dimmed(&self, fit: Option<f32>) -> bool {
+        !self.platform_supported || fit.is_some_and(|score| score < 2.0)
     }
 
     pub(crate) fn is_corrupt(&self) -> bool {
@@ -622,26 +634,25 @@ pub(crate) enum PullState {
 
 /// A download can outlive the window or the language it started in.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DownloadFailure {
-    pub(crate) name: Option<String>,
-    error: CliError,
+pub(crate) enum DownloadFailure {
+    Model(Option<String>, CliError),
+    /// Nobody can tell which models the profile needs.
+    Profile(ProfileModelsError),
 }
 
 impl DownloadFailure {
-    #[cfg(test)]
-    pub(crate) fn new(name: &str, error: CliError) -> Self {
-        Self {
-            name: Some(name.into()),
-            error,
-        }
+    pub(crate) fn new(name: Option<&str>, error: CliError) -> Self {
+        Self::Model(name.map(str::to_owned), error)
     }
 
     pub(crate) fn words_in(&self, locale: Locale) -> String {
-        let name = self
-            .name
-            .as_deref()
-            .unwrap_or_else(|| i18n::t_in(locale, Key::SetupUnnamedModel));
-        download_failure_in(locale, name, &self.error)
+        match self {
+            Self::Model(name, error) => {
+                let unnamed = || i18n::t_in(locale, Key::SetupUnnamedModel);
+                download_failure_in(locale, name.as_deref().unwrap_or_else(unnamed), error)
+            }
+            Self::Profile(error) => error.text_in(locale),
+        }
     }
 }
 
@@ -653,10 +664,7 @@ impl PullState {
         match result {
             Ok(_) => PullState::Done,
             Err(e) if e.code == "cancelled" => PullState::Cancelled,
-            Err(e) => PullState::Failed(DownloadFailure {
-                name: name.map(str::to_owned),
-                error: e.clone(),
-            }),
+            Err(e) => PullState::Failed(DownloadFailure::new(name, e.clone())),
         }
     }
 
@@ -676,10 +684,9 @@ pub(crate) fn download_failure_in(locale: Locale, name: &str, error: &CliError) 
     failure_text(
         &i18n::fmt_in(locale, Key::FeedbackModelDownload, &[("name", name)]),
         &error.download_text_in(locale),
-        if error.code == "model_cache_has_other_files" {
-            ""
-        } else {
-            i18n::t_in(locale, Key::FeedbackModelConnection)
+        match &*error.code {
+            "model_cache_has_other_files" | "disk_low" | "unsupported" | "models_changed" => "",
+            _ => i18n::t_in(locale, Key::FeedbackModelConnection),
         },
     )
 }
@@ -794,10 +801,11 @@ impl PullProgress {
     }
 }
 
+/// `accepted_license`: the unverified licence the user accepted for `id`.
 pub(crate) fn spawn_pull(
     cli: CliRunner,
     id: String,
-    allow_unverified_license: bool,
+    accepted_license: Option<String>,
     executor: &BackgroundExecutor,
 ) -> (
     Task<std::result::Result<Value, CliError>>,
@@ -806,21 +814,21 @@ pub(crate) fn spawn_pull(
 ) {
     let cancel = PullCancel::new();
     let (task, progress) =
-        spawn_pull_with_cancel(cli, id, allow_unverified_license, cancel.clone(), executor);
+        spawn_pull_with_cancel(cli, id, accepted_license, cancel.clone(), executor);
     (task, progress, cancel)
 }
 
 pub(crate) fn spawn_pull_with_cancel(
     cli: CliRunner,
     id: String,
-    allow_unverified_license: bool,
+    accepted_license: Option<String>,
     cancel: PullCancel,
     executor: &BackgroundExecutor,
 ) -> (Task<std::result::Result<Value, CliError>>, PullProgress) {
     let progress = PullProgress::new();
     let slot = Arc::clone(&progress.shared);
     let task = executor.spawn(async move {
-        let result = run_pull(&cli, &id, allow_unverified_license, &cancel, &slot);
+        let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
         slot.close();
         result
     });
@@ -830,13 +838,14 @@ pub(crate) fn spawn_pull_with_cancel(
 pub(crate) fn run_pull(
     cli: &CliRunner,
     id: &str,
-    allow_unverified_license: bool,
+    accepted_license: Option<&str>,
     cancel: &PullCancel,
     progress: &Arc<PullProgressSlot>,
 ) -> std::result::Result<Value, CliError> {
     let mut pull = args(["models", "pull", id, "--cancel-on-stdin-eof"]);
-    if allow_unverified_license {
+    if let Some(license) = accepted_license {
         pull.push("--allow-unverified-license".into());
+        pull.push(format!("--expect-license={license}").into());
     }
     let reader = Arc::clone(progress);
     let model = id.to_owned();
@@ -880,15 +889,11 @@ pub(crate) enum AsrTestState {
 // Requests & shared entity
 // ---------------------------------------------------------------------------
 
-pub(crate) type PullDoneCallback = Box<dyn FnOnce(PullState, &mut AsyncApp) + 'static>;
-
 pub(crate) struct PullRequest {
     pub id: String,
-    pub allow_unverified: bool,
+    /// The unverified licence the user accepted.
+    pub accepted_license: Option<String>,
     pub use_after_role: Option<String>,
-    pub for_batch: bool,
-    /// Invoked AFTER `ModelCatalog` releases its entity borrow.
-    pub on_done: Option<PullDoneCallback>,
 }
 
 pub(crate) struct UseModelRequest {
@@ -933,7 +938,6 @@ pub(crate) struct ModelCatalog {
     removing: Option<String>,
     removal: Option<(String, ModelOutcome)>,
     outcomes: BTreeMap<(String, String), ModelOutcome>,
-    batch_owner: Option<WeakEntity<SettingsView>>,
 
     doctor: Option<std::result::Result<Value, CliError>>,
     doctor_running: bool,
@@ -974,7 +978,6 @@ impl ModelCatalog {
             removing: None,
             removal: None,
             outcomes: BTreeMap::new(),
-            batch_owner: None,
             doctor: None,
             doctor_running: false,
             doctor_generation: 0,
@@ -1076,44 +1079,18 @@ impl ModelCatalog {
         self.pulls.values().any(PullState::in_progress)
     }
 
-    pub(crate) fn batch_active(&self) -> bool {
-        self.batch_owner
-            .as_ref()
-            .is_some_and(|owner| owner.upgrade().is_some())
-    }
-
-    pub(crate) fn set_batch_owner(
-        &mut self,
-        owner: Option<WeakEntity<SettingsView>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.batch_owner = owner;
-        cx.notify();
-    }
-
-    /// Whether a catalog-owned model action (switch, removal, pull, or
-    /// Settings batch) is currently in flight.
+    /// Whether a catalog-owned model action (switch, removal or pull) is
+    /// currently in flight.
     ///
     /// Invariant: must NEVER read `self.model_downloads`, because
     /// `ModelDownloads::start` and `ModelDownloads::retry_save_completion`
     /// call this while `ModelDownloads` is mid-update.
     pub(crate) fn has_action_in_flight(&self) -> bool {
-        self.using.is_some()
-            || self.removing.is_some()
-            || self.any_pull_in_progress()
-            || self.batch_active()
+        self.using.is_some() || self.removing.is_some() || self.any_pull_in_progress()
     }
 
     pub(crate) fn is_busy(&self, cx: &App) -> bool {
         self.has_action_in_flight() || self.model_downloads.read(cx).busy()
-    }
-
-    pub(crate) fn is_busy_for_pull(&self, for_batch: bool, cx: &App) -> bool {
-        self.using.is_some()
-            || self.removing.is_some()
-            || self.any_pull_in_progress()
-            || self.model_downloads.read(cx).busy()
-            || (!for_batch && self.batch_active())
     }
 
     pub(crate) fn list_matches_profile(&self, profile: &Profile) -> bool {
@@ -1334,15 +1311,13 @@ impl ModelCatalog {
     // ---- pull / cancel ----
 
     pub(crate) fn pull_model(&mut self, req: PullRequest, cx: &mut Context<Self>) -> bool {
-        if self.is_busy_for_pull(req.for_batch, cx) {
+        if self.is_busy(cx) {
             return false;
         }
         let PullRequest {
             id,
-            allow_unverified,
+            accepted_license,
             use_after_role,
-            for_batch: _,
-            on_done,
         } = req;
         if let Some(role) = &use_after_role {
             self.outcomes.retain(|(saved, _), _| saved != role);
@@ -1384,17 +1359,15 @@ impl ModelCatalog {
         let owner = cx.weak_entity();
         let retry_model = id.clone();
         let retry_role = use_after_role.clone();
-        let retry_action = (!allow_unverified).then(|| {
+        let retry_action = accepted_license.is_none().then(|| {
             Rc::new(move |cx: &mut App| {
                 owner
                     .update(cx, |catalog, cx| {
                         catalog.pull_model(
                             PullRequest {
                                 id: retry_model.clone(),
-                                allow_unverified: false,
+                                accepted_license: None,
                                 use_after_role: retry_role.clone(),
-                                for_batch: false,
-                                on_done: None,
                             },
                             cx,
                         )
@@ -1413,11 +1386,12 @@ impl ModelCatalog {
             if let Some(wait_reap) = wait_reap {
                 wait_reap.await;
             }
+            let allow_unverified = accepted_license.is_some();
             let state = if cancel.is_cancelled() {
                 PullState::Cancelled
             } else {
                 let (task, mut progress) =
-                    spawn_pull_with_cancel(cli, id.clone(), allow_unverified, cancel, &executor);
+                    spawn_pull_with_cancel(cli, id.clone(), accepted_license, cancel, &executor);
                 while let Some(pct) = progress.next().await {
                     activity.update(cx, |feed, cx| {
                         feed.update_download(&activity_id, DownloadActivity::Running(Some(pct)), cx)
@@ -1445,13 +1419,8 @@ impl ModelCatalog {
             });
 
             let _ = this.update(cx, |this, cx| {
-                this.finish_pull(id, state.clone(), allow_unverified, use_after_role, cx);
+                this.finish_pull(id, state, allow_unverified, use_after_role, cx);
             });
-
-            // Invoke optional callback AFTER releasing `ModelCatalog`'s borrow.
-            if let Some(on_done) = on_done {
-                on_done(state, cx);
-            }
         })
         .detach();
         true
@@ -1537,7 +1506,7 @@ impl ModelCatalog {
         if self.removing.is_some()
             || self.model_downloads.read(cx).busy()
             || self.any_pull_in_progress()
-            || (!req.from_pull && (self.using.is_some() || self.batch_active()))
+            || (!req.from_pull && self.using.is_some())
         {
             return false;
         }
@@ -2430,18 +2399,12 @@ mod tests {
             c.asr_test_pending_cancel = Some(pending);
         });
 
-        let done_state = Arc::new(Mutex::new(None::<PullState>));
-        let done_c = Arc::clone(&done_state);
         let started = catalog.update(cx, |c, cx| {
             let ok = c.pull_model(
                 PullRequest {
                     id: "acorn".into(),
-                    allow_unverified: false,
+                    accepted_license: None,
                     use_after_role: Some("asr".into()),
-                    for_batch: false,
-                    on_done: Some(Box::new(move |s, _| {
-                        *done_c.lock().unwrap() = Some(s);
-                    })),
                 },
                 cx,
             );
@@ -2465,7 +2428,6 @@ mod tests {
             0,
             "CLI pull child must never spawn when cancelled during reap wait"
         );
-        assert_eq!(*done_state.lock().unwrap(), Some(PullState::Cancelled));
         catalog.read_with(cx, |c, _| {
             assert_eq!(c.pulls().get("acorn"), Some(&PullState::Cancelled));
             assert!(c.pull_cancels_empty_for_tests());

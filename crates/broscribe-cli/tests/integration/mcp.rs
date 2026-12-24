@@ -1121,6 +1121,7 @@ pub(super) fn use_embedding_server(data: &Path, base: String) {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("fake-embed".into()),
                 base_url: Some(base),
+                ..Default::default()
             },
         );
         Ok(())

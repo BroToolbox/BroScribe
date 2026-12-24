@@ -7156,6 +7156,44 @@ fn import_enrich_is_refused_before_importing_without_a_consented_provider() {
     assert!(!f.lib().exists());
 }
 
+/// `models.toml` can change between the question and the pull: another
+/// licence, also one that needs no question, or another system.
+#[test]
+fn a_pull_refuses_a_model_that_is_not_the_accepted_one() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.data_dir()).unwrap();
+    for (accepted, verified, system, code) in [
+        ("Old terms", false, std::env::consts::OS, "models_changed"),
+        ("Old terms", true, std::env::consts::OS, "models_changed"),
+        ("New terms", false, "another-system", "unsupported"),
+        // This one is asked for, and nobody answers there.
+        ("New terms", false, std::env::consts::OS, "io"),
+    ] {
+        std::fs::write(
+            f.data_dir().join("models.toml"),
+            format!(
+                "[[model]]\nid = \"acorn\"\nroles = [\"asr\"]\nruntime = \"onnx\"\n\
+                 languages = [\"*\"]\nlicense = \"New terms\"\nlicense_verified = {verified}\n\
+                 platforms = [\"{system}\"]\naccepts_hotwords = false\n[[model.files]]\n\
+                 url = \"http://127.0.0.1:9/a.onnx\"\nsha256 = \"{}\"\nbytes = 1\n\
+                 archive = false\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let license = format!("--expect-license={accepted}");
+        let pull = [
+            "models",
+            "pull",
+            "acorn",
+            "--allow-unverified-license",
+            &license,
+        ];
+        let (_, v) = json_fail(&f, &pull);
+        assert_eq!(v["error"]["code"], code, "{accepted}, {verified}: {v}");
+    }
+}
+
 /// PL10: the enrichment asked for while importing (`--enrich`) is queued as
 /// requested, never `auto` (the worker's `auto_enrich` check cannot drop
 /// it); the one `auto_enrich = new` gives a plain import is automatic.
@@ -7176,6 +7214,7 @@ fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some("http://127.0.0.1:9/v1".into()),
+                ..Default::default()
             },
         );
         c.save(&dir).unwrap();
@@ -7363,6 +7402,7 @@ fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("synthetic-model".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         },
     );
     config.save(&f.data_dir()).unwrap();
@@ -8938,6 +8978,7 @@ fn interrupted_move_import(f: &Fixture) -> Value {
             consented_at: Some(broscribe_core::schema::now()),
             model: Some("synthetic-model".into()),
             base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
         },
     );
     c.save(&dir).unwrap();
@@ -9120,6 +9161,7 @@ fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing(
                 consented_at: Some(now()),
                 model: Some("synthetic-search".into()),
                 base_url: Some("https://search.example.invalid/v1".into()),
+                ..Default::default()
             },
         );
         Ok(())
@@ -9295,6 +9337,7 @@ fn recorded_meeting(f: &Fixture, base_url: String) -> String {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(base_url),
+                ..Default::default()
             },
         );
         Ok(())
@@ -9312,6 +9355,102 @@ fn switch_recorded_summaries(data: &Path, on: bool) {
         Ok(())
     })
     .unwrap();
+}
+
+/// The text for a Search provider does not name the Word list, so a chat
+/// provider that takes its place in `models.toml` does not get the list.
+#[test]
+fn turning_search_on_does_not_share_the_word_list_with_summaries() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (sent, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut len, mut line) = (0, String::new());
+            while line != "\r\n" {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            sent.send(String::from_utf8(body).unwrap()).unwrap();
+            let summary = r#"{"summary":"Synthetic.","topics":[],"keywords":[],"tags":[],"decisions":[],"actions":[]}"#;
+            let reply = serde_json::json!({"choices": [{"message": {"content": summary}}]});
+            let reply = reply.to_string();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+            stream.write_all((head + &reply).as_bytes()).unwrap();
+        }
+    });
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "search-consent.wav");
+    Config::update(&f.data_dir(), |config| {
+        config.hotwords.push("Juniper".into());
+        Ok(())
+    })
+    .unwrap();
+    let enable = |purpose: &str| {
+        let entry = |purpose: &str| {
+            let endpoint = if purpose == "llm" {
+                "chat/completions"
+            } else {
+                "embeddings"
+            };
+            let entry = format!(
+                "[[provider]]\nid = \"acorn-http\"\nname = \"Acorn\"\nvendor = \"Nobody\"\n\
+                 runtime = \"openai-compatible-http\"\npurpose = \"{purpose}\"\n\
+                 endpoint = \"{endpoint}\"\n"
+            );
+            std::fs::write(f.data_dir().join("models.toml"), entry).unwrap();
+        };
+        entry(purpose);
+        let server = ["--base-url", &base, "--model", "synthetic-model"];
+        f.json(&[&["providers", "configure", "acorn-http"], &server[..]].concat());
+        f.json(&["providers", "enable", "acorn-http", "--accept"]);
+        entry("llm");
+        f.json(&["enrich", &id, "--provider", "acorn-http"]);
+        requests.recv().unwrap()
+    };
+    let request = enable("text_embedding");
+    assert!(!request.contains("Juniper"), "{request}");
+    // Nor does the text of Search count for the chat provider that replaced
+    // it while the question was open.
+    let shown = f.json(&["providers", "list"])["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "acorn-http")
+        .unwrap()["consent_text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let search = shown.split(" Summaries and templates").next().unwrap();
+    let accept = |text: &str| {
+        let text = format!("--expect-consent={text}");
+        let args = [
+            "--json",
+            "providers",
+            "enable",
+            "acorn-http",
+            "--accept",
+            &text,
+        ];
+        let (code, out, _) = f.run(&args);
+        let config = Config::load(&f.data_dir()).unwrap();
+        let listed = config.provider("acorn-http").unwrap().word_list;
+        (code, out.contains("consent_required"), listed)
+    };
+    assert_eq!(accept(search), (1, true, false));
+    assert_eq!(accept(&shown), (0, false, true));
+    assert!(
+        enable("llm").contains("Juniper"),
+        "the text for chat names it"
+    );
 }
 
 /// An approval names its recipients. A provider that is put in front, or that
@@ -9997,8 +10136,14 @@ fn providers_models_lists_only_with_consent() {
     assert!(text.contains("g-2  (default)"), "{text}");
 
     // No listing for this provider: says so and runs nothing.
-    f.json(&["providers", "enable", "gemini-cli", "--accept"]);
-    let v = f.json(&["providers", "models", "gemini-cli"]);
+    std::fs::write(
+        f.data_dir().join("models.toml"),
+        "[[provider]]\nid = \"custom-cli\"\nname = \"Custom\"\nvendor = \"Nobody\"\n\
+         runtime = \"agent-cli\"\nbinary = \"custom\"\n",
+    )
+    .unwrap();
+    f.json(&["providers", "enable", "custom-cli", "--accept"]);
+    let v = f.json(&["providers", "models", "custom-cli"]);
     assert_eq!(v["source"], "none");
     assert_eq!(v["models"], serde_json::json!([]));
 
@@ -10368,6 +10513,7 @@ fn enable_http(f: &Fixture, id: &str, port: u16) {
                 consented_at: Some(broscribe_core::schema::now()),
                 model: Some("synthetic-model".into()),
                 base_url: Some(format!("http://127.0.0.1:{port}/private-path")),
+                ..Default::default()
             },
         );
         if id == "openai-embeddings" {
