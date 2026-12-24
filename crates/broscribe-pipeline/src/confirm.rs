@@ -17,23 +17,23 @@ use crate::audio::{KeptSamples, Samples, TARGET_RATE, TrackSource, part_s, slice
 use crate::ranges::Range;
 
 /// Shortest enrollment chunk embedded.
-pub const ENROLL_MIN_CHUNK_S: f64 = 3.0;
+const ENROLL_MIN_CHUNK_S: f64 = 3.0;
 /// Long speech runs are cut into pieces of at least this length.
-pub const ENROLL_TARGET_CHUNK_S: f64 = 5.0;
+const ENROLL_TARGET_CHUNK_S: f64 = 5.0;
 /// Chunks a passage must give to be enrolled.
 pub const ENROLL_MIN_CHUNKS: usize = 4;
 /// Pauses shorter than this inside a passage are bridged.
 const ENROLL_BRIDGE_S: f64 = 1.0;
 /// A sample at or above this magnitude counts as clipped.
-pub const CLIP_LEVEL: f32 = 0.99;
+const CLIP_LEVEL: f32 = 0.99;
 /// Clipping warning above this share of samples.
-pub const MAX_CLIPPED_FRACTION: f64 = 0.005;
+const MAX_CLIPPED_FRACTION: f64 = 0.005;
 /// Low-level warning when speech RMS is below this.
-pub const MIN_SPEECH_DBFS: f64 = -40.0;
+const MIN_SPEECH_DBFS: f64 = -40.0;
 /// Short-speech warning below this much speech.
-pub const MIN_SPEECH_S: f64 = 10.0;
+const MIN_SPEECH_S: f64 = 10.0;
 /// Tentative warning when speech is less than this far above a pause estimate.
-pub const MIN_SNR_DB: f64 = 6.0;
+const MIN_SNR_DB: f64 = 6.0;
 /// Minimum continuous reference after excluding speech-adjacent edges.
 const MIN_NOISE_S: f64 = 0.5;
 /// Exclude 250 ms beside detected speech from noise references.

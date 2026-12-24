@@ -184,25 +184,14 @@ pub fn realign_words(
             (s, e)
         };
 
-        let weights: Vec<usize> = mid_tokens
+        for (token, (start, end)) in mid_tokens
             .iter()
-            .map(|t| t.chars().count().max(1))
-            .collect();
-        let total_weight: usize = weights.iter().sum();
-        let span = (mid_end - mid_start).max(0.0);
-        let mut cursor = 0usize;
-        for (token, weight) in mid_tokens.iter().zip(weights) {
-            let start = mid_start + span * (cursor as f64 / total_weight as f64);
-            cursor += weight;
-            let end = if cursor == total_weight {
-                mid_end
-            } else {
-                mid_start + span * (cursor as f64 / total_weight as f64)
-            };
+            .zip(interpolated_word_bounds(mid_start, mid_end, mid_tokens))
+        {
             out.push(Word {
                 text: (*token).to_owned(),
                 start,
-                end: end.max(start),
+                end,
             });
         }
     }
@@ -787,14 +776,11 @@ fn apply_transcript_text_edits_inner(
     let mut resolved_plan: Vec<(usize, String)> = Vec::with_capacity(restore.len() + edits.len());
 
     for fp in restore {
-        let Some(idx) = lookup.find(fp) else {
-            return Err(Error::InvalidInput("the transcript changed; reload".into()));
-        };
-        if !seen_indices.insert(idx) {
-            return Err(Error::InvalidInput(
-                "duplicate segment in transcript edit".into(),
-            ));
-        }
+        let idx = lookup.resolve_one(
+            fp,
+            &mut seen_indices,
+            "duplicate segment in transcript edit",
+        )?;
         let seg = &meeting.segments[idx];
         all_segment_ids.push(seg.id);
         if let Some(orig) = &seg.original_text {
@@ -803,14 +789,11 @@ fn apply_transcript_text_edits_inner(
     }
 
     for (edit, text) in edits.iter().zip(normalized) {
-        let Some(idx) = lookup.find(&edit.fingerprint) else {
-            return Err(Error::InvalidInput("the transcript changed; reload".into()));
-        };
-        if !seen_indices.insert(idx) {
-            return Err(Error::InvalidInput(
-                "duplicate segment in transcript edit".into(),
-            ));
-        }
+        let idx = lookup.resolve_one(
+            &edit.fingerprint,
+            &mut seen_indices,
+            "duplicate segment in transcript edit",
+        )?;
         all_segment_ids.push(meeting.segments[idx].id);
         resolved_plan.push((idx, text));
     }
@@ -878,7 +861,7 @@ fn apply_transcript_text_edits_inner(
     for &(idx, _) in &resolved_plan {
         let old_fp = segment_fingerprint(&meeting.segments[idx]);
         for up in &meeting.utterance_people {
-            if utterance_matches_fp(up, &old_fp) && up.live_decision.is_none() {
+            if old_fp.matches_utterance(up) && up.live_decision.is_none() {
                 affected_people.insert(up.person_id.clone());
             }
         }
@@ -929,7 +912,7 @@ fn apply_transcript_text_edits_inner(
             empty_line_fps.push(old_fp);
         } else {
             for up in &mut meeting.utterance_people {
-                if utterance_matches_fp(up, &old_fp) {
+                if old_fp.matches_utterance(up) {
                     up.text_sha256.clone_from(&new_fp.text_sha256);
                     if up.live_decision.is_none() {
                         line_fp_updates.push((
@@ -969,7 +952,7 @@ fn apply_transcript_text_edits_inner(
     if !empty_line_fps.is_empty() {
         meeting
             .utterance_people
-            .retain(|up| !empty_line_fps.iter().any(|fp| utterance_matches_fp(up, fp)));
+            .retain(|up| !empty_line_fps.iter().any(|fp| fp.matches_utterance(up)));
     }
 
     // Voice samples follow the new words before the meeting is saved. If it
@@ -1167,15 +1150,18 @@ pub struct SpeakerCentroidsInput {
     pub reconfirm_live_promotions: BTreeMap<SpeakerId, chrono::DateTime<chrono::FixedOffset>>,
 }
 
-/// Shared word-span interpolation used by both [`line_word_slots`] and
-/// [`split_segment_at_word`] when a segment has no per-word timestamps.
-fn interpolated_word_bounds(seg_start: f64, seg_end: f64, tokens: &[&str]) -> Vec<(f64, f64)> {
+/// Shared word-span interpolation used by [`realign_words`],
+/// [`line_word_slots`], [`fit_words_in_span`], and [`split_segment_at_word`].
+fn interpolated_word_bounds(
+    seg_start: f64,
+    seg_end: f64,
+    tokens: &[&str],
+) -> impl Iterator<Item = (f64, f64)> + use<> {
     let weights: Vec<usize> = tokens.iter().map(|t| t.chars().count().max(1)).collect();
     let total: usize = weights.iter().sum::<usize>().max(1);
     let span = (seg_end - seg_start).max(0.0);
     let mut cursor = 0usize;
-    let mut out = Vec::with_capacity(tokens.len());
-    for weight in weights {
+    weights.into_iter().map(move |weight| {
         let start = seg_start + span * (cursor as f64 / total as f64);
         cursor += weight;
         let end = if cursor == total {
@@ -1183,9 +1169,8 @@ fn interpolated_word_bounds(seg_start: f64, seg_end: f64, tokens: &[&str]) -> Ve
         } else {
             seg_start + span * (cursor as f64 / total as f64)
         };
-        out.push((start, end.max(start)));
-    }
-    out
+        (start, end.max(start))
+    })
 }
 
 /// Clamps or proportionally rescales `words` so every word lies inside
@@ -1343,7 +1328,7 @@ pub fn plan_line_split(
 fn clear_moved_lines(meeting: &mut Meeting, moved_fps: &[SegmentFingerprint]) {
     let mut overridden: BTreeSet<u64> = BTreeSet::new();
     meeting.utterance_people.retain(|up| {
-        if moved_fps.iter().any(|fp| utterance_matches_fp(up, fp)) {
+        if moved_fps.iter().any(|fp| fp.matches_utterance(up)) {
             overridden.extend(up.live_decision);
             false
         } else {
@@ -1397,29 +1382,22 @@ pub fn split_transcript_line(
         &meeting,
         usize::from(spec.split_segment.is_some()) + spec.trailing_fingerprints.len(),
     );
+    let mut seen_indices = BTreeSet::new();
     let split_idx = match &spec.split_segment {
-        Some(point) => Some(
-            lookup
-                .find(&point.fingerprint)
-                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?,
-        ),
+        Some(point) => Some(lookup.resolve_one(
+            &point.fingerprint,
+            &mut seen_indices,
+            "duplicate segment in transcript split",
+        )?),
         None => None,
     };
     let mut trailing_indices = Vec::with_capacity(spec.trailing_fingerprints.len());
-    let mut seen_indices = BTreeSet::new();
-    if let Some(idx) = split_idx {
-        seen_indices.insert(idx);
-    }
     for fp in &spec.trailing_fingerprints {
-        let idx = lookup
-            .find(fp)
-            .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
-        if !seen_indices.insert(idx) {
-            return Err(Error::InvalidInput(
-                "duplicate segment in transcript split".into(),
-            ));
-        }
-        trailing_indices.push(idx);
+        trailing_indices.push(lookup.resolve_one(
+            fp,
+            &mut seen_indices,
+            "duplicate segment in transcript split",
+        )?);
     }
 
     // Verify one track, one shown speaker, no overlapping speech, and that all
@@ -1705,7 +1683,7 @@ pub fn split_transcript_line(
         let orig_fp = segment_fingerprint(orig);
         let left_fp = segment_fingerprint(left);
         for up in &mut meeting.utterance_people {
-            if utterance_matches_fp(up, &orig_fp) {
+            if orig_fp.matches_utterance(up) {
                 up.start = left_fp.start;
                 up.end = left_fp.end;
                 up.text_sha256.clone_from(&left_fp.text_sha256);
@@ -3071,8 +3049,10 @@ pub(crate) fn split_segment_at_word(
     let left_text = seg.text[..left_end_byte].trim().to_owned();
     let right_text = seg.text[right_start_byte..].trim().to_owned();
     let tok_slices: Vec<&str> = tokens.iter().map(|(_, _, s)| *s).collect();
-    let interpolated_split =
-        interpolated_word_bounds(seg.start, seg.end, &tok_slices)[word_index].0;
+    let interpolated_split = interpolated_word_bounds(seg.start, seg.end, &tok_slices)
+        .nth(word_index)
+        .expect("word_index < tokens.len()")
+        .0;
 
     let (left_words, right_words, left_end, right_start) = if seg.words.len() == tokens.len() {
         let mut left_w = seg.words[..word_index].to_vec();
@@ -3236,21 +3216,26 @@ impl<'a> SegmentLookup<'a> {
         }
     }
 
+    fn resolve_one(
+        &self,
+        fp: &SegmentFingerprint,
+        seen: &mut BTreeSet<usize>,
+        duplicate_error: &str,
+    ) -> Result<usize> {
+        let index = self
+            .find(fp)
+            .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+        if !seen.insert(index) {
+            return Err(Error::InvalidInput(duplicate_error.into()));
+        }
+        Ok(index)
+    }
+
     fn resolve_unique(&self, fingerprints: &[SegmentFingerprint]) -> Result<Vec<usize>> {
         let mut seen = BTreeSet::new();
         fingerprints
             .iter()
-            .map(|fp| {
-                let index = self
-                    .find(fp)
-                    .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
-                if !seen.insert(index) {
-                    return Err(Error::InvalidInput(
-                        "duplicate segment in transcript merge".into(),
-                    ));
-                }
-                Ok(index)
-            })
+            .map(|fp| self.resolve_one(fp, &mut seen, "duplicate segment in transcript merge"))
             .collect()
     }
 }
@@ -3259,19 +3244,7 @@ pub(super) fn find_segment_by_fingerprint(
     meeting: &Meeting,
     fp: &SegmentFingerprint,
 ) -> Option<usize> {
-    meeting.segments.iter().position(|s| {
-        s.track == fp.track
-            && s.start.to_bits() == fp.start.to_bits()
-            && s.end.to_bits() == fp.end.to_bits()
-            && sha256_hex(s.text.as_bytes()) == fp.text_sha256
-    })
-}
-
-fn utterance_matches_fp(up: &UtterancePerson, fp: &SegmentFingerprint) -> bool {
-    up.track == fp.track
-        && up.start.to_bits() == fp.start.to_bits()
-        && up.end.to_bits() == fp.end.to_bits()
-        && up.text_sha256 == fp.text_sha256
+    meeting.segments.iter().position(|s| fp.matches_segment(s))
 }
 
 pub(super) fn centroid_is_contaminated(

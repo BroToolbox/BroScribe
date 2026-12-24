@@ -28,7 +28,7 @@ pub(crate) fn v1() -> u32 {
 }
 
 /// `schema` error when a `meeting.json` was written by a newer BroScribe.
-pub fn check_schema_version(version: u32) -> Result<()> {
+fn check_schema_version(version: u32) -> Result<()> {
     check_version(version, SCHEMA_VERSION)
 }
 
@@ -681,7 +681,32 @@ pub struct SegmentFingerprint {
     pub text_sha256: String,
 }
 
+pub(crate) type FingerprintKey = (String, u64, u64, String);
+
 impl SegmentFingerprint {
+    pub(crate) fn key(&self) -> FingerprintKey {
+        (
+            self.track.clone(),
+            self.start.to_bits(),
+            self.end.to_bits(),
+            self.text_sha256.clone(),
+        )
+    }
+
+    pub(crate) fn matches_segment(&self, segment: &Segment) -> bool {
+        segment.track == self.track
+            && segment.start.to_bits() == self.start.to_bits()
+            && segment.end.to_bits() == self.end.to_bits()
+            && sha256_hex(segment.text.as_bytes()) == self.text_sha256
+    }
+
+    pub(crate) fn matches_utterance(&self, up: &UtterancePerson) -> bool {
+        up.track == self.track
+            && up.start.to_bits() == self.start.to_bits()
+            && up.end.to_bits() == self.end.to_bits()
+            && up.text_sha256 == self.text_sha256
+    }
+
     // One line can produce several model-sized samples. Identify their
     // common source without retaining text or depending on its spelling.
     pub(crate) fn removal_scope(&self, meeting: &MeetingId, recording: Option<&str>) -> String {
@@ -714,6 +739,17 @@ pub struct UtterancePerson {
     /// live reconciliation never removes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_decision: Option<u64>,
+}
+
+impl UtterancePerson {
+    pub(crate) fn fingerprint_key(&self) -> FingerprintKey {
+        (
+            self.track.clone(),
+            self.start.to_bits(),
+            self.end.to_bits(),
+            self.text_sha256.clone(),
+        )
+    }
 }
 
 /// LLM enrichment of one meeting (plan §§9.4–9.5, 10.1–10.4). Prose fields

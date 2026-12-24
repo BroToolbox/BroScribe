@@ -2927,7 +2927,7 @@ impl WriteTx<'_> {
         fsutil::write_atomic(&path, &bytes)
     }
 
-    fn capture_review_person(&mut self, id: &PersonId) -> Result<()> {
+    pub(crate) fn capture_review_person(&mut self, id: &PersonId) -> Result<()> {
         if let Some(edit) = &mut self.review_edit {
             edit.person(self.lib, id)?;
         }
