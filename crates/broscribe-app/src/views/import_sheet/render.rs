@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::i18n::{PluralKey, t};
-use crate::ui::{brand::brand, icons};
+use crate::ui::{Spoken as _, brand::brand, icons};
 use broscribe_core::export::ExportFormat;
 use gpui::{AnyElement, assets::IconName, rems};
 use kit::{ActionStyle, ActionVariant, StatusKind};
@@ -702,12 +702,12 @@ impl ImportSheet {
         &self,
         lines: &[transcript::ResultLine],
         first: usize,
+        find: &ResultFind,
         action: ResultAction,
         cx: &Context<Self>,
     ) -> Div {
-        const PAGE: usize = 24;
         let locale = i18n::locale(cx);
-        let end = (first + PAGE).min(lines.len());
+        let end = (first + RESULT_PAGE).min(lines.len());
         let busy = matches!(
             action,
             ResultAction::Saving(_) | ResultAction::Picking | ResultAction::Exporting
@@ -817,7 +817,76 @@ impl ImportSheet {
         if lines.is_empty() {
             return content.child(muted("import-no-speech", Key::ImportNoSpeech, cx));
         }
-        if lines.len() > PAGE {
+        let find_status = find
+            .index
+            .map(|ix| {
+                i18n::fmt_in(
+                    locale,
+                    Key::ReviewSampleAt,
+                    &[
+                        ("i", &ui::format::integer_in(locale, ix + 1)),
+                        ("total", &ui::format::integer_in(locale, find.hits.len())),
+                    ],
+                )
+            })
+            .or_else(|| {
+                (!find.query.is_empty())
+                    .then(|| i18n::t_in(locale, Key::SelectNoMatches).to_owned())
+            });
+        content = content.child(
+            row()
+                .child(
+                    div()
+                        .w(rems(15.))
+                        .max_w_full()
+                        .on_action(cx.listener(|_, _: &gpui::component::input::Enter, _, _| {}))
+                        .child(
+                            Input::new(&self.result_find)
+                                .prefix(icons::icon(icons::SEARCH))
+                                .cleanable(true)
+                                .aria_label(i18n::t_in(
+                                    locale,
+                                    Key::MeetingTranscriptFindInTranscript,
+                                )),
+                        ),
+                )
+                .children(
+                    [
+                        (
+                            false,
+                            i18n::t_in(locale, Key::MeetingTranscriptPrevious),
+                            IconName::ChevronUp,
+                        ),
+                        (
+                            true,
+                            i18n::t_in(locale, Key::MeetingTranscriptNext),
+                            IconName::ChevronDown,
+                        ),
+                    ]
+                    .map(|(next, label, icon)| {
+                        Button::new(("import-find-step", usize::from(next)))
+                            .label(label)
+                            .icon(icon)
+                            .ghost()
+                            .small()
+                            .map(|button| {
+                                kit::disable_with_reason(
+                                    button,
+                                    find.hits.is_empty(),
+                                    i18n::t_in(locale, Key::MeetingTranscriptNoMatchesReason),
+                                    cx,
+                                )
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.step_result_find(next, cx)),
+                            )
+                    }),
+                )
+                .children(find_status.map(|text| {
+                    kit::status_line("import-find-status", StatusKind::Info, text, cx)
+                })),
+        );
+        if lines.len() > RESULT_PAGE {
             content = content.child(
                 row()
                     .child(
@@ -826,7 +895,9 @@ impl ImportSheet {
                             t(Key::ImportPrevious, cx),
                             first > 0,
                             cx,
-                            move |this, _, cx| this.show_lines(first.saturating_sub(PAGE), cx),
+                            move |this, _, cx| {
+                                this.show_lines(first.saturating_sub(RESULT_PAGE), cx)
+                            },
                         )
                         .outline(),
                     )
@@ -858,34 +929,59 @@ impl ImportSheet {
                     ),
             );
         }
-        let mut text = column();
+        let active_match = find.active_line();
+        let mut text = kit::scroll_y("import-text")
+            .track_scroll(&self.text_scroll)
+            .text_region(t(Key::ShortcutsGroupTranscript, cx))
+            .flex_none()
+            .max_h(rems(10.))
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_4);
         for (index, line) in lines[first..end].iter().enumerate() {
+            let line_ix = first + index;
+            let is_current_match = active_match == Some(line_ix);
+            let is_match = !is_current_match && find.hits.binary_search(&line_ix).is_ok();
+            let words = line.words_in(locale);
+            let spoken = if is_current_match {
+                i18n::fmt_in(locale, Key::ImportFindMatchLine, &[("words", &words)])
+            } else {
+                words.clone()
+            };
             text = text.child(
                 div()
                     .flex()
                     .gap(kit::SPACE_2)
+                    .when(is_current_match, |row| {
+                        row.px(kit::SPACE_1)
+                            .py_0p5()
+                            .rounded(kit::RADIUS_SMALL)
+                            .bg(cx.theme().list_active)
+                    })
+                    .when(is_match, |row| {
+                        row.px(kit::SPACE_1)
+                            .py_0p5()
+                            .rounded(kit::RADIUS_SMALL)
+                            .bg(cx.theme().muted)
+                    })
                     .child(
                         text_line(("import-timestamp", index), Role::Label, line.timestamp())
                             .text_role(TextRole::Mono)
                             .text_color(cx.theme().muted_foreground),
                     )
                     .child(
-                        text_line(("import-line", index), Role::Label, line.words_in(locale))
+                        div()
+                            .id(("import-line", index))
+                            .spoken(Role::Label, spoken)
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()
-                            .text_role(TextRole::Body),
+                            .text_role(TextRole::Body)
+                            .child(words),
                     ),
             );
         }
-        content.child(
-            kit::scroll_y("import-text")
-                .track_scroll(&self.text_scroll)
-                .text_region(t(Key::ShortcutsGroupTranscript, cx))
-                .flex_none()
-                .max_h(rems(10.))
-                .child(text),
-        )
+        content.child(text)
     }
 
     fn submitted_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
@@ -1066,7 +1162,7 @@ impl ImportSheet {
 }
 
 impl Render for ImportSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
         let paths_stamp = (
             self.path_revision,
@@ -1131,6 +1227,14 @@ impl Render for ImportSheet {
             self.submitted_list_stamp = None;
             self.submitted_list_state.reset(0);
         }
+        if !matches!(self.flow, Flow::Result { .. })
+            && !self.result_find.read(cx).value().is_empty()
+        {
+            let input = self.result_find.clone();
+            window.defer(cx, move |window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
         let empty = self.paths.is_empty();
         let body = column()
             .w_full()
@@ -1155,11 +1259,12 @@ impl Render for ImportSheet {
                 Flow::Result {
                     lines,
                     first,
+                    find,
                     action,
                     ..
                 } => body
                     .child(self.paths_list(cx))
-                    .child(self.result(lines, *first, *action, cx)),
+                    .child(self.result(lines, *first, find, *action, cx)),
                 Flow::Submitted(ids) => body
                     .child(self.paths_list(cx))
                     .child(self.submitted(ids, cx)),

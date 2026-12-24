@@ -6,6 +6,22 @@ use broscribe_core::index::{Index, SearchQuery};
 use broscribe_core::schema::Source;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) const RESULT_PAGE: usize = 24;
+
+#[derive(Default)]
+pub(super) struct ResultFind {
+    pub(super) query: String,
+    pub(super) hits: Vec<usize>,
+    pub(super) index: Option<usize>,
+    folded: Option<(Locale, Vec<String>)>,
+}
+
+impl ResultFind {
+    pub(super) fn active_line(&self) -> Option<usize> {
+        self.index.and_then(|ix| self.hits.get(ix).copied())
+    }
+}
+
 pub(super) enum Flow {
     Draft,
     Transcribing(Arc<AtomicBool>),
@@ -14,6 +30,7 @@ pub(super) enum Flow {
         request: Box<ImportRequest>,
         lines: Vec<transcript::ResultLine>,
         first: usize,
+        find: ResultFind,
         action: ResultAction,
     },
     Submitted(std::ops::RangeInclusive<u64>),
@@ -125,6 +142,7 @@ impl ImportSheet {
                 request: Box::new(request),
                 lines,
                 first: 0,
+                find: ResultFind::default(),
                 action: ResultAction::Idle,
             })
         });
@@ -306,5 +324,83 @@ impl ImportSheet {
             self.text_scroll.set_offset(Default::default());
             cx.notify();
         }
+    }
+
+    pub(super) fn update_result_find(&mut self, cx: &mut Context<Self>) {
+        let raw = self.result_find.read(cx).value();
+        let query = broscribe_core::names::fold_search_text(&raw);
+        let locale = i18n::locale(cx);
+        let Flow::Result {
+            lines, first, find, ..
+        } = &mut self.flow
+        else {
+            return;
+        };
+        let previous = find.active_line();
+        find.query = query;
+        find.hits.clear();
+        find.index = None;
+        if !find.query.is_empty() {
+            let folded = match &find.folded {
+                Some((cached, items)) if *cached == locale => items,
+                _ => {
+                    let items = lines
+                        .iter()
+                        .map(|line| broscribe_core::names::fold_search_text(&line.words_in(locale)))
+                        .collect();
+                    find.folded = Some((locale, items));
+                    &find.folded.as_ref().expect("just cached").1
+                }
+            };
+            find.hits.extend(
+                folded
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, text)| text.contains(&find.query))
+                    .map(|(ix, _)| ix),
+            );
+        }
+        if !find.hits.is_empty() {
+            let index = previous
+                .and_then(|line_ix| find.hits.iter().position(|&hit| hit == line_ix))
+                .unwrap_or(0);
+            find.index = Some(index);
+            let target = find.hits[index];
+            let page_start = (target / RESULT_PAGE) * RESULT_PAGE;
+            if *first != page_start {
+                *first = page_start;
+                self.text_scroll.set_offset(Default::default());
+            }
+            self.text_scroll.scroll_to_item(target - *first);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_result_find(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Flow::Result {
+            lines, first, find, ..
+        } = &mut self.flow
+        else {
+            return;
+        };
+        let len = find.hits.len();
+        if len == 0 {
+            return;
+        }
+        let index = match (find.index, next) {
+            (Some(index), true) => (index + 1) % len,
+            (Some(index), false) => (index + len - 1) % len,
+            (None, true) => 0,
+            (None, false) => len - 1,
+        };
+        find.index = Some(index);
+        let target = find.hits[index];
+        let page_start = (target / RESULT_PAGE) * RESULT_PAGE;
+        if page_start < lines.len() && *first != page_start {
+            *first = page_start;
+            self.text_scroll.set_offset(Default::default());
+        }
+        self.text_scroll.scroll_to_item(target - *first);
+        cx.notify();
     }
 }

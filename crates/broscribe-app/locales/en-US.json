@@ -4305,6 +4305,7 @@
   "import.model_error": "Couldn’t transcribe. Check Speech models in Settings and try again.",
   "import.transcribe_error": "Couldn’t transcribe. Check that the recording is available and try again.",
   "import.result_hint": "Not saved to the library. Copy, export or save before you leave.",
+  "import.find_match_line": "Match: {words}",
   "import.no_speech": "No speech found in this file.",
   "import.copy": "Copy text",
   "import.copied": "Text copied.",

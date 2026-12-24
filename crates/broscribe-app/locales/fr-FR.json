@@ -4098,6 +4098,7 @@
   "import.model_error": "Transcription impossible. Vérifiez les modèles vocaux dans Réglages et réessayez.",
   "import.transcribe_error": "Impossible de transcrire. Vérifiez que l’enregistrement est disponible et réessayez.",
   "import.result_hint": "Non enregistré dans la bibliothèque. Copiez, exportez ou enregistrez avant de quitter.",
+  "import.find_match_line": "Résultat\u00a0: {words}",
   "import.no_speech": "Aucune parole détectée dans ce fichier.",
   "import.copy": "Copier le texte",
   "import.copied": "Texte copié.",

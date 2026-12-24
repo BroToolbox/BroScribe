@@ -4098,6 +4098,7 @@
   "import.model_error": "Não foi possível transcrever. Confira Configurações › Modelos de fala e tente de novo.",
   "import.transcribe_error": "Não foi possível transcrever. Confira se a gravação está disponível e tente de novo.",
   "import.result_hint": "Não foi salvo na biblioteca. Copie, exporte ou salve antes de sair.",
+  "import.find_match_line": "Correspondência: {words}",
   "import.no_speech": "Não foi detectada fala neste arquivo.",
   "import.copy": "Copiar texto",
   "import.copied": "Texto copiado.",
