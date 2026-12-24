@@ -2168,8 +2168,10 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     )
     .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;")
-        .map_err(db)?;
+    conn.execute_batch(
+        "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 16777216;",
+    )
+    .map_err(db)?;
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {
         conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;

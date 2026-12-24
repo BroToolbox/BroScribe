@@ -3435,3 +3435,14 @@ fn a_written_owner_two_people_share_is_on_neither_profile() {
     rebuild(&lib);
     assert_eq!(owned(Some(ANA)), ["a-written", "a-chosen"]);
 }
+
+#[test]
+fn open_rw_sets_wal_journal_size_limit() {
+    let (_tmp, lib) = setup();
+    let idx = Index::open(lib.root()).unwrap();
+    let limit: i64 = idx
+        .conn
+        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(limit, 16 * 1024 * 1024);
+}
