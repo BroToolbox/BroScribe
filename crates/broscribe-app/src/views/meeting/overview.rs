@@ -1054,23 +1054,50 @@ fn timestamp(id: impl Into<ElementId>, at: f64, cx: &Context<MeetingView>) -> Bu
     ))
 }
 
-pub(super) fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
+pub(super) fn topics(result: &Enrichment, cx: &Context<MeetingView>) -> Option<Div> {
     if result.topics.is_empty() {
         return None;
     }
+    let locale = i18n::locale(cx);
+    let radius = cx.theme().radius_lg;
     Some(
         kit::stack().child(
             div()
                 .id("overview-topic-list")
                 .role(Role::List)
-                .aria_label(i18n::t(Key::MeetingOverviewTopics, cx))
+                .aria_label(i18n::t_in(locale, Key::MeetingOverviewTopics))
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .children(result.topics.iter().enumerate().map(|(ix, topic)| {
-                    kit::tag_chip(topic.clone(), cx)
+                    let target = topic.clone();
+                    let label =
+                        i18n::fmt_in(locale, Key::MeetingOverviewOpenTopic, &[("topic", topic)]);
+                    div()
                         .id(("overview-topic", ix))
                         .spoken(Role::ListItem, topic.clone())
+                        .child(
+                            kit::design_button(
+                                ("overview-topic-link", ix),
+                                topic.clone(),
+                                kit::ActionStyle {
+                                    variant: kit::ActionVariant::Outline,
+                                    size: kit::ActionSize::Small,
+                                    ..Default::default()
+                                },
+                                cx,
+                                move |this, _, cx| {
+                                    let topic = target.clone();
+                                    this.state.update(cx, |_, cx| {
+                                        cx.emit(crate::state::AppEvent::OpenTopicMeetings(topic));
+                                    });
+                                },
+                            )
+                            .role(Role::Link)
+                            .rounded(radius)
+                            .accessibility_label(label.clone())
+                            .tooltip(label),
+                        )
                 })),
         ),
     )

@@ -687,6 +687,7 @@ impl LibraryView {
                                     }
                                     5 => this.filters.needs_names = None,
                                     6 => this.filters.has_summary = None,
+                                    7 => this.filters.topic.clear(),
                                     _ => return,
                                 }
                                 this.focus.focus(window, cx);

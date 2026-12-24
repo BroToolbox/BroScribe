@@ -286,6 +286,7 @@ pub struct LibraryFilters {
     pub text: String,
     pub person: String,
     pub tag: String,
+    pub topic: String,
     pub app: Option<String>,
     pub source: Option<Source>,
     pub date: Option<DateFilter>,
@@ -372,6 +373,7 @@ impl LibraryFilters {
             prefix: true,
             person: non_blank(&self.person),
             tag: non_blank(&self.tag),
+            topic: non_blank(&self.topic),
             app: self.app.as_deref().and_then(non_blank),
             source: self.source,
             needs_names: self.needs_names,
@@ -390,6 +392,7 @@ impl LibraryFilters {
         q.text.is_some()
             || q.person.is_some()
             || q.tag.is_some()
+            || q.topic.is_some()
             || q.app.is_some()
             || q.source.is_some()
             || self.date.is_some()
@@ -1046,6 +1049,7 @@ impl LibraryView {
             filters: LibraryFilters {
                 person: current.person.unwrap_or_default(),
                 tag: current.tag.unwrap_or_default(),
+                topic: current.topic.unwrap_or_default(),
                 app: current.app,
                 source: current.source,
                 date,
@@ -1507,6 +1511,17 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) {
         self.show_filtered(|filters| filters.tag = tag, window, cx);
+    }
+
+    /// Opens Meetings filtered to meetings whose topics contain `topic`.
+    pub(crate) fn show_topic_meetings(
+        &mut self,
+        topic: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_filtered(|filters| filters.topic = topic, window, cx);
+        self.focus_list(window, cx);
     }
 
     pub fn set_app_filter(&mut self, app: Option<String>, cx: &mut Context<Self>) {
@@ -2285,7 +2300,7 @@ impl LibraryView {
         });
     }
 
-    fn filter_values(&self, cx: &gpui::App) -> [Option<String>; 7] {
+    fn filter_values(&self, cx: &gpui::App) -> [Option<String>; 8] {
         let locale = i18n::locale(cx);
         let t = |key| i18n::t_in(locale, key);
         let value = |key, text: &str| {
@@ -2331,6 +2346,8 @@ impl LibraryView {
                 })
                 .into()
             }),
+            non_blank(&self.filters.topic)
+                .map(|topic| value(Key::LibraryFilterTopicContains, &topic)),
         ]
     }
 
@@ -2796,6 +2813,216 @@ mod tests {
             assert_eq!(search.results()[0].meeting_id, ids[0]);
             assert!(search.transcript_match(&ids[0]).is_some());
         });
+    }
+
+    #[gpui::test]
+    fn clicking_meeting_topic_opens_filtered_meetings_and_restores_on_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::schema::{Enrichment, Participant, Segment};
+        use std::sync::{Arc, Mutex};
+
+        let captured_query = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let reply_slot = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let query_for_cli = Arc::clone(&captured_query);
+        let reply_for_cli = Arc::clone(&reply_slot);
+        let (_dir, lib, state, _, _, ids) = setup_library_test_with_fake_cli(
+            cx,
+            &["Alpha sync", "Beta sync", "Gamma sync"],
+            move |_| {
+                move |req, _| {
+                    if req.words().iter().any(|w| w == "search") {
+                        *query_for_cli.lock().unwrap() =
+                            Some(req.stdin.unwrap_or_default().to_vec());
+                        return Ok(reply_for_cli
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({})));
+                    }
+                    Ok(serde_json::json!({}))
+                }
+            },
+        );
+        let ana =
+            broscribe_core::schema::Person::new(broscribe_core::PersonId::random(), "Ana Example");
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.save_person(&ana)?;
+            index.upsert_person(tx, &ana)
+        })
+        .unwrap();
+        let now = broscribe_core::schema::now();
+        let topics = [
+            vec!["Renewal pricing".to_owned()],
+            vec!["Enterprise renewal pricing Q4".to_owned()],
+            vec!["Release notes".to_owned()],
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            let mut meeting = lib.load_meeting(id).unwrap();
+            meeting.processing.status = ProcessingStatus::Done;
+            meeting.started_at = if i == 1 {
+                now - chrono::TimeDelta::days(10)
+            } else {
+                now
+            };
+            if i != 1 {
+                meeting.participants.push(Participant {
+                    name: Some("Ana Example".into()),
+                    person_id: Some(ana.id.clone()),
+                    ..Participant::default()
+                });
+            }
+            meeting.enrichment = Some(
+                serde_json::from_value::<Enrichment>(serde_json::json!({
+                    "provider": "synthetic",
+                    "created_at": now,
+                    "summary": "Synthetic recap.",
+                    "topics": topics[i],
+                }))
+                .unwrap(),
+            );
+            meeting.segments.push(Segment {
+                original_text: None,
+                id: 0,
+                start: 0.,
+                end: 1.,
+                text: "orbit".into(),
+                track: "mic".into(),
+                speaker: None,
+                words: vec![],
+                speech_overlap: vec![],
+            });
+            broscribe_core::ops::with_index(&lib, |tx, index| {
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+        }
+        let index = Index::open_readonly(lib.root()).unwrap();
+        let all_orbit = index
+            .search(&SearchQuery {
+                text: Some("orbit".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        *reply_slot.lock().unwrap() = Some(serde_json::json!({"results": all_orbit}));
+
+        state.update(cx, |s, cx| {
+            s.navigate(crate::state::Route::meeting(ids[0].clone()), cx)
+        });
+        let (main, visual) = crate::ui::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(1200., 900.).map(px));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let meeting = main.read(cx).meeting_view().unwrap().clone();
+            meeting.update(cx, |view, cx| view.open_about_topics_for_test(cx));
+        });
+        let point = visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("overview-topic-link-0")),
+                (
+                    "Link",
+                    "Show meetings with topics containing Renewal pricing"
+                )
+            );
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|part| part.to_string() == "overview-topic-link-0")
+                })
+                .expect("topic link bounds")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(point, gpui::Modifiers::none());
+        visual.run_until_parked();
+
+        // Topic-only match lists both Alpha (exact) and Beta (substring), and creates no user tag.
+        assert!(lib.load_meeting(&ids[0]).unwrap().tags.is_empty());
+        assert!(lib.load_meeting(&ids[1]).unwrap().tags.is_empty());
+        state.read_with(visual, |state, _| {
+            assert_eq!(state.route(), &crate::state::Route::Meetings);
+            let found: Vec<_> = state
+                .search()
+                .results()
+                .iter()
+                .map(|h| h.meeting_id.clone())
+                .collect();
+            assert_eq!(found, vec![ids[0].clone(), ids[1].clone()]);
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("library-filter-value-7")).1,
+                "Topic contains: Renewal pricing"
+            );
+            assert_eq!(
+                tree.read(tree.find("library-filter-token-7")).1,
+                "Remove filter Topic contains: Renewal pricing"
+            );
+        });
+
+        // Combining topic with person + date filters AND transcript search forwards topic on stdin.
+        let list = main.read_with(visual, |main, _| main.library_view().clone());
+        list.update_in(visual, |view, window, cx| {
+            view.filters.person = ana.id.to_string();
+            view.filters.date = Some(DateFilter::Today);
+            view.focus_search(window, cx);
+            view.search_now(cx);
+        });
+        visual.run_until_parked();
+        state.read_with(visual, |state, _| {
+            let found: Vec<_> = state
+                .search()
+                .results()
+                .iter()
+                .map(|h| h.meeting_id.clone())
+                .collect();
+            assert_eq!(found, vec![ids[0].clone()]);
+        });
+        visual.simulate_input("orbit");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        let sent: serde_json::Value =
+            serde_json::from_slice(captured_query.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert_eq!(sent["topic"], "Renewal pricing");
+        assert_eq!(sent["query"], "orbit");
+
+        // Back returns to the meeting; Forward restores the topic-filtered list.
+        visual.dispatch_action(crate::menu::NavigateBack);
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().selected_meeting().cloned()),
+            Some(ids[0].clone())
+        );
+        visual.dispatch_action(crate::menu::NavigateForward);
+        visual.run_until_parked();
+        assert_eq!(
+            list.read_with(visual, |view, cx| view.filters(cx).topic),
+            "Renewal pricing"
+        );
+
+        // Removing the topic token clears only the topic filter.
+        list.update_in(visual, |view, window, cx| {
+            view.filters.person.clear();
+            view.filters.date = None;
+            view.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            view.search_now(cx);
+        });
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let remove = visual.debug_bounds("library-filter-token-7").unwrap();
+        visual.simulate_click(remove.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(list.read_with(visual, |view, cx| view.filters(cx).topic.is_empty()));
+        assert_eq!(
+            state.read_with(visual, |state, _| state.search().results().len()),
+            3
+        );
     }
 
     fn largest_meetings_window<'a>(

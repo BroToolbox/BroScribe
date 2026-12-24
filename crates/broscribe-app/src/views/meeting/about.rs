@@ -74,6 +74,12 @@ impl Expansion {
 }
 
 impl MeetingView {
+    #[cfg(test)]
+    pub(crate) fn open_about_topics_for_test(&mut self, cx: &mut Context<Self>) {
+        self.about_expansion.open(Section::Topics);
+        cx.notify();
+    }
+
     pub(super) fn about_label(&self, cx: &App) -> &'static str {
         if self
             .data
