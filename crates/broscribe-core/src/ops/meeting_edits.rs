@@ -271,13 +271,29 @@ fn positive_zero(at_s: f64) -> f64 {
     if at_s == 0.0 { 0.0 } else { at_s }
 }
 
+/// This time saved in `meeting.json` and read again: its last bit can move.
+fn json_roundtrip(at_s: f64) -> f64 {
+    let text = serde_json::to_string(&at_s).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(at_s)
+}
+
+/// The time to save for a new bookmark, one that the file gives back as it is.
+/// One trip settles it, but some below a microsecond need fewer digits.
+fn stable_time(at_s: f64) -> f64 {
+    let at_s = json_roundtrip(positive_zero(at_s));
+    if json_roundtrip(at_s) == at_s {
+        return at_s;
+    }
+    format!("{at_s:.6e}").parse().unwrap_or(at_s)
+}
+
 /// A bookmark with a typed label, saved on one line and only when it has words.
 pub fn bookmark(at_s: f64, label: Option<&str>) -> Bookmark {
     let words = label.unwrap_or_default();
     let words = words.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     let label = (!words.is_empty()).then(|| words.join(" "));
-    let at_s = positive_zero(at_s);
+    let at_s = stable_time(at_s);
     Bookmark { at_s, label }
 }
 
@@ -322,10 +338,15 @@ pub fn edit_bookmark(
         _ => None,
     };
     let mut mark = found.map_or(mark, |at| &marks[at]).clone();
-    mark.at_s = positive_zero(mark.at_s);
+    mark.at_s = match copies {
+        None if !remove => stable_time(mark.at_s),
+        _ => positive_zero(mark.at_s),
+    };
     let same = |b: &Bookmark| b.at_s == mark.at_s && b.label == mark.label;
     let like = marks.iter().filter(|b| same(b)).count() + usize::from(!remove);
-    if copies.is_some_and(|copies| copies != like) {
+    // Another tool can save a time that moves: Undo cannot tell which it was.
+    let moves = json_roundtrip(mark.at_s) != mark.at_s;
+    if copies.is_some_and(|copies| copies != like || moves) {
         return Err(changed());
     }
     if remove {

@@ -8412,22 +8412,31 @@ fn bookmark_times(lib: &Library) -> Vec<f64> {
     marks.iter().map(|mark| mark.at_s).collect()
 }
 
+fn edit_mark(
+    lib: &Library,
+    mark: &schema::Bookmark,
+    remove: bool,
+    copies: Option<usize>,
+) -> std::result::Result<(schema::Bookmark, usize), String> {
+    with_index(lib, |tx, index| {
+        edit_bookmark(tx, index, &mid(MA), mark, remove, copies)
+            .map(|(mark, copies, _)| (mark, copies))
+    })
+    .map_err(|e| e.code().to_owned())
+}
+
 fn edit_bookmark_at(
     lib: &Library,
     at_s: f64,
     remove: bool,
     copies: Option<usize>,
 ) -> std::result::Result<usize, String> {
-    with_index(lib, |tx, index| {
-        edit_bookmark(tx, index, &mid(MA), &bookmark(at_s, None), remove, copies)
-            .map(|(_, copies, _)| copies)
-    })
-    .map_err(|e| e.code().to_owned())
+    edit_mark(lib, &bookmark(at_s, None), remove, copies).map(|(_, copies)| copies)
 }
 
 #[test]
 fn undo_of_a_bookmark_takes_that_very_one_or_none() {
-    // Without `float_roundtrip`, reading this time back changes its last bit.
+    // Saving this time and reading it back changes its last bit.
     let long = 1_234.567_890_123_456_7;
     let (_tmp, lib) = bookmarked(&[1.0, 1.0012, long]);
     let edit = |at_s, remove, copies| edit_bookmark_at(&lib, at_s, remove, copies);
@@ -8476,12 +8485,12 @@ fn undo_of_a_bookmark_takes_that_very_one_or_none() {
 
 #[test]
 fn a_bookmark_has_the_time_that_the_file_gives_back() {
-    // Without `float_roundtrip`, this one would change with every save.
+    // Left alone, this one would change with every save.
     let tiny = 1.667_965_492_991_966_6e-9;
     let times = (1..20_000).map(|n| f64::from(n) * 0.123_456_789_012_345_6);
-    for at_s in times.chain([tiny, -0.0]) {
+    for at_s in times.chain([tiny]) {
         let saved = bookmark(at_s, None);
-        assert_eq!(saved.at_s, at_s);
+        assert!((saved.at_s - at_s).abs() < at_s * 1e-6, "{at_s}");
         let text = serde_json::to_string(&saved).unwrap();
         let read: schema::Bookmark = serde_json::from_str(&text).unwrap();
         assert_eq!(read.at_s.to_bits(), saved.at_s.to_bits(), "{at_s}");
@@ -8491,10 +8500,34 @@ fn a_bookmark_has_the_time_that_the_file_gives_back() {
     let (_tmp, lib) = bookmarked(&[-0.0]);
     let changed = Err("bookmark_changed".to_owned());
     assert_eq!(edit_bookmark_at(&lib, 0.0, false, Some(1)), changed);
-    assert_eq!(edit_bookmark_at(&lib, 0.0, true, None), Ok(1));
-    assert_eq!(edit_bookmark_at(&lib, -0.0, false, Some(1)), Ok(1));
+    let (removed, like) = edit_mark(&lib, &bookmark(0.0, None), true, None).unwrap();
+    assert_eq!((removed.at_s.to_bits(), like), (0, 1));
+    let signed = schema::Bookmark {
+        at_s: -0.0,
+        label: None,
+    };
+    let (restored, like) = edit_mark(&lib, &signed, false, Some(1)).unwrap();
+    assert_eq!((restored.at_s.to_bits(), like), (0, 1));
     let bits: Vec<_> = bookmark_times(&lib).into_iter().map(f64::to_bits).collect();
     assert_eq!(bits, [0]);
+
+    // And one that moves: Remove takes it, Undo would not find it again.
+    let (_tmp, lib) = bookmarked(&[tiny]);
+    let (removed, like) = edit_mark(&lib, &bookmark(tiny, None), true, None).unwrap();
+    assert_eq!(like, 1);
+    assert_eq!(
+        edit_mark(&lib, &removed, false, Some(1)).unwrap_err(),
+        "bookmark_changed"
+    );
+    assert!(bookmark_times(&lib).is_empty());
+}
+
+/// Its hashes of queued jobs and kept checks hold times as its reader gave
+/// them, one bit off at times: `float_roundtrip` would make them out of date.
+#[test]
+fn times_are_read_as_version_0_6_0_read_them() {
+    let read: f64 = serde_json::from_str("1234.5678901234567").unwrap();
+    assert_eq!(read.to_bits(), 1_234.567_890_123_457_f64.to_bits());
 }
 
 #[test]

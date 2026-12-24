@@ -44,8 +44,7 @@ broscribe-update-runner = { path = "crates/broscribe-update-runner" }
 broscribed = { path = "crates/broscribed" }
 
 serde = { version = "1.0.228", features = ["derive"] }
-# float_roundtrip: a time read back is the time that was saved.
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde_json = "1.0.154"
 serde-saphyr = "2.1.1"
 toml = "0.9.8"
 thiserror = "2.0.21"
