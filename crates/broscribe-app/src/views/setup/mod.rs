@@ -14972,29 +14972,31 @@ mod tests {
             assert!(tree.all("setup-ready-microphone").is_empty());
         });
 
-        // Stale Start/Install agent cause while agent is running -> localized unavailable copy
-        // (never contradicts "BroScribe Agent · running") + Retry.
-        *reply.lock().unwrap() = Err(SetupCause::Label(Key::FeedbackAgentStartPermissions));
-        visual.deactivate_window();
-        visual.update(|window, _| window.activate_window());
-        visual.run_until_parked();
-        view.update(visual, |this, _| {
-            this.helper = Some(Ok(HelperRoute::Running));
-        });
-        visual.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("setup-step-title")).1,
-                i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
-            );
-            assert_eq!(
-                tree.read(tree.find("setup-ready-permissions-error")).1,
-                i18n::t_in(Locale::EnUs, Key::SetupFrameAccessUnavailable)
-            );
-            tree.find("setup-ready-permissions-error-retry");
-            assert!(tree.all("setup-ready-microphone").is_empty());
-            assert!(tree.all("setup-open-step-permissions").is_empty());
-        });
+        // Stale Start/Install/Stopped agent cause while agent is running -> localized unavailable
+        // copy (never contradicts "BroScribe Agent · running") + Retry.
+        for cause in [Key::FeedbackAgentStartPermissions, Key::AgentStatusStopped] {
+            *reply.lock().unwrap() = Err(SetupCause::Label(cause));
+            visual.deactivate_window();
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+            view.update(visual, |this, _| {
+                this.helper = Some(Ok(HelperRoute::Running));
+            });
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("setup-step-title")).1,
+                    i18n::t_in(Locale::EnUs, Key::SetupFrameAlmostReady)
+                );
+                assert_eq!(
+                    tree.read(tree.find("setup-ready-permissions-error")).1,
+                    i18n::t_in(Locale::EnUs, Key::SetupFrameAccessUnavailable)
+                );
+                tree.find("setup-ready-permissions-error-retry");
+                assert!(tree.all("setup-ready-microphone").is_empty());
+                assert!(tree.all("setup-open-step-permissions").is_empty());
+            });
+        }
 
         // Returning from System Settings with a pending request skips refreshing;
         // once cleared, reactivation loads the newly granted state.

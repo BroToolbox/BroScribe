@@ -628,8 +628,7 @@ impl SetupAssistant {
                     DownloadStatus::Failed(message) => (Failed, message.words_in(i18n::locale(cx))),
                     DownloadStatus::Idle | DownloadStatus::Done(_) => return None,
                 };
-                let retry_disabled =
-                    self.busy || downloads.running() || catalog.has_action_in_flight();
+                let retry_disabled = self.busy || catalog.has_action_in_flight();
                 Some(
                     body.child(kit::status_line(
                         "setup-linux-ocr-download-state",

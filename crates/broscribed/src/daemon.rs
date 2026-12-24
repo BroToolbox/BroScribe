@@ -779,6 +779,10 @@ impl Shared {
         stopped
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.shutdown.is_triggered()
+    }
+
     /// Admits one capture (a recording, setup sample, audio check or
     /// permission prompt) under the session mutex `session` guards: refused
     /// while the daemon stops, while an install admission is held, until
@@ -1433,7 +1437,7 @@ impl Daemon {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shared.stopping.load(Ordering::Acquire) || self.shared.shutdown.is_triggered()
+        self.shared.is_shutting_down()
     }
 
     /// At agent start: opens the status app when

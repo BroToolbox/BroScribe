@@ -21,12 +21,15 @@ pub trait AudioCheck: Send + Sync {
     /// `levels(heard, played)` receives, while the check runs, the mic
     /// samples and test-sound samples since its previous call; it never
     /// blocks. `mic_device` is the microphone recording would open (a
-    /// connected pinned one); `None`: the default input.
+    /// connected pinned one); `None`: the default input. `stopping` reports
+    /// whether the daemon began shutting down so preparation never opens
+    /// devices after shutdown starts.
     fn run(
         &self,
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
     ) -> Result<AudioCheckReport>;
 }
@@ -78,6 +81,7 @@ pub(crate) fn run(
             seconds,
             &shared.cfg.cache_dir,
             mic_device.as_deref(),
+            &|| shared.is_shutting_down(),
             &mut |heard, played| {
                 meter.others(played);
                 meter.me(heard);
@@ -122,6 +126,7 @@ impl AudioCheck for DeviceAudioCheck {
         seconds: f64,
         cache_dir: &Path,
         mic_device: Option<&str>,
+        stopping: &dyn Fn() -> bool,
         levels: &mut dyn FnMut(&[f32], &[f32]),
     ) -> Result<AudioCheckReport> {
         const RATE: u32 = 16_000;
@@ -144,6 +149,13 @@ impl AudioCheck for DeviceAudioCheck {
             .prepare(wav.path())
             .and_then(|prep| prep.run())
             .map_err(|e| Error::Internal(format!("test playback: {e}")))?;
+        if stopping() {
+            player.stop();
+            return Err(Error::Service {
+                code: broscribe_ipc::IpcError::SHUTTING_DOWN,
+                message: "the daemon is stopping".into(),
+            });
+        }
         let (send, receive) = mpsc::sync_channel(256);
         let overflow = Arc::new(AtomicBool::new(false));
         let dropped = overflow.clone();
@@ -300,10 +312,11 @@ mod tests {
     }
     /// Plays nothing, but prepares through the real request bookkeeping: its
     /// probe checks that the signal written is a WAV file.
-    struct Player(
-        Arc<AtomicUsize>,
-        broscribe_platform::player::PlaybackRequests,
-    );
+    struct Player {
+        plays: Arc<AtomicUsize>,
+        requests: broscribe_platform::player::PlaybackRequests,
+        on_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
     impl AudioPlayer for Player {
         fn can_play_natively(&self, _: &Path) -> bool {
             true
@@ -312,10 +325,14 @@ mod tests {
             &mut self,
             path: &Path,
         ) -> broscribe_platform::Result<broscribe_platform::player::PlaybackPreparation> {
-            Ok(self.1.begin(
+            let on_probe = self.on_probe.clone();
+            Ok(self.requests.begin(
                 path,
                 broscribe_platform::player::PREPARE_TIMEOUT,
-                Box::new(|path: &Path, _: &std::sync::atomic::AtomicBool| {
+                Box::new(move |path: &Path, _: &std::sync::atomic::AtomicBool| {
+                    if let Some(hook) = &on_probe {
+                        hook();
+                    }
                     let bytes = std::fs::read(path)?;
                     let wav = bytes.get(..4) == Some(&b"RIFF"[..])
                         && bytes.get(8..12) == Some(&b"WAVE"[..]);
@@ -335,8 +352,8 @@ mod tests {
             _: f64,
             _: Option<f64>,
         ) -> broscribe_platform::Result<()> {
-            self.1.accept(&prepared)?;
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.requests.accept(&prepared)?;
+            self.plays.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
@@ -347,7 +364,7 @@ mod tests {
             Ok(())
         }
         fn stop(&mut self) {
-            self.1.supersede();
+            self.requests.supersede();
         }
         fn position_s(&self) -> Option<f64> {
             Some(0.0)
@@ -375,20 +392,27 @@ mod tests {
             mic: mic.clone(),
             devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
             player: Arc::new(move || {
-                Box::new(Player(
-                    player.clone(),
-                    broscribe_platform::player::PlaybackRequests::new(),
-                ))
+                Box::new(Player {
+                    plays: player.clone(),
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    on_probe: None,
+                })
             }),
         };
         let tmp = tempfile::tempdir().unwrap();
         let mut heard = 0usize;
         let mut played = 0usize;
         let report = devices
-            .run(seconds, tmp.path(), Some("usb-mic"), &mut |h, p| {
-                heard += h.len();
-                played += p.len();
-            })
+            .run(
+                seconds,
+                tmp.path(),
+                Some("usb-mic"),
+                &|| false,
+                &mut |h, p| {
+                    heard += h.len();
+                    played += p.len();
+                },
+            )
             .unwrap();
         // The pinned microphone recording would open, never the default.
         assert_eq!(*mic.1.lock().unwrap(), [Some("usb-mic".to_owned())]);
@@ -555,7 +579,7 @@ mod tests {
         };
         let tmp = tempfile::tempdir().unwrap();
         let report = devices
-            .run(seconds, tmp.path(), None, &mut |_, _| {})
+            .run(seconds, tmp.path(), None, &|| false, &mut |_, _| {})
             .unwrap();
         assert!(
             !mic_early.load(Ordering::SeqCst),
@@ -566,5 +590,74 @@ mod tests {
             (delay - 25.0).abs() < 5.0,
             "40 ms prepare must not shift measured delay (got {delay:.2} ms): {report:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_audio_check_aborts_before_mic_when_shutdown_begins_during_prepare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = crate::sample::tests::daemon(tmp.path());
+        let plays = Arc::new(AtomicUsize::new(0));
+        let mic = Arc::new(Mic(vec![0.0; 160], Default::default()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let on_probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let player_plays = plays.clone();
+        d.set_audio_check(Arc::new(DeviceAudioCheck {
+            mic: mic.clone(),
+            devices: Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
+            player: Arc::new(move || {
+                Box::new(Player {
+                    plays: player_plays.clone(),
+                    requests: broscribe_platform::player::PlaybackRequests::new(),
+                    on_probe: Some(on_probe.clone()),
+                })
+            }),
+        }));
+
+        let daemon_req = d.clone();
+        let handle = tokio::spawn(async move {
+            daemon_req
+                .handle(broscribe_ipc::Request::new(
+                    broscribe_ipc::Call::AudioCheck { seconds: 0.25 },
+                ))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("audio check should enter player preparation")
+            .unwrap();
+        d.trigger_shutdown();
+        release_tx.send(()).unwrap();
+
+        let response = handle.await.unwrap();
+        let err = response
+            .outcome
+            .expect_err("audio check must fail when shutdown begins during prepare");
+        assert_eq!(err.code, broscribe_ipc::IpcError::SHUTTING_DOWN);
+        assert!(
+            mic.1.lock().unwrap().is_empty(),
+            "microphone must not start once shutdown has begun"
+        );
+        assert_eq!(
+            plays.load(Ordering::SeqCst),
+            0,
+            "play_prepared must not run once shutdown has begun"
+        );
+        assert_eq!(
+            std::fs::read_dir(&d.shared.cfg.cache_dir).unwrap().count(),
+            0
+        );
+        assert!(!d.shared.checking_audio.load(Ordering::SeqCst));
+        d.finish().await;
     }
 }

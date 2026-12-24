@@ -517,7 +517,7 @@ pub(crate) fn capture_access(shared: &Shared) -> broscribe_ipc::CaptureAccess {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn sample_dir(root: &Path, name: &str, age: Duration, now: SystemTime) -> PathBuf {
@@ -755,7 +755,7 @@ mod tests {
         }
     }
 
-    fn daemon(tmp: &Path) -> crate::Daemon {
+    pub(crate) fn daemon(tmp: &Path) -> crate::Daemon {
         let daemon = crate::Daemon::new(
             crate::DaemonConfig::new(
                 tmp.join("library"),
@@ -875,6 +875,7 @@ mod tests {
             seconds: f64,
             _: &Path,
             _: Option<&str>,
+            _: &dyn Fn() -> bool,
             levels: &mut dyn FnMut(&[f32], &[f32]),
         ) -> broscribe_core::Result<broscribe_dsp::AudioCheckReport> {
             let started = Instant::now();

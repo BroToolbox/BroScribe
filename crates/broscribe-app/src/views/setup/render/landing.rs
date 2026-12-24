@@ -263,6 +263,7 @@ impl SetupAssistant {
                             Key::FeedbackAgentStartPermissions
                                 | Key::FeedbackAgentInstallPermissions
                                 | Key::FeedbackAgentStartPrompt
+                                | Key::AgentStatusStopped
                         )
                     ) {
                         i18n::t(Key::SetupFrameAccessUnavailable, cx).to_owned()
