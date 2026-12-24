@@ -58,7 +58,8 @@ enum Row {
     Heading(Section, usize),
     MeetingGroup(Key),
     MomentGroup(usize),
-    Result(ResultKey),
+    /// Result row with its optional index into the corresponding `Results` vector.
+    Result(ResultKey, Option<usize>),
 }
 
 #[derive(Default)]
@@ -120,27 +121,25 @@ impl Results {
             rows.push(Row::Heading(Section::Meetings, meetings));
             if !self.meetings.is_empty() {
                 rows.push(Row::MeetingGroup(Key::LibraryListMetadataMatches));
-                rows.extend(
-                    self.meetings
-                        .iter()
-                        .map(|hit| Row::Result(ResultKey::Meeting(hit.meeting_id.clone()))),
-                );
+                rows.extend(self.meetings.iter().enumerate().map(|(ix, hit)| {
+                    Row::Result(ResultKey::Meeting(hit.meeting_id.clone()), Some(ix))
+                }));
             }
             if !transcript_only.is_empty() {
                 rows.push(Row::MeetingGroup(Key::SearchInSpeech));
                 rows.extend(
                     transcript_only
                         .into_iter()
-                        .map(|id| Row::Result(ResultKey::Meeting(id.clone()))),
+                        .map(|id| Row::Result(ResultKey::Meeting(id.clone()), None)),
                 );
             }
         }
         if !self.people.is_empty() {
             rows.push(Row::Heading(Section::People, self.people.len()));
             rows.extend(
-                self.people
-                    .iter()
-                    .map(|person| Row::Result(ResultKey::Person(person.id.clone()))),
+                self.people.iter().enumerate().map(|(ix, person)| {
+                    Row::Result(ResultKey::Person(person.id.clone()), Some(ix))
+                }),
             );
         }
         if !self.tags.is_empty() {
@@ -148,16 +147,17 @@ impl Results {
             rows.extend(
                 self.tags
                     .iter()
-                    .map(|(tag, _)| Row::Result(ResultKey::Tag(tag.clone()))),
+                    .enumerate()
+                    .map(|(ix, (tag, _))| Row::Result(ResultKey::Tag(tag.clone()), Some(ix))),
             );
         }
         if !self.generated.is_empty() {
             rows.push(Row::Heading(Section::Generated, self.generated.len()));
-            rows.extend(self.generated.iter().map(|hit| {
-                Row::Result(ResultKey::Generated(
-                    hit.meeting_id.clone(),
-                    hit.key.clone(),
-                ))
+            rows.extend(self.generated.iter().enumerate().map(|(ix, hit)| {
+                Row::Result(
+                    ResultKey::Generated(hit.meeting_id.clone(), hit.key.clone()),
+                    Some(ix),
+                )
             }));
         }
         if !self.groups.is_empty() {
@@ -165,10 +165,10 @@ impl Results {
             for (index, group) in self.groups.iter().enumerate() {
                 rows.push(Row::MomentGroup(index));
                 rows.extend(group.iter().map(|moment| {
-                    Row::Result(ResultKey::Moment(
-                        moment.meeting_id.clone(),
-                        moment.segment_id,
-                    ))
+                    Row::Result(
+                        ResultKey::Moment(moment.meeting_id.clone(), moment.segment_id),
+                        None,
+                    )
                 }));
             }
         }
@@ -666,14 +666,15 @@ impl SearchView {
 
     fn activate(&mut self, key: ResultKey, cx: &mut Context<Self>) {
         // A click can land on a row of the last frame that is gone by now.
-        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
+        let Some(source) = self.rows.iter().find_map(|row| match row {
+            Row::Result(row_key, source) if row_key == &key => Some(*source),
+            _ => None,
+        }) else {
             return;
-        }
+        };
         self.active = Some(key.clone());
         match key {
-            ResultKey::Meeting(id)
-                if self.results.meetings.iter().any(|hit| hit.meeting_id == id) =>
-            {
+            ResultKey::Meeting(id) if source.is_some() => {
                 self.state
                     .update(cx, |state, cx| state.open_meeting(id, cx));
             }
@@ -684,7 +685,9 @@ impl SearchView {
             ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
             ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
             ResultKey::Generated(id, key) => {
-                let hit = self.results.generated(&id, &key);
+                let hit = source
+                    .and_then(|ix| self.results.generated.get(ix))
+                    .unwrap_or_else(|| self.results.generated(&id, &key));
                 let tab = match (hit.kind, hit.segment_id) {
                     (GeneratedKind::Note | GeneratedKind::Bookmark, Some(line)) => {
                         return self.state.update(cx, |state, cx| {
@@ -735,7 +738,7 @@ impl SearchView {
 impl Row {
     fn key(&self) -> Option<&ResultKey> {
         match self {
-            Self::Result(key) => Some(key),
+            Self::Result(key, _) => Some(key),
             _ => None,
         }
     }

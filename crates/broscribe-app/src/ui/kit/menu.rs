@@ -427,6 +427,7 @@ impl Menu {
     }
 
     fn highlight(&mut self, ix: usize, keyboard: bool, cx: &mut Context<Self>) {
+        let changed = self.highlighted != Some(ix) || self.keyboard != keyboard;
         self.keyboard = keyboard;
         if self.highlighted != Some(ix) {
             self.submenu = None;
@@ -435,7 +436,9 @@ impl Menu {
         if keyboard {
             self.scroll.scroll_to_item(ix);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {

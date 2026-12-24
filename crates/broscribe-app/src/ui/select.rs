@@ -71,6 +71,17 @@ impl OptionItem {
         self.searchable = searchable;
         self
     }
+    fn matches_folded(&self, folded_label: &str, lower_value: &str, query: &str) -> bool {
+        if !self.searchable {
+            return query.is_empty();
+        }
+        (self.value.is_empty() && query == AUTO_LANGUAGE_TAG)
+            || query.split_whitespace().all(|term| {
+                folded_label.contains(term)
+                    || lower_value.starts_with(term)
+                    || self.search_terms.iter().any(|key| key.contains(term))
+            })
+    }
 }
 
 impl SearchableListItem for OptionItem {
@@ -92,12 +103,9 @@ impl SearchableListItem for OptionItem {
         if !self.searchable {
             return query.is_empty();
         }
-        (self.value.is_empty() && query == AUTO_LANGUAGE_TAG)
-            || query.split_whitespace().all(|term| {
-                folded_name(&self.label).contains(term)
-                    || self.value.to_ascii_lowercase().starts_with(term)
-                    || self.search_terms.iter().any(|key| key.contains(term))
-            })
+        let folded_label = folded_name(&self.label);
+        let lower_value = self.value.to_ascii_lowercase();
+        self.matches_folded(&folded_label, &lower_value, query)
     }
 
     // Rows are drawn by `option_row` (each list's `render_item`).
@@ -113,7 +121,12 @@ struct PickerSearch {
 
 struct Options {
     all: std::sync::Arc<[OptionItem]>,
-    shown: Vec<OptionItem>,
+    /// Lazily populated `(folded_name(&label), value.to_ascii_lowercase())` parallel to `all`.
+    folded: Vec<(String, String)>,
+    /// `None` before a search runs (shows `all` directly without cloning).
+    filtered: Option<Vec<usize>>,
+    /// Synthetic "Use language code …" row prepended at row 0 when unmatched.
+    typed_language: Option<OptionItem>,
     search: Rc<PickerSearch>,
     language_codes: bool,
     excluded: Vec<String>,
@@ -129,11 +142,12 @@ impl Options {
         label: SharedString,
         locale: crate::i18n::Locale,
     ) -> Self {
-        let all = all.into();
         Self {
-            shown: all.to_vec(),
+            all: all.into(),
+            folded: Vec::new(),
+            filtered: None,
+            typed_language: None,
             search: Rc::default(),
-            all,
             language_codes,
             excluded: Vec::new(),
             label,
@@ -146,24 +160,71 @@ impl Options {
         self
     }
 
+    fn ensure_folded(&mut self) {
+        if self.folded.is_empty() && !self.all.is_empty() {
+            self.folded = self
+                .all
+                .iter()
+                .map(|item| (folded_name(&item.label), item.value.to_ascii_lowercase()))
+                .collect();
+        }
+    }
+
+    fn shown_len(&self) -> usize {
+        usize::from(self.typed_language.is_some())
+            + self.filtered.as_ref().map_or(self.all.len(), Vec::len)
+    }
+
+    fn shown_item(&self, row: usize) -> Option<&OptionItem> {
+        let base_row = if let Some(typed) = &self.typed_language {
+            if row == 0 {
+                return Some(typed);
+            }
+            row - 1
+        } else {
+            row
+        };
+        match &self.filtered {
+            None => self.all.get(base_row),
+            Some(indices) => indices.get(base_row).and_then(|&ix| self.all.get(ix)),
+        }
+    }
+
+    #[cfg(test)]
+    fn shown(&self) -> Vec<&OptionItem> {
+        (0..self.shown_len())
+            .filter_map(|row| self.shown_item(row))
+            .collect()
+    }
+
     fn search(&mut self, query: &str) {
         query.clone_into(&mut self.search.query.borrow_mut());
+        self.ensure_folded();
         let code = query.trim();
         let folded = folded_name(code);
-        self.shown = self
+        let mut indices: Vec<usize> = self
             .all
             .iter()
-            .filter(|item| item.matches(&folded))
-            .cloned()
+            .enumerate()
+            .filter(|(ix, item)| {
+                let (label, value) = &self.folded[*ix];
+                item.matches_folded(label, value, &folded)
+            })
+            .map(|(ix, _)| ix)
             .collect();
         // Enter takes the first row: the title that was typed, then the code,
         // then the titles that contain it, before what only the other words of
         // a row match.
-        self.shown.sort_by_cached_key(|item| {
-            let label = folded_name(&item.label);
-            let coded = !code.is_empty() && item.value.eq_ignore_ascii_case(code);
-            (label != folded, !coded, !label.contains(&folded))
+        indices.sort_by_key(|&ix| {
+            let label = &self.folded[ix].0;
+            let coded = !code.is_empty() && self.all[ix].value.eq_ignore_ascii_case(code);
+            (
+                label.as_str() != folded.as_str(),
+                !coded,
+                !label.contains(&folded),
+            )
         });
+        self.typed_language = None;
         if self.language_codes
             && let Some(canonical) = canonical_language_code(code)
             && !self
@@ -171,29 +232,26 @@ impl Options {
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&canonical))
         {
-            if let Some(exact_ix) = self
-                .shown
+            if let Some(exact_ix) = indices
                 .iter()
-                .position(|item| item.value.eq_ignore_ascii_case(&canonical))
+                .position(|&ix| self.all[ix].value.eq_ignore_ascii_case(&canonical))
             {
                 if exact_ix > 0 {
-                    let exact = self.shown.remove(exact_ix);
-                    self.shown.insert(0, exact);
+                    let exact = indices.remove(exact_ix);
+                    indices.insert(0, exact);
                 }
             } else {
-                self.shown.insert(
-                    0,
-                    OptionItem::new(
-                        canonical.clone(),
-                        crate::i18n::fmt_in(
-                            self.locale,
-                            crate::i18n::Key::SelectLanguageUseCode,
-                            &[("code", &canonical)],
-                        ),
+                self.typed_language = Some(OptionItem::new(
+                    canonical.clone(),
+                    crate::i18n::fmt_in(
+                        self.locale,
+                        crate::i18n::Key::SelectLanguageUseCode,
+                        &[("code", &canonical)],
                     ),
-                );
+                ));
             }
         }
+        self.filtered = Some(indices);
     }
 }
 
@@ -208,14 +266,14 @@ impl SearchableListDelegate for Options {
     type Item = OptionItem;
 
     fn items_count(&self, _: usize) -> usize {
-        self.shown.len()
+        self.shown_len()
     }
 
     fn item(&self, index: IndexPath) -> Option<&OptionItem> {
         if self.search.hidden_selection.get() == Some(index) {
             return self.all.get(index.row);
         }
-        self.shown.get(index.row)
+        self.shown_item(index.row)
     }
 
     fn position<V>(&self, value: &V) -> Option<IndexPath>
@@ -228,10 +286,24 @@ impl SearchableListDelegate for Options {
         {
             return Some(ix);
         }
-        self.shown
-            .iter()
-            .position(|item| SearchableListItem::value(item) == value)
-            .map(|row| IndexPath::default().row(row))
+        let offset = if let Some(typed) = &self.typed_language {
+            if SearchableListItem::value(typed) == value {
+                return Some(IndexPath::default().row(0));
+            }
+            1
+        } else {
+            0
+        };
+        let found = match &self.filtered {
+            None => self
+                .all
+                .iter()
+                .position(|item| SearchableListItem::value(item) == value),
+            Some(indices) => indices
+                .iter()
+                .position(|&ix| SearchableListItem::value(&self.all[ix]) == value),
+        };
+        found.map(|row| IndexPath::default().row(row + offset))
     }
 
     fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
@@ -252,7 +324,7 @@ impl SearchableListDelegate for Options {
                 label: item.label.clone(),
                 detail: item.detail.clone(),
                 checked,
-                place: (ix.row, self.shown.len()),
+                place: (ix.row, self.shown_len()),
                 list: self.label.clone(),
                 starred: item.starred,
                 a11y_description: item.a11y_description.clone(),
@@ -945,7 +1017,7 @@ mod tests {
             let mut options = Options::new(all, false, "Language".into(), locale);
             for (code, _) in LANGUAGE_NAMES {
                 options.search(&code.to_uppercase());
-                assert_eq!(options.shown[0].value, *code, "{locale:?}");
+                assert_eq!(options.shown()[0].value, *code, "{locale:?}");
             }
         }
     }
@@ -1067,25 +1139,25 @@ mod tests {
             "Language".into(),
             crate::i18n::Locale::EnUs,
         );
-        assert_eq!(options.shown[0].title(), "Automatic");
-        assert!(!options.shown[0].starred);
-        assert_eq!(options.shown[1].title(), "日本語 · Japanese");
-        assert!(options.shown[1].starred);
+        assert_eq!(options.shown()[0].title(), "Automatic");
+        assert!(!options.shown()[0].starred);
+        assert_eq!(options.shown()[1].title(), "日本語 · Japanese");
+        assert!(options.shown()[1].starred);
         assert_eq!(
-            options.shown[1].a11y_description.as_deref(),
+            options.shown()[1].a11y_description.as_deref(),
             Some("In Your languages")
         );
         assert_eq!(
-            options.shown[2].title(),
+            options.shown()[2].title(),
             "Português (Brasil) · Portuguese (Brazil)"
         );
-        assert!(options.shown[2].starred);
-        assert_eq!(options.shown[3].title(), "Français · French (fr-CA)");
-        assert_eq!(options.shown[3].value, "fr-CA");
-        assert!(options.shown[3].starred);
-        assert_eq!(options.shown[4].title(), "English");
-        assert!(options.shown[4].starred);
-        assert!(!options.shown[5].starred);
+        assert!(options.shown()[2].starred);
+        assert_eq!(options.shown()[3].title(), "Français · French (fr-CA)");
+        assert_eq!(options.shown()[3].value, "fr-CA");
+        assert!(options.shown()[3].starred);
+        assert_eq!(options.shown()[4].title(), "English");
+        assert!(options.shown()[4].starred);
+        assert!(!options.shown()[5].starred);
         assert!(
             !options
                 .all
@@ -1111,16 +1183,16 @@ mod tests {
         );
 
         options.search("pt-BR");
-        assert_eq!(options.shown.len(), 1);
-        assert_eq!(options.shown[0].value, "pt-BR");
+        assert_eq!(options.shown().len(), 1);
+        assert_eq!(options.shown()[0].value, "pt-BR");
         options.search("Portuguese");
-        assert_eq!(options.shown.len(), 3);
+        assert_eq!(options.shown().len(), 3);
         options.search("zh-hant-tw");
-        assert_eq!(options.shown[0].value, "zh-Hant-TW");
-        assert_eq!(options.shown[0].title(), "Use language code “zh-Hant-TW”");
+        assert_eq!(options.shown()[0].value, "zh-Hant-TW");
+        assert_eq!(options.shown()[0].title(), "Use language code “zh-Hant-TW”");
         options.search("auto");
-        assert_eq!(options.shown.len(), 1);
-        assert_eq!(options.shown[0].value, "");
+        assert_eq!(options.shown().len(), 1);
+        assert_eq!(options.shown()[0].value, "");
         let over_64_bytes = format!("en-{}", ["abcdefgh"; 8].join("-"));
         for rejected in [
             "und",
@@ -1131,9 +1203,9 @@ mod tests {
         ] {
             options.search(rejected);
             assert!(
-                options.shown.is_empty(),
+                options.shown().is_empty(),
                 "rejected tag/query {rejected:?} should not offer custom code: {:?}",
-                options.shown.iter().map(|i| &i.value).collect::<Vec<_>>()
+                options.shown().iter().map(|i| &i.value).collect::<Vec<_>>()
             );
         }
         let legacy = language_options(&["pt".into()], "und", crate::i18n::Locale::EnUs);
@@ -1147,10 +1219,10 @@ mod tests {
             Options::new(legacy, true, "Language".into(), crate::i18n::Locale::EnUs);
         legacy_options.search("und");
         assert!(
-            legacy_options.shown.is_empty(),
+            legacy_options.shown().is_empty(),
             "legacy invalid selection should not match search: {:?}",
             legacy_options
-                .shown
+                .shown()
                 .iter()
                 .map(|i| &i.value)
                 .collect::<Vec<_>>()
@@ -1595,7 +1667,7 @@ mod tests {
         search_options.search("pt");
         assert_eq!(
             search_options
-                .shown
+                .shown()
                 .iter()
                 .map(|i| i.value.as_str())
                 .collect::<Vec<_>>(),
@@ -1605,12 +1677,12 @@ mod tests {
         search_options.search("EN");
         assert!(
             !search_options
-                .shown
+                .shown()
                 .iter()
                 .any(|item| item.value.eq_ignore_ascii_case("en")),
             "excluded exact code \"EN\" must not offer \"en\" or custom code fallback: {:?}",
             search_options
-                .shown
+                .shown()
                 .iter()
                 .map(|i| &i.value)
                 .collect::<Vec<_>>()
@@ -1618,10 +1690,10 @@ mod tests {
         for blocked in ["auto", "und"] {
             search_options.search(blocked);
             assert!(
-                search_options.shown.is_empty(),
+                search_options.shown().is_empty(),
                 "excluded/invalid query {blocked:?} must stay empty: {:?}",
                 search_options
-                    .shown
+                    .shown()
                     .iter()
                     .map(|i| &i.value)
                     .collect::<Vec<_>>()
@@ -1635,11 +1707,11 @@ mod tests {
         )
         .excluded(vec!["yue-Hant".to_owned()]);
         custom_excluded.search("yue-hant");
-        assert!(custom_excluded.shown.is_empty());
+        assert!(custom_excluded.shown().is_empty());
         search_options.search("pt-br");
         assert_eq!(
             search_options
-                .shown
+                .shown()
                 .iter()
                 .map(|i| i.value.as_str())
                 .collect::<Vec<_>>(),
@@ -1647,14 +1719,14 @@ mod tests {
         );
         // Exact code queries prioritize the exact code ahead of incidental display-name matches.
         search_options.search("es");
-        assert_eq!(search_options.shown[0].value, "es");
+        assert_eq!(search_options.shown()[0].value, "es");
         search_options.search("ga");
-        assert_eq!(search_options.shown[0].value, "ga");
-        assert_eq!(search_options.shown[0].title(), "Use language code “ga”");
+        assert_eq!(search_options.shown()[0].value, "ga");
+        assert_eq!(search_options.shown()[0].title(), "Use language code “ga”");
         search_options.search("yue-hant");
-        assert_eq!(search_options.shown[0].value, "yue-Hant");
+        assert_eq!(search_options.shown()[0].value, "yue-Hant");
         assert_eq!(
-            search_options.shown[0].title(),
+            search_options.shown()[0].title(),
             "Use language code “yue-Hant”"
         );
 

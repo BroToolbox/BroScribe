@@ -66,6 +66,9 @@ pub(crate) fn word_highlights(
     words: &[String],
     cx: &App,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    if words.iter().all(|word| word.is_empty()) {
+        return Vec::new();
+    }
     let hit = find_hit_style(cx);
     // The index snippet uses the original spellings. Fold case for repeated
     // occurrences and keep byte offsets in the original Unicode text.

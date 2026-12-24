@@ -4874,7 +4874,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            notifications.read_with(cx, |host, _| host.fallbacks.len()),
+            notifications.read_with(cx, |host, _| host.fallbacks().len()),
             5
         );
         assert_eq!(refresh_item(cx), ("BroScribe".to_owned(), 0));

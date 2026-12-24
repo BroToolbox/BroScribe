@@ -72,7 +72,7 @@ pub(super) struct VoiceFromMeeting {
         Option<(
             crate::i18n::Locale,
             chrono::NaiveDate,
-            Vec<crate::ui::select::OptionItem>,
+            std::sync::Arc<[crate::ui::select::OptionItem]>,
         )>,
     >,
     selected: Option<MeetingVoices>,
@@ -389,7 +389,7 @@ impl PeopleView {
                 .is_none_or(|(loc, day, _)| *loc != locale || *day != today)
             {
                 let untitled = i18n::t_in(locale, Key::CommonUntitledMeeting);
-                let built = meetings
+                let built: std::sync::Arc<[OptionItem]> = meetings
                     .iter()
                     .map(|meeting| {
                         let title = meeting.title.as_deref().unwrap_or(untitled);
@@ -397,17 +397,18 @@ impl PeopleView {
                             crate::ui::format::local_date_time_in(locale, &meeting.started_at);
                         OptionItem::new(meeting.meeting_id.to_string(), format!("{title} · {date}"))
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 *cached = Some((locale, today, built));
             }
-            cached.as_ref().expect("populated above").2.clone()
+            std::sync::Arc::clone(&cached.as_ref().expect("populated above").2)
         };
         let selected = voice
             .meeting_id
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default();
-        Picker::new(
+        Picker::shared(
             "own-voice-meeting",
             i18n::t(Key::PeopleSectionMeeting, cx),
             options,

@@ -7360,8 +7360,9 @@ mod tests {
         }
 
         fn noticed(&self, cx: &mut TestAppContext) -> bool {
-            self.notifications
-                .read_with(cx, |host, _| host.fallbacks.contains_key(OVERLAY_NOTICE_ID))
+            self.notifications.read_with(cx, |host, _| {
+                host.fallbacks().contains_key(OVERLAY_NOTICE_ID)
+            })
         }
     }
 
