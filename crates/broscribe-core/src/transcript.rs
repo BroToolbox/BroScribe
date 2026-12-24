@@ -203,6 +203,18 @@ pub fn resolve_who(
     people: &PeopleLookup,
     reference: &str,
 ) -> Result<Who> {
+    resolve_who_with(lib, meeting, people, None, reference)
+}
+
+/// Like [`resolve_who`], reusing a precomputed [`PreparedTranscript`] when the
+/// label fallback scans lines.
+pub fn resolve_who_with(
+    lib: &Library,
+    meeting: &Meeting,
+    people: &PeopleLookup,
+    prepared: Option<&PreparedTranscript>,
+    reference: &str,
+) -> Result<Who> {
     let reference = reference.trim();
     let not_found = || Error::NotFound(format!("speaker {reference:?} in meeting {}", meeting.id));
     if let Ok(id) = reference.parse::<SpeakerId>() {
@@ -216,7 +228,15 @@ pub fn resolve_who(
         return Ok(Who::Person(p.id));
     }
     let label = fold(reference);
-    let lines = transcript(meeting, people, &TranscriptFilter::default());
+    let owned;
+    let prepared = match prepared {
+        Some(p) => p,
+        None => {
+            owned = PreparedTranscript::new(meeting);
+            &owned
+        }
+    };
+    let (_, lines) = prepared.page(meeting, people, &TranscriptFilter::default(), None, None);
     if lines.iter().any(|s| s.matches_label(&label)) {
         return Ok(Who::Label(label));
     }
@@ -247,65 +267,182 @@ pub fn line_matches(line: &TranscriptLine, folded_query: &str) -> bool {
                 .contains(folded_query))
 }
 
+/// Precomputed segment order and effective attribution for one meeting so
+/// paginated reads project only the requested slice.
+#[derive(Clone, Debug)]
+pub struct PreparedTranscript {
+    order: Vec<usize>,
+    attribution: Vec<ops::SegmentAttribution>,
+}
+
+impl PreparedTranscript {
+    pub fn new(meeting: &Meeting) -> Self {
+        Self {
+            order: order(meeting),
+            attribution: ops::effective_attribution(meeting),
+        }
+    }
+
+    fn project<'m>(
+        &self,
+        meeting: &'m Meeting,
+        people: &PeopleLookup,
+        i: usize,
+    ) -> TranscriptSegment<'m> {
+        let seg = &meeting.segments[i];
+        let a = &self.attribution[i];
+        let speaker = seg.speaker.map(|id| ops::effective_speaker(meeting, id));
+        let overlapping_speech = !seg.speech_overlap.is_empty();
+        let person_id = a
+            .person_id
+            .as_ref()
+            .filter(|_| !is_unattributed(overlapping_speech, a.line_person()));
+        let person_name = person_id
+            .and_then(|p| people.display_name(p))
+            .map(str::to_owned);
+        let speaker_label = if overlapping_speech {
+            OVERLAP_LABEL.to_owned()
+        } else {
+            render::speaker_label(meeting, seg.speaker, people)
+        };
+        let label = match (&person_name, a.line) {
+            (Some(name), true) => name.clone(),
+            _ => speaker_label.clone(),
+        };
+        TranscriptSegment {
+            import_kind: meeting.import_kind,
+            segment_id: seg.id,
+            track: &seg.track,
+            start: seg.start,
+            end: seg.end,
+            speaker,
+            original_speaker: seg.speaker.filter(|_| speaker != seg.speaker),
+            speaker_label,
+            assignment: speaker
+                .and_then(|s| meeting.speaker(s))
+                .map(|s| s.assignment),
+            person_id: person_id.cloned(),
+            person_name,
+            attribution: if a.line {
+                AttributionSource::Line
+            } else {
+                AttributionSource::Speaker
+            },
+            live_decision: a.live_decision,
+            overlapping_speech,
+            label,
+            text: seg.text.trim(),
+            edited: seg.original_text.is_some(),
+            original_text: seg.original_text.as_deref(),
+        }
+    }
+
+    fn matches_non_label(
+        &self,
+        meeting: &Meeting,
+        people: &PeopleLookup,
+        i: usize,
+        who: &Who,
+    ) -> bool {
+        let seg = &meeting.segments[i];
+        let a = &self.attribution[i];
+        let overlapping_speech = !seg.speech_overlap.is_empty();
+        let unattributed = is_unattributed(overlapping_speech, a.line_person());
+        match who {
+            Who::Speaker { .. } | Who::Person(_) if unattributed => false,
+            Who::Speaker {
+                id,
+                own_lines_only: true,
+            } => seg.speaker == Some(*id),
+            Who::Speaker { id, .. } => {
+                seg.speaker.map(|s| ops::effective_speaker(meeting, s)) == Some(*id)
+            }
+            Who::Person(p) => a.person_id.as_ref() == Some(p),
+            Who::LegacyUnnamedVoice(id) => {
+                if overlapping_speech {
+                    return false;
+                }
+                let speaker = seg.speaker.map(|s| ops::effective_speaker(meeting, s));
+                let has_name = a
+                    .person_id
+                    .as_ref()
+                    .and_then(|p| people.display_name(p))
+                    .is_some();
+                speaker == Some(*id) && !has_name
+            }
+            Who::Label(_) => unreachable!("handled in page"),
+        }
+    }
+
+    /// Returns `(total_matching, page_segments)` matching `filter`, projecting
+    /// only the requested `offset..offset+limit` slice when possible.
+    pub fn page<'m>(
+        &self,
+        meeting: &'m Meeting,
+        people: &PeopleLookup,
+        filter: &TranscriptFilter,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> (usize, Vec<TranscriptSegment<'m>>) {
+        let start = offset.unwrap_or(0);
+        let end = limit.map_or(usize::MAX, |n| start.saturating_add(n));
+        if filter.who.is_none() && filter.from_s.is_none() && filter.to_s.is_none() {
+            let total = self.order.len();
+            let lo = start.min(total);
+            let hi = end.min(total);
+            let rows = self.order[lo..hi]
+                .iter()
+                .map(|&i| self.project(meeting, people, i))
+                .collect();
+            return (total, rows);
+        }
+
+        let folded_label = match filter.who.as_ref() {
+            Some(Who::Label(label)) => Some(fold(label)),
+            _ => None,
+        };
+        let mut total = 0usize;
+        let mut rows = Vec::new();
+        for &i in &self.order {
+            let seg = &meeting.segments[i];
+            if !filter.from_s.is_none_or(|f| seg.end > f)
+                || !filter.to_s.is_none_or(|t| seg.start < t)
+            {
+                continue;
+            }
+            if let Some(label) = folded_label.as_deref() {
+                let projected = self.project(meeting, people, i);
+                if projected.matches_label(label) {
+                    if total >= start && total < end {
+                        rows.push(projected);
+                    }
+                    total += 1;
+                }
+                continue;
+            }
+            if let Some(who) = filter.who.as_ref()
+                && !self.matches_non_label(meeting, people, i, who)
+            {
+                continue;
+            }
+            if total >= start && total < end {
+                rows.push(self.project(meeting, people, i));
+            }
+            total += 1;
+        }
+        (total, rows)
+    }
+}
+
 /// The meeting's transcript segments `filter` keeps, in transcript order.
 pub fn transcript<'m>(
     meeting: &'m Meeting,
     people: &PeopleLookup,
     filter: &TranscriptFilter,
 ) -> Vec<TranscriptSegment<'m>> {
-    let attribution = ops::effective_attribution(meeting);
-    order(meeting)
-        .into_iter()
-        .map(|i| {
-            let seg = &meeting.segments[i];
-            let a = &attribution[i];
-            let speaker = seg.speaker.map(|id| ops::effective_speaker(meeting, id));
-            let overlapping_speech = !seg.speech_overlap.is_empty();
-            let person_id = a
-                .person_id
-                .as_ref()
-                .filter(|_| !is_unattributed(overlapping_speech, a.line_person()));
-            let person_name = person_id
-                .and_then(|p| people.display_name(p))
-                .map(str::to_owned);
-            let speaker_label = if overlapping_speech {
-                OVERLAP_LABEL.to_owned()
-            } else {
-                render::speaker_label(meeting, seg.speaker, people)
-            };
-            let label = match (&person_name, a.line) {
-                (Some(name), true) => name.clone(),
-                _ => speaker_label.clone(),
-            };
-            TranscriptSegment {
-                import_kind: meeting.import_kind,
-                segment_id: seg.id,
-                track: &seg.track,
-                start: seg.start,
-                end: seg.end,
-                speaker,
-                original_speaker: seg.speaker.filter(|_| speaker != seg.speaker),
-                speaker_label,
-                assignment: speaker
-                    .and_then(|s| meeting.speaker(s))
-                    .map(|s| s.assignment),
-                person_id: person_id.cloned(),
-                person_name,
-                attribution: if a.line {
-                    AttributionSource::Line
-                } else {
-                    AttributionSource::Speaker
-                },
-                live_decision: a.live_decision,
-                overlapping_speech,
-                label,
-                text: seg.text.trim(),
-                edited: seg.original_text.is_some(),
-                original_text: seg.original_text.as_deref(),
-            }
-        })
-        .filter(|s| filter.selects(s))
-        .collect()
+    PreparedTranscript::new(meeting)
+        .page(meeting, people, filter, None, None)
+        .1
 }
 
 /// One shown line: consecutive segments with one shown speaker and one line
@@ -577,3 +714,110 @@ fn order(meeting: &Meeting) -> Vec<usize> {
 }
 
 use crate::fold;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{Person, Segment, tests::sample_meeting};
+
+    #[test]
+    fn prepared_transcript_page_matches_full_transcript_across_filters() {
+        let mut meeting = sample_meeting();
+        let p1 = PersonId::parse("p-a1a1a1").unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        meeting.segments = vec![
+            Segment {
+                id: 3,
+                track: "t0".into(),
+                start: 10.0,
+                end: 15.0,
+                speaker: Some(s2),
+                text: "Second voice".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "t0".into(),
+                start: 0.0,
+                end: 5.0,
+                speaker: Some(s1),
+                text: "First voice".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 2,
+                track: "t0".into(),
+                start: 5.0,
+                end: 10.0,
+                speaker: Some(s2),
+                text: "Overlapping talk".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: vec![[5.0, 10.0]],
+            },
+            Segment {
+                id: 4,
+                track: "t0".into(),
+                start: 20.0,
+                end: 25.0,
+                speaker: Some(s1),
+                text: "Closing remark".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let people = PeopleLookup::new([Person::new(p1.clone(), "Morgan")]);
+        let prepared = PreparedTranscript::new(&meeting);
+        let filters = [
+            TranscriptFilter::default(),
+            TranscriptFilter {
+                who: Some(Who::Person(p1)),
+                from_s: None,
+                to_s: None,
+            },
+            TranscriptFilter {
+                who: Some(Who::Speaker {
+                    id: s2,
+                    own_lines_only: false,
+                }),
+                from_s: None,
+                to_s: None,
+            },
+            TranscriptFilter {
+                who: Some(Who::LegacyUnnamedVoice(s2)),
+                from_s: None,
+                to_s: None,
+            },
+            TranscriptFilter {
+                who: Some(Who::Label("Voice 2".into())),
+                from_s: None,
+                to_s: None,
+            },
+            TranscriptFilter {
+                who: None,
+                from_s: Some(4.0),
+                to_s: Some(21.0),
+            },
+        ];
+        for filter in &filters {
+            let expected = transcript(&meeting, &people, filter);
+            for offset in 0..=expected.len() + 1 {
+                for limit in [None, Some(1), Some(2), Some(10)] {
+                    let (total, page) =
+                        prepared.page(&meeting, &people, filter, Some(offset), limit);
+                    assert_eq!(total, expected.len());
+                    let lo = offset.min(expected.len());
+                    let hi =
+                        limit.map_or(expected.len(), |n| lo.saturating_add(n).min(expected.len()));
+                    assert_eq!(page, expected[lo..hi]);
+                }
+            }
+        }
+    }
+}

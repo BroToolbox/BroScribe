@@ -786,8 +786,64 @@ impl Library {
             .any(|dir| crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id)))
     }
 
+    /// The lexicographically first candidate meeting folder matching `id`'s
+    /// short hex suffix without opening `meeting.json`, or `None` when none
+    /// exists or a calendar branch could not be listed (callers fall back to
+    /// authoritative lookup).
+    pub fn first_meeting_candidate_dir(&self, id: &MeetingId) -> Result<Option<PathBuf>> {
+        let suffix = format!("-{}", id.short_hex());
+        let mut years = subdirs(&self.root)?;
+        years.retain(|year| is_digits(year, 4));
+        years.sort();
+        for year in years {
+            let Ok(mut months) = subdirs(&year) else {
+                return Ok(None);
+            };
+            months.retain(|month| is_digits(month, 2));
+            months.sort();
+            for month in months {
+                let Ok(entries) = fs::read_dir(&month) else {
+                    return Ok(None);
+                };
+                let mut best: Option<PathBuf> = None;
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        return Ok(None);
+                    };
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if name.starts_with('.') || !name.ends_with(&suffix) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        return Ok(None);
+                    };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if best.as_ref().is_none_or(|b| path < *b) {
+                        best = Some(path);
+                    }
+                }
+                if best.is_some() {
+                    return Ok(best);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
-        self.find_meeting_with(id, |d| self.load_meeting_candidate(d), |_, m| m)
+        self.find_meeting(id).map(|(_, m)| m)
+    }
+
+    /// Like [`Self::load_meeting`], also returning the meeting's folder from
+    /// the same single read.
+    pub fn find_meeting(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
+        self.find_meeting_with(id, |d| self.load_meeting_candidate(d), |d, m| (d, m))
     }
 
     /// [`Self::load_meeting`] without retaining `segments[*].words`, for
