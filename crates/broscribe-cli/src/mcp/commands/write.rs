@@ -3,205 +3,719 @@
 use super::input::*;
 use super::*;
 
-#[tool_router(router = command_writes, vis = "pub(in crate::mcp)")]
+const FIXED_WRITES: &[FixedCommand] = &[
+    (
+        "repair_library_index",
+        "Reconcile or rebuild the derived search index from library files.",
+        || Command::Library {
+            action: LibraryCmd::Repair {
+                only: vec![RepairScopeArg::Index],
+                dry_run: false,
+                yes: true,
+                expect_search: None,
+                expect_preview: None,
+            },
+        },
+    ),
+    (
+        "start_daemon",
+        "Start the background recording agent and report its status.",
+        || Command::Daemon {
+            action: DaemonCmd::Start,
+        },
+    ),
+    (
+        "install_daemon",
+        "Register the background agent to start at login.",
+        || Command::Daemon {
+            action: DaemonCmd::Install,
+        },
+    ),
+    (
+        "show_app",
+        "Ask the running desktop app to show its main window.",
+        || Command::App {
+            action: AppCmd::Show,
+        },
+    ),
+    (
+        "check_microphone",
+        "Capture a two-second microphone sample and report its level.",
+        || Command::Setup {
+            action: Some(Box::new(SetupCmd::MicTest)),
+            args: SetupArgs::default(),
+        },
+    ),
+    (
+        "clear_summary_instructions",
+        "Clear the instructions for future summaries.",
+        || Command::Enrich {
+            action: Some(EnrichCmd::Instructions {
+                action: InstructionsCmd::Clear,
+            }),
+            args: EnrichArgs::default(),
+        },
+    ),
+    (
+        "connect_system_calendar",
+        "Request native calendar permission through the background agent.",
+        || Command::Integrations {
+            action: IntegrationsCmd::Login {
+                integration: IntegrationArg::SystemCalendar,
+                attempt: AttemptArg::default(),
+            },
+        },
+    ),
+    (
+        "stop_daemon",
+        "Stop an idle background agent. Refuses when there is active work.",
+        || Command::Daemon {
+            action: DaemonCmd::Stop,
+        },
+    ),
+];
+
 impl Server {
-    #[tool(description = "Start a recording via the agent.")]
-    async fn start_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<StartRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Start {
-                    app: p.app,
-                    title: p.title,
-                    setup: p.setup.map(Into::into),
+    pub(in crate::mcp) fn command_writes() -> ToolRouter<Self> {
+        let mut router = fixed_routes(Self::validated_command_writes(), true, FIXED_WRITES);
+        for route in [
+            write_route(
+                "start_recording",
+                "Start a recording via the agent.",
+                |p: StartRecordingInput| Command::Record {
+                    action: RecordCmd::Start {
+                        app: p.app,
+                        title: p.title,
+                        setup: p.setup.map(Into::into),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Pause an active recording session.")]
-    async fn pause_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SessionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Pause {
-                    session: session(p.session_id),
+            ),
+            write_route(
+                "pause_recording",
+                "Pause an active recording session.",
+                |p: SessionInput| Command::Record {
+                    action: RecordCmd::Pause {
+                        session: session(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Resume a paused recording session.")]
-    async fn resume_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SessionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Resume {
-                    session: session(p.session_id),
+            ),
+            write_route(
+                "resume_recording",
+                "Resume a paused recording session.",
+                |p: SessionInput| Command::Record {
+                    action: RecordCmd::Resume {
+                        session: session(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Stop recording and queue final processing.")]
-    async fn stop_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SessionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Stop {
-                    session: session(p.session_id),
+            ),
+            write_route(
+                "stop_recording",
+                "Stop recording and queue final processing.",
+                |p: SessionInput| Command::Record {
+                    action: RecordCmd::Stop {
+                        session: session(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Transcribe the recording so far while capture continues.")]
-    async fn process_recording_now(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SessionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::ProcessNow {
-                    session: session(p.session_id),
+            ),
+            write_route(
+                "process_recording_now",
+                "Transcribe the recording so far while capture continues.",
+                |p: SessionInput| Command::Record {
+                    action: RecordCmd::ProcessNow {
+                        session: session(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Add a bookmark to a recording session.")]
-    async fn bookmark_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<BookmarkRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Bookmark {
-                    session: session(p.session_id),
-                    label: p.label,
+            ),
+            write_route(
+                "bookmark_recording",
+                "Add a bookmark to a recording session.",
+                |p: BookmarkRecordingInput| Command::Record {
+                    action: RecordCmd::Bookmark {
+                        session: session(p.session_id),
+                        label: p.label,
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Save a timestamped note in a recording session.")]
-    async fn note_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<NoteRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Note {
-                    session: session(p.session_id),
-                    text: p.text,
+            ),
+            write_route(
+                "note_recording",
+                "Save a timestamped note in a recording session.",
+                |p: NoteRecordingInput| Command::Record {
+                    action: RecordCmd::Note {
+                        session: session(p.session_id),
+                        text: p.text,
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set a recording session's language (BCP 47).")]
-    async fn set_recording_language(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<LangRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Lang {
-                    session: session(p.session_id),
-                    language: p.language,
+            ),
+            write_route(
+                "set_recording_language",
+                "Set a recording session's language (BCP 47).",
+                |p: LangRecordingInput| Command::Record {
+                    action: RecordCmd::Lang {
+                        session: session(p.session_id),
+                        language: p.language,
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Add or remove tags on a recording session.")]
-    async fn tag_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<TagRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Tag {
-                    session: session(p.session_id),
-                    changes: p.changes,
+            ),
+            write_route(
+                "tag_recording",
+                "Add or remove tags on a recording session.",
+                |p: TagRecordingInput| Command::Record {
+                    action: RecordCmd::Tag {
+                        session: session(p.session_id),
+                        changes: p.changes,
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Confirm or remove a live participant without learning a voice.")]
-    async fn set_recording_participant(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ParticipantRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Participant {
-                    action: p.action,
-                    person: p.person,
-                    session: Some(p.session_id),
+            ),
+            write_route(
+                "set_recording_participant",
+                "Confirm or remove a live participant without learning a voice.",
+                |p: ParticipantRecordingInput| Command::Record {
+                    action: RecordCmd::Participant {
+                        action: p.action,
+                        person: p.person,
+                        session: Some(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Rename an active or stopped recording before publish.")]
-    async fn set_recording_title(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<TitleRecordingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Title {
-                    title: Some(p.title),
-                    stdin: false,
-                    session: Some(p.session_id),
+            ),
+            write_route(
+                "set_recording_title",
+                "Rename an active or stopped recording before publish.",
+                |p: TitleRecordingInput| Command::Record {
+                    action: RecordCmd::Title {
+                        title: Some(p.title),
+                        stdin: false,
+                        session: Some(p.session_id),
+                    },
                 },
-            },
-        )
-        .await
+            ),
+            write_route(
+                "retry_recording",
+                "Retry saving a stopped recording whose final job failed.",
+                |p: SessionInput| Command::Record {
+                    action: RecordCmd::Retry {
+                        session: p.session_id,
+                    },
+                },
+            ),
+            write_route(
+                "answer_recording_prompt",
+                "Record or ignore a prompt that is still pending.",
+                |p: RecordingPromptInput| Command::Record {
+                    action: RecordCmd::Answer {
+                        id: p.prompt_id,
+                        action: p.action,
+                    },
+                },
+            ),
+            write_route(
+                "attribute_live_turn",
+                "Name, confirm or clear a live turn using its preview evidence.",
+                |p: LiveAttributeInput| Command::Record {
+                    action: RecordCmd::LiveAttribute {
+                        session: Some(p.session_id),
+                        turn: p.turn_id,
+                        revision: p.revision,
+                        epoch: p.epoch,
+                        evidence: p.evidence,
+                        name: p.name,
+                        name_stdin: false,
+                        confirm: p.confirm,
+                        clear: p.clear,
+                    },
+                },
+            ),
+            write_route(
+                "dismiss_live_speaker_review",
+                "Leave an exact live review decision as transcribed. Refuses a changed item.",
+                |p: LiveDismissInput| Command::Speakers {
+                    action: SpeakersCmd::LiveDismiss {
+                        meeting: p.meeting_id,
+                        decision: p.decision,
+                        review_key: p.review_key,
+                    },
+                },
+            ),
+            write_route(
+                "queue_reprocess_meeting",
+                "Queue transcription or full reprocessing of an existing meeting.",
+                |p: ReprocessInput| {
+                    Command::Reprocess(ReprocessArgs {
+                        meeting: p.meeting_id,
+                        profile: p.profile,
+                        asr_only: p.asr_only,
+                        lang: p.language,
+                        queue: true,
+                        expect_speech_profile: None,
+                        expect_retention: None,
+                        expect_search: None,
+                    })
+                },
+            ),
+            write_route(
+                "check_recording_file",
+                "Reconcile saved recording availability. A restored file must match its stored hash.",
+                |p: MeetingInput| Command::Meeting {
+                    action: MeetingCmd::CheckRecording {
+                        meeting: p.meeting_id,
+                    },
+                },
+            ),
+            write_route(
+                "prepare_meeting_audio",
+                "Prepare the playback cache of an available recording.",
+                |p: MeetingInput| Command::Meeting {
+                    action: MeetingCmd::PrepareAudio {
+                        meeting: p.meeting_id,
+                    },
+                },
+            ),
+            write_route(
+                "export_meeting_clip",
+                "Export a meeting audio range to a new .wav outside the library/data dir.",
+                |p: MeetingClipInput| Command::Meeting {
+                    action: MeetingCmd::Clip {
+                        meeting: p.meeting_id,
+                        from: p.from,
+                        to: p.to,
+                        out: p.out,
+                    },
+                },
+            ),
+            write_route(
+                "export_person_clip",
+                "Export a voice sample to a new .wav outside the library/data dir.",
+                |p: PersonClipInput| Command::People {
+                    action: Some(PeopleCmd::Clip {
+                        person: p.person,
+                        sample: p.sample_id,
+                        out: p.out,
+                    }),
+                },
+            ),
+            write_route(
+                "undo_person_edit",
+                "Undo one person edit by its undo receipt. Refuses if another edit superseded it.",
+                |p: UndoPersonInput| Command::People {
+                    action: Some(PeopleCmd::UndoEdit {
+                        person: p.person,
+                        undo_id: p.undo_id,
+                    }),
+                },
+            ),
+            write_route(
+                "request_app_permission",
+                "Request one OS permission through the running desktop app.",
+                |p: AppPermissionInput| Command::App {
+                    action: AppCmd::Permissions {
+                        request: Some(p.permission),
+                    },
+                },
+            ),
+            write_route(
+                "set_app_setting",
+                "Set one desktop or recording presentation setting.",
+                |p: SetAppSettingInput| p.setting.command(switch(p.enabled)),
+            ),
+            write_route(
+                "set_text_size",
+                "Change the text size used by BroScribe windows.",
+                |p: TextSizeInput| Command::Settings {
+                    action: SettingsCmd::TextSize {
+                        value: Some(p.size),
+                    },
+                },
+            ),
+            write_route("set_theme", "Set window theme.", |p: ThemeInput| {
+                Command::Settings {
+                    action: SettingsCmd::Theme {
+                        value: Some(p.theme),
+                    },
+                }
+            }),
+            write_route(
+                "set_app_language",
+                "Set app UI language.",
+                |p: AppLanguageInput| Command::Settings {
+                    action: SettingsCmd::AppLanguage {
+                        value: Some(p.language),
+                    },
+                },
+            ),
+            write_route(
+                "set_speaker_grouping",
+                "Apply a grouping preset or custom percentages for the active embedding model.",
+                |p: GroupingInput| Command::Settings {
+                    action: SettingsCmd::SpeakerGrouping {
+                        preset: Some(p.preset.into_cli()),
+                    },
+                },
+            ),
+            write_route(
+                "set_speaker_naming",
+                "Apply a naming preset or custom percentages for the active embedding model.",
+                |p: NamingInput| Command::Settings {
+                    action: SettingsCmd::SpeakerNaming {
+                        expected_model: None,
+                        preset: Some(p.preset.into_cli()),
+                    },
+                },
+            ),
+            write_route(
+                "set_default_language",
+                "Set the default meeting language or choose auto-detection.",
+                |p: DefaultLanguageInput| Command::Settings {
+                    action: SettingsCmd::DefaultLanguage {
+                        value: Some(p.language),
+                    },
+                },
+            ),
+            write_route(
+                "set_preferred_languages",
+                "Set ordered preferred languages.",
+                |p: PreferredLanguagesInput| Command::Settings {
+                    action: SettingsCmd::PreferredLanguages {
+                        languages: Some(p.languages),
+                    },
+                },
+            ),
+            write_route(
+                "set_import_handling",
+                "Set the default handling for imported recordings.",
+                |p: SetHandlingInput| Command::Settings {
+                    action: SettingsCmd::ImportHandling {
+                        value: Some(p.handling.into()),
+                    },
+                },
+            ),
+            write_route(
+                "enable_consent_reminder",
+                "Turn on the recording consent reminder.",
+                |_: EnableConsentReminderInput| Command::Settings {
+                    action: SettingsCmd::ConsentReminder {
+                        value: Some(OnOff::On),
+                    },
+                },
+            ),
+            write_route(
+                "set_notification_settings",
+                "Change notification settings; omitted ones are kept.",
+                |p: NotificationsSetArgs| Command::Settings {
+                    action: SettingsCmd::Notifications {
+                        action: Some(NotificationsCmd::Set(p)),
+                    },
+                },
+            ),
+            write_route(
+                "set_calendar_invitee_suggestions",
+                "Set whether calendar invitees inform name suggestions.",
+                |p: ToggleInput| Command::Settings {
+                    action: SettingsCmd::Calendar {
+                        action: Some(CalendarSettingsCmd::Set {
+                            use_invitees_for_suggestions: p.enabled,
+                        }),
+                    },
+                },
+            ),
+            write_route(
+                "pull_model",
+                "Download a model and verify it before installation.",
+                |p: PullModelInput| Command::Models {
+                    action: ModelsCmd::Pull {
+                        id: p.id,
+                        allow_unverified_license: false,
+                        expect_license: None,
+                        force: p.force,
+                        cancel_on_stdin_eof: false,
+                    },
+                },
+            ),
+            write_route(
+                "use_model",
+                "Select a model for a role. Changing `speaker_embedding` may re-embed.",
+                |p: UseModelInput| Command::Models {
+                    action: ModelsCmd::Use {
+                        id: p.id,
+                        role: p.role,
+                        allow_unverified_license: false,
+                        require_installed: false,
+                        expect_search: None,
+                        preselect_asr_from: None,
+                        preselect_languages: Vec::new(),
+                    },
+                },
+            ),
+            write_route(
+                "set_setup_deferred",
+                "Defer or resume the setup assistant without losing completed steps.",
+                |p: DeferInput| Command::Setup {
+                    action: Some(Box::new(if p.enabled {
+                        SetupCmd::Defer
+                    } else {
+                        SetupCmd::Resume
+                    })),
+                    args: SetupArgs::default(),
+                },
+            ),
+            write_route(
+                "setup_recording_access",
+                "Check/record setup audio permissions; optionally request one.",
+                |p: RecordingPermissionInput| Command::Setup {
+                    action: Some(Box::new(SetupCmd::RecordingAccess {
+                        request: p.permission,
+                    })),
+                    args: SetupArgs::default(),
+                },
+            ),
+            write_route(
+                "complete_setup_step",
+                "Mark a setup step complete.",
+                |p: SetupStepInput| Command::Setup {
+                    action: Some(Box::new(p.step.into_cli())),
+                    args: SetupArgs::default(),
+                },
+            ),
+            write_stdin_route(
+                "create_template",
+                "Create a reusable template under a new ID.",
+                |p: NewTemplateInput| {
+                    (
+                        Command::Templates {
+                            action: TemplatesCmd::New {
+                                id: p.template_id,
+                                stdin: true,
+                            },
+                        },
+                        json!({ "name": p.name, "description": p.description, "body": p.body })
+                            .to_string(),
+                    )
+                },
+            ),
+            write_stdin_route(
+                "edit_template",
+                "Edit a template.",
+                |p: EditTemplateInput| {
+                    (Command::Templates { action: TemplatesCmd::Edit{ id: p.template_id, stdin: true } }, json!({ "name": p.name, "description": p.description, "body": p.body, "baseline": p.baseline }).to_string())
+                },
+            ),
+            write_route(
+                "set_template_automatic",
+                "Choose whether to run a template after automatic summaries.",
+                |p: TemplateAutoInput| Command::Templates {
+                    action: TemplatesCmd::Auto {
+                        action: if p.enabled {
+                            TemplatesAutoCmd::Add { id: p.template_id }
+                        } else {
+                            TemplatesAutoCmd::Remove { id: p.template_id }
+                        },
+                    },
+                },
+            ),
+            write_stdin_route(
+                "set_summary_instructions",
+                "Save instructions for future summaries.",
+                |p: InstructionsInput| {
+                    (
+                        Command::Enrich {
+                            action: Some(EnrichCmd::Instructions {
+                                action: InstructionsCmd::Set { stdin: true },
+                            }),
+                            args: EnrichArgs::default(),
+                        },
+                        p.instructions,
+                    )
+                },
+            ),
+            write_route(
+                "set_default_summary_template",
+                "Choose the template future summaries follow.",
+                |p: DefaultTemplateInput| Command::Enrich {
+                    action: Some(EnrichCmd::Template {
+                        action: match p.template.0 {
+                            Some(id) => DefaultTemplateCmd::Set { id },
+                            None => DefaultTemplateCmd::Clear { expect: None },
+                        },
+                    }),
+                    args: EnrichArgs::default(),
+                },
+            ),
+            write_route(
+                "configure_provider",
+                "Set an HTTP provider's server URL and model. The user manages credentials.",
+                |p: ProviderConfigurationInput| Command::Providers {
+                    action: ProvidersCmd::Configure {
+                        id: p.id,
+                        base_url: p.base_url,
+                        model: p.model,
+                    },
+                },
+            ),
+            write_route(
+                "disable_provider",
+                "Disable a provider and withdraw its existing consent.",
+                |p: ProviderInput| Command::Providers {
+                    action: ProvidersCmd::Disable { id: p.id },
+                },
+            ),
+            write_route(
+                "test_provider",
+                "Send a tiny invented prompt to test the configured provider.",
+                |p: ProviderInput| Command::Providers {
+                    action: ProvidersCmd::Test { id: p.id },
+                },
+            ),
+            write_route(
+                "prefer_provider",
+                "Prefer an already enabled provider for future summaries.",
+                |p: ProviderInput| Command::Providers {
+                    action: ProvidersCmd::Prefer { id: p.id },
+                },
+            ),
+            write_route(
+                "cache_person_photo",
+                "Cache a directory photo for an existing person using the selected account.",
+                |p: PersonPhotoInput| Command::People {
+                    action: Some(PeopleCmd::Photo {
+                        person: p.person,
+                        account: p.account,
+                    }),
+                },
+            ),
+            write_route(
+                "configure_google_calendar",
+                "Set public Google OAuth client ID (secret stays in CLI/app).",
+                |p: CalendarClientInput| Command::Integrations {
+                    action: IntegrationsCmd::Setup {
+                        integration: IntegrationArg::Google,
+                        client_id: Some(p.client_id),
+                        client_secret_stdin: false,
+                        calendar_ids: vec![],
+                        clear_calendars: false,
+                        spec_stdin: false,
+                        clear_client_secret: false,
+                    },
+                },
+            ),
+            write_route(
+                "select_system_calendars",
+                "Replace the native calendar selection; an empty list clears it.",
+                |p: SystemCalendarsInput| Command::Integrations {
+                    action: IntegrationsCmd::Setup {
+                        integration: IntegrationArg::SystemCalendar,
+                        client_id: None,
+                        client_secret_stdin: false,
+                        clear_calendars: p.calendar_ids.is_empty(),
+                        calendar_ids: p.calendar_ids,
+                        spec_stdin: false,
+                        clear_client_secret: false,
+                    },
+                },
+            ),
+            write_stdin_route(
+                "remove_selected_calendar",
+                "Stop syncing one selected Microsoft calendar while keeping other routes.",
+                |p: RemoveCalendarInput| {
+                    (
+                        Command::Integrations {
+                            action: IntegrationsCmd::RemoveCalendar {
+                                integration: IntegrationArg::MicrosoftGraph,
+                                account: p.account,
+                                generation: p.generation,
+                                selection_generation: p.selection_generation,
+                                spec_stdin: true,
+                            },
+                        },
+                        json!({ "target": p.target }).to_string(),
+                    )
+                },
+            ),
+            write_route(
+                "sync_calendars",
+                "Refresh selected calendars for one or all connected integrations.",
+                |p: IntegrationFilter| Command::Integrations {
+                    action: IntegrationsCmd::Sync {
+                        integration: p.integration,
+                    },
+                },
+            ),
+            write_route(
+                "sync_calendar_account",
+                "Refresh selected calendars for a single corporate Microsoft account.",
+                |p: SyncAccountInput| Command::Integrations {
+                    action: IntegrationsCmd::SyncAccount {
+                        integration: IntegrationArg::MicrosoftGraph,
+                        account: p.account,
+                    },
+                },
+            ),
+            write_route(
+                "cancel_calendar_login",
+                "Cancel a pending calendar sign-in attempt. A finished one keeps its result.",
+                |p: LoginAttemptInput| Command::Integrations {
+                    action: IntegrationsCmd::CancelLogin {
+                        integration: p.integration,
+                        attempt: p.attempt,
+                    },
+                },
+            ),
+            write_stdin_route(
+                "apply_directory_email",
+                "Add a directory e-mail only while the source account is at the reviewed generation.",
+                |p: DirectoryEmailInput| {
+                    (
+                        Command::People {
+                            action: Some(PeopleCmd::Edit(PeopleEditArgs {
+                                person: p.person,
+                                name: None,
+                                aliases: vec![],
+                                emails: vec![],
+                                company: None,
+                                role: None,
+                                notes_file: None,
+                                spec_stdin: true,
+                                expect_generation: Some(p.account_generation),
+                            })),
+                        },
+                        json!({ "add_emails": [p.email], "expected": p.expected }).to_string(),
+                    )
+                },
+            ),
+            write_route(
+                "answer_agent_notice",
+                "Act on an existing agent notice using one of its displayed actions.",
+                |p: NoticeInput| Command::Daemon {
+                    action: DaemonCmd::Notice {
+                        id: p.notice_id,
+                        action: p.action,
+                    },
+                },
+            ),
+            write_route(
+                "export_meeting_file",
+                "Export meeting sections to a new .md/.txt/.json/.srt file outside library/data dir.",
+                |p: ExportFileInput| {
+                    Command::Export(ExportArgs {
+                        meeting: p.meeting_id,
+                        format: p.format,
+                        include: p.include,
+                        no_timestamps: p.no_timestamps,
+                        translation: p.translation,
+                        out: Some(p.out),
+                        spec_stdin: false,
+                        include_saved_notes: p.include_saved_notes.unwrap_or(false),
+                        include_timed_notes: p.include_timed_notes,
+                        saved_notes_revision: None,
+                    })
+                },
+            ),
+        ] {
+            router.add_route(route);
+        }
+        router
     }
+}
 
+#[tool_router(router = validated_command_writes)]
+impl Server {
     #[tool(description = "Toggle auto-stop for a recording or link it to a detected call.")]
     async fn set_recording_auto_stop(
         &self,
@@ -219,87 +733,6 @@ impl Server {
                     on: p.enabled,
                     off: !p.enabled,
                     app: p.app,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Retry saving a stopped recording whose final job failed.")]
-    async fn retry_recording(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SessionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Retry {
-                    session: p.session_id,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Record or ignore a prompt that is still pending.")]
-    async fn answer_recording_prompt(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<RecordingPromptInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::Answer {
-                    id: p.prompt_id,
-                    action: p.action,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Name, confirm or clear a live turn using its preview evidence.")]
-    async fn attribute_live_turn(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<LiveAttributeInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Record {
-                action: RecordCmd::LiveAttribute {
-                    session: Some(p.session_id),
-                    turn: p.turn_id,
-                    revision: p.revision,
-                    epoch: p.epoch,
-                    evidence: p.evidence,
-                    name: p.name,
-                    name_stdin: false,
-                    confirm: p.confirm,
-                    clear: p.clear,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Leave an exact live review decision as transcribed. Refuses a changed item."
-    )]
-    async fn dismiss_live_speaker_review(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<LiveDismissInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Speakers {
-                action: SpeakersCmd::LiveDismiss {
-                    meeting: p.meeting_id,
-                    decision: p.decision,
-                    review_key: p.review_key,
                 },
             },
         )
@@ -437,28 +870,6 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Queue transcription or full reprocessing of an existing meeting.")]
-    async fn queue_reprocess_meeting(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ReprocessInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Reprocess(ReprocessArgs {
-                meeting: p.meeting_id,
-                profile: p.profile,
-                asr_only: p.asr_only,
-                lang: p.language,
-                queue: true,
-                expect_speech_profile: None,
-                expect_retention: None,
-                expect_search: None,
-            }),
-        )
-        .await
-    }
-
     #[tool(description = "Import media from a path or inline manifest (Copy or Reference only).")]
     async fn import_recording(
         &self,
@@ -469,304 +880,6 @@ impl Server {
             Ok(args) => self.command_write(&ctx, Command::Import(args)).await,
             Err(error) => reply::<Value>(Err(error)),
         }
-    }
-
-    #[tool(description = "Reconcile or rebuild the derived search index from library files.")]
-    async fn repair_library_index(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Library {
-                action: LibraryCmd::Repair {
-                    only: vec![RepairScopeArg::Index],
-                    dry_run: false,
-                    yes: true,
-                    expect_search: None,
-                    expect_preview: None,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Reconcile saved recording availability. A restored file must match its stored hash."
-    )]
-    async fn check_recording_file(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Meeting {
-                action: MeetingCmd::CheckRecording {
-                    meeting: p.meeting_id,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Prepare the playback cache of an available recording.")]
-    async fn prepare_meeting_audio(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Meeting {
-                action: MeetingCmd::PrepareAudio {
-                    meeting: p.meeting_id,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Export a meeting audio range to a new .wav outside the library/data dir."
-    )]
-    async fn export_meeting_clip(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<MeetingClipInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Meeting {
-                action: MeetingCmd::Clip {
-                    meeting: p.meeting_id,
-                    from: p.from,
-                    to: p.to,
-                    out: p.out,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Export a voice sample to a new .wav outside the library/data dir.")]
-    async fn export_person_clip(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<PersonClipInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::People {
-                action: Some(PeopleCmd::Clip {
-                    person: p.person,
-                    sample: p.sample_id,
-                    out: p.out,
-                }),
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Undo one person edit by its undo receipt. Refuses if another edit superseded it."
-    )]
-    async fn undo_person_edit(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<UndoPersonInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::People {
-                action: Some(PeopleCmd::UndoEdit {
-                    person: p.person,
-                    undo_id: p.undo_id,
-                }),
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Start the background recording agent and report its status.")]
-    async fn start_daemon(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Daemon {
-                action: DaemonCmd::Start,
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Register the background agent to start at login.")]
-    async fn install_daemon(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Daemon {
-                action: DaemonCmd::Install,
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Ask the running desktop app to show its main window.")]
-    async fn show_app(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::App {
-                action: AppCmd::Show,
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Request one OS permission through the running desktop app.")]
-    async fn request_app_permission(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<AppPermissionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::App {
-                action: AppCmd::Permissions {
-                    request: Some(p.permission),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set one desktop or recording presentation setting.")]
-    async fn set_app_setting(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SetAppSettingInput>,
-    ) -> CallToolResult {
-        self.command_write(&ctx, p.setting.command(switch(p.enabled)))
-            .await
-    }
-
-    #[tool(description = "Change the text size used by BroScribe windows.")]
-    async fn set_text_size(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<TextSizeInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::TextSize {
-                    value: Some(p.size),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set window theme.")]
-    async fn set_theme(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ThemeInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::Theme {
-                    value: Some(p.theme),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set app UI language.")]
-    async fn set_app_language(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<AppLanguageInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::AppLanguage {
-                    value: Some(p.language),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Apply a grouping preset or custom percentages for the active embedding model."
-    )]
-    async fn set_speaker_grouping(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<GroupingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::SpeakerGrouping {
-                    preset: Some(p.preset.into_cli()),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Apply a naming preset or custom percentages for the active embedding model."
-    )]
-    async fn set_speaker_naming(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<NamingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::SpeakerNaming {
-                    expected_model: None,
-                    preset: Some(p.preset.into_cli()),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set the default meeting language or choose auto-detection.")]
-    async fn set_default_language(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<DefaultLanguageInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::DefaultLanguage {
-                    value: Some(p.language),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set ordered preferred languages.")]
-    async fn set_preferred_languages(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<PreferredLanguagesInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::PreferredLanguages {
-                    languages: Some(p.languages),
-                },
-            },
-        )
-        .await
     }
 
     #[tool(description = "Add inline recognition words, one entry per line.")]
@@ -843,76 +956,6 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Set the default handling for imported recordings.")]
-    async fn set_import_handling(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SetHandlingInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::ImportHandling {
-                    value: Some(p.handling.into()),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Turn on the recording consent reminder.")]
-    async fn enable_consent_reminder(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(_): Parameters<EnableConsentReminderInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::ConsentReminder {
-                    value: Some(OnOff::On),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Change notification settings; omitted ones are kept.")]
-    async fn set_notification_settings(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<NotificationsSetArgs>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::Notifications {
-                    action: Some(NotificationsCmd::Set(p)),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set whether calendar invitees inform name suggestions.")]
-    async fn set_calendar_invitee_suggestions(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ToggleInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Settings {
-                action: SettingsCmd::Calendar {
-                    action: Some(CalendarSettingsCmd::Set {
-                        use_invitees_for_suggestions: p.enabled,
-                    }),
-                },
-            },
-        )
-        .await
-    }
-
     #[tool(
         description = "Automatic summaries: `enabled` for imports, `recorded: false` stops those of recorded meetings."
     )]
@@ -956,50 +999,6 @@ impl Server {
                 action: AudioCmd::Pin {
                     device: p.device,
                     clear: p.clear,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Download a model and verify it before installation.")]
-    async fn pull_model(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<PullModelInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Models {
-                action: ModelsCmd::Pull {
-                    id: p.id,
-                    allow_unverified_license: false,
-                    expect_license: None,
-                    force: p.force,
-                    cancel_on_stdin_eof: false,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Select a model for a role. Changing `speaker_embedding` may re-embed.")]
-    async fn use_model(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<UseModelInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Models {
-                action: ModelsCmd::Use {
-                    id: p.id,
-                    role: p.role,
-                    allow_unverified_license: false,
-                    require_installed: false,
-                    expect_search: None,
-                    preselect_asr_from: None,
-                    preselect_languages: Vec::new(),
                 },
             },
         )
@@ -1115,18 +1114,6 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Capture a two-second microphone sample and report its level.")]
-    async fn check_microphone(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Setup {
-                action: Some(Box::new(SetupCmd::MicTest)),
-                args: SetupArgs::default(),
-            },
-        )
-        .await
-    }
-
     #[tool(description = "Run a short test transcription from mic or bundled example.")]
     async fn try_setup_transcription(
         &self,
@@ -1160,44 +1147,6 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Defer or resume the setup assistant without losing completed steps.")]
-    async fn set_setup_deferred(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<DeferInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Setup {
-                action: Some(Box::new(if p.enabled {
-                    SetupCmd::Defer
-                } else {
-                    SetupCmd::Resume
-                })),
-                args: SetupArgs::default(),
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Check/record setup audio permissions; optionally request one.")]
-    async fn setup_recording_access(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<RecordingPermissionInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Setup {
-                action: Some(Box::new(SetupCmd::RecordingAccess {
-                    request: p.permission,
-                })),
-                args: SetupArgs::default(),
-            },
-        )
-        .await
-    }
-
     #[tool(description = "Run synthetic echo check; optionally save result and echo handling.")]
     async fn run_audio_check(
         &self,
@@ -1214,146 +1163,6 @@ impl Server {
             Command::AudioCheck {
                 save: p.save,
                 echo_handling: p.echo_handling,
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Mark a setup step complete.")]
-    async fn complete_setup_step(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SetupStepInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Setup {
-                action: Some(Box::new(p.step.into_cli())),
-                args: SetupArgs::default(),
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Create a reusable template under a new ID.")]
-    async fn create_template(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<NewTemplateInput>,
-    ) -> CallToolResult {
-        self.command_write_stdin(
-            &ctx,
-            Command::Templates {
-                action: TemplatesCmd::New {
-                    id: p.template_id,
-                    stdin: true,
-                },
-            },
-            json!({ "name": p.name, "description": p.description, "body": p.body }).to_string(),
-        )
-        .await
-    }
-
-    #[tool(description = "Edit a template.")]
-    async fn edit_template(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<EditTemplateInput>,
-    ) -> CallToolResult {
-        self.command_write_stdin(&ctx, Command::Templates { action: TemplatesCmd::Edit{ id: p.template_id, stdin: true } }, json!({ "name": p.name, "description": p.description, "body": p.body, "baseline": p.baseline }).to_string()).await
-    }
-
-    #[tool(description = "Choose whether to run a template after automatic summaries.")]
-    async fn set_template_automatic(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<TemplateAutoInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Templates {
-                action: TemplatesCmd::Auto {
-                    action: if p.enabled {
-                        TemplatesAutoCmd::Add { id: p.template_id }
-                    } else {
-                        TemplatesAutoCmd::Remove { id: p.template_id }
-                    },
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Save instructions for future summaries.")]
-    async fn set_summary_instructions(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<InstructionsInput>,
-    ) -> CallToolResult {
-        self.command_write_stdin(
-            &ctx,
-            Command::Enrich {
-                action: Some(EnrichCmd::Instructions {
-                    action: InstructionsCmd::Set { stdin: true },
-                }),
-                args: EnrichArgs::default(),
-            },
-            p.instructions,
-        )
-        .await
-    }
-
-    #[tool(description = "Clear the instructions for future summaries.")]
-    async fn clear_summary_instructions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Enrich {
-                action: Some(EnrichCmd::Instructions {
-                    action: InstructionsCmd::Clear,
-                }),
-                args: EnrichArgs::default(),
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Choose the template future summaries follow.")]
-    async fn set_default_summary_template(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<DefaultTemplateInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Enrich {
-                action: Some(EnrichCmd::Template {
-                    action: match p.template.0 {
-                        Some(id) => DefaultTemplateCmd::Set { id },
-                        None => DefaultTemplateCmd::Clear { expect: None },
-                    },
-                }),
-                args: EnrichArgs::default(),
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Set an HTTP provider's server URL and model. The user manages credentials."
-    )]
-    async fn configure_provider(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ProviderConfigurationInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Providers {
-                action: ProvidersCmd::Configure {
-                    id: p.id,
-                    base_url: p.base_url,
-                    model: p.model,
-                },
             },
         )
         .await
@@ -1379,117 +1188,6 @@ impl Server {
         .await
     }
 
-    #[tool(description = "Disable a provider and withdraw its existing consent.")]
-    async fn disable_provider(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ProviderInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Providers {
-                action: ProvidersCmd::Disable { id: p.id },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Send a tiny invented prompt to test the configured provider.")]
-    async fn test_provider(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ProviderInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Providers {
-                action: ProvidersCmd::Test { id: p.id },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Prefer an already enabled provider for future summaries.")]
-    async fn prefer_provider(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ProviderInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Providers {
-                action: ProvidersCmd::Prefer { id: p.id },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Cache a directory photo for an existing person using the selected account."
-    )]
-    async fn cache_person_photo(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<PersonPhotoInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::People {
-                action: Some(PeopleCmd::Photo {
-                    person: p.person,
-                    account: p.account,
-                }),
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Set public Google OAuth client ID (secret stays in CLI/app).")]
-    async fn configure_google_calendar(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<CalendarClientInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::Setup {
-                    integration: IntegrationArg::Google,
-                    client_id: Some(p.client_id),
-                    client_secret_stdin: false,
-                    calendar_ids: vec![],
-                    clear_calendars: false,
-                    spec_stdin: false,
-                    clear_client_secret: false,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Replace the native calendar selection; an empty list clears it.")]
-    async fn select_system_calendars(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SystemCalendarsInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::Setup {
-                    integration: IntegrationArg::SystemCalendar,
-                    client_id: None,
-                    client_secret_stdin: false,
-                    clear_calendars: p.calendar_ids.is_empty(),
-                    calendar_ids: p.calendar_ids,
-                    spec_stdin: false,
-                    clear_client_secret: false,
-                },
-            },
-        )
-        .await
-    }
-
     #[tool(description = "Replace remote calendar selection fenced by catalog generations.")]
     async fn select_calendars(
         &self,
@@ -1507,182 +1205,6 @@ impl Server {
             )));
         }
         self.command_write_stdin(&ctx, Command::Integrations { action: IntegrationsCmd::SelectCalendars{ integration: p.integration, account: p.account, generation: p.generation, selection_generation: p.selection_generation, spec_stdin: true } }, json!({ "targets": p.targets.unwrap_or_default(), "calendar_ids": p.calendar_ids.unwrap_or_default() }).to_string()).await
-    }
-
-    #[tool(
-        description = "Stop syncing one selected Microsoft calendar while keeping other routes."
-    )]
-    async fn remove_selected_calendar(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<RemoveCalendarInput>,
-    ) -> CallToolResult {
-        self.command_write_stdin(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::RemoveCalendar {
-                    integration: IntegrationArg::MicrosoftGraph,
-                    account: p.account,
-                    generation: p.generation,
-                    selection_generation: p.selection_generation,
-                    spec_stdin: true,
-                },
-            },
-            json!({ "target": p.target }).to_string(),
-        )
-        .await
-    }
-
-    #[tool(description = "Refresh selected calendars for one or all connected integrations.")]
-    async fn sync_calendars(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<IntegrationFilter>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::Sync {
-                    integration: p.integration,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Refresh selected calendars for a single corporate Microsoft account.")]
-    async fn sync_calendar_account(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SyncAccountInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::SyncAccount {
-                    integration: IntegrationArg::MicrosoftGraph,
-                    account: p.account,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Cancel a pending calendar sign-in attempt. A finished one keeps its result."
-    )]
-    async fn cancel_calendar_login(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<LoginAttemptInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::CancelLogin {
-                    integration: p.integration,
-                    attempt: p.attempt,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Add a directory e-mail only while the source account is at the reviewed generation."
-    )]
-    async fn apply_directory_email(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<DirectoryEmailInput>,
-    ) -> CallToolResult {
-        self.command_write_stdin(
-            &ctx,
-            Command::People {
-                action: Some(PeopleCmd::Edit(PeopleEditArgs {
-                    person: p.person,
-                    name: None,
-                    aliases: vec![],
-                    emails: vec![],
-                    company: None,
-                    role: None,
-                    notes_file: None,
-                    spec_stdin: true,
-                    expect_generation: Some(p.account_generation),
-                })),
-            },
-            json!({ "add_emails": [p.email], "expected": p.expected }).to_string(),
-        )
-        .await
-    }
-
-    #[tool(description = "Request native calendar permission through the background agent.")]
-    async fn connect_system_calendar(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Integrations {
-                action: IntegrationsCmd::Login {
-                    integration: IntegrationArg::SystemCalendar,
-                    attempt: AttemptArg::default(),
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Act on an existing agent notice using one of its displayed actions.")]
-    async fn answer_agent_notice(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<NoticeInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Daemon {
-                action: DaemonCmd::Notice {
-                    id: p.notice_id,
-                    action: p.action,
-                },
-            },
-        )
-        .await
-    }
-
-    #[tool(description = "Stop an idle background agent. Refuses when there is active work.")]
-    async fn stop_daemon(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Daemon {
-                action: DaemonCmd::Stop,
-            },
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Export meeting sections to a new .md/.txt/.json/.srt file outside library/data dir."
-    )]
-    async fn export_meeting_file(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<ExportFileInput>,
-    ) -> CallToolResult {
-        self.command_write(
-            &ctx,
-            Command::Export(ExportArgs {
-                meeting: p.meeting_id,
-                format: p.format,
-                include: p.include,
-                no_timestamps: p.no_timestamps,
-                translation: p.translation,
-                out: Some(p.out),
-                spec_stdin: false,
-                include_saved_notes: p.include_saved_notes.unwrap_or(false),
-                include_timed_notes: p.include_timed_notes,
-                saved_notes_revision: None,
-            }),
-        )
-        .await
     }
 
     #[tool(description = "Dismiss a permanently failed job from Activity without deleting files.")]

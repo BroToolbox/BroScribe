@@ -5774,4 +5774,39 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn table_command_routes_keep_deserialization_errors_and_empty_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+
+        serve_script(&deps, server, requests, |mut c| async move {
+            // Fixed-route tool works with omitted arguments.
+            c.send(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "get_version" },
+            }))
+            .await;
+            let version = c.ok(1).await;
+            assert!(version["version"].is_string(), "{version}");
+
+            // Parameterized table route surfaces unknown-field errors identically to #[tool].
+            c.call(2, "get_speaker_samples", json!({ "unexpected": true }))
+                .await;
+            let bad = c.answer(2).await;
+            assert_eq!(bad["result"]["isError"], json!(true), "{bad}");
+            let text = bad["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.starts_with("failed to deserialize parameters:"),
+                "{bad}"
+            );
+        });
+    }
 }
