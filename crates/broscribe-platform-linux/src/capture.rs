@@ -617,15 +617,22 @@ fn process_property<'a>(
         clients.get(&client_id)?.get(key).map(String::as_str)
     })
 }
-/// Keeps an error of the connection for [`outcome`], except the one race that
-/// concerns a single object: PipeWire answers a bind of an object that has just
-/// gone with these codes, and the graph hears of its removal. Any other error
-/// counts whatever its id: without its registry the graph would stay empty.
+const _: () = assert!(crate::pipewire_error::CORE_ID == pw::core::PW_ID_CORE);
+
 fn note_error(error: &RefCell<Option<String>>, id: u32, code: i32, message: &str) {
-    let gone = matches!(-code, libc::ENOENT | libc::ESTALE);
-    if id == pw::core::PW_ID_CORE || !gone {
-        *error.borrow_mut() = Some(message.to_owned());
-    }
+    crate::pipewire_error::note_core_error(error, id, code, message, libc::ENOENT, libc::ESTALE);
+}
+/// Ignores `-ENOENT`/`-ESTALE` on non-core proxies (a short-lived global that
+/// vanished before `Graph`'s bind reached PipeWire); core errors, other codes,
+/// and stream or output failures still end the connection or segment.
+fn watch_core_errors(core: &pw::core::Core) -> (Rc<RefCell<Option<String>>>, pw::core::Listener) {
+    let error = Rc::new(RefCell::new(None));
+    let slot = error.clone();
+    let listener = core
+        .add_listener_local()
+        .error(move |id, _, code, message| note_error(&slot, id, code, message))
+        .register();
+    (error, listener)
 }
 /// How a round trip ended, if it did: an error that came with the server's
 /// answer, or before it, wins.
@@ -689,12 +696,7 @@ impl LiveGraph {
         let core = context
             .connect_rc(None)
             .map_err(|e| crate::platform_error("connecting PipeWire", e))?;
-        let error = Rc::new(RefCell::new(None));
-        let error_slot = error.clone();
-        let errors = core
-            .add_listener_local()
-            .error(move |id, _, code, message| note_error(&error_slot, id, code, message))
-            .register();
+        let (error, errors) = watch_core_errors(&core);
         let registry = core
             .get_registry_rc()
             .map_err(|e| crate::platform_error("opening PipeWire registry", e))?;
@@ -1201,6 +1203,32 @@ impl Monitor {
         })
     }
 }
+enum SegmentHealth {
+    Continue(Vec<u32>),
+    StreamLost,
+}
+
+fn check_segment_health(
+    error: &RefCell<Option<String>>,
+    sink_revision: u64,
+    initial_sink_revision: u64,
+    decision: std::result::Result<Vec<u32>, u32>,
+) -> Result<SegmentHealth> {
+    if let Some(error) = error.borrow().as_ref() {
+        return Err(crate::platform_error("capturing PipeWire graph", error));
+    }
+    if sink_revision != initial_sink_revision {
+        return Err(crate::platform_error(
+            "capturing system audio",
+            "default output route changed; start a fresh capture segment",
+        ));
+    }
+    Ok(match decision {
+        Ok(ended) => SegmentHealth::Continue(ended),
+        Err(_) => SegmentHealth::StreamLost,
+    })
+}
+
 fn system_worker(
     mut sink: MicSink,
     excluded: &[u32],
@@ -1218,12 +1246,7 @@ fn system_worker(
     let core = context
         .connect_rc(None)
         .map_err(|e| crate::platform_error("connecting PipeWire capture", e))?;
-    let error = Rc::new(RefCell::new(None));
-    let errors = error.clone();
-    let _error_listener = core
-        .add_listener_local()
-        .error(move |_, _, _, message| *errors.borrow_mut() = Some(message.to_owned()))
-        .register();
+    let (error, _error_listener) = watch_core_errors(&core);
     let registry = core
         .get_registry_rc()
         .map_err(|e| crate::platform_error("opening capture graph", e))?;
@@ -1318,24 +1341,20 @@ fn system_worker(
             }
             // Stop can arrive inside iterate or the settling roundtrip.
             // Check the last graph events before leaving this iteration.
-            if let Some(error) = error.borrow().as_ref() {
-                return Err(crate::platform_error("capturing PipeWire graph", error));
-            }
-            if graph.defaults.borrow().sink_revision != initial.sink_revision {
-                return Err(crate::platform_error(
-                    "capturing system audio",
-                    "default output route changed; start a fresh capture segment",
-                ));
-            }
-            match decision {
-                Ok(ended) => {
+            match check_segment_health(
+                &error,
+                graph.defaults.borrow().sink_revision,
+                initial.sink_revision,
+                decision,
+            )? {
+                SegmentHealth::Continue(ended) => {
                     for id in ended {
                         if let Some(monitor) = monitors.remove(&id) {
                             overrun |= reap(monitor, &mut ended_rings);
                         }
                     }
                 }
-                Err(_) => stream_lost = true,
+                SegmentHealth::StreamLost => stream_lost = true,
             }
             overrun |= monitors.values().any(|m| m.ring.dropped() != 0);
             if stream_lost
@@ -1488,7 +1507,7 @@ mod tests {
     fn a_process_is_listed_under_every_name_its_streams_tell() {
         let (id, binary) = ("application.id", "application.process.binary");
         let stream = |class, tells: &[(&str, &str)]| {
-            let fixed = [("media.class", class), ("application.process.id", "42")];
+            let fixed = [("media.class", class), ("application.process.id", "424242")];
             let all = fixed.iter().chain(tells);
             Node {
                 properties: all.map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -1646,6 +1665,82 @@ mod tests {
             reaped_monitors(&[CLOCK_MONITOR], |_| false),
             Err(CLOCK_MONITOR)
         );
+    }
+
+    /// A vanished non-core PipeWire object (`-ENOENT`/`-ESTALE`) in the middle
+    /// of a recording leaves the segment and its frames intact, while an error
+    /// on the own stream, the recorded output, the core, or any other code
+    /// still ends the segment.
+    #[test]
+    fn vanished_object_error_mid_recording_keeps_segment_while_own_stream_or_core_ends_it() {
+        let error = RefCell::new(None);
+        let clock = TimedRing::new(0);
+        let app = TimedRing::new(CAPACITY);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink_out = out.clone();
+        let mut sink: MicSink = Box::new(move |chunk| sink_out.lock().unwrap().push(chunk));
+        let mut mixer = Mixer::new(ClockAnchor::new(4_000_000_000, Instant::now()));
+        let mut ended = Vec::new();
+        let present = |id| id == 12;
+
+        let push_cycles = |cycles: std::ops::Range<u64>, value: f32| {
+            for c in cycles {
+                let ticks = c * 480;
+                let ns = 4_000_000_000 + c * 10_000_000;
+                clock.push(ticks, ns, 480, |_| 0.0);
+                app.push(ticks, ns, 480, |_| value);
+            }
+        };
+        push_cycles(0..120, 0.25);
+        assert!(matches!(
+            check_segment_health(&error, 1, 1, reaped_monitors(&[], present)),
+            Ok(SegmentHealth::Continue(ref reaped)) if reaped.is_empty()
+        ));
+        mixer
+            .drain_system(&clock, std::iter::once(&app), &mut ended, &mut sink, false)
+            .unwrap();
+        assert!(!out.lock().unwrap().is_empty());
+
+        // Mid-recording bind race on short-lived objects changes nothing.
+        note_error(&error, 9, -libc::ENOENT, "no global 40");
+        note_error(&error, 10, -libc::ESTALE, "stale global 41");
+        push_cycles(120..240, 0.5);
+        assert!(matches!(
+            check_segment_health(&error, 1, 1, reaped_monitors(&[], present)),
+            Ok(SegmentHealth::Continue(ref reaped)) if reaped.is_empty()
+        ));
+        mixer
+            .drain_system(&clock, std::iter::once(&app), &mut ended, &mut sink, true)
+            .unwrap();
+        assert_eq!((clock.dropped(), app.dropped()), (0, 0));
+        let samples: Vec<f32> = out
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c.samples_mono_f32.iter().copied())
+            .collect();
+        assert_eq!(samples.len(), 240 * 480);
+        assert!(samples[..120 * 480].iter().all(|&s| s == 0.25));
+        assert!(samples[120 * 480..].iter().all(|&s| s == 0.5));
+
+        // Own stream errors and output-route changes still end the segment.
+        assert!(matches!(
+            check_segment_health(&error, 1, 1, reaped_monitors(&[CLOCK_MONITOR], present)),
+            Ok(SegmentHealth::StreamLost)
+        ));
+        assert!(matches!(
+            check_segment_health(&error, 1, 1, reaped_monitors(&[12], present)),
+            Ok(SegmentHealth::StreamLost)
+        ));
+        assert!(check_segment_health(&error, 2, 1, reaped_monitors(&[], present)).is_err());
+
+        // Core errors (even ENOENT) and non-gone codes still end the segment.
+        let core_err = RefCell::new(None);
+        note_error(&core_err, pw::core::PW_ID_CORE, -libc::ENOENT, "core gone");
+        assert!(check_segment_health(&core_err, 1, 1, Ok(vec![])).is_err());
+        let other_err = RefCell::new(None);
+        note_error(&other_err, 9, -libc::EPERM, "permission denied");
+        assert!(check_segment_health(&other_err, 1, 1, Ok(vec![])).is_err());
     }
 
     #[test]

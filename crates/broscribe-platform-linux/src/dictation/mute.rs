@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use broscribe_platform::dictation::native::{MuteControl, MuteJournal, MuteRecovery};
 use broscribe_platform::{Error, MuteOutcome, Result, SystemAudioMuter};
 
-use super::{Graph, NodeBinding, pw, roundtrip, spa};
+use super::{Graph, NodeBinding, pw, roundtrip, spa, watch_core_errors};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -42,12 +42,7 @@ impl SinkGraph {
         let loop_ = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
         let context = pw::context::ContextRc::new(&loop_, None).map_err(error)?;
         let core = context.connect_rc(None).map_err(error)?;
-        let failure = Rc::new(RefCell::new(None));
-        let reported = failure.clone();
-        let error_listener = core
-            .add_listener_local()
-            .error(move |_, _, _, message| *reported.borrow_mut() = Some(message.to_owned()))
-            .register();
+        let (failure, error_listener) = watch_core_errors(&core);
         let registry = core.get_registry_rc().map_err(error)?;
         let graph = Graph::new(&registry);
         let value = Self {
