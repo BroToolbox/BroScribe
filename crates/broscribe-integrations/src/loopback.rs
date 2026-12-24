@@ -27,9 +27,23 @@ const POLL: Duration = Duration::from_millis(25);
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST: usize = 16 * 1024;
 
+#[cfg(test)]
+struct DropSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(test)]
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub struct LoopbackListener {
     listener: TcpListener,
     port: u16,
+    // Declared after `listener` so Rust drops `TcpListener` first, closing the
+    // OS socket before signaling tests without racing on the freed port.
+    #[cfg(test)]
+    closed: DropSignal,
 }
 
 /// What the valid callback carried.
@@ -84,7 +98,19 @@ impl LoopbackListener {
         listener
             .set_nonblocking(true)
             .map_err(|e| IntegrationError::Transient(format!("loopback listener: {e}")))?;
-        Ok(Self { listener, port })
+        Ok(Self {
+            listener,
+            port,
+            #[cfg(test)]
+            closed: DropSignal(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            ))),
+        })
+    }
+
+    #[cfg(test)]
+    fn closed_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.closed.0.clone()
     }
 
     pub fn port(&self) -> u16 {
@@ -278,6 +304,7 @@ mod tests {
     fn wrong_requests_do_not_consume_the_callback() {
         let l = LoopbackListener::bind().unwrap();
         let port = l.port();
+        let closed = l.closed_flag();
         assert!(l.redirect_uri().starts_with("http://127.0.0.1:"));
         let waiter = std::thread::spawn(move || {
             l.wait_for_code("good-state", Duration::from_secs(10), &current)
@@ -286,10 +313,11 @@ mod tests {
         assert!(get(port, "/?code=c1&state=bad-state").contains(" 400 "));
         assert!(get(port, "/?code=c1").contains(" 400 "));
         assert!(get(port, "/?state=good-state").contains(" 400 "));
+        assert!(!closed.load(std::sync::atomic::Ordering::Acquire));
         assert!(get(port, "/?code=the%20code&state=good-state").contains(" 200 "));
         assert_eq!(waiter.join().unwrap().unwrap(), "the code");
-        // Closed after the one valid callback.
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        // The listening socket is dropped and closed once the valid callback completes.
+        assert!(closed.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -348,6 +376,7 @@ mod tests {
     fn a_failed_currency_check_ends_the_wait_and_closes_the_listener() {
         let l = LoopbackListener::bind().unwrap();
         let port = l.port();
+        let closed = l.closed_flag();
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancelled.clone();
         let started = Instant::now();
@@ -360,12 +389,13 @@ mod tests {
                 }
             })
         });
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(get(port, "/favicon.ico").contains(" 404 "));
+        assert!(!closed.load(std::sync::atomic::Ordering::Acquire));
         cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = waiter.join().unwrap().unwrap_err();
         assert_eq!(err.code(), "denied");
         assert!(started.elapsed() < Duration::from_secs(5));
-        // A late callback finds nothing listening.
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        // The listening socket is dropped and closed once the currency check fails.
+        assert!(closed.load(std::sync::atomic::Ordering::Acquire));
     }
 }

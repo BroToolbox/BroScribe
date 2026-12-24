@@ -3371,7 +3371,6 @@ mod tests {
     use std::cell::RefCell;
 
     use broscribe_core::Library;
-    use broscribe_ipc::IpcError;
     use broscribe_platform::fakes::FakePaths;
     use broscribe_platform::resolve_paths;
     use gpui::{AppContext as _, Context, IntoElement, OwnedMenuItem, Render, TestAppContext, div};
@@ -3802,23 +3801,10 @@ mod tests {
     ) {
         use broscribe_ipc::Call;
         use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct Agent(Mutex<Vec<Call>>);
-        impl crate::daemon::Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached agent")
-            }
-            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(serde_json::json!({}))
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
-        let transport = Arc::new(Agent::default());
+        let transport = crate::test_support::FakeTransport::ok(serde_json::json!({}));
         let refusals = Rc::new(std::cell::Cell::new(0));
         let (tx, clicks) = futures::channel::mpsc::unbounded();
         let sources = cx.update(|cx| {
@@ -3879,7 +3865,7 @@ mod tests {
                 daemon.received(broscribe_ipc::Event::State(Box::new(state)), cx);
             });
             cx.run_until_parked();
-            transport.0.lock().unwrap().clear();
+            transport.clear_calls();
         };
         let choose = |cx: &mut TestAppContext| -> Box<dyn FnOnce(&mut TestAppContext)> {
             if surface == "status item" {
@@ -3931,7 +3917,7 @@ mod tests {
         before_pause(cx);
         cx.run_until_parked();
         assert!(
-            transport.0.lock().unwrap().is_empty(),
+            transport.calls().is_empty(),
             "{surface} revived a menu from before the pause"
         );
 
@@ -3940,13 +3926,13 @@ mod tests {
         old(cx);
         cx.run_until_parked();
         assert!(
-            transport.0.lock().unwrap().is_empty(),
+            transport.calls().is_empty(),
             "{surface} targeted the replacement"
         );
         assert_eq!(refusals.get(), 2, "{surface} explains both stale clicks");
         choose(cx)(cx);
         cx.run_until_parked();
-        let calls = transport.0.lock().unwrap();
+        let calls = transport.calls();
         let sent = match calls.as_slice() {
             [Call::RecordStop { session_id }] if command == STOP => session_id,
             [
@@ -3966,7 +3952,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let app = self::state(cx, directory.path());
         let _host = cx.update(|cx| {
-            let daemon = DaemonClient::detached(std::sync::Arc::new(Unreachable), cx);
+            let daemon = DaemonClient::detached(unreachable_transport(), cx);
             let host = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(broscribe_platform::fakes::FakeNotifier::default()),
@@ -4786,16 +4772,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    /// An agent that is never reached: the status item reads only the
-    /// client's state and the notification host's fallbacks.
-    struct Unreachable;
-    impl crate::daemon::Transport for Unreachable {
-        fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-            Err(IpcError::new("agent_unreachable", "synthetic: no agent"))
-        }
-        fn call(&self, _: broscribe_ipc::Call) -> Result<serde_json::Value, IpcError> {
-            Err(IpcError::new("agent_unreachable", "synthetic: no agent"))
-        }
+    fn unreachable_transport() -> std::sync::Arc<crate::test_support::FakeTransport> {
+        crate::test_support::FakeTransport::unreachable("agent_unreachable", "synthetic: no agent")
     }
 
     /// "N meetings to answer" counts only asks among the notifications that
@@ -4807,7 +4785,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
-        let daemon = cx.update(|cx| DaemonClient::detached(std::sync::Arc::new(Unreachable), cx));
+        let daemon = cx.update(|cx| DaemonClient::detached(unreachable_transport(), cx));
         // The fake notifier denies every banner, so each one falls back.
         let notifications = cx.update(|cx| {
             NotificationHost::attach(
@@ -4957,7 +4935,7 @@ mod tests {
         let (tx, _clicks) = futures::channel::mpsc::unbounded();
         let tray = Rc::new(RefCell::new(FakeStatusItem::new(tx)));
         cx.update(|cx| {
-            let daemon = DaemonClient::detached(std::sync::Arc::new(Unreachable), cx);
+            let daemon = DaemonClient::detached(unreachable_transport(), cx);
             let notifications = NotificationHost::attach(
                 daemon.clone(),
                 Box::new(FakeNotifier::default()),
@@ -5027,23 +5005,11 @@ mod tests {
         use broscribe_ipc::{Call, Event, NotificationButton, NotificationRequest};
         use broscribe_platform::fakes::{FakeNotifier, FakeStatusItem};
         use broscribe_platform::system::NotificationDelivery;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Default)]
-        struct Agent(Mutex<Vec<Call>>);
-        impl crate::daemon::Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached client")
-            }
-            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(serde_json::json!({ "answered": true }))
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
-        let transport = Arc::new(Agent::default());
+        let transport =
+            crate::test_support::FakeTransport::ok(serde_json::json!({ "answered": true }));
         let (tx, clicks) = futures::channel::mpsc::unbounded();
         let notifier = FakeNotifier::default();
         let tray = Rc::new(RefCell::new(FakeStatusItem::new(tx.clone())));
@@ -5159,7 +5125,7 @@ mod tests {
                 i18n::t_in(locale, Key::TrayPromptRecord)
             );
         }
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.calls().is_empty());
 
         let record = cx.update(|cx| {
             let state =
@@ -5189,7 +5155,7 @@ mod tests {
         cx.update(|cx| cx.dispatch_action(record.as_ref()));
         cx.run_until_parked();
         assert_eq!(
-            *transport.0.lock().unwrap(),
+            transport.calls(),
             [
                 Call::NotificationAction {
                     notification_id: ids[0].into(),
@@ -5207,11 +5173,7 @@ mod tests {
             .unwrap();
         cx.update(|cx| cx.dispatch_action(record.as_ref()));
         cx.run_until_parked();
-        assert_eq!(
-            transport.0.lock().unwrap().len(),
-            2,
-            "stale clicks cannot answer"
-        );
+        assert_eq!(transport.calls().len(), 2, "stale clicks cannot answer");
     }
 
     #[test]
@@ -5463,21 +5425,7 @@ mod tests {
         let state = state(cx, dir.path());
         let activation = Rc::new(FakeActivation::new());
         let created = Rc::new(std::cell::Cell::new(0));
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(
-                &self,
-            ) -> Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError> {
-                unreachable!("detached")
-            }
-            fn call(
-                &self,
-                _: broscribe_ipc::Call,
-            ) -> Result<serde_json::Value, broscribe_ipc::IpcError> {
-                unreachable!("no recording actions")
-            }
-        }
-        let transport = std::sync::Arc::new(NoCalls);
+        let transport = crate::test_support::FakeTransport::no_calls();
         let (daemon, _) = cx.update(|cx| {
             crate::ui::windows::install_presence(true, false, activation.clone(), cx);
             let daemon = DaemonClient::detached(transport, cx);
@@ -5877,24 +5825,15 @@ mod tests {
     #[gpui::test]
     fn tray_and_dock_menus_relabel_live_on_locale_change(cx: &mut TestAppContext) {
         use broscribe_platform::fakes::{FakeJumpList, FakeNotifier, FakeStatusItem};
-        use std::sync::Arc;
-
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
-                unreachable!("detached fake")
-            }
-            fn call(&self, _: broscribe_ipc::Call) -> Result<serde_json::Value, IpcError> {
-                unreachable!("no daemon calls")
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let app = state(cx, dir.path());
         let (tx, clicks) = futures::channel::mpsc::unbounded();
         let status = Rc::new(RefCell::new(FakeStatusItem::new(tx)));
         let jump = FakeJumpList::default();
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoCalls), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(crate::test_support::FakeTransport::no_calls(), cx)
+        });
         daemon.update(cx, |daemon, cx| {
             daemon.connected = true;
             cx.notify();
@@ -6101,7 +6040,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let app = state(cx, dir.path());
-        let daemon = cx.update(|cx| DaemonClient::detached(std::sync::Arc::new(Unreachable), cx));
+        let daemon = cx.update(|cx| DaemonClient::detached(unreachable_transport(), cx));
         let agent = cx.new(|cx| AgentStarter::new(app.clone(), daemon.clone(), cx));
         let notifications = cx.update(|cx| {
             NotificationHost::attach(

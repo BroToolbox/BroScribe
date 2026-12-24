@@ -7208,32 +7208,19 @@ mod tests {
 
     #[gpui::test]
     fn recording_access_uses_shared_agent_states_and_the_install_advisory(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use crate::daemon::DaemonClient;
         use broscribe_platform::AgentServiceStatus;
         use broscribe_platform::fakes::{FakeAutostart, FakeSystemSettings};
-
-        struct AgentFixture;
-
-        impl Transport for AgentFixture {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, broscribe_ipc::IpcError> {
-                Err(broscribe_ipc::IpcError::new(
-                    "unreachable",
-                    "synthetic agent",
-                ))
-            }
-
-            fn call(&self, _: Call) -> Result<Value, broscribe_ipc::IpcError> {
-                Err(broscribe_ipc::IpcError::new(
-                    "unreachable",
-                    "synthetic agent",
-                ))
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let state = new_state(cx, dir.path());
         cx.update(gpui::init);
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(AgentFixture), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                crate::test_support::FakeTransport::unreachable("unreachable", "synthetic agent"),
+                cx,
+            )
+        });
         let service = Arc::new(FakeAutostart::default());
         let agent = cx.new(|cx| {
             crate::launch::AgentStarter::with_autostart(

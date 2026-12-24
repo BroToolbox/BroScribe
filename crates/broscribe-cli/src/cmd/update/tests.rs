@@ -22,15 +22,12 @@ use std::time::Duration;
 
 use broscribe_core::config::{Config, UpdateSettings};
 use broscribe_ipc::{Call, IpcError, Request, Response};
-use broscribe_platform::fakes::{
-    FakeAutostart, FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl,
-    FakeSecretStore, FakeTrustStore,
-};
+use broscribe_platform::Autostart;
+use broscribe_platform::fakes::{FakeAutostart, FakePaths, FakeProcessProbe, FakeSecretStore};
 use broscribe_platform::update::{
     FakeFault, FakeUpdatePlatform, InstallationProcess, PayloadIdentity, Replacement,
     UpdatePlatform,
 };
-use broscribe_platform::{Autostart, DecoderChain};
 use broscribe_platform_native::ipc::Listener;
 use broscribe_update_runner::{
     Handoff, RunnerDeps, RunnerOutcome, RunnerReport, run_handoff, state_dir,
@@ -570,23 +567,11 @@ impl World {
         };
         let platform: Arc<dyn UpdatePlatform> = self.platform.clone();
         Deps {
-            clock: crate::system_clock(),
             paths: Box::new(FakePaths::new(self.tmp.path().join("root"))),
-            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
-            process: Box::new(FakeProcessProbe::new(std::process::id())),
-            mic: Box::new(FakeMicCapture::new(16_000)),
             secrets: self.secrets.clone(),
-            browser: Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
             autostart,
-            agents: crate::AgentEnv::isolated(self.tmp.path()),
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
             updates: UpdateDeps::with_transport(platform, Arc::new(self.transport.clone())),
-            daemon_stop_wait: None,
+            ..Deps::fake(self.tmp.path())
         }
     }
 

@@ -2111,26 +2111,9 @@ mod tests {
 
     #[gpui::test]
     fn recording_retry_requires_the_matching_agents_failed_session(cx: &mut gpui::TestAppContext) {
-        use std::sync::Arc;
-
         use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_ipc::{
-            Call, DaemonState, IpcError, JournalIssue, StoppedRecording, StoppedRecordingState,
-        };
-        use serde_json::{Value, json};
-
-        use crate::daemon::{EventStream, Transport};
-
-        struct Detached;
-        impl Transport for Detached {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("the detached client does not subscribe")
-            }
-
-            fn call(&self, _: Call) -> Result<Value, IpcError> {
-                Err(IpcError::new("offline", "Synthetic agent is offline"))
-            }
-        }
+        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
+        use serde_json::json;
 
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
@@ -2155,7 +2138,12 @@ mod tests {
             })
             .unwrap();
 
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(Detached), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(
+                crate::test_support::FakeTransport::err("offline", "Synthetic agent is offline"),
+                cx,
+            )
+        });
         let feed = cx.new(|_| ActivityFeed::default());
         feed.update(cx, |feed, cx| {
             feed.observe_daemon(&daemon, library.clone(), cx);
@@ -2284,28 +2272,15 @@ mod tests {
         feed.update(cx, |feed, cx| {
             let at = now();
             let mut local = ActivityItem {
-                id: "import-sheet:1".into(),
-                kind: ActivityKind::Import,
-                label: "Importing synthetic.wav".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::Running,
-                confirmation: None,
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: at,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "Importing".into(),
-                },
-                actions: Vec::new(),
-                expires_at: None,
-                related_meetings: Vec::new(),
                 import_path: Some("synthetic.wav".into()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    "import-sheet:1",
+                    ActivityKind::Import,
+                    "Importing synthetic.wav",
+                    ActivityState::Running,
+                    "Importing",
+                    at,
+                )
             };
             feed.set_local_items("imports", vec![local.clone()], cx);
             assert_eq!(feed.items()[0].id, "import-sheet:1");
@@ -2338,28 +2313,16 @@ mod tests {
             let at = now();
             let path = PathBuf::from("synthetic-failed.wav");
             let sheet_failed = ActivityItem {
-                id: "import-sheet:7".into(),
-                kind: ActivityKind::Import,
-                label: "Import failed".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::Failed,
-                confirmation: None,
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: at,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "Couldn't import the recording.".into(),
-                },
                 actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                expires_at: None,
-                related_meetings: Vec::new(),
                 import_path: Some(path.clone()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    "import-sheet:7",
+                    ActivityKind::Import,
+                    "Import failed",
+                    ActivityState::Failed,
+                    "Couldn't import the recording.",
+                    at,
+                )
             };
             let queue_failed = ActivityItem {
                 id: "j-0123456789abcdef".into(),
@@ -2409,34 +2372,12 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::jobs::{ApplyOutcome, FailedJob, JobSource, ProgressEvent, ProgressEventKind};
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_core::queue::{MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND};
-        use broscribe_platform::ResolvedPaths;
         use broscribe_platform::fakes::FakeProcessProbe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, state) = crate::test_support::activity_state(cx);
+        // Raw handle without AppStateInit's mode lease so test queue claims bypass profile ownership.
         let lib = Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
 
         // Enqueue a RECORD_FINAL_KIND job and fail it to attempt 4 on disk, then dismiss it.
@@ -2614,37 +2555,13 @@ mod tests {
     fn p3a_authority_sync_fast_path_cancels_stale_async_canonicalization(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_ipc::Event;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let lib_dir = dir.path().join("lib");
+        let (dir, state) = crate::test_support::activity_state(cx);
+        let lib = state.read_with(cx, |s, _| s.library().clone());
         let foreign_dir = dir.path().join("other-lib");
         std::fs::create_dir_all(&foreign_dir).unwrap();
-        let lib = Library::open(&lib_dir).unwrap();
         let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: lib_dir.clone(),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let daemon = cx.update(|cx| {
             DaemonClient::detached(
@@ -2706,35 +2623,12 @@ mod tests {
     fn p3a_open_canonical_retries_after_io_failure_and_disconnect_reset(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::state::{AppState, AppStateInit};
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
         use broscribe_ipc::Event;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, state) = crate::test_support::activity_state(cx);
+        let lib = state.read_with(cx, |s, _| s.library().clone());
         let lib_dir = dir.path().join("lib");
-        let lib = Library::open(&lib_dir).unwrap();
         let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: lib_dir.clone(),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib.clone(),
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
         let feed = state.read_with(cx, |s, _| s.activity().clone());
         let daemon = cx.update(|cx| {
             DaemonClient::detached(
@@ -2826,36 +2720,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::jobs::{JobSource, ProgressEvent, ProgressEventKind};
-        use crate::state::{AppState, AppStateInit};
         use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityProgress, ActivitySnapshot, ActivityState,
+            ActivityItem, ActivityKind, ActivitySnapshot, ActivityState,
         };
-        use broscribe_core::config::Config;
-        use broscribe_core::maintenance::ModeLease;
-        use broscribe_platform::ResolvedPaths;
-        use gpui::AppContext as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let lib = Library::open(dir.path().join("lib")).unwrap();
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let paths = ResolvedPaths {
-            data_dir: data_dir.clone(),
-            cache_dir: dir.path().join("cache"),
-            default_library_dir: dir.path().join("lib"),
-            data_dir_overridden: true,
-            data_dir_from_env: None,
-            library_from_env: None,
-        };
-        let init = AppStateInit::new(
-            paths,
-            Config::default(),
-            lib,
-            PathBuf::from("/bin/true"),
-            Arc::new(ModeLease::acquire(&data_dir, ModeLease::DEFAULT_WAIT).unwrap()),
-        )
-        .unwrap();
-        let state = cx.new(|cx| AppState::new(init, cx));
+        let (_dir, state) = crate::test_support::activity_state(cx);
 
         state.update(cx, |s, _| {
             // 1. Untokened failure arrives and is recorded in recent_failures.
@@ -2894,53 +2763,24 @@ mod tests {
             let snap = ActivitySnapshot {
                 items: vec![
                     ActivityItem {
-                        id: "j-branch1".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summary failed".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Failed,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Failed".into(),
-                        },
-                        started_at: broscribe_core::schema::now(),
                         failure_attempt: Some("queue:1".into()),
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "j-branch1",
+                            ActivityKind::Summary,
+                            "Summary failed",
+                            ActivityState::Failed,
+                            "Failed",
+                            broscribe_core::schema::now(),
+                        )
                     },
-                    ActivityItem {
-                        id: "j-inflight".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summarizing".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Queued,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Waiting".into(),
-                        },
-                        started_at: broscribe_core::schema::now(),
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
-                    },
+                    ActivityItem::new(
+                        "j-inflight",
+                        ActivityKind::Summary,
+                        "Summarizing",
+                        ActivityState::Queued,
+                        "Waiting",
+                        broscribe_core::schema::now(),
+                    ),
                 ],
                 next_lease_check: None,
                 cleanup_details: Default::default(),
@@ -3039,29 +2879,15 @@ mod tests {
         let inference_id = "translate-inference".to_owned();
         let foreign_id = "translate-foreign".to_owned();
         let profile_explanation = "This job belongs to another or unconfirmed BroScribe profile.";
-        let item = |id: &str| ActivityItem {
-            id: id.into(),
-            kind: ActivityKind::Translation,
-            label: "Translation failed".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now(),
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Failed".into(),
-            },
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
+        let item = |id: &str| {
+            ActivityItem::new(
+                id,
+                ActivityKind::Translation,
+                "Translation failed",
+                ActivityState::Failed,
+                "Failed",
+                now(),
+            )
         };
         let mut foreign = item(&foreign_id);
         foreign.copy_meta = Some(ActivityCopyMeta {
@@ -3115,30 +2941,14 @@ mod tests {
     #[test]
     fn queue_only_refresh_preserves_older_storage_row_and_cleanup_details() {
         let older_id = broscribe_core::ledger::older::ROW;
-        let older_row = ActivityItem {
-            id: older_id.into(),
-            kind: ActivityKind::Other,
-            label: "Older recordings".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::DoneWithProblems,
-            confirmation: None,
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now(),
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Waiting".into(),
-            },
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
-        };
+        let older_row = ActivityItem::new(
+            older_id,
+            ActivityKind::Other,
+            "Older recordings",
+            ActivityState::DoneWithProblems,
+            "Waiting",
+            now(),
+        );
         let folder = PathBuf::from("/tmp/broscribe-older-test");
         let mut prior_cleanup = HashMap::from([(
             older_id.to_string(),

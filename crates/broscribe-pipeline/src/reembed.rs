@@ -535,49 +535,24 @@ fn new_id(person: &PersonId, model: &str, vp: &Voiceprint, origin: VoiceprintOri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Env;
     use crate::import::{ImportOptions, import_file};
-    use crate::testutil::{conversation, models, write_wav};
-    use broscribe_core::config::Config;
+    use crate::testutil::{Fixture, conversation, models, write_wav};
     use broscribe_core::paths;
     use broscribe_core::schema::Person;
     use broscribe_core::schema::{
         Strength, VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
     };
     use broscribe_models::fakes::ToneEmbedder;
-    use broscribe_platform::fakes::FakeProcessProbe;
-    use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 
-    #[test]
-    fn reembed_recomputes_centroids_and_prints_but_never_fills_forgotten_voices() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path().join("lib")).unwrap();
-        let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
-        let probe = FakeProcessProbe::new(std::process::id());
-        let config = Config::default();
-        let execution = crate::testutil::execution();
-        let env = Env {
-            lib: &lib,
-            config: &config,
-            decoders: &chain,
-            probe: &probe,
-            execution: &execution,
-            progress: None,
-        };
-        let file = tmp.path().join("talk.wav");
-        write_wav(
-            &file,
-            16_000,
-            &conversation(&[(Some(0), 4.0), (Some(1), 4.0)]),
-        );
-        let out = import_file(&env, &mut models(), &file, &ImportOptions::default()).unwrap();
-        let m = lib.load_meeting(&out.meeting_id).unwrap();
-        let (s1, s2) = (m.speakers[0].id, m.speakers[1].id);
+    /// Imports a two-voice synthetic recording and seeds one old-model hint
+    /// print for `Ana Example` from `[0.5, 3.5]`.
+    fn seed_old_hint(wav_name: &str) -> (Fixture, Meeting, Person, Voiceprint) {
+        let fx = Fixture::new();
+        let file = fx.wav(wav_name, &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let m = fx.lib.load_meeting(&out.meeting_id).unwrap();
         let sha = m.recording.as_ref().unwrap().sha256.clone();
-
-        // A person with one old-model hint print from this meeting, and a
-        // forgotten voice (centroid None) on S2.
-        let ana = Person::new(lib.new_person_id(), "Ana Example");
+        let ana = Person::new(fx.lib.new_person_id(), "Ana Example");
         let old = Voiceprint {
             id: schema::voiceprint_id(
                 &ana.id,
@@ -591,36 +566,41 @@ mod tests {
             dim: 2,
             vector_b64: encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Hint,
                 meeting_id: Some(m.id.clone()),
-                sha256: Some(sha.clone()),
-                start: 0.5,
-                end: 3.5,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                sha256: Some(sha),
+                ..VoiceprintSource::new(VoiceprintKind::Hint, 0.5, 3.5)
             },
             device: None,
             strength: Strength::Confirmed,
             created_at: schema::now(),
         };
-        lib.write(|tx| {
-            tx.save_person(&ana)?;
-            let mut vps = Voiceprints::empty(ana.id.clone());
-            vps.upsert(vec![old.clone()]);
-            tx.save_voiceprints(&vps)?;
-            tx.update_meeting(&m.id, |m| {
-                m.speaker_mut(s2).unwrap().centroid = None;
-                Ok(())
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&ana)?;
+                let mut vps = Voiceprints::empty(ana.id.clone());
+                vps.upsert(vec![old.clone()]);
+                tx.save_voiceprints(&vps)
             })
-            .map(|_| ())
-        })
-        .unwrap();
+            .unwrap();
+        (fx, m, ana, old)
+    }
+
+    #[test]
+    fn reembed_recomputes_centroids_and_prints_but_never_fills_forgotten_voices() {
+        let (fx, m, ana, _old) = seed_old_hint("talk.wav");
+        let (s1, s2) = (m.speakers[0].id, m.speakers[1].id);
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&m.id, |m| {
+                    m.speaker_mut(s2).unwrap().centroid = None;
+                    Ok(())
+                })
+                .map(|_| ())
+            })
+            .unwrap();
 
         // A copy without its audio that sorts first must not use up the prints.
-        let dir = lib.meeting_dir(&m.id).unwrap();
+        let dir = fx.lib.meeting_dir(&m.id).unwrap();
         let copy = dir.with_file_name("0-backup");
         std::fs::create_dir(&copy).unwrap();
         std::fs::copy(
@@ -631,16 +611,16 @@ mod tests {
 
         let mut small = ToneEmbedder::new("wespeaker-resnet34-lm", 8);
         small.max_samples = Some(2 * 16_000);
-        let r = reembed(&lib, &chain, &small).unwrap();
+        let r = reembed(&fx.lib, &fx.chain, &small).unwrap();
         assert_eq!(r.speakers_recomputed, 1);
         assert_eq!(r.voiceprints_added, 1);
-        let after = lib.load_meeting(&m.id).unwrap();
+        let after = fx.lib.load_meeting(&m.id).unwrap();
         assert_eq!(
             after.speaker(s1).unwrap().centroid.as_ref().unwrap().model,
             "wespeaker-resnet34-lm"
         );
         assert!(after.speaker(s2).unwrap().centroid.is_none());
-        let vps = lib.load_voiceprints(&ana.id).unwrap();
+        let vps = fx.lib.load_voiceprints(&ana.id).unwrap();
         assert_eq!(vps.embeddings.len(), 2);
         let new = vps
             .embeddings
@@ -651,7 +631,7 @@ mod tests {
         assert_eq!(new.dim, 8);
 
         // Running again changes nothing.
-        let r2 = reembed(&lib, &chain, &small).unwrap();
+        let r2 = reembed(&fx.lib, &fx.chain, &small).unwrap();
         assert_eq!(r2.speakers_recomputed + r2.voiceprints_added, 0);
     }
 
@@ -691,91 +671,34 @@ mod tests {
     }
 
     fn reembed_with_a_change_during_inference(misplaced: bool) {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path().join("lib")).unwrap();
-        let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
-        let probe = FakeProcessProbe::new(std::process::id());
-        let config = Config::default();
-        let execution = crate::testutil::execution();
-        let env = Env {
-            lib: &lib,
-            config: &config,
-            decoders: &chain,
-            probe: &probe,
-            execution: &execution,
-            progress: None,
-        };
-        let file = tmp.path().join("talk.wav");
-        write_wav(
-            &file,
-            16_000,
-            &conversation(&[(Some(0), 4.0), (Some(1), 4.0)]),
-        );
-        let out = import_file(&env, &mut models(), &file, &ImportOptions::default()).unwrap();
-        let m = lib.load_meeting(&out.meeting_id).unwrap();
-        let sha = m.recording.as_ref().unwrap().sha256.clone();
-        let ana = Person::new(lib.new_person_id(), "Ana Example");
-        let other = lib.new_person_id();
-        let old = Voiceprint {
-            id: schema::voiceprint_id(
-                &ana.id,
-                "nemo-titanet-large",
-                VoiceprintOrigin::Recording { sha256: &sha },
-                0.5,
-                3.5,
-                VoiceprintKind::Hint,
-            ),
-            model: "nemo-titanet-large".into(),
-            dim: 2,
-            vector_b64: encode_vector(&[1.0, 0.0]),
-            source: VoiceprintSource {
-                kind: VoiceprintKind::Hint,
-                meeting_id: Some(m.id.clone()),
-                sha256: Some(sha.clone()),
-                start: 0.5,
-                end: 3.5,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
-            },
-            device: None,
-            strength: Strength::Confirmed,
-            created_at: schema::now(),
-        };
-        lib.write(|tx| {
-            tx.save_person(&ana)?;
-            let mut vps = Voiceprints::empty(ana.id.clone());
-            vps.upsert(vec![old.clone()]);
-            tx.save_voiceprints(&vps)
-        })
-        .unwrap();
+        let (fx, _m, ana, old) = seed_old_hint("talk.wav");
+        let other = fx.lib.new_person_id();
 
         let embedder = Hooked {
             inner: ToneEmbedder::new("wespeaker-resnet34-lm", 8),
             hook: std::cell::Cell::new(Some(Box::new(|| {
                 if misplaced {
-                    let mut vps = lib.load_voiceprints(&ana.id).unwrap();
+                    let mut vps = fx.lib.load_voiceprints(&ana.id).unwrap();
                     vps.person_id = other.clone();
-                    let file = lib.person_dir(&ana.id).join(paths::VOICEPRINTS_JSON);
+                    let file = fx.lib.person_dir(&ana.id).join(paths::VOICEPRINTS_JSON);
                     std::fs::write(file, serde_json::to_vec(&vps).unwrap()).unwrap();
                     return;
                 }
                 // The user corrects the print away after the snapshot.
-                lib.write(|tx| {
-                    let mut vps = tx.library().load_voiceprints(&ana.id)?;
-                    vps.embeddings.retain(|e| e.id != old.id);
-                    tx.save_voiceprints(&vps)
-                })
-                .unwrap();
+                fx.lib
+                    .write(|tx| {
+                        let mut vps = tx.library().load_voiceprints(&ana.id)?;
+                        vps.embeddings.retain(|e| e.id != old.id);
+                        tx.save_voiceprints(&vps)
+                    })
+                    .unwrap();
             }))),
         };
-        let r = reembed(&lib, &chain, &embedder).unwrap();
+        let r = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
         assert_eq!(r.voiceprints_added, 0);
-        assert!(!lib.person_dir(&other).exists());
+        assert!(!fx.lib.person_dir(&other).exists());
         assert_eq!(
-            lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
+            fx.lib.load_voiceprints(&ana.id).unwrap().embeddings.len(),
             usize::from(misplaced)
         );
     }
@@ -785,48 +708,7 @@ mod tests {
     /// or print computed from them lands on the new one.
     #[test]
     fn reembed_never_applies_to_a_meeting_reanalysed_during_inference() {
-        let fx = crate::testutil::Fixture::new();
-        let file = fx.wav("renumbered.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
-        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
-        let m = fx.lib.load_meeting(&out.meeting_id).unwrap();
-        let sha = m.recording.as_ref().unwrap().sha256.clone();
-        let ana = Person::new(fx.lib.new_person_id(), "Ana Example");
-        let old = Voiceprint {
-            id: schema::voiceprint_id(
-                &ana.id,
-                "nemo-titanet-large",
-                VoiceprintOrigin::Recording { sha256: &sha },
-                0.5,
-                3.5,
-                VoiceprintKind::Hint,
-            ),
-            model: "nemo-titanet-large".into(),
-            dim: 2,
-            vector_b64: encode_vector(&[1.0, 0.0]),
-            source: VoiceprintSource {
-                kind: VoiceprintKind::Hint,
-                meeting_id: Some(m.id.clone()),
-                sha256: Some(sha.clone()),
-                start: 0.5,
-                end: 3.5,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
-            },
-            device: None,
-            strength: Strength::Confirmed,
-            created_at: schema::now(),
-        };
-        fx.lib
-            .write(|tx| {
-                tx.save_person(&ana)?;
-                let mut vps = Voiceprints::empty(ana.id.clone());
-                vps.upsert(vec![old.clone()]);
-                tx.save_voiceprints(&vps)
-            })
-            .unwrap();
+        let (fx, m, ana, old) = seed_old_hint("renumbered.wav");
         let embedder = Hooked {
             inner: ToneEmbedder::new("wespeaker-resnet34-lm", 8),
             hook: std::cell::Cell::new(Some(Box::new(|| {
@@ -875,16 +757,9 @@ mod tests {
         sha256: Option<String>,
     ) -> VoiceprintSource {
         VoiceprintSource {
-            kind,
             meeting_id,
             sha256,
-            start: 0.0,
-            end: 3.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
+            ..VoiceprintSource::new(kind, 0.0, 3.0)
         }
     }
 
@@ -1260,6 +1135,7 @@ mod tests {
                 .map(drop),
             sample().map(drop),
             crate::audio::playback_mix(&fx.lib, &fx.chain, &before.0).map(drop),
+            crate::audio::playback_clip(&fx.lib, &fx.chain, &before.0, 0..16_000).map(drop),
         ] {
             let error = refused.unwrap_err();
             assert!(ops::is_recording_changed(&error), "{error}");
@@ -1288,16 +1164,8 @@ mod tests {
             dim: 2,
             vector_b64: encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some(sha),
-                start: 0.0,
-                end: 3.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
             },
             device: None,
             strength: Strength::Confirmed,
@@ -1354,16 +1222,9 @@ mod tests {
             dim: 2,
             vector_b64: encode_vector(&[1.0, 0.0]),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Auto,
                 meeting_id: Some(out.meeting_id),
-                sha256: None,
-                start: 0.0,
-                end: 12.0,
                 ranges: vec![[0.0, 2.0], [10.0, 12.0]],
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Auto, 0.0, 12.0)
             },
             device: None,
             strength: Strength::Weak,

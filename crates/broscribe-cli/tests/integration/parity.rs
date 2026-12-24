@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use broscribe_cli::mcp::serve_on;
-use broscribe_cli::{AgentEnv, Deps, WallClock, run_isolated, run_with_input};
+use broscribe_cli::{Deps, WallClock, run_isolated, run_with_input};
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
@@ -18,12 +18,7 @@ use broscribe_core::schema::{
     Source, Speaker, StatusSource, TemplateResult, Track, TrackRole, enrichment_item_id,
 };
 use broscribe_core::{Library, MeetingId, SpeakerId};
-use broscribe_models::fakes::FakeModelProvider;
-use broscribe_platform::DecoderChain;
-use broscribe_platform::fakes::{
-    FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-    FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-};
+use broscribe_platform::fakes::FakeProcessProbe;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
@@ -34,30 +29,8 @@ const MEETINGS: usize = 23;
 fn deps(root: &Path, clock: WallClock) -> Deps {
     Deps {
         clock,
-        paths: Box::new(FakePaths::new(root)),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                std::path::Path::new(&root).join("install"),
-                "synthetic-test-target",
-            )),
-            std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
-        models: Box::new(FakeModelProvider::default()),
-        decoder: DecoderChain::default(),
         process: Box::new(FakeProcessProbe::new(1)),
-        mic: Box::new(FakeMicCapture::new(16_000)),
-        secrets: std::sync::Arc::new(FakeSecretStore::default()),
-        browser: std::sync::Arc::new(FakeBrowserLauncher::default()),
-        agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-        autostart: Box::new(FakeAutostart::default()),
-        agents: AgentEnv::isolated(root),
-        // Synthetic containment and a trust store without roots: nothing
-        // here starts a model process or makes an HTTPS request.
-        execution: broscribe_models::ExecutionContext::new(
-            std::sync::Arc::new(FakeProcessTreeControl::default()),
-            std::sync::Arc::new(FakeTrustStore::default()),
-        ),
-        daemon_stop_wait: None,
+        ..Deps::fake(root)
     }
 }
 

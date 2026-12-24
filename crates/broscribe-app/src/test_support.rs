@@ -61,6 +61,34 @@ pub(crate) fn app_init(
     crate::state::AppStateInit::new(paths, config, library, cli, admission).unwrap()
 }
 
+/// Isolated `TempDir` + `AppState` rooted under `dir/{lib,data,cache}` for activity tests.
+pub(crate) fn activity_state(
+    cx: &mut gpui::TestAppContext,
+) -> (tempfile::TempDir, gpui::Entity<crate::state::AppState>) {
+    use gpui::AppContext as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let paths = broscribe_platform::ResolvedPaths {
+        data_dir: data_dir.clone(),
+        cache_dir: dir.path().join("cache"),
+        default_library_dir: dir.path().join("lib"),
+        data_dir_overridden: true,
+        data_dir_from_env: None,
+        library_from_env: None,
+    };
+    let init = app_init(
+        paths,
+        broscribe_core::config::Config::default(),
+        lib,
+        PathBuf::from("/bin/true"),
+    );
+    let state = cx.new(|cx| crate::state::AppState::new(init, cx));
+    (dir, state)
+}
+
 /// [`app_init`] backed by an in-process [`crate::jobs::CliRunner`] fake handler.
 pub(crate) fn app_init_fake(
     paths: broscribe_platform::ResolvedPaths,
@@ -102,6 +130,98 @@ pub(crate) fn fake_runner(library: PathBuf, handler: impl FakeCliFn) -> crate::j
 }
 
 pub(crate) use crate::jobs::{FakeCliFn, cli_result_json, cli_result_raw};
+
+type TransportHandler = Box<
+    dyn Fn(broscribe_ipc::Call) -> Result<serde_json::Value, broscribe_ipc::IpcError> + Send + Sync,
+>;
+
+/// Reusable test [`crate::daemon::Transport`] for detached, unreachable and
+/// recording fakes (specialized stateful scripts keep their own struct).
+pub(crate) struct FakeTransport {
+    subscribe_err: Option<broscribe_ipc::IpcError>,
+    calls: std::sync::Mutex<Vec<broscribe_ipc::Call>>,
+    on_call: TransportHandler,
+}
+
+impl FakeTransport {
+    /// Detached client whose tests expect no RPC calls.
+    pub(crate) fn no_calls() -> std::sync::Arc<Self> {
+        Self::with_handler(|call| panic!("unexpected daemon call: {call:?}"))
+    }
+
+    /// Transport where both `subscribe` and `call` return the given IPC error.
+    pub(crate) fn unreachable(code: &str, message: &str) -> std::sync::Arc<Self> {
+        let err = broscribe_ipc::IpcError::new(code, message);
+        let call_err = err.clone();
+        std::sync::Arc::new(Self {
+            subscribe_err: Some(err),
+            calls: std::sync::Mutex::new(Vec::new()),
+            on_call: Box::new(move |_| Err(call_err.clone())),
+        })
+    }
+
+    /// Detached client that records calls and answers every call with `reply`.
+    pub(crate) fn ok(reply: serde_json::Value) -> std::sync::Arc<Self> {
+        Self::with_handler(move |_| Ok(reply.clone()))
+    }
+
+    /// Client whose `subscribe` fails with `unused` and whose `call` returns `reply`.
+    pub(crate) fn silent_ok(reply: serde_json::Value) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            subscribe_err: Some(broscribe_ipc::IpcError::new(
+                "unused",
+                "events are delivered by the test",
+            )),
+            calls: std::sync::Mutex::new(Vec::new()),
+            on_call: Box::new(move |_| Ok(reply.clone())),
+        })
+    }
+
+    /// Detached client whose `call` fails with the given IPC error.
+    pub(crate) fn err(code: &str, message: &str) -> std::sync::Arc<Self> {
+        let err = broscribe_ipc::IpcError::new(code, message);
+        Self::with_handler(move |_| Err(err.clone()))
+    }
+
+    /// Detached client that records calls and delegates each reply to `handler`.
+    pub(crate) fn with_handler(
+        handler: impl Fn(broscribe_ipc::Call) -> Result<serde_json::Value, broscribe_ipc::IpcError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            subscribe_err: None,
+            calls: std::sync::Mutex::new(Vec::new()),
+            on_call: Box::new(handler),
+        })
+    }
+
+    pub(crate) fn calls(&self) -> Vec<broscribe_ipc::Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub(crate) fn clear_calls(&self) {
+        self.calls.lock().unwrap().clear();
+    }
+}
+
+impl crate::daemon::Transport for FakeTransport {
+    fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError> {
+        match &self.subscribe_err {
+            Some(err) => Err(err.clone()),
+            None => unreachable!("detached fake transport does not subscribe"),
+        }
+    }
+
+    fn call(
+        &self,
+        call: broscribe_ipc::Call,
+    ) -> Result<serde_json::Value, broscribe_ipc::IpcError> {
+        self.calls.lock().unwrap().push(call.clone());
+        (self.on_call)(call)
+    }
+}
 
 fn is_teardown_io_error(path: &Path, err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound

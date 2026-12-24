@@ -897,28 +897,16 @@ mod tests {
     /// `AppState` again (a nested GPUI borrow panics).
     #[gpui::test]
     fn finished_generations_reach_the_notification_host(cx: &mut TestAppContext) {
-        struct NoCalls;
-        impl crate::daemon::Transport for NoCalls {
-            fn subscribe(
-                &self,
-            ) -> std::result::Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError>
-            {
-                unreachable!("detached client")
-            }
-            fn call(
-                &self,
-                _: broscribe_ipc::Call,
-            ) -> std::result::Result<serde_json::Value, broscribe_ipc::IpcError> {
-                panic!("a local notice never calls the agent")
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) =
             fixtures::state_with_cli(cx, dir.path(), dir.path().join("no-such-cli"));
         let notifier = broscribe_platform::fakes::FakeNotifier::default();
         use broscribe_platform::system::NotificationDelivery;
         let host = cx.update(|cx| {
-            let daemon = crate::daemon::DaemonClient::detached(std::sync::Arc::new(NoCalls), cx);
+            let daemon = crate::daemon::DaemonClient::detached(
+                crate::test_support::FakeTransport::no_calls(),
+                cx,
+            );
             crate::notify::NotificationHost::attach(
                 daemon,
                 Box::new(notifier.clone()),

@@ -4535,18 +4535,10 @@ pub(crate) mod tests {
         lib_root: &Path,
         args: &[&str],
     ) -> (i32, serde_json::Value) {
-        use broscribe_cli::{AgentEnv, Deps, UpdateDeps, run, system_clock};
-        use broscribe_models::ExecutionContext;
-        use broscribe_models::fakes::FakeModelProvider;
-        use broscribe_platform::fakes::{
-            FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture,
-            FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
-        use broscribe_platform::update::FakeUpdatePlatform;
+        use broscribe_cli::{Deps, run};
+        use broscribe_platform::fakes::FakeProcessProbe;
         use broscribe_platform::{AppPaths, DecoderChain, ResolvedPaths};
-        use broscribe_updates::FakeTransport;
         use std::ffi::OsString;
-        use std::sync::Arc;
 
         struct FixedPaths(ResolvedPaths);
         impl AppPaths for FixedPaths {
@@ -4565,31 +4557,12 @@ pub(crate) mod tests {
         }
 
         let deps = Deps {
-            clock: system_clock(),
             paths: Box::new(FixedPaths(paths.clone())),
-            updates: UpdateDeps::with_transport(
-                Arc::new(FakeUpdatePlatform::new(
-                    paths.data_dir.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
             decoder: DecoderChain::new(vec![Box::new(
                 broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
             )]),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: AgentEnv::isolated(&paths.data_dir),
-            execution: ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..Deps::fake(&paths.data_dir)
         };
         let lib_arg = lib_root.to_str().unwrap();
         let argv = ["broscribe", "--library", lib_arg, "--json"]

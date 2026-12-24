@@ -1232,12 +1232,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use broscribe_models::fakes::FakeModelProvider;
-    use broscribe_platform::DecoderChain;
-    use broscribe_platform::fakes::{
-        FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-        FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-    };
+    use broscribe_platform::fakes::{FakePaths, FakeProcessProbe};
 
     fn resolve_paths(
         paths: &dyn broscribe_platform::AppPaths,
@@ -1251,29 +1246,8 @@ mod tests {
     fn deps(root: &Path) -> Deps {
         Deps {
             paths: Box::new(FakePaths::new(root.join("root"))),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(root),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            // A live check starts no process and makes no request.
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            clock: crate::WallClock::System,
-            daemon_stop_wait: None,
+            ..Deps::fake(root)
         }
     }
 

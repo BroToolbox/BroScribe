@@ -1085,8 +1085,8 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress,
-            ActivityState, ActivityVerb, FINAL_SAVE_FAILED,
+            ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityState,
+            ActivityVerb, FINAL_SAVE_FAILED,
         };
 
         use broscribe_core::schema::{Meeting, Source};
@@ -1174,34 +1174,22 @@ mod cases {
                 feed.set_local_items(
                     "test",
                     vec![ActivityItem {
-                        id: "final-save-test".into(),
-                        kind: ActivityKind::Transcription,
-                        label: FINAL_SAVE_FAILED.into(),
                         meeting: Some(ActivityMeeting {
                             id: meeting.clone(),
                             title: "Untitled meeting".into(),
                         }),
-                        target: None,
-                        state: ActivityState::Failed,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: String::new(),
-                        },
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        started_at: now.fixed_offset(),
                         actions: vec![ActivityAction::cli(
                             ActivityVerb::Retry,
                             ["record", "retry", "--session", "final-save"],
                         )],
-                        expires_at: None,
-                        related_meetings: vec![],
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "final-save-test",
+                            ActivityKind::Transcription,
+                            FINAL_SAVE_FAILED,
+                            ActivityState::Failed,
+                            String::new(),
+                            now.fixed_offset(),
+                        )
                     }],
                     cx,
                 );
@@ -2013,12 +2001,32 @@ mod cases {
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
         let library = state.read_with(cx, |state, _| state.library().clone());
-        let now = Utc::now();
+        // Anchor at today's local noon so `now - 1 min` stays on the same
+        // local date even when the test runs between 00:00 and 00:01.
+        let local_noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap();
+        let now = local_noon.to_utc();
+        state.update(cx, |state, _| {
+            state.set_clock(move || local_noon.fixed_offset());
+        });
         let occurrence = "a".repeat(64);
-        let mut linked = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        let mut linked = Meeting::new(
+            MeetingId::parse("m-2018a1").unwrap(),
+            Source::Recording,
+            local_noon.fixed_offset(),
+        );
         linked.title = Some("Synthetic briefing".into());
         linked.calendar_occurrence = Some(occurrence.clone());
-        let mut other = Meeting::new(MeetingId::random(), Source::Recording, now.fixed_offset());
+        let mut other = Meeting::new(
+            MeetingId::parse("m-2018b2").unwrap(),
+            Source::Recording,
+            local_noon.fixed_offset(),
+        );
         other.title = linked.title.clone();
         broscribe_core::ops::with_index(&library, |tx, index| {
             for meeting in [&linked, &other] {
@@ -2483,7 +2491,7 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress, ActivityState,
+            ActivityItem, ActivityKind, ActivityMeeting, ActivityState,
         };
 
         cx.update(crate::ui::theme::init);
@@ -2495,32 +2503,19 @@ mod cases {
             feed.set_local_items(
                 "test",
                 vec![ActivityItem {
-                    id: "transcription-test".into(),
-                    kind: ActivityKind::Transcription,
-                    label: "Transcribing".into(),
+                    // Without a matching index row this may be a literal title.
                     meeting: Some(ActivityMeeting {
                         id: id.clone(),
-                        // Without a matching index row this may be a literal title.
                         title: "Untitled meeting".into(),
                     }),
-                    target: None,
-                    state: ActivityState::Failed,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: String::new(),
-                    },
-                    failure_attempt: None,
-                    needs_model: false,
-                    holds_only_copy: false,
-                    started_at: Utc::now().fixed_offset(),
-                    actions: vec![],
-                    expires_at: None,
-                    related_meetings: vec![],
-                    import_path: None,
-                    session_id: None,
-                    missing_model_id: None,
-                    copy_meta: None,
+                    ..ActivityItem::new(
+                        "transcription-test",
+                        ActivityKind::Transcription,
+                        "Transcribing",
+                        ActivityState::Failed,
+                        String::new(),
+                        Utc::now().fixed_offset(),
+                    )
                 }],
                 cx,
             );
@@ -2717,8 +2712,8 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress,
-            ActivityState, FINAL_SAVE_FAILED,
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting, ActivityState,
+            FINAL_SAVE_FAILED,
         };
         use broscribe_core::queue::{JobId, RECORD_FINAL_KIND, REPROCESS_KIND};
         use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
@@ -2837,34 +2832,24 @@ mod cases {
         };
 
         let make_failed_final_item = || ActivityItem {
-            id: final_job_id.clone(),
-            kind: ActivityKind::Transcription,
-            label: FINAL_SAVE_FAILED.into(),
             meeting: Some(ActivityMeeting {
                 id: meeting_id.clone(),
                 title: "Recorded workshop".into(),
             }),
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: String::new(),
-            },
             failure_attempt: Some("queue:3".into()),
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now.fixed_offset(),
-            actions: vec![],
-            expires_at: None,
-            related_meetings: vec![],
-            import_path: None,
             session_id: Some(session.into()),
-            missing_model_id: None,
             copy_meta: Some(ActivityCopyMeta {
                 job_kind: Some(RECORD_FINAL_KIND.into()),
                 ..Default::default()
             }),
+            ..ActivityItem::new(
+                final_job_id.clone(),
+                ActivityKind::Transcription,
+                FINAL_SAVE_FAILED,
+                ActivityState::Failed,
+                String::new(),
+                now.fixed_offset(),
+            )
         };
 
         for override_kind in ["library_blocked", "tier_c", "discarding"] {
@@ -2927,34 +2912,23 @@ mod cases {
             // 2. Same-meeting independent non-recording REPROCESS_KIND failure MUST
             //    remain visible during the override!
             let reprocess_failed = ActivityItem {
-                id: format!("reprocess:{meeting_id}"),
-                kind: ActivityKind::Transcription,
-                label: "Transcribing".into(),
                 meeting: Some(ActivityMeeting {
                     id: meeting_id.clone(),
                     title: "Recorded workshop".into(),
                 }),
-                target: None,
-                state: ActivityState::Failed,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: String::new(),
-                },
                 failure_attempt: Some("reprocess:1".into()),
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: now.fixed_offset(),
-                actions: vec![],
-                expires_at: None,
-                related_meetings: vec![],
-                import_path: None,
-                session_id: None,
-                missing_model_id: None,
                 copy_meta: Some(ActivityCopyMeta {
                     job_kind: Some(REPROCESS_KIND.into()),
                     ..Default::default()
                 }),
+                ..ActivityItem::new(
+                    format!("reprocess:{meeting_id}"),
+                    ActivityKind::Transcription,
+                    "Transcribing",
+                    ActivityState::Failed,
+                    String::new(),
+                    now.fixed_offset(),
+                )
             };
             activity.update(visual, |feed, cx| {
                 feed.set_local_items("test-reprocess", vec![reprocess_failed], cx);
@@ -2997,34 +2971,26 @@ mod cases {
             })
         });
         let make_reprocess = |state: ActivityState, fraction: Option<f64>| ActivityItem {
-            id: format!("reprocess:{meeting_id}"),
-            kind: ActivityKind::Transcription,
-            label: "Transcribing".into(),
+            progress: broscribe_core::activity::ActivityProgress {
+                fraction,
+                words: String::new(),
+            },
             meeting: Some(ActivityMeeting {
                 id: meeting_id.clone(),
                 title: "Recorded workshop".into(),
             }),
-            target: None,
-            state,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction,
-                words: String::new(),
-            },
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            started_at: now.fixed_offset(),
-            actions: vec![],
-            expires_at: None,
-            related_meetings: vec![],
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
             copy_meta: Some(ActivityCopyMeta {
                 job_kind: Some(REPROCESS_KIND.into()),
                 ..Default::default()
             }),
+            ..ActivityItem::new(
+                format!("reprocess:{meeting_id}"),
+                ActivityKind::Transcription,
+                "Transcribing",
+                state,
+                "",
+                now.fixed_offset(),
+            )
         };
         activity.update(visual, |feed, cx| {
             feed.set_local_items(
@@ -3073,7 +3039,7 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+            ActivityCopyMeta, ActivityItem, ActivityKind, ActivityState,
         };
         use broscribe_core::queue::RECORD_FINAL_KIND;
         use broscribe_ipc::{DaemonState, StoppedRecording, StoppedRecordingState};
@@ -3144,55 +3110,32 @@ mod cases {
                 "p3c-today-reconciled",
                 vec![
                     ActivityItem {
-                        id: "record-final:s-queue-only".into(),
-                        kind: ActivityKind::Transcription,
-                        label: "Saving · Queue-only call".into(),
-                        meeting: None,
                         target: Some("Queue-only call".into()),
-                        state: ActivityState::Queued,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: String::new(),
-                        },
-                        started_at: now.fixed_offset(),
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: vec![],
-                        expires_at: None,
-                        related_meetings: vec![],
-                        import_path: None,
                         session_id: Some("s-queue-only".into()),
-                        missing_model_id: None,
                         copy_meta: Some(ActivityCopyMeta {
                             job_kind: Some(RECORD_FINAL_KIND.into()),
                             ..Default::default()
                         }),
+                        ..ActivityItem::new(
+                            "record-final:s-queue-only",
+                            ActivityKind::Transcription,
+                            "Saving · Queue-only call",
+                            ActivityState::Queued,
+                            String::new(),
+                            now.fixed_offset(),
+                        )
                     },
                     ActivityItem {
-                        id: "cleanup-session:s-superseded".into(),
-                        kind: ActivityKind::Other,
-                        label: "Discarding".into(),
-                        meeting: None,
                         target: Some("Superseded call".into()),
-                        state: ActivityState::Running,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: String::new(),
-                        },
-                        started_at: now.fixed_offset(),
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: vec![],
-                        expires_at: None,
-                        related_meetings: vec![],
-                        import_path: None,
                         session_id: Some("s-superseded".into()),
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "cleanup-session:s-superseded",
+                            ActivityKind::Other,
+                            "Discarding",
+                            ActivityState::Running,
+                            String::new(),
+                            now.fixed_offset(),
+                        )
                     },
                 ],
                 cx,
@@ -3251,34 +3194,25 @@ mod cases {
             feed.set_local_items(
                 "p3c-today-reconciled",
                 vec![ActivityItem {
-                    id: "record-final:s-queue-failed".into(),
-                    kind: ActivityKind::Transcription,
-                    label: "Transcribing".into(),
-                    meeting: None,
                     target: Some("Queue-only failed call".into()),
-                    state: ActivityState::Failed,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Couldn't transcribe.".into(),
-                    },
-                    started_at: now.fixed_offset(),
                     failure_attempt: Some("queue:1".into()),
-                    needs_model: false,
-                    holds_only_copy: false,
                     actions: vec![broscribe_core::activity::ActivityAction::cli(
                         broscribe_core::activity::ActivityVerb::Retry,
                         ["record", "retry", "--session", "s-queue-failed"],
                     )],
-                    expires_at: None,
-                    related_meetings: vec![],
-                    import_path: None,
                     session_id: Some("s-queue-failed".into()),
-                    missing_model_id: None,
                     copy_meta: Some(ActivityCopyMeta {
                         job_kind: Some(RECORD_FINAL_KIND.into()),
                         ..Default::default()
                     }),
+                    ..ActivityItem::new(
+                        "record-final:s-queue-failed",
+                        ActivityKind::Transcription,
+                        "Transcribing",
+                        ActivityState::Failed,
+                        "Couldn't transcribe.",
+                        now.fixed_offset(),
+                    )
                 }],
                 cx,
             );

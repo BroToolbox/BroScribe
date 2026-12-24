@@ -12902,25 +12902,6 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         );
     }
 
-    /// A transport for an agent whose events the test delivers itself.
-    struct SilentAgent;
-    impl crate::daemon::Transport for SilentAgent {
-        fn subscribe(
-            &self,
-        ) -> Result<Box<dyn crate::daemon::EventStream>, broscribe_ipc::IpcError> {
-            Err(broscribe_ipc::IpcError::new(
-                "unused",
-                "events are delivered by the test",
-            ))
-        }
-        fn call(
-            &self,
-            _: broscribe_ipc::Call,
-        ) -> Result<serde_json::Value, broscribe_ipc::IpcError> {
-            Ok(serde_json::Value::Null)
-        }
-    }
-
     /// The idle agent's state, as it reports running on `library`.
     fn agent_state(library: &Path) -> broscribe_ipc::Event {
         let state = serde_json::from_value(serde_json::json!({
@@ -12942,8 +12923,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         state: &Entity<AppState>,
         library: &Path,
     ) -> Entity<crate::daemon::DaemonClient> {
-        let daemon =
-            vcx.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        let daemon = vcx.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                crate::test_support::FakeTransport::silent_ok(serde_json::Value::Null),
+                cx,
+            )
+        });
         state.update(vcx, |s, cx| s.attach_daemon(daemon.clone(), cx));
         let event = agent_state(library);
         daemon.update(vcx, |d, cx| d.received(event, cx));
@@ -14643,8 +14628,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         };
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
-        let daemon =
-            visual.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                crate::test_support::FakeTransport::silent_ok(serde_json::Value::Null),
+                cx,
+            )
+        });
         visual.simulate_resize(gpui::size(px(1440.), px(900.)));
         visual.update(|window, cx| {
             state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
@@ -14934,8 +14923,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
 
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
-        let daemon =
-            visual.update(|_, cx| crate::daemon::DaemonClient::detached(Arc::new(SilentAgent), cx));
+        let daemon = visual.update(|_, cx| {
+            crate::daemon::DaemonClient::detached(
+                crate::test_support::FakeTransport::silent_ok(serde_json::Value::Null),
+                cx,
+            )
+        });
         visual.simulate_resize(gpui::size(px(1000.), px(600.)));
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {

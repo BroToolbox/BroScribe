@@ -972,12 +972,8 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use broscribe_models::fakes::FakeModelProvider;
-    use broscribe_platform::fakes::{
-        FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-        FakeTrustStore,
-    };
-    use broscribe_platform::{DecoderChain, SecretStore};
+    use broscribe_platform::SecretStore;
+    use broscribe_platform::fakes::{FakePaths, FakeProcessProbe, FakeSecretStore};
 
     fn resolve_paths(
         paths: &dyn broscribe_platform::AppPaths,
@@ -993,31 +989,10 @@ mod tests {
 
     fn deps(root: &Path, secrets: Arc<FakeSecretStore>) -> Deps {
         Deps {
-            clock: crate::system_clock(),
             paths: Box::new(FakePaths::new(root.join("root"))),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
             secrets,
-            browser: Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(root),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            // Synthetic containment and a trust store without roots: these
-            // tests start no provider process and make no HTTPS request.
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..Deps::fake(root)
         }
     }
 

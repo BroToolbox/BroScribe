@@ -1466,26 +1466,6 @@ mod tests {
         use gpui::{AppContext as _, TestAppContext};
 
         use super::*;
-        use crate::daemon::{EventStream, Transport};
-        use broscribe_ipc::Call;
-
-        struct NoAgent;
-        impl Transport for NoAgent {
-            fn subscribe(
-                &self,
-            ) -> std::result::Result<Box<dyn EventStream>, broscribe_ipc::IpcError> {
-                Err(broscribe_ipc::IpcError::new(
-                    crate::daemon::AGENT_UNREACHABLE,
-                    "BroScribe Agent isn't running",
-                ))
-            }
-            fn call(&self, _: Call) -> std::result::Result<Value, broscribe_ipc::IpcError> {
-                Err(broscribe_ipc::IpcError::new(
-                    crate::daemon::AGENT_UNREACHABLE,
-                    "BroScribe Agent isn't running",
-                ))
-            }
-        }
 
         /// A CLI whose `daemon start` is counted and answers with `reply`
         /// (or fails without one).
@@ -1515,7 +1495,15 @@ mod tests {
                     cx,
                 )
             });
-            let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(NoAgent), cx));
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "BroScribe Agent isn't running",
+                    ),
+                    cx,
+                )
+            });
             let starter = cx.new(|cx| AgentStarter::new(state, daemon.clone(), cx));
             (starter, daemon, starts)
         }

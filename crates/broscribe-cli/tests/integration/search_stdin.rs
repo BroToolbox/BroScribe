@@ -115,7 +115,7 @@ fn command(tmp: &Path, name: &str, args: &[&str], stdin: &str) -> (bool, Value) 
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run_with_input(
         argv,
-        &crate::fake_deps(tmp),
+        &broscribe_cli::Deps::fake(tmp),
         Some(stdin.to_owned()),
         &mut out,
         &mut err,

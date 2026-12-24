@@ -84,6 +84,44 @@ pub struct Deps {
     pub daemon_stop_wait: Option<std::time::Duration>,
 }
 
+impl Deps {
+    /// Isolated fake dependencies rooted at `root` for in-process CLI tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake(root: &Path) -> Self {
+        use broscribe_models::fakes::FakeModelProvider;
+        use broscribe_platform::fakes::{
+            FakeAgentInstanceProbe, FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths,
+            FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
+        };
+
+        Self {
+            paths: Box::new(FakePaths::new(root)),
+            models: Box::new(FakeModelProvider::default()),
+            decoder: DecoderChain::default(),
+            process: Box::new(FakeProcessProbe::new(std::process::id())),
+            mic: Box::new(FakeMicCapture::new(16_000)),
+            secrets: std::sync::Arc::new(FakeSecretStore::default()),
+            browser: std::sync::Arc::new(FakeBrowserLauncher::default()),
+            autostart: Box::new(FakeAutostart::default()),
+            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+            agents: AgentEnv::isolated(root),
+            execution: ExecutionContext::new(
+                std::sync::Arc::new(FakeProcessTreeControl::default()),
+                std::sync::Arc::new(FakeTrustStore::default()),
+            ),
+            updates: UpdateDeps::with_transport(
+                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
+                    root.join("install"),
+                    "synthetic-test-target",
+                )),
+                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
+            ),
+            clock: system_clock(),
+            daemon_stop_wait: None,
+        }
+    }
+}
+
 /// A per-`Deps` wall clock: the system's, or one a test controls. Never
 /// process-global time or environment changes.
 #[derive(Clone, Default)]
@@ -1139,37 +1177,12 @@ pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<serde_json::Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broscribe_models::fakes::FakeModelProvider;
-    use broscribe_platform::fakes::{
-        FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
-        FakeTrustStore,
-    };
+    use broscribe_platform::fakes::{FakePaths, FakeProcessProbe};
 
     pub(crate) fn deps() -> Deps {
         Deps {
-            paths: Box::new(FakePaths::new("/nonexistent/broscribe-test")),
-            updates: crate::UpdateDeps::with_transport(
-                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    std::path::Path::new(&"/nonexistent/broscribe-test").join("install"),
-                    "synthetic-test-target",
-                )),
-                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: std::sync::Arc::new(FakeSecretStore::default()),
-            browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-            agents: AgentEnv::isolated(Path::new("/nonexistent/broscribe-test")),
-            execution: ExecutionContext::new(
-                std::sync::Arc::new(FakeProcessTreeControl::default()),
-                std::sync::Arc::new(FakeTrustStore::default()),
-            ),
-            clock: WallClock::System,
-            daemon_stop_wait: None,
+            ..Deps::fake(Path::new("/nonexistent/broscribe-test"))
         }
     }
 

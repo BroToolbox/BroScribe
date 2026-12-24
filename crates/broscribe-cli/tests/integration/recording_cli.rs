@@ -1,10 +1,6 @@
 //! Synthetic command-line and daemon boundary coverage.
 use broscribe_cli::{Deps, run, run_isolated};
-use broscribe_models::fakes::FakeModelProvider;
-use broscribe_platform::fakes::{
-    FakeAutostart, FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl,
-    FakeSecretStore, FakeTrustStore,
-};
+use broscribe_platform::fakes::{FakeAutostart, FakeMicCapture, FakePaths, FakeProcessProbe};
 use broscribe_platform::{Autostart, DecoderChain, LoginJob, LoginRegistrationGuard};
 use broscribe_platform_native::ipc::{ConnectionReader, ConnectionWriter, Listener};
 use serde_json::Value;
@@ -26,21 +22,6 @@ fn temp_home() -> tempfile::TempDir {
 
 fn fixture(root: &std::path::Path) -> Deps {
     Deps {
-        clock: broscribe_cli::system_clock(),
-        paths: Box::new(FakePaths::new(root)),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                std::path::Path::new(&root).join("install"),
-                "synthetic-test-target",
-            )),
-            std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
-        models: Box::new(FakeModelProvider::default()),
-        decoder: DecoderChain::new(vec![]),
-        process: Box::new(FakeProcessProbe::new(std::process::id())),
-        mic: Box::new(FakeMicCapture::new(16_000)),
-        secrets: std::sync::Arc::new(FakeSecretStore::default()),
-        browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         agent_instance: Box::new(broscribe_platform_native::ipc::NativeAgentInstanceProbe),
         autostart: Box::new(FakeAutostart {
             login_job: LoginJob::Idle {
@@ -49,12 +30,7 @@ fn fixture(root: &std::path::Path) -> Deps {
             .into(),
             ..Default::default()
         }),
-        agents: broscribe_cli::AgentEnv::isolated(root),
-        execution: broscribe_models::ExecutionContext::new(
-            std::sync::Arc::new(FakeProcessTreeControl::default()),
-            std::sync::Arc::new(FakeTrustStore::default()),
-        ),
-        daemon_stop_wait: None,
+        ..Deps::fake(root)
     }
 }
 /// Gives the tests and their synthetic OS manager access to the same job.

@@ -1451,39 +1451,14 @@ mod tests {
 
         use broscribe_core::config::ProviderConfig;
         use broscribe_core::schema::{Note, Source, now};
-        use broscribe_platform::fakes::{
-            FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-            FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-        };
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let deps = crate::Deps {
-            clock: crate::system_clock(),
-            paths: Box::new(FakePaths::new(root)),
-            updates: crate::UpdateDeps::with_transport(
-                Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    root.join("install"),
-                    "synthetic-test-target",
-                )),
-                Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(broscribe_models::fakes::FakeModelProvider::default()),
             decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
                 broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
             )]),
-            process: Box::new(FakeProcessProbe::new(std::process::id())),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: crate::AgentEnv::isolated(root),
-            execution: broscribe_models::ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..crate::Deps::fake(root)
         };
         let mut paths =
             broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();

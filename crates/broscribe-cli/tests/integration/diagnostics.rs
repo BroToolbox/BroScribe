@@ -20,11 +20,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Library, SpeakerId};
 use broscribe_dsp::{Alignment, EchoHandling, EchoReport};
-use broscribe_models::fakes::FakeModelProvider;
-use broscribe_platform::DecoderChain;
-use broscribe_platform::fakes::{
-    FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeTrustStore,
-};
+use broscribe_platform::fakes::FakeProcessProbe;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
@@ -35,29 +31,8 @@ const MARK: &str = "Zq7SECRET";
 /// `root/data` is the CLI's data folder (FakePaths).
 fn deps(root: &Path) -> Deps {
     Deps {
-        clock: broscribe_cli::system_clock(),
-        paths: Box::new(FakePaths::new(root)),
-        updates: broscribe_cli::UpdateDeps::with_transport(
-            std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                root.join("install"),
-                "synthetic-test-target",
-            )),
-            std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-        ),
-        models: Box::new(FakeModelProvider::default()),
-        decoder: DecoderChain::default(),
         process: Box::new(FakeProcessProbe::new(1)),
-        mic: Box::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
-        secrets: std::sync::Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-        browser: std::sync::Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-        autostart: Box::new(broscribe_platform::fakes::FakeAutostart::default()),
-        agents: broscribe_cli::AgentEnv::isolated(root),
-        execution: broscribe_models::ExecutionContext::new(
-            std::sync::Arc::new(FakeProcessTreeControl::default()),
-            std::sync::Arc::new(FakeTrustStore::default()),
-        ),
-        daemon_stop_wait: None,
+        ..Deps::fake(root)
     }
 }
 

@@ -96,7 +96,13 @@ fn run(tmp: &Path, args: &[&str]) -> (bool, Value, String, String) {
     ];
     argv.extend(args.iter().map(OsString::from));
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run_with_input(argv, &crate::fake_deps(tmp), None, &mut out, &mut err);
+    let code = run_with_input(
+        argv,
+        &broscribe_cli::Deps::fake(tmp),
+        None,
+        &mut out,
+        &mut err,
+    );
     let text = String::from_utf8(out).unwrap();
     (
         code == 0,
@@ -269,7 +275,7 @@ fn activity_repairs_the_published_interactive_run_locally() {
         .unwrap()
         .with_cleanup_profile(&data);
     let queue = Queue::open(&root).unwrap();
-    let probe = crate::fake_deps(tmp).process;
+    let probe = broscribe_cli::Deps::fake(tmp).process;
     let job = lib
         .write(|tx| {
             queue.restart_finished(

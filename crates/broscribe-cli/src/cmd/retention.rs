@@ -1325,19 +1325,12 @@ fn recording_state(lib: &Library, id: &MeetingId) -> Value {
 pub(super) mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use broscribe_core::schema::{Meeting, ProcessingStatus, Recording, Source};
-    use broscribe_models::ExecutionContext;
-    use broscribe_models::fakes::FakeModelProvider;
-    use broscribe_platform::DecoderChain;
-    use broscribe_platform::fakes::{
-        FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
-        FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
-    };
+    use broscribe_platform::fakes::FakeProcessProbe;
 
     use super::*;
-    use crate::{AgentEnv, Deps};
+    use crate::Deps;
 
     /// The source check of `broscribe_core::cleanup` on `retention
     /// delete-now`'s admission: whose a job is and whether its folder keeps
@@ -1354,29 +1347,8 @@ pub(super) mod tests {
 
     fn deps(root: &Path) -> Deps {
         Deps {
-            clock: crate::system_clock(),
-            paths: Box::new(FakePaths::new(root)),
-            updates: crate::UpdateDeps::with_transport(
-                std::sync::Arc::new(broscribe_platform::update::FakeUpdatePlatform::new(
-                    std::path::Path::new(&root).join("install"),
-                    "synthetic-test-target",
-                )),
-                std::sync::Arc::new(broscribe_updates::FakeTransport::default()),
-            ),
-            models: Box::new(FakeModelProvider::default()),
-            decoder: DecoderChain::default(),
             process: Box::new(FakeProcessProbe::new(1)),
-            mic: Box::new(FakeMicCapture::new(16_000)),
-            secrets: Arc::new(FakeSecretStore::default()),
-            browser: Arc::new(FakeBrowserLauncher::default()),
-            agent_instance: Box::new(broscribe_platform::fakes::FakeAgentInstanceProbe::default()),
-            autostart: Box::new(FakeAutostart::default()),
-            agents: AgentEnv::isolated(root),
-            execution: ExecutionContext::new(
-                Arc::new(FakeProcessTreeControl::default()),
-                Arc::new(FakeTrustStore::default()),
-            ),
-            daemon_stop_wait: None,
+            ..Deps::fake(root)
         }
     }
 

@@ -8401,27 +8401,13 @@ mod tests {
 
     #[gpui::test]
     fn r18_recording_menu_cannot_stop_a_replacement_session(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{Call, RecordingState};
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let announcer = Arc::new(broscribe_platform::fakes::FakeAnnouncer::new());
         let daemon = cx.update(|cx| {
             install_announcer(announcer.clone(), cx);
@@ -8485,7 +8471,7 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "old menu stopped the replacement recording"
         );
         let tree = visual.update(a11y_tree::draw_and_read);
@@ -8506,7 +8492,7 @@ mod tests {
         stop_command(visual);
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
-        assert!(matches!(agent.0.lock().unwrap().as_slice(),
+        assert!(matches!(agent.calls().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-b"));
     }
 
@@ -8594,27 +8580,13 @@ mod tests {
 
     #[gpui::test]
     fn r19_in_window_settings_survives_a_recording_change(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::RecordingState;
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
@@ -8664,27 +8636,13 @@ mod tests {
 
     #[gpui::test]
     fn focused_identify_keeps_recording_activity_and_main_menu_reachable(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, IpcError, RecordingState};
-        use serde_json::{Value, json};
-
-        #[derive(Default)]
-        struct Agent(std::sync::Mutex<Vec<Call>>);
-
-        impl Transport for Agent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, call: Call) -> Result<Value, IpcError> {
-                self.0.lock().unwrap().push(call);
-                Ok(json!({}))
-            }
-        }
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{Call, RecordingState};
+        use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let agent = Arc::new(Agent::default());
+        let agent = crate::test_support::FakeTransport::ok(json!({}));
         let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
         state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
         let (main, visual) = super::u56_tests::root_shell(&state, cx);
@@ -8815,7 +8773,7 @@ mod tests {
         visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "a held stop reached the replacement recording"
         );
 
@@ -8829,13 +8787,13 @@ mod tests {
         visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
         visual.run_until_parked();
         assert!(
-            agent.0.lock().unwrap().is_empty(),
+            agent.calls().is_empty(),
             "a held stop survived the change to paused controls"
         );
 
         kit::dialog_gate::click(visual, "identify-record-stop", Role::Button);
         assert!(matches!(
-            agent.0.lock().unwrap().as_slice(),
+            agent.calls().as_slice(),
             [Call::RecordStop { session_id }] if session_id == "synthetic-next"
         ));
 
@@ -11050,9 +11008,7 @@ mod tests {
 
     #[gpui::test]
     fn activity_counts_use_neutral_warning_and_failure_colours(cx: &mut TestAppContext) {
-        use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-        };
+        use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityState};
         use gpui::component::ActiveTheme as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -11068,29 +11024,15 @@ mod tests {
         ] {
             activity.update(visual, |feed, cx| {
                 let rows = (0..count)
-                    .map(|id| ActivityItem {
-                        id: format!("synthetic-{id}"),
-                        kind: ActivityKind::Other,
-                        label: "Synthetic activity".into(),
-                        meeting: None,
-                        target: None,
-                        state: status,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: String::new(),
-                        },
-                        started_at: broscribe_core::schema::now(),
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                    .map(|id| {
+                        ActivityItem::new(
+                            format!("synthetic-{id}"),
+                            ActivityKind::Other,
+                            "Synthetic activity",
+                            status,
+                            String::new(),
+                            broscribe_core::schema::now(),
+                        )
                     })
                     .collect();
                 feed.set_local_items("synthetic", rows, cx);
@@ -11130,9 +11072,7 @@ mod tests {
 
     #[gpui::test]
     fn r14_activity_dismisses_one_partial_run_and_keeps_the_next(cx: &mut TestAppContext) {
-        use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-        };
+        use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityState};
 
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -11148,28 +11088,15 @@ mod tests {
                 feed.set_local_items(
                     "synthetic-index-rebuild",
                     vec![ActivityItem {
-                        id: "synthetic-index-rebuild".into(),
-                        kind: ActivityKind::SearchRefresh,
-                        label: "Index rebuilt · some updates skipped".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::DoneWithProblems,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Permission denied.".into(),
-                        },
-                        started_at: broscribe_core::schema::now(),
                         failure_attempt: Some(attempt.into()),
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "synthetic-index-rebuild",
+                            ActivityKind::SearchRefresh,
+                            "Index rebuilt · some updates skipped",
+                            ActivityState::DoneWithProblems,
+                            "Permission denied.",
+                            broscribe_core::schema::now(),
+                        )
                     }],
                     cx,
                 );
@@ -11873,28 +11800,19 @@ mod tests {
 
     #[gpui::test]
     fn r101_low_disk_banner_scrolls_by_keyboard_at_largest(cx: &mut TestAppContext) {
-        use crate::daemon::{DaemonClient, EventStream, Transport};
-        use broscribe_ipc::{Call, DiskHealth, DiskLevel, IpcError, RecordingState};
+        use crate::daemon::DaemonClient;
+        use broscribe_ipc::{DiskHealth, DiskLevel, RecordingState};
         use broscribe_platform::fakes::FakeStatusIconPlace;
-        use serde_json::{Value, json};
-
-        struct DetachedAgent;
-        impl Transport for DetachedAgent {
-            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
-                unreachable!("detached test agent")
-            }
-
-            fn call(&self, _: Call) -> Result<Value, IpcError> {
-                Ok(json!({}))
-            }
-        }
+        use serde_json::json;
 
         let _place = FakeStatusIconPlace::new(StatusIconPlace::MenuBar);
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         split_meeting(&state, "Synthetic planning", cx);
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(DetachedAgent), cx));
+        let daemon = cx.update(|cx| {
+            DaemonClient::detached(crate::test_support::FakeTransport::ok(json!({})), cx)
+        });
         daemon.update(cx, |daemon, cx| {
             let mut recording = serde_json::from_value::<RecordingState>(json!({
                 "session_id": "synthetic-disk",
@@ -11990,8 +11908,7 @@ mod tests {
     #[gpui::test]
     fn activity_keeps_progress_and_keyboard_scrolling_at_200_percent(cx: &mut TestAppContext) {
         use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-            ActivityVerb,
+            ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -12006,53 +11923,28 @@ mod tests {
             let start = broscribe_core::schema::now();
             let mut items: Vec<_> = (0..12)
                 .map(|i| ActivityItem {
-                    id: format!("fixture-{i}"),
-                    kind: ActivityKind::Import,
-                    label: format!("Importing the synthetic telescope recording {i}"),
-                    meeting: None,
-                    target: None,
-                    state: ActivityState::Queued,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Queued · 2 jobs ahead".into(),
-                    },
-                    failure_attempt: None,
-                    needs_model: false,
-                    holds_only_copy: false,
-                    started_at: start,
                     actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
-                    session_id: None,
-                    missing_model_id: None,
-                    copy_meta: None,
+                    ..ActivityItem::new(
+                        format!("fixture-{i}"),
+                        ActivityKind::Import,
+                        format!("Importing the synthetic telescope recording {i}"),
+                        ActivityState::Queued,
+                        "Queued · 2 jobs ahead",
+                        start,
+                    )
                 })
                 .collect();
             items.push(ActivityItem {
-                id: "manifest-import-busy".into(),
-                kind: ActivityKind::Import,
-                label: "Import unfinished".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::DoneWithProblems,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "0 imported · 1 still being processed · Run it again later.".into(),
-                },
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: start,
                 actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                expires_at: None,
-                related_meetings: Vec::new(),
                 import_path: Some("synthetic-busy.json".into()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    "manifest-import-busy",
+                    ActivityKind::Import,
+                    "Import unfinished",
+                    ActivityState::DoneWithProblems,
+                    "0 imported · 1 still being processed · Run it again later.",
+                    start,
+                )
             });
             feed.set_local_items("activity-layout-fixture", items, cx);
         });
@@ -12157,8 +12049,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-            ActivityVerb,
+            ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
         };
         use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
         use broscribe_ipc::{DaemonState, Event, StoppedRecording, StoppedRecordingState};
@@ -12176,53 +12067,28 @@ mod tests {
             let start = broscribe_core::schema::now();
             let mut items: Vec<_> = (0..12)
                 .map(|i| ActivityItem {
-                    id: format!("page-fixture-{i}"),
-                    kind: ActivityKind::Import,
-                    label: format!("Importing synthetic sample {i}"),
-                    meeting: None,
-                    target: None,
-                    state: ActivityState::Queued,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Queued · 2 jobs ahead".into(),
-                    },
-                    failure_attempt: None,
-                    needs_model: false,
-                    holds_only_copy: false,
-                    started_at: start,
                     actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
-                    session_id: None,
-                    missing_model_id: None,
-                    copy_meta: None,
+                    ..ActivityItem::new(
+                        format!("page-fixture-{i}"),
+                        ActivityKind::Import,
+                        format!("Importing synthetic sample {i}"),
+                        ActivityState::Queued,
+                        "Queued · 2 jobs ahead",
+                        start,
+                    )
                 })
                 .collect();
             items.push(ActivityItem {
-                id: "page-manifest-busy".into(),
-                kind: ActivityKind::Import,
-                label: "Import unfinished".into(),
-                meeting: None,
-                target: None,
-                state: ActivityState::DoneWithProblems,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: "0 imported · 1 still being processed · Run it again later.".into(),
-                },
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                started_at: start,
                 actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                expires_at: None,
-                related_meetings: Vec::new(),
                 import_path: Some("synthetic-page-busy.json".into()),
-                session_id: None,
-                missing_model_id: None,
-                copy_meta: None,
+                ..ActivityItem::new(
+                    "page-manifest-busy",
+                    ActivityKind::Import,
+                    "Import unfinished",
+                    ActivityState::DoneWithProblems,
+                    "0 imported · 1 still being processed · Run it again later.",
+                    start,
+                )
             });
             feed.set_local_items("activity-page-fixture", items, cx);
         });
@@ -17937,8 +17803,7 @@ fn late() -> String { format!(\"{error}\") }\n";
     #[gpui::test]
     fn sidebar_activity_row_localizes_counts_live(cx: &mut TestAppContext) {
         use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-            ActivityVerb,
+            ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -17953,52 +17818,26 @@ fn late() -> String { format!(\"{error}\") }\n";
                 "fr-activity-fixture",
                 vec![
                     ActivityItem {
-                        id: "fr-running".into(),
-                        kind: ActivityKind::Import,
-                        label: "Synthetic import".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Running,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Running".into(),
-                        },
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        started_at: start,
                         actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "fr-running",
+                            ActivityKind::Import,
+                            "Synthetic import",
+                            ActivityState::Running,
+                            "Running",
+                            start,
+                        )
                     },
                     ActivityItem {
-                        id: "fr-failed".into(),
-                        kind: ActivityKind::Import,
-                        label: "Synthetic import failure".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Failed,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Failed".into(),
-                        },
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        started_at: start,
                         actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "fr-failed",
+                            ActivityKind::Import,
+                            "Synthetic import failure",
+                            ActivityState::Failed,
+                            "Failed",
+                            start,
+                        )
                     },
                 ],
                 cx,
@@ -18019,8 +17858,7 @@ fn late() -> String { format!(\"{error}\") }\n";
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::activity::{
-            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-            ActivityVerb,
+            ActivityAction, ActivityItem, ActivityKind, ActivityState, ActivityVerb,
         };
         use chrono::{DateTime, FixedOffset};
 
@@ -18046,130 +17884,70 @@ fn late() -> String { format!(\"{error}\") }\n";
                 "p3b-groups",
                 vec![
                     ActivityItem {
-                        id: "p3b-failed".into(),
-                        kind: ActivityKind::Import,
-                        label: "Synthetic import failed".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Failed,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "File is unreadable.".into(),
-                        },
-                        started_at: start,
                         failure_attempt: Some("a1".into()),
-                        needs_model: false,
-                        holds_only_copy: false,
                         actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "p3b-failed",
+                            ActivityKind::Import,
+                            "Synthetic import failed",
+                            ActivityState::Failed,
+                            "File is unreadable.",
+                            start,
+                        )
                     },
                     ActivityItem {
-                        id: "daemon-recording:s-live-1".into(),
-                        kind: ActivityKind::Transcription,
-                        label: "Synthetic standup".into(),
-                        meeting: None,
                         target: Some("Synthetic standup".into()),
-                        state: ActivityState::Running,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Recording · 02:15".into(),
-                        },
-                        started_at: start,
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
                         session_id: Some("s-live-1".into()),
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "daemon-recording:s-live-1",
+                            ActivityKind::Transcription,
+                            "Synthetic standup",
+                            ActivityState::Running,
+                            "Recording · 02:15",
+                            start,
+                        )
                     },
                     ActivityItem {
-                        id: "p3b-queued-next".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summarizing standup".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Queued,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Queued".into(),
-                        },
-                        started_at: start,
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
                         copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
                             local_runnable_rank: Some(0),
                             ..Default::default()
                         }),
+                        ..ActivityItem::new(
+                            "p3b-queued-next",
+                            ActivityKind::Summary,
+                            "Summarizing standup",
+                            ActivityState::Queued,
+                            "Queued",
+                            start,
+                        )
                     },
                     ActivityItem {
-                        id: "p3b-queued-ahead".into(),
-                        kind: ActivityKind::Summary,
-                        label: "Summarizing backlog".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::Queued,
-                        confirmation: None,
-                        progress: ActivityProgress {
-                            fraction: None,
-                            words: "Queued".into(),
-                        },
-                        started_at: start,
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
                         copy_meta: Some(broscribe_core::activity::ActivityCopyMeta {
                             local_runnable_rank: Some(2),
                             ..Default::default()
                         }),
+                        ..ActivityItem::new(
+                            "p3b-queued-ahead",
+                            ActivityKind::Summary,
+                            "Summarizing backlog",
+                            ActivityState::Queued,
+                            "Queued",
+                            start,
+                        )
                     },
                     ActivityItem {
-                        id: "p3b-done-default-ts".into(),
-                        kind: ActivityKind::Transcription,
-                        label: "Synthetic done meeting".into(),
-                        meeting: None,
-                        target: None,
-                        state: ActivityState::DoneRecently,
-                        confirmation: None,
-                        progress: ActivityProgress {
+                        progress: broscribe_core::activity::ActivityProgress {
                             fraction: Some(1.0),
                             words: "Transcribed".into(),
                         },
-                        started_at: zero_time,
-                        failure_attempt: None,
-                        needs_model: false,
-                        holds_only_copy: false,
-                        actions: Vec::new(),
-                        expires_at: None,
-                        related_meetings: Vec::new(),
-                        import_path: None,
-                        session_id: None,
-                        missing_model_id: None,
-                        copy_meta: None,
+                        ..ActivityItem::new(
+                            "p3b-done-default-ts",
+                            ActivityKind::Transcription,
+                            "Synthetic done meeting",
+                            ActivityState::DoneRecently,
+                            "",
+                            zero_time,
+                        )
                     },
                 ],
                 cx,
@@ -18313,31 +18091,22 @@ fn late() -> String { format!(\"{error}\") }\n";
             feed.set_local_items(
                 "p3b-groups",
                 vec![ActivityItem {
-                    id: "p3b-discard-fr".into(),
-                    kind: ActivityKind::Transcription,
-                    label: "Failed save".into(),
-                    meeting: None,
                     target: Some("Synthetic standup".into()),
-                    state: ActivityState::Failed,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Failed".into(),
-                    },
-                    started_at: start,
                     failure_attempt: Some("a1".into()),
-                    needs_model: false,
                     holds_only_copy: true,
                     actions: vec![ActivityAction::cli(
                         ActivityVerb::Discard,
                         ["record", "discard", "--session", "s-fr"],
                     )],
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
                     session_id: Some("s-fr".into()),
-                    missing_model_id: None,
-                    copy_meta: None,
+                    ..ActivityItem::new(
+                        "p3b-discard-fr",
+                        ActivityKind::Transcription,
+                        "Failed save",
+                        ActivityState::Failed,
+                        "Failed",
+                        start,
+                    )
                 }],
                 cx,
             );
@@ -18455,9 +18224,7 @@ fn late() -> String { format!(\"{error}\") }\n";
 
     #[gpui::test]
     fn p3b_sidebar_activity_narrow_rail_dots_and_import_runs_subscription(cx: &mut TestAppContext) {
-        use broscribe_core::activity::{
-            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-        };
+        use broscribe_core::activity::{ActivityItem, ActivityKind, ActivityState};
         use gpui::component::ActiveTheme as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -18472,29 +18239,15 @@ fn late() -> String { format!(\"{error}\") }\n";
         );
 
         let activity = state.read_with(visual, |state, _| state.activity().clone());
-        let make_item = |state: ActivityState| ActivityItem {
-            id: "rail-synthetic".into(),
-            kind: ActivityKind::Other,
-            label: "Synthetic".into(),
-            meeting: None,
-            target: None,
-            state,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: String::new(),
-            },
-            started_at: broscribe_core::schema::now(),
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            actions: Vec::new(),
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
+        let make_item = |state: ActivityState| {
+            ActivityItem::new(
+                "rail-synthetic",
+                ActivityKind::Other,
+                "Synthetic",
+                state,
+                String::new(),
+                broscribe_core::schema::now(),
+            )
         };
 
         for (status, expected_colour) in [
