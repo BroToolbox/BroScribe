@@ -2676,7 +2676,12 @@ fn validate_export_file_name(name: &std::ffi::OsStr) -> Result<()> {
         Ok(())
     } else {
         Err(Error::InvalidInput(
-            "Choose a plain filename without folder separators.".into(),
+            if cfg!(windows) {
+                "Choose a plain filename without folder separators or colons."
+            } else {
+                "Choose a plain filename without folder separators."
+            }
+            .into(),
         ))
     }
 }

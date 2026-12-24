@@ -16279,6 +16279,8 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
     };
     let first_id = import_distinct("f33-queued-1.wav", 0.14);
     let second_id = import_distinct("f33-queued-2.wav", 0.28);
+    let third_id = import_distinct("f33-queued-3.wav", 0.42);
+    let fourth_id = import_distinct("f33-queued-4.wav", 0.56);
 
     let summary_reply = serde_json::json!({
         "title": null,
@@ -16404,12 +16406,89 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
         job2.attempts >= broscribe_core::queue::MAX_ATTEMPTS,
         "template_changed must fail terminally without retrying: {job2:?}"
     );
+    let job2_err = job2
+        .error
+        .as_deref()
+        .expect("terminal template_changed failure should record its message");
+    assert!(
+        job2_err.contains("The summary template changed"),
+        "expected template-changed error message on failed job: {job2_err}"
+    );
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
         "provider must not be contacted after a body-only template edit"
     );
     assert!(lib.load_meeting(&second_id).unwrap().enrichment.is_none());
+
+    // Part C: queue with no default template saved, then configure a default
+    // template before worker claim; the queued job stays pinned to Standard
+    // (`""`) and completes cleanly instead of failing with `template_changed`.
+    f.json(&["enrich", "template", "clear"]);
+    let queued_third = f.json(&["enrich", third_id.as_str(), "--queue"]);
+    let job3_id = JobId::parse(queued_third["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!(queue.get(&job3_id).unwrap().input["template"], "");
+
+    f.json(&["enrich", "template", "set", "weekly-queued"]);
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        queue.get(&job3_id).is_err() || queue.get(&job3_id).unwrap().state == JobState::Done,
+        "job queued with no default template should finish with Standard even after a default is set"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !payloads.lock().unwrap()[1].contains("Edited queued instructions."),
+        "pinned Standard job must not send a default template added after queuing"
+    );
+    assert_eq!(
+        lib.load_meeting(&third_id)
+            .unwrap()
+            .enrichment
+            .expect("third meeting should complete with Standard summary")
+            .summary,
+        "Queued standard fallback summary."
+    );
+
+    // Part D: a hand-edited invalid `[enrichment] default_template` in
+    // config.toml falls back cleanly to Standard when queuing without an
+    // explicit flag, while explicit `--template "Weekly Notes"` stays refused.
+    Config::update(&f.data_dir(), |config| {
+        config.enrichment.default_template = Some("Weekly Notes".into());
+        Ok(())
+    })
+    .unwrap();
+    let (code, bad_explicit) = json_fail(
+        &f,
+        &[
+            "enrich",
+            fourth_id.as_str(),
+            "--queue",
+            "--template",
+            "Weekly Notes",
+        ],
+    );
+    assert_eq!(code, 1, "{bad_explicit}");
+    assert_eq!(bad_explicit["error"]["code"], "invalid_input");
+
+    let queued_fourth = f.json(&["enrich", fourth_id.as_str(), "--queue"]);
+    let job4_id = JobId::parse(queued_fourth["job_id"].as_str().unwrap()).unwrap();
+    assert_eq!(queue.get(&job4_id).unwrap().input["template"], "");
+    let (code, _out, err) = f.run(&["queue", "work", "--once"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        queue.get(&job4_id).is_err() || queue.get(&job4_id).unwrap().state == JobState::Done,
+        "hand-edited invalid default_template should queue and run as Standard"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        lib.load_meeting(&fourth_id)
+            .unwrap()
+            .enrichment
+            .expect("fourth meeting should complete with Standard fallback")
+            .summary,
+        "Queued standard fallback summary."
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));

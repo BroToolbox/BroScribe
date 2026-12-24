@@ -884,16 +884,16 @@ fn queue(
                 .load_meeting(&id)?
                 .enrichment
                 .map(|result| result.created_at);
-            // Carry a resolved default template ID so deleting it before worker
-            // claim still routes through the documented Standard fallback.
-            let queued_template = a.template_choice().or(tpl.id.as_deref());
+            // Pin the resolved template choice (including Standard `""`) so
+            // config edits before worker claim keep what was queued while a
+            // deleted template still falls back to Standard.
             let job = enqueue_enrich_request(
                 tx,
                 &id,
                 a.provider.as_deref(),
                 a.model.as_deref(),
                 instructions,
-                queued_template,
+                Some(tpl.pinned_choice()),
                 Some(&confirmation),
                 Some(tpl.digest.as_str()),
             )?;

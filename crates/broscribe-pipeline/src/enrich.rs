@@ -239,6 +239,12 @@ impl<'a> ResolvedTemplate<'a> {
         let (id, name) = match self {
             Self::Standard => (None, None),
             Self::Loaded(template) => (Some(template.id.clone()), Some(template.name.clone())),
+            // A hand-edited invalid `[enrichment] default_template` in config.toml
+            // cannot be stored in `EnrichJobInput::template` and can never load a
+            // template file, so pin the run cleanly to the Standard summary.
+            Self::Unavailable(id, _) if templates::validate_id(id).is_err() => {
+                return Self::Standard.snapshot();
+            }
             Self::Unavailable(id, _) => (Some((*id).to_owned()), None),
         };
         Ok(TemplateSnapshot {
@@ -272,19 +278,6 @@ pub fn resolve_template_snapshot(
     data_dir: &Path,
 ) -> Result<TemplateSnapshot> {
     ResolvedTemplate::load(job, config, data_dir).snapshot()
-}
-
-/// The template a summary follows: the job's own (`""`: the Standard
-/// summary), else the saved default `[enrichment] default_template`, read
-/// when the job starts. A template that cannot be loaded (deleted since it
-/// was chosen) yields `None` and a note saying the Standard summary was
-/// used instead; a run never fails for it.
-pub fn effective_template(
-    job: Option<&str>,
-    config: &Config,
-    data_dir: &Path,
-) -> (Option<Template>, Option<String>) {
-    ResolvedTemplate::load(job, config, data_dir).into_effective()
 }
 
 /// Enqueues one automatic enrichment pass (the `auto_enrich` policy queued
@@ -577,7 +570,7 @@ pub fn parse_job_input(input: &Value) -> Result<EnrichJobInput> {
 
 /// Opens the providers `config` and `registry` (read when the job started)
 /// allow and runs [`enrich_published`] with the [`effective_instructions`]
-/// and [`effective_template`].
+/// and [`ResolvedTemplate`].
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
     env: &Env<'_>,
@@ -1148,7 +1141,7 @@ pub fn open_llm_providers_at(
 
 /// Enriches one meeting with `providers` (in fallback order) and the user's
 /// `instructions` and `template` (already resolved, see
-/// [`effective_instructions`] and [`effective_template`]).
+/// [`effective_instructions`] and [`ResolvedTemplate`]).
 /// Inference runs outside the lock; the result is committed through
 /// [`publish`] in one short write that re-reads the meeting and preserves
 /// what the user set meanwhile. Stops with `interrupted` once `cancelled`
@@ -3692,27 +3685,35 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         let name = |t: Option<Template>| t.map(|t| t.id);
+        let resolve = |job: Option<&str>, cfg: &Config| {
+            ResolvedTemplate::load(job, cfg, dir.path()).into_effective()
+        };
         // No default: the standard summary, silently.
-        assert_eq!(effective_template(None, &config, dir.path()), (None, None));
+        assert_eq!(resolve(None, &config), (None, None));
         config.enrichment.default_template = Some("meeting-notes".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!(name(template), Some("meeting-notes".into()));
         assert_eq!(note, None);
         // The job's own wins; an empty one is the standard summary.
-        let (template, _) = effective_template(Some("bant"), &config, dir.path());
+        let (template, _) = resolve(Some("bant"), &config);
         assert_eq!(name(template), Some("bant".into()));
-        assert_eq!(
-            effective_template(Some(""), &config, dir.path()),
-            (None, None)
-        );
+        assert_eq!(resolve(Some(""), &config), (None, None));
         // A template deleted since it was chosen: the standard summary and a
         // note, never an error.
-        let (template, note) = effective_template(Some("gone"), &config, dir.path());
+        let (template, note) = resolve(Some("gone"), &config);
         assert_eq!(template, None);
         assert!(note.unwrap().contains("template gone is unavailable"));
         config.enrichment.default_template = Some("gone".into());
-        let (template, note) = effective_template(None, &config, dir.path());
+        let (template, note) = resolve(None, &config);
         assert_eq!((template, note.is_some()), (None, true));
+        // A hand-edited invalid default_template in config.toml pins cleanly to
+        // Standard instead of failing EnrichJobInput::check with invalid_input.
+        let standard = resolve_template_snapshot(Some(""), &config, dir.path()).unwrap();
+        config.enrichment.default_template = Some("Weekly Notes".into());
+        let invalid_default = resolve_template_snapshot(None, &config, dir.path()).unwrap();
+        assert_eq!(invalid_default.id, None);
+        assert_eq!(invalid_default.pinned_choice(), "");
+        assert_eq!(invalid_default.digest, standard.digest);
         // The choice travels in the job input; an invalid ID is refused.
         let fx = Fixture::new();
         let id = add_meeting(&fx);
