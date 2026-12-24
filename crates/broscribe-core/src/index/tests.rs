@@ -1232,7 +1232,6 @@ fn windows_are_indexed_and_pending_until_cached() {
             && p.text == w.text));
     }
     assert_eq!(idx.pending_windows("m", Some(&mid(M2))).unwrap().len(), 2);
-    assert_eq!(idx.text_hashes().unwrap().len(), 6);
     drop(idx);
 
     // Cached texts are no longer pending for that model only.

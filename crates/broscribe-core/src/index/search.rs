@@ -20,7 +20,7 @@ use super::page::{
 use super::schema::{INDEX_V18_VERSION, PERSON_CRM_VERSION, REVIEW_EVIDENCE_VERSION};
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
-use super::{Index, db, enum_str, fold, projection_json, text_hashes};
+use super::{Index, db, enum_str, fold, projection_json};
 use crate::names::fold_search_text;
 use crate::ops::{CheckEvidence, GroupEvidence, ReviewAudio, ReviewEvidence};
 use crate::render::{NameStyle, display_speaker_label, machine_unnamed_speaker_label, voice_label};
@@ -2090,11 +2090,6 @@ impl Index {
             )
             .optional()
             .map_err(db)
-    }
-
-    /// Every distinct window text hash in the index.
-    pub fn text_hashes(&self) -> Result<HashSet<String>> {
-        text_hashes(&self.conn)
     }
 
     /// Distinct non-empty window texts (of one meeting, or all) without a

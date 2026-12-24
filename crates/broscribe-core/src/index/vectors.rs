@@ -183,20 +183,14 @@ impl VectorCache {
 
     /// Deletes every entry (any model) whose `text_sha256` does not appear in
     /// the `windows` table of `index_path`, using a read-only `ATTACH` and an
-    /// in-SQLite anti-join against `idx.windows(text_sha256)` (`windows_text`)
-    /// so large libraries never allocate a full `HashSet<String>` of all
+    /// in-SQLite covering-index `EXCEPT` against `idx.windows(text_sha256)`
+    /// (`windows_text`), so large libraries never allocate a full `HashSet` of
     /// window hashes in RAM and never take a WAL write lock on `index_path`.
     pub(crate) fn prune_against_index(
         &mut self,
         _tx: &WriteTx<'_>,
         index_path: &Path,
     ) -> Result<usize> {
-        if index_path.to_str().is_none() {
-            return Err(Error::InvalidInput(format!(
-                "index path is not valid UTF-8: {}",
-                index_path.display()
-            )));
-        }
         if !index_path.is_file() {
             return Err(Error::NotFound(index_path.display().to_string()));
         }
@@ -204,53 +198,21 @@ impl VectorCache {
             .execute("ATTACH DATABASE ?1 AS idx", [readonly_uri(index_path)])
             .map_err(db)?;
         let result = (|| {
-            // Prefer an ordered covering-index `EXCEPT` merge between
-            // `main.vectors_text` and `idx.windows_text` so pruning avoids
-            // scanning the inline vector B-tree or probing `windows` per row.
-            let can_merge_diff = (|| -> rusqlite::Result<bool> {
-                let has_vec: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = 'vectors_text')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let has_win: bool = self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM idx.sqlite_master WHERE type = 'index' AND name = 'windows_text')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok(has_vec && has_win)
-            })()
-            .map_err(db)?;
-
             // Check before acquiring a write transaction so no-op prunes avoid
-            // locking and fsyncing.
-            let has_stale: bool = if can_merge_diff {
-                self.conn
-                    .query_row(
-                        "SELECT EXISTS(
-                             SELECT text_sha256 FROM main.vectors INDEXED BY vectors_text
-                             EXCEPT
-                             SELECT text_sha256 FROM idx.windows INDEXED BY windows_text
-                         )",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(db)?
-            } else {
-                self.conn
-                    .query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM main.vectors
-                             WHERE NOT EXISTS (
-                                 SELECT 1 FROM idx.windows w
-                                 WHERE w.text_sha256 = main.vectors.text_sha256
-                             )
-                         )",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(db)?
-            };
+            // locking and fsyncing. `open_conn` always creates `vectors_text`
+            // and writer opens always create `windows_text`.
+            let has_stale: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT text_sha256 FROM main.vectors INDEXED BY vectors_text
+                         EXCEPT
+                         SELECT text_sha256 FROM idx.windows INDEXED BY windows_text
+                     )",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
             if !has_stale {
                 return Ok(0);
             }
@@ -258,8 +220,8 @@ impl VectorCache {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db)?;
-            let removed = if can_merge_diff {
-                t.execute(
+            let removed = t
+                .execute(
                     "DELETE FROM main.vectors
                      WHERE text_sha256 IN (
                          SELECT text_sha256 FROM main.vectors INDEXED BY vectors_text
@@ -268,17 +230,7 @@ impl VectorCache {
                      )",
                     [],
                 )
-                .map_err(db)?
-            } else {
-                t.execute(
-                    "DELETE FROM main.vectors
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM idx.windows w WHERE w.text_sha256 = main.vectors.text_sha256
-                     )",
-                    [],
-                )
-                .map_err(db)?
-            };
+                .map_err(db)?;
             if removed > 0 {
                 schema::bump_revision(&t)?;
             }
@@ -287,52 +239,6 @@ impl VectorCache {
         })();
         let _ = self.conn.execute("DETACH DATABASE idx", []);
         result
-    }
-
-    /// Deletes every entry (any model) whose text hash is not in
-    /// `referenced` (the hashes of the index's windows); returns the count.
-    /// Streams keys without buffering kept rows and bumps the vector revision
-    /// only when rows were actually deleted.
-    pub fn prune(&mut self, _tx: &WriteTx<'_>, referenced: &HashSet<String>) -> Result<usize> {
-        let t = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        let mut to_delete: Vec<(String, String)> = Vec::new();
-        {
-            let mut stmt = t
-                .prepare("SELECT model, text_sha256 FROM vectors")
-                .map_err(db)?;
-            let mut rows = stmt.query([]).map_err(db)?;
-            while let Some(r) = rows.next().map_err(db)? {
-                let hash_ref = r
-                    .get_ref(1)
-                    .map_err(db)?
-                    .as_str()
-                    .map_err(|e| Error::Internal(format!("vectors: {e}")))?;
-                if !referenced.contains(hash_ref) {
-                    let model: String = r.get(0).map_err(db)?;
-                    to_delete.push((model, hash_ref.to_owned()));
-                }
-            }
-        }
-        if to_delete.is_empty() {
-            return Ok(0);
-        }
-        let mut removed = 0;
-        {
-            let mut del = t
-                .prepare_cached("DELETE FROM vectors WHERE model = ?1 AND text_sha256 = ?2")
-                .map_err(db)?;
-            for (model, hash) in &to_delete {
-                removed += del.execute(params![model, hash]).map_err(db)?;
-            }
-        }
-        if removed > 0 {
-            schema::bump_revision(&t)?;
-        }
-        t.commit().map_err(db)?;
-        Ok(removed)
     }
 
     /// Number of entries for `model`, or for every model with `None`.
@@ -544,7 +450,7 @@ fn dot_blob_scalar(blob: &[u8], q: &[f32]) -> f32 {
 /// `file:` URI of `path` opened read-only, for `ATTACH`.
 pub(super) fn readonly_uri(path: &Path) -> String {
     let mut uri = String::from("file:");
-    for b in path.to_string_lossy().bytes() {
+    for &b in path.as_os_str().as_encoded_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
             uri.push(char::from(b));
         } else {
@@ -666,7 +572,7 @@ mod tests {
     use crate::Library;
 
     #[test]
-    fn insert_present_get_and_prune() {
+    fn insert_present_and_get() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let mut cache = VectorCache::open(lib.root()).unwrap();
@@ -684,23 +590,17 @@ mod tests {
         assert_eq!(cache.get("m", "a").unwrap(), Some(vec![0.6, 0.8]));
         assert_eq!(cache.count(None).unwrap(), 3);
 
-        let referenced = HashSet::from(["b".to_owned()]);
-        let removed = lib.write(|tx| cache.prune(tx, &referenced)).unwrap();
-        assert_eq!(removed, 2);
-        assert_eq!(cache.count(Some("m")).unwrap(), 1);
-        assert_eq!(cache.get("other", "a").unwrap(), None);
-
         let err = lib
             .write(|tx| cache.insert(tx, "m", &[("x".into(), vec![f32::NAN])]))
             .unwrap_err();
         assert_eq!(err.code(), "inference");
         // The failed batch left nothing behind.
-        assert_eq!(cache.count(Some("m")).unwrap(), 1);
+        assert_eq!(cache.count(Some("m")).unwrap(), 2);
         drop(cache);
         // Survives reopening.
         assert_eq!(
             VectorCache::open(lib.root()).unwrap().count(None).unwrap(),
-            1
+            3
         );
     }
 
@@ -710,6 +610,16 @@ mod tests {
             readonly_uri(Path::new("/a b/c?#%.sqlite")),
             "file:/a%20b/c%3F%23%25.sqlite?mode=ro"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_uri_preserves_non_utf8_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = Path::new(OsStr::from_bytes(b"/a/\xff/idx.sqlite"));
+        assert_eq!(readonly_uri(path), "file:/a/%FF/idx.sqlite?mode=ro");
     }
 
     #[test]
@@ -739,7 +649,13 @@ mod tests {
         .unwrap();
         lib.write(|tx| crate::index::Index::rebuild(tx)).unwrap();
         let mut idx = crate::index::Index::open(lib.root()).unwrap();
-        let kept_hash = idx.text_hashes().unwrap().into_iter().next().unwrap();
+        let kept_hash = idx
+            .pending_windows("m", None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .text_sha256;
 
         let mut cache = VectorCache::open(lib.root()).unwrap();
         lib.write(|tx| {
@@ -778,23 +694,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_utf8_library_path_falls_back_cleanly_for_rebuild_and_prune() {
+    fn non_utf8_library_path_prunes_via_attach() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt as _;
 
         let tmp = tempfile::tempdir().unwrap();
-        // Verify prune_against_index rejects non-UTF-8 paths explicitly so
-        // Index::rebuild and Index::prune_vectors take the hash-set fallback.
+        // A missing non-UTF-8 path reaches the file check rather than being
+        // rejected as non-UTF-8.
         let lib_utf8 = Library::open(tmp.path().join("utf8")).unwrap();
         let mut cache = VectorCache::open(lib_utf8.root()).unwrap();
         let bad = tmp.path().join(OsStr::from_bytes(b"idx-\xff.sqlite"));
         let err = lib_utf8
             .write(|tx| cache.prune_against_index(tx, &bad))
             .unwrap_err();
-        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(err.code(), "not_found");
 
         // On Unix filesystems that allow non-UTF-8 paths (e.g. Linux ext4/tmpfs),
-        // also exercise full Index::rebuild and Index::prune_vectors end-to-end.
+        // also exercise direct ATTACH pruning, Index::rebuild, and prune_vectors.
         let non_utf8_root = tmp.path().join(OsStr::from_bytes(b"lib-\xff"));
         match fs::create_dir(&non_utf8_root) {
             Ok(()) => {}
@@ -825,7 +741,13 @@ mod tests {
         .unwrap();
         lib.write(|tx| crate::index::Index::rebuild(tx)).unwrap();
         let mut idx = crate::index::Index::open(lib.root()).unwrap();
-        let kept_hash = idx.text_hashes().unwrap().into_iter().next().unwrap();
+        let kept_hash = idx
+            .pending_windows("m", None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .text_sha256;
         let mut cache = VectorCache::open(lib.root()).unwrap();
         lib.write(|tx| {
             cache.insert(
