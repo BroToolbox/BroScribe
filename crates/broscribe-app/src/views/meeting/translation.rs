@@ -172,6 +172,7 @@ impl MeetingView {
             }
         }
         self.close_merge(cx);
+        self.clear_uncommitted_line_clip(cx);
     }
 
     pub(super) fn select_translation(

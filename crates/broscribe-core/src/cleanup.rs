@@ -168,13 +168,13 @@ pub fn record_journal_metadata_mark_checked(
     })
 }
 pub use removal::{
-    ADVICE, CaptureFiles, DISCARD_CONFIRM_ADVICE, DISMISS_ONLY, Doubt, FileIdentity, FileVersion,
-    LEGACY_AUDIO_LEFT_MESSAGE, LEGACY_MEETING_LEDGER_ADVICE, LEGACY_RECORDING_LEDGER_ADVICE, Left,
-    LeftItem, MEETING_LEDGER_ADVICE, OTHER_PROFILE, OpenPlaybackCache, PENDING, PENDING_FILE,
-    PendingEntry, PendingItem, PreparedFile, RECORDING_LEDGER_ADVICE, RESTORE_LEDGER_ADVICE,
-    Removal, Removed, StoreRoot, Target, clear_pending, dismiss, dismiss_foreign, file_identity,
-    pending_entries, pending_entry, put_pending, put_pending_batch, remove,
-    remove_reporting_progress,
+    ADVICE, CaptureFiles, CheckedExportDir, DISCARD_CONFIRM_ADVICE, DISMISS_ONLY, Doubt,
+    FileIdentity, FileVersion, LEGACY_AUDIO_LEFT_MESSAGE, LEGACY_MEETING_LEDGER_ADVICE,
+    LEGACY_RECORDING_LEDGER_ADVICE, Left, LeftItem, MEETING_LEDGER_ADVICE, OTHER_PROFILE,
+    OpenPlaybackCache, PENDING, PENDING_FILE, PendingEntry, PendingItem, PreparedFile,
+    RECORDING_LEDGER_ADVICE, RESTORE_LEDGER_ADVICE, Removal, Removed, StoreRoot, Target,
+    clear_pending, dismiss, dismiss_foreign, file_identity, pending_entries, pending_entry,
+    put_pending, put_pending_batch, remove, remove_reporting_progress,
 };
 pub(crate) use removal::{
     DiscardStatusMap, discard_dismissals, discard_status, discard_status_map, dismissed_at,
@@ -1598,6 +1598,10 @@ mod tests {
             (
                 "broscribe-core/src/cleanup/removal.rs",
                 "pub fn publish_verified_file(",
+            ),
+            (
+                "broscribe-core/src/cleanup/removal.rs",
+                "pub fn write_new_private_file(",
             ),
             ("broscribe-core/src/library.rs", "pub fn save_meeting("),
             (

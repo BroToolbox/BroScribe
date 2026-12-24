@@ -574,6 +574,15 @@ impl MainWindow {
                         this.library
                             .update(cx, |view, cx| view.show_without_summary(today, window, cx));
                     }
+                    if let crate::state::AppEvent::OpenTopicMeetings(topic) = event {
+                        this.go(Route::Meetings, cx);
+                        // Restore the destination before applying the topic filter so history
+                        // records the meeting we left and the filtered list replaces any old filter.
+                        this.sync_route(window, cx);
+                        this.library.update(cx, |view, cx| {
+                            view.show_topic_meetings(topic.clone(), window, cx)
+                        });
+                    }
                     if let crate::state::AppEvent::ConfirmRetriedDeletion {
                         id,
                         recording_plan,

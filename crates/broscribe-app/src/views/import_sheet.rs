@@ -30,11 +30,11 @@ mod transcript;
 
 use broscribe_platform::ui::{ImportFileDrop, ImportPathPicker, ImportPathRequest};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime};
-use flow::{Flow, ResultAction};
+use flow::{Flow, RESULT_PAGE, ResultAction, ResultFind};
 use gpui::component::Sizable as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::combobox::{Combobox, ComboboxState};
-use gpui::component::input::InputState;
+use gpui::component::input::{InputEvent, InputState};
 use gpui::component::searchable_list::{SearchableListDelegate, SearchableListItem};
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::component::{IndexPath, Root, WindowExt as _};
@@ -1643,6 +1643,8 @@ pub struct ImportSheet {
     language_focus: Rc<RefCell<Option<FocusHandle>>>,
     body_scroll: gpui::ScrollHandle,
     text_scroll: gpui::ScrollHandle,
+    result_find: Entity<InputState>,
+    _result_find_subscription: gpui::Subscription,
     paths_list_state: gpui::ListState,
     paths_list_keys: Vec<PathBuf>,
     paths_list_stamp: Option<(u64, bool, bool, Locale)>,
@@ -1700,6 +1702,16 @@ impl ImportSheet {
                         cx,
                     )
                 });
+                this.result_find.update(cx, |input, cx| {
+                    input.set_placeholder(
+                        i18n::t(Key::MeetingTranscriptFindInTranscript, cx),
+                        window,
+                        cx,
+                    )
+                });
+                if matches!(this.flow, Flow::Result { .. }) {
+                    this.update_result_find(cx);
+                }
                 if !this.errors.is_empty() {
                     this.errors = this
                         .form(cx)
@@ -1747,6 +1759,16 @@ impl ImportSheet {
         })
         .detach();
         let language = cx.new(|cx| InputState::new(window, cx).default_value(default_language));
+        let result_find = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(Key::MeetingTranscriptFindInTranscript, cx))
+        });
+        let result_find_subscription =
+            cx.subscribe_in(&result_find, window, |this, _, ev, _, cx| match ev {
+                InputEvent::Change => this.update_result_find(cx),
+                InputEvent::PressEnter { shift, .. } => this.step_result_find(!shift, cx),
+                _ => {}
+            });
         let runs = ImportRuns::global(cx);
         let runs_subscription = cx.observe(&runs, |this, _, cx| this.runs_changed(cx));
         let mut sheet = Self {
@@ -1771,6 +1793,8 @@ impl ImportSheet {
             language_focus: Rc::default(),
             body_scroll: gpui::ScrollHandle::new(),
             text_scroll: gpui::ScrollHandle::new(),
+            result_find,
+            _result_find_subscription: result_find_subscription,
             paths_list_state: kit::list_state(gpui::ListAlignment::Top, gpui::px(200.))
                 .with_uniform_item_height(gpui::px(60.)),
             paths_list_keys: Vec::new(),
@@ -2025,6 +2049,22 @@ impl ImportSheet {
     }
 
     fn cancel_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.flow, Flow::Result { .. })
+            && self
+                .result_find
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if !self.result_find.read(cx).value().is_empty() {
+                self.result_find
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.update_result_find(cx);
+            }
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         // Only the explicit “Transcribe another file” button discards the
         // result while staying on the page.
         if let Flow::Result { action, .. } = &mut self.flow

@@ -290,7 +290,7 @@ pub fn run(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
-    run_inner(args, deps, None, EnvSelectors::Process, out, err)
+    run_inner(args, deps, None, None, EnvSelectors::Process, out, err)
 }
 
 /// Fast path for plain `broscribe version` / `--version` / `-V` invocations so
@@ -333,7 +333,7 @@ pub fn run_isolated(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
-    run_inner(args, deps, None, EnvSelectors::Ignore, out, err)
+    run_inner(args, deps, None, None, EnvSelectors::Ignore, out, err)
 }
 
 /// Runs one command with `input` supplying stdin (used by integration tests to
@@ -348,7 +348,29 @@ pub fn run_with_input(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
-    run_inner(args, deps, input, EnvSelectors::Ignore, out, err)
+    run_inner(args, deps, input, None, EnvSelectors::Ignore, out, err)
+}
+
+/// Runs one command with `input` and an injectable cooperative cancellation flag
+/// (used by integration tests to deterministically test pre-publication cancel).
+#[doc(hidden)]
+pub fn run_with_input_and_cancel(
+    args: Vec<OsString>,
+    deps: &Deps,
+    input: Option<String>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    run_inner(
+        args,
+        deps,
+        input,
+        Some(cancel),
+        EnvSelectors::Ignore,
+        out,
+        err,
+    )
 }
 
 /// A parsed CLI invocation ready for [`run_parsed`], allowing the binary
@@ -395,13 +417,14 @@ pub fn run_parsed(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
-    run_parsed_inner(parsed.0, deps, None, EnvSelectors::Process, out, err)
+    run_parsed_inner(parsed.0, deps, None, None, EnvSelectors::Process, out, err)
 }
 
 fn run_inner(
     args: Vec<OsString>,
     deps: &Deps,
     input: Option<String>,
+    request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     env_selectors: EnvSelectors,
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
@@ -410,13 +433,14 @@ fn run_inner(
         Ok(parsed) => parsed.0,
         Err(code) => return code,
     };
-    run_parsed_inner(cli, deps, input, env_selectors, out, err)
+    run_parsed_inner(cli, deps, input, request_cancel, env_selectors, out, err)
 }
 
 fn run_parsed_inner(
     cli: cli::Cli,
     deps: &Deps,
     input: Option<String>,
+    request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     env_selectors: EnvSelectors,
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
@@ -506,6 +530,7 @@ fn run_parsed_inner(
         |ctx| {
             ctx.env_selectors = env_selectors;
             ctx.request_input = input;
+            ctx.request_cancel = request_cancel;
             match cmd::dispatch(ctx, cli.command) {
                 Ok(()) => ctx.exit_code.unwrap_or(0),
                 Err(e) => {
@@ -675,9 +700,16 @@ impl Ctx<'_> {
         &self,
         flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
-        let (flag, token) = (flag.clone(), self.request_token.clone());
+        let (flag, req_cancel, token) = (
+            flag.clone(),
+            self.request_cancel.clone(),
+            self.request_token.clone(),
+        );
         std::sync::Arc::new(move || {
             flag.load(std::sync::atomic::Ordering::SeqCst)
+                || req_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
                 || token.as_ref().is_some_and(mcp::Cancel::is_cancelled)
         })
     }
@@ -1113,7 +1145,7 @@ mod tests {
         FakeTrustStore,
     };
 
-    fn deps() -> Deps {
+    pub(crate) fn deps() -> Deps {
         Deps {
             paths: Box::new(FakePaths::new("/nonexistent/broscribe-test")),
             updates: crate::UpdateDeps::with_transport(

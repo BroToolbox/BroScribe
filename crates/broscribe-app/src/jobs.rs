@@ -2643,6 +2643,35 @@ impl CliRunner {
         Ok(reply)
     }
 
+    /// Deliver one newline-terminated spec line on stdin, then pass the open
+    /// pipe to `keep_stdin` (closing the pipe signals cooperative cancellation
+    /// without killing the child).
+    pub(crate) fn run_blocking_cooperative_stdin(
+        &self,
+        args: &[OsString],
+        spec_line: &[u8],
+        keep_stdin: impl FnOnce(ChildStdin),
+    ) -> std::result::Result<serde_json::Value, CliError> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return self.run_fake(fake.as_ref(), args, Some(spec_line), None::<fn(&[u8])>);
+        }
+        let mut sent = Ok(());
+        let reply = self.run_blocking_cooperative(
+            args,
+            |mut pipe| {
+                use std::io::Write as _;
+                sent = pipe.write_all(spec_line).and_then(|()| pipe.flush());
+                if sent.is_ok() {
+                    keep_stdin(pipe);
+                }
+            },
+            |_| {},
+        )?;
+        sent.map_err(|_| CliError::new("io", "Could not send the clip options."))?;
+        Ok(reply)
+    }
+
     fn run_blocking_cooperative_unlogged(
         &self,
         args: &[OsString],
