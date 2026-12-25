@@ -3371,3 +3371,138 @@ fn malformed_last_modified_is_ignored_on_write_and_invalidates_cached_feed() {
     let req = &world.transport.recorded_requests()[before];
     assert_eq!(req.if_modified_since.as_deref(), Some(valid_lm));
 }
+
+#[cfg(unix)]
+#[test]
+fn persisted_installed_inventory_matches_across_shifted_unix_volume() {
+    let world = World::new();
+    world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));
+    let mut updater = world.updater();
+    let expected = expect(&stage(&world, &mut updater));
+    let lease = world.admission.acquire().unwrap();
+    updater.install(&expected, &*lease, &Cancel::new()).unwrap();
+    updater.confirm().unwrap();
+
+    // Simulate a reboot that shifts Unix st_dev in the persisted inventory.
+    let record = world.state.join("installed-inventory.json");
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let shifted_volume = raw["directory"]["volume"].as_u64().unwrap() ^ 1;
+    raw["directory"]["volume"] = json!(shifted_volume);
+    std::fs::write(&record, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    // External tampering changes build-info.json, forcing InstalledInventory::applies
+    // to match via the persisted DirectoryIdentity even across a shifted st_dev.
+    let info = world.root.join("build-info.json");
+    std::fs::write(&info, build_info(&identity("1.1.0", 111))).unwrap();
+    let error = broscribe_updates::removal_inventory(
+        &world.root,
+        std::slice::from_ref(&world.state),
+        &world.platform,
+    )
+    .err()
+    .expect("shifted Unix st_dev must still match persisted inventory and catch tampering");
+    assert_eq!(error.code(), codes::INSTALLATION_CHANGED_OUTSIDE);
+
+    // Symlinked parent (like macOS /tmp -> /private/tmp) still resolves parent volume.
+    let apps_link = world.temp.path().join("apps-link");
+    std::os::unix::fs::symlink(&world.apps, &apps_link).unwrap();
+    let linked_root = apps_link.join("BroScribe.app");
+    let error = broscribe_updates::removal_inventory(
+        &linked_root,
+        std::slice::from_ref(&world.state),
+        &world.platform,
+    )
+    .err()
+    .expect("symlinked parent must resolve via stable_path for persisted directory match");
+    assert_eq!(error.code(), codes::INSTALLATION_CHANGED_OUTSIDE);
+
+    // A recreated/swapped directory gets a new inode and must NOT match the old inventory.
+    let hold = world.temp.path().join("hold-root");
+    std::fs::rename(&world.root, &hold).unwrap();
+    FakeUpdatePlatform::write_payload(&world.root, &identity("1.1.0", 111), SIGNER).unwrap();
+    assert!(
+        broscribe_updates::removal_inventory(
+            &world.root,
+            std::slice::from_ref(&world.state),
+            &world.platform,
+        )
+        .unwrap()
+        .is_none(),
+        "recreated directory must not match persisted inventory"
+    );
+
+    // A symlink at the installation root itself must never be canonicalized to match.
+    std::fs::remove_dir_all(&world.root).unwrap();
+    std::os::unix::fs::symlink(&hold, &world.root).unwrap();
+    assert!(
+        broscribe_updates::removal_inventory(
+            &world.root,
+            std::slice::from_ref(&world.state),
+            &world.platform,
+        )
+        .unwrap()
+        .is_none(),
+        "symlink at installation root must not match persisted inventory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_deletion_record_matches_across_shifted_unix_volume() {
+    let world = World::new();
+    world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));
+    let mut updater = world.updater();
+    let expected = expect(&stage(&world, &mut updater));
+    let lease = world.admission.acquire().unwrap();
+    let installed = updater.install(&expected, &*lease, &Cancel::new()).unwrap();
+    let previous = installed.previous.parent().unwrap();
+    let tombstone = world.staging().join("deleting-previous");
+    std::fs::rename(previous, &tombstone).unwrap();
+    let bundle = tombstone.join("BroScribe.app");
+    // Remove build-info.json so only the persisted DeletionRecord authorizes resuming deletion.
+    std::fs::remove_file(bundle.join("build-info.json")).unwrap();
+
+    let mut slot_id = world
+        .platform
+        .directory_identity(&tombstone)
+        .unwrap()
+        .unwrap();
+    let mut release_id = world.platform.directory_identity(&bundle).unwrap().unwrap();
+    slot_id.volume ^= 1;
+    release_id.volume ^= 1;
+    let record = world.staging().join("deleting-previous.json");
+    std::fs::write(
+        &record,
+        serde_json::to_vec(&json!({
+            "slot": slot_id,
+            "release": release_id,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(updater);
+
+    // Negative 1: a recreated release directory inside the tombstone is rejected.
+    let hold_bundle = world.temp.path().join("hold-bundle");
+    std::fs::rename(&bundle, &hold_bundle).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("keep"), "unrelated").unwrap();
+    let error = world.updater().confirm().unwrap_err();
+    assert_eq!(error.code(), codes::RELEASE_TREE_UNSAFE);
+    assert!(bundle.join("keep").is_file());
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::rename(&hold_bundle, &bundle).unwrap();
+
+    // Negative 2: a recreated tombstone slot directory is rejected.
+    let hold_slot = world.temp.path().join("hold-slot");
+    std::fs::rename(&tombstone, &hold_slot).unwrap();
+    std::fs::create_dir_all(tombstone.join("BroScribe.app")).unwrap();
+    let error = world.updater().confirm().unwrap_err();
+    assert_eq!(error.code(), codes::RELEASE_TREE_UNSAFE);
+    std::fs::remove_dir_all(&tombstone).unwrap();
+    std::fs::rename(&hold_slot, &tombstone).unwrap();
+
+    // Positive: intact tombstone + release with shifted Unix st_dev resumes and cleans up.
+    world.updater().confirm().unwrap();
+    assert!(!world.staging().exists());
+}
