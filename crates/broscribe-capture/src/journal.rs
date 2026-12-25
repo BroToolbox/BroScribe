@@ -921,8 +921,7 @@ fn recover_manifest(
         }
         return Ok(manifest);
     }
-    let session_identity =
-        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
+    let session_identity = broscribe_core::cleanup::FileIdentity::from_dir(dir).ok();
     let mut last_ns = 0u64;
     for track in Track::ALL {
         let rates: Vec<(u32, u32)> = manifest
@@ -1003,7 +1002,7 @@ fn recover_created_chunk(
     path: &Path,
     chunk: &ChunkEntry,
     meta: &fs::Metadata,
-    session_identity: broscribe_core::cleanup::FileIdentity,
+    session_identity: Option<broscribe_core::cleanup::FileIdentity>,
 ) -> Result<Option<(u64, Mark, Mark)>> {
     let Some(expected) = chunk
         .file_id
@@ -1023,7 +1022,10 @@ fn recover_created_chunk(
     };
     let actual = broscribe_core::cleanup::FileIdentity::from_file(&file)
         .map_err(|e| Error::io_at(path, e))?;
-    if !actual.matches_persisted(expected, session_identity) {
+    let matches = session_identity.map_or(actual == expected, |container| {
+        actual.matches_persisted(expected, container)
+    });
+    if !matches {
         return Ok(None);
     }
     let proof = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
@@ -3655,19 +3657,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn shift_manifest_dev(dir: &Path) {
+        let mpath = dir.join(MANIFEST_FILE);
+        let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
+        let fid = raw["mic"]["chunks"][0]["file_id"].as_str().unwrap();
+        let (dev, ino) = fid.split_once('-').unwrap();
+        let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
+        raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{shifted:x}-{ino}"));
+        broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn offline_cleanup_accepts_shifted_st_dev_and_rejects_replaced_inode() {
         use std::os::unix::fs::MetadataExt as _;
-
-        let shift_manifest_dev = |dir: &Path| {
-            let mpath = dir.join(MANIFEST_FILE);
-            let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
-            let fid = raw["mic"]["chunks"][0]["file_id"].as_str().unwrap();
-            let (dev, ino) = fid.split_once('-').unwrap();
-            let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
-            raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{shifted:x}-{ino}"));
-            broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
-        };
 
         // Positive: shifted st_dev with exact st_ino and mark verifies and removes.
         let root = tempfile::tempdir().unwrap();
@@ -3727,16 +3730,6 @@ mod tests {
     #[test]
     fn crash_recovery_accepts_shifted_st_dev_and_rejects_replaced_inode() {
         use std::os::unix::fs::MetadataExt as _;
-
-        let shift_manifest_dev = |dir: &Path| {
-            let mpath = dir.join(MANIFEST_FILE);
-            let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
-            let fid = raw["mic"]["chunks"][0]["file_id"].as_str().unwrap();
-            let (dev, ino) = fid.split_once('-').unwrap();
-            let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
-            raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{shifted:x}-{ino}"));
-            broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
-        };
 
         // Positive: open chunk with .open-checkpoint and shifted st_dev recovers & cleans up.
         let root = tempfile::tempdir().unwrap();

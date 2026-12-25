@@ -4920,7 +4920,8 @@ impl LeaseHandle {
             if killed.is_empty() {
                 return Ok(());
             }
-            let dir_id = crate::cleanup::FileIdentity::from_dir(&dir).ok();
+            let store = crate::cleanup::StoreRoot::open(&dir)?;
+            let dir_id = store.as_ref().and_then(|store| store.identity().ok());
             for (name, identity) in killed {
                 let path = dir.join(&name);
                 let gone = match fs::File::open(&path) {
@@ -4930,7 +4931,7 @@ impl LeaseHandle {
                         dir_id.is_some_and(|dir_id| {
                             crate::cleanup::FileIdentity::from_file(&file)
                                 .is_ok_and(|current| current.matches_persisted(identity, dir_id))
-                        }) && crate::cleanup::StoreRoot::open(&dir)?.is_some_and(|store| {
+                        }) && store.as_ref().is_some_and(|store| {
                             crate::ledger::handle_mark(&path, &mut file)
                                 .and_then(|m| store.remove_owned_file(&path, &m, identity))
                                 .unwrap_or(false)

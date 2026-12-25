@@ -55,29 +55,18 @@ impl FileIdentity {
             }
             _ => path,
         };
-        let dir = native::root(path)?;
-        let stamp = native::stamp(&dir)?;
-        if stamp.kind != Kind::Folder {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        Ok(stamp.identity())
+        native::root(path)
+            .and_then(|dir| native::stamp(&dir))
+            .map(Stamp::identity)
     }
 
     /// Whether this live file matches an identity persisted across restarts or
     /// reboots, anchored to its containing BroScribe folder.
     pub fn matches_persisted(self, persisted: Self, container: Self) -> bool {
-        #[cfg(windows)]
-        {
-            let _ = container;
-            self == persisted
-        }
-        #[cfg(unix)]
-        {
-            // Unix `st_dev` can shift across APFS/Linux remounts; matching
-            // `st_ino` on the owning folder's live volume still rejects copies,
-            // other files, and cross-mount bind mounts.
-            self.1 == persisted.1 && self.0 == container.0
-        }
+        // Unix `st_dev` can shift across APFS/Linux remounts; matching `st_ino`
+        // on the owning folder's live volume still rejects copies, other files,
+        // and cross-mount bind mounts while keeping exact matches valid.
+        self == persisted || (cfg!(unix) && self.1 == persisted.1 && self.0 == container.0)
     }
 }
 
@@ -347,10 +336,13 @@ mod tests {
         let other_ino = FileIdentity(0x100_0010, 43u128.to_le_bytes());
         assert!(!other_ino.matches_persisted(persisted, container));
 
-        // Simulated cross-mount bind mount: same st_ino, different live volume than container.
+        // Exact match stays valid even if the containing folder reports another st_dev
+        // (e.g. overlayfs without xino, or .queue mounted on a separate volume).
         let other_mount = FileIdentity(0x100_0012, 99u128.to_le_bytes());
+        assert!(persisted.matches_persisted(persisted, other_mount));
+        // Shifted st_dev still requires matching the containing folder's live st_dev
+        // (rejecting a cross-mount bind mount with the same st_ino).
         assert!(!actual.matches_persisted(persisted, other_mount));
-        assert!(!persisted.matches_persisted(persisted, other_mount));
     }
 
     #[cfg(windows)]

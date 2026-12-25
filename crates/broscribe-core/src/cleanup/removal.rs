@@ -3040,7 +3040,7 @@ impl StoreRoot {
         }
     }
 
-    fn recheck(
+    pub fn recheck(
         &self,
         path: &Path,
         accepts: fn(&fs::Metadata) -> bool,
