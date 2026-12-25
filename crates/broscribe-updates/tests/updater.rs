@@ -3480,6 +3480,10 @@ fn persisted_deletion_record_matches_across_shifted_unix_volume() {
         .unwrap(),
     )
     .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     drop(updater);
 
     // Negative 1: a recreated release directory inside the tombstone is rejected.
@@ -3489,16 +3493,28 @@ fn persisted_deletion_record_matches_across_shifted_unix_volume() {
     std::fs::write(bundle.join("keep"), "unrelated").unwrap();
     let error = world.updater().confirm().unwrap_err();
     assert_eq!(error.code(), codes::RELEASE_TREE_UNSAFE);
+    assert!(
+        error
+            .to_string()
+            .contains("A retired release tree changed during cleanup"),
+        "{error}"
+    );
     assert!(bundle.join("keep").is_file());
     std::fs::remove_dir_all(&bundle).unwrap();
     std::fs::rename(&hold_bundle, &bundle).unwrap();
 
-    // Negative 2: a recreated tombstone slot directory is rejected.
+    // Negative 2: a recreated tombstone slot directory is rejected at the slot check.
     let hold_slot = world.temp.path().join("hold-slot");
     std::fs::rename(&tombstone, &hold_slot).unwrap();
-    std::fs::create_dir_all(tombstone.join("BroScribe.app")).unwrap();
+    std::fs::create_dir(&tombstone).unwrap();
     let error = world.updater().confirm().unwrap_err();
     assert_eq!(error.code(), codes::RELEASE_TREE_UNSAFE);
+    assert!(
+        error
+            .to_string()
+            .contains("A retired update directory changed during cleanup"),
+        "{error}"
+    );
     std::fs::remove_dir_all(&tombstone).unwrap();
     std::fs::rename(&hold_slot, &tombstone).unwrap();
 

@@ -905,7 +905,7 @@ pub(crate) fn check_cleanup_slots(
         match (record, retired_id) {
             (Some(expected), Some(actual)) => {
                 if !matches_persisted_directory(Some(actual), Some(expected.slot), || {
-                    platform.directory_identity(&broscribe_platform::stable_path(staging))
+                    platform.directory_identity(staging)
                 })? {
                     return Err(fail(
                         codes::RELEASE_TREE_UNSAFE,

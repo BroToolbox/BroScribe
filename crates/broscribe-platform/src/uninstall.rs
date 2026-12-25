@@ -53,16 +53,21 @@ pub struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
+    fn same_entry(self, other: Self) -> bool {
+        self.file == other.file && self.generation == other.generation
+    }
+
     /// Whether this live directory matches an identity persisted across
     /// restarts or reboots, anchored to its containing parent directory.
+    ///
+    /// Windows stays strict `==`. Unix accepts a shifted `volume` (`st_dev`)
+    /// when inode (`file`) and birthtime (`generation`, compared when present,
+    /// or `None == None` on filesystems without birthtime) match and the live
+    /// `volume` matches `parent`.
     pub fn matches_persisted(self, persisted: Self, parent: Option<Self>) -> bool {
-        // Unix `st_dev` can shift across APFS/Linux remounts; matching inode
-        // and birthtime on the parent's live volume rejects recreated dirs and
-        // foreign mounts while keeping exact matches valid.
         self == persisted
             || (cfg!(unix)
-                && self.file == persisted.file
-                && self.generation == persisted.generation
+                && self.same_entry(persisted)
                 && parent.is_some_and(|parent| self.volume == parent.volume))
     }
 }
@@ -79,8 +84,7 @@ pub fn matches_persisted_directory(
     }
     if cfg!(unix)
         && let (Some(actual), Some(persisted)) = (actual, persisted)
-        && actual.file == persisted.file
-        && actual.generation == persisted.generation
+        && actual.same_entry(persisted)
     {
         return Ok(actual.matches_persisted(persisted, parent()?));
     }

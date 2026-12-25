@@ -2550,6 +2550,9 @@ fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
     //      (even without a Folder removal step for default).
     {
         let (fixture, secondary, marker) = setup_pending(2);
+        let default_stable = broscribe_platform::stable_path(&fixture.data)
+            .display()
+            .to_string();
         std::fs::create_dir(secondary.join("cache")).unwrap();
         std::fs::write(secondary.join("cache/keep"), "synthetic file").unwrap();
 
@@ -2576,10 +2579,6 @@ fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
         shift_pending(&marker);
         let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
         assert_eq!(code, 0, "{result}");
-        assert!(!marker.exists());
-        assert!(!fixture.data.exists());
-        assert!(!secondary.join("config.toml").exists());
-        assert!(secondary.join("cache/keep").is_file());
         let steps = result["steps"].as_array().unwrap();
         assert!(
             !steps.iter().any(|s| s["detail_id"] == "profile_changed"),
@@ -2587,9 +2586,13 @@ fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
         );
         assert!(
             !steps.iter().any(|s| s["action_id"] == "folder"
-                && s["path"].as_str() == Some(&fixture.data.display().to_string())),
+                && s["path"].as_str() == Some(default_stable.as_str())),
             "created_default must be removed by clear_pending, not treated as an existing profile: {result}"
         );
+        assert!(!marker.exists());
+        assert!(!fixture.data.exists());
+        assert!(!secondary.join("config.toml").exists());
+        assert!(secondary.join("cache/keep").is_file());
     }
 
     // 2. Shifted Unix st_dev on created_default without --remove-data still removes the
