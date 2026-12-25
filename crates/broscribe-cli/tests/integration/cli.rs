@@ -8642,6 +8642,156 @@ fn retired_model_migrations_report_in_text_respect_user_registry_and_reembed_on_
 }
 
 #[test]
+fn retired_model_migrations_in_doctor_are_advisory_while_missing_required_models_fail() {
+    let f = Fixture::new();
+    let data = f.data_dir();
+    let wav = f.wav("me.wav");
+    f.json(&[
+        "setup",
+        "--lang",
+        "en",
+        "--name",
+        "Robin Example",
+        "--enroll-me",
+        wav.to_str().unwrap(),
+        "--range",
+        "0.5-4.5",
+    ]);
+
+    // Install synthetic verified entries for the default required speech models
+    // so every required `doctor` check passes before testing migrations.
+    let body = b"synthetic";
+    let sha256 = broscribe_core::schema::sha256_hex(body);
+    let profile = Config::default().profile;
+    let store = broscribe_models::ModelStore::new(&data);
+    let mut user_registry = String::new();
+    for (id, roles) in [
+        (&profile.vad, "\"vad\""),
+        (&profile.asr, "\"asr\", \"live\""),
+        (&profile.diarization, "\"diarization\""),
+        (&profile.speaker_embedding, "\"speaker_embedding\""),
+    ] {
+        let file = format!("{id}.onnx");
+        user_registry.push_str(&format!(
+            "[[model]]\nid = \"{id}\"\nroles = [{roles}]\nruntime = \"onnx\"\n\
+             languages = [\"*\"]\nlicense = \"MIT\"\nlicense_verified = true\n\
+             [[model.files]]\nurl = \"https://example.invalid/{file}\"\n\
+             sha256 = \"{sha256}\"\nbytes = {}\narchive = false\n\n",
+            body.len()
+        ));
+        store
+            .mark_verified(&broscribe_models::VerifiedMarker {
+                params: Default::default(),
+                id: id.clone(),
+                sources: vec![broscribe_models::store::SourceHash {
+                    file: file.clone(),
+                    sha256: sha256.clone(),
+                }],
+                files: vec![broscribe_models::store::InstalledFile {
+                    path: file.clone(),
+                    bytes: body.len() as u64,
+                    sha256: sha256.clone(),
+                }],
+            })
+            .unwrap();
+        std::fs::write(store.model_dir(id).unwrap().join(file), body).unwrap();
+    }
+    std::fs::write(
+        data.join(broscribe_models::registry::USER_REGISTRY_FILE),
+        user_registry,
+    )
+    .unwrap();
+
+    let baseline = f.json(&["doctor"]);
+    assert_eq!(baseline["ok"], true, "{baseline}");
+
+    // 1. Optional role (`text_embedding`) pointing at a retired built-in model:
+    //    `model_migration` is advisory (`required: false`) so `doctor` stays `ok: true`.
+    Config::update(&data, |c| {
+        c.profile.text_embedding = "potion-multilingual-128m".into();
+        Ok(())
+    })
+    .unwrap();
+
+    let (code, doc_out, doc_err) = f.run(&["--json", "doctor"]);
+    assert_eq!(code, 0, "{doc_out}{doc_err}");
+    let doc: Value = serde_json::from_str(&doc_out).unwrap();
+    assert_eq!(doc["ok"], true, "{doc}");
+    let migration = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "model_migration")
+        .unwrap_or_else(|| panic!("missing model_migration check: {doc}"));
+    assert_eq!(migration["ok"], false, "{doc}");
+    assert_eq!(migration["state"], "problem", "{doc}");
+    assert_eq!(migration["required"], false, "{doc}");
+    let detail = migration["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("text_embedding")
+            && detail.contains("potion-multilingual-128m")
+            && detail.contains("multilingual-e5-small"),
+        "{detail}"
+    );
+
+    let (code, text, err) = f.run(&["doctor"]);
+    assert_eq!(code, 0, "{text}{err}");
+    assert!(text.contains("[warn] model_migration:"), "{text}");
+    assert!(!text.contains("[FAIL] model_migration:"), "{text}");
+    assert!(text.contains("Everything needed is in place."), "{text}");
+
+    // 2. Retired required role (`asr`) migrating to a missing replacement model:
+    //    `model_migration` stays advisory while the required `model` check fails `doctor`.
+    Config::update(&data, |c| {
+        c.profile.asr = "whisper-base".into();
+        Ok(())
+    })
+    .unwrap();
+
+    let (code, doc_out, doc_err) = f.run(&["--json", "doctor"]);
+    assert_eq!(code, 0, "{doc_out}{doc_err}");
+    let doc: Value = serde_json::from_str(&doc_out).unwrap();
+    assert_eq!(doc["ok"], false, "{doc}");
+    let checks = doc["checks"].as_array().unwrap();
+    let asr_migration = checks
+        .iter()
+        .find(|c| {
+            c["check"] == "model_migration"
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("whisper-base") && d.contains("whisper-small"))
+        })
+        .unwrap_or_else(|| panic!("missing asr model_migration check: {doc}"));
+    assert_eq!(asr_migration["ok"], false, "{doc}");
+    assert_eq!(asr_migration["state"], "problem", "{doc}");
+    assert_eq!(asr_migration["required"], false, "{doc}");
+
+    let missing_model = checks
+        .iter()
+        .find(|c| {
+            c["check"] == "model"
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("whisper-small"))
+        })
+        .unwrap_or_else(|| panic!("missing whisper-small model check: {doc}"));
+    assert_eq!(missing_model["ok"], false, "{doc}");
+    assert_eq!(missing_model["state"], "problem", "{doc}");
+    assert_eq!(missing_model["required"], true, "{doc}");
+
+    let (code, text, err) = f.run(&["doctor"]);
+    assert_eq!(code, 0, "{text}{err}");
+    assert!(text.contains("[warn] model_migration:"), "{text}");
+    assert!(!text.contains("[FAIL] model_migration:"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("[FAIL] model:") && line.contains("whisper-small")),
+        "{text}"
+    );
+    assert!(text.contains("Some checks failed."), "{text}");
+}
+
+#[test]
 fn settings_and_setup_use_effective_migrated_speaker_model_without_rewriting_config() {
     let f = Fixture::new();
     let data = f.data_dir();

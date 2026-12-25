@@ -567,9 +567,11 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
             } else {
                 ""
             };
-            checks.push(Check::new(
+            // Pending in-memory migrations are advisory; genuinely missing
+            // replacement models or voiceprints still fail required checks below.
+            checks.push(Check::optional(
                 "model_migration",
-                false,
+                State::Problem,
                 format!(
                     "{role} migrated from retired {} to {} in memory; run `{cli} models use {role} {}` to save{reembed}",
                     m.from, m.to, m.to
