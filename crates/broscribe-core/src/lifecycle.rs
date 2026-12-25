@@ -4316,16 +4316,34 @@ pub fn discard_session_checked(
                 {
                     match crate::live_identity::check_sidecar(lib.root(), session_id) {
                         Ok(crate::live_identity::SidecarCheck::Absent) => {}
-                        Ok(crate::live_identity::SidecarCheck::Owned { path, stamp, .. })
-                            if bound.live_sidecar.as_ref() == Some(&stamp)
-                                && taken.iter().any(|t| !t.ledgers.is_empty()) =>
-                        {
-                            removal.marked_file_in(lib.root(), &path, &stamp.1);
+                        Ok(crate::live_identity::SidecarCheck::Owned { path, stamp, .. }) => {
+                            let matched = match bound.live_sidecar.as_ref() {
+                                Some((expected_id, expected_mark))
+                                    if stamp.1 == *expected_mark
+                                        && taken.iter().any(|t| !t.ledgers.is_empty()) =>
+                                {
+                                    match cleanup::StoreRoot::open(lib.root()) {
+                                        Ok(Some(store)) => store
+                                            .identity()
+                                            .map(|root_id| {
+                                                stamp.0.matches_persisted(*expected_id, root_id)
+                                            })
+                                            .map_err(|e| Error::io_at(lib.root(), e)),
+                                        Ok(None) => Ok(false),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                _ => Ok(false),
+                            };
+                            match matched {
+                                Ok(true) => {
+                                    removal.marked_file_in(lib.root(), &path, &stamp.1);
+                                }
+                                Ok(false) => removal.leave(path, cleanup::Left::Changed),
+                                Err(e) => removal.failed(&e, lib.root()),
+                            }
                         }
-                        Ok(
-                            crate::live_identity::SidecarCheck::Owned { path, .. }
-                            | crate::live_identity::SidecarCheck::Foreign { path, .. },
-                        ) => {
+                        Ok(crate::live_identity::SidecarCheck::Foreign { path, .. }) => {
                             removal.leave(path, cleanup::Left::Changed);
                         }
                         Err(e) => removal.failed(&e, lib.root()),

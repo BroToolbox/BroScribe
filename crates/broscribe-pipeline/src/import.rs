@@ -1287,8 +1287,12 @@ fn run_import(
         .map(|j| {
             let identity = j.staged_identity.expect("verified move identity");
             let mark = j.source_mark.as_ref().expect("verified move mark");
-            let file = open_named_audio(&j.staged, identity)?;
-            prepare_audio(&job_dir, &j.staged, identity, file, (sha, bytes), mark)
+            let container =
+                cleanup::FileIdentity::from_dir(&job_dir).map_err(|e| Error::io_at(&job_dir, e))?;
+            let file = open_named_audio(&j.staged, identity, Some(container))?;
+            let live_identity =
+                cleanup::FileIdentity::from_file(&file).map_err(|e| Error::io_at(&j.staged, e))?;
+            prepare_audio(&job_dir, &j.staged, live_identity, file, (sha, bytes), mark)
         })
         .transpose()?;
     let mut prepared_copy = copied.as_ref().map(StagedAudio::prepare).transpose()?;
@@ -1798,10 +1802,18 @@ pub(crate) fn list_import(
     store.record(&owner, job_dir, Kind::Job)
 }
 
-fn open_named_audio(path: &Path, identity: cleanup::FileIdentity) -> Result<File> {
+fn open_named_audio(
+    path: &Path,
+    expected: cleanup::FileIdentity,
+    container: Option<cleanup::FileIdentity>,
+) -> Result<File> {
     if cleanup::regular_file(path)?
         && let Ok(file) = File::open(path)
-        && cleanup::FileIdentity::from_file(&file).ok() == Some(identity)
+        && cleanup::FileIdentity::from_file(&file).is_ok_and(|actual| {
+            container.map_or(actual == expected, |dir| {
+                actual.matches_persisted(expected, dir)
+            })
+        })
     {
         return Ok(file);
     }
@@ -1821,7 +1833,7 @@ pub(crate) struct PreparedAudio {
 impl PreparedAudio {
     /// Re-checks source identity and scratch identity+mark, then publishes at `dst`.
     pub(crate) fn publish(&mut self, dst: &Path) -> Result<bool> {
-        open_named_audio(&self.source_path, self.source_identity)?;
+        open_named_audio(&self.source_path, self.source_identity, None)?;
         if cleanup::present(dst)? {
             return Ok(false);
         }
@@ -1842,7 +1854,7 @@ fn prepare_audio(
     expected_mark: &Mark,
 ) -> Result<PreparedAudio> {
     assert_library_lock_free()?;
-    open_named_audio(source_path, source_identity)?;
+    open_named_audio(source_path, source_identity, None)?;
     let store = cleanup::StoreRoot::open(scratch_dir)?
         .ok_or_else(|| Error::NotFound(scratch_dir.display().to_string()))?;
     let io = |e| Error::io_at(source_path, e);
@@ -2473,7 +2485,7 @@ fn stage_move(
         let parent = source.parent().expect("move source parent");
         let store = cleanup::StoreRoot::open(parent)?
             .ok_or_else(|| Error::NotFound(parent.display().to_string()))?;
-        if open_named_audio(&j.staged, identity).is_err()
+        if open_named_audio(&j.staged, identity, None).is_err()
             || SourceIdentity::read(source).ok() != j.source_identity
             || !store.remove_owned_file(
                 source,
@@ -2960,9 +2972,15 @@ fn restore_staged(j: &MoveJournal, keep_staged: bool) -> Result<bool> {
     if j.renamed
         && !keep_staged
         && j.staged_identity.is_some_and(|expected| {
-            File::open(&j.staged)
-                .and_then(|file| cleanup::FileIdentity::from_file(&file))
-                .is_ok_and(|current| current == expected)
+            j.staged
+                .parent()
+                .and_then(|dir| cleanup::FileIdentity::from_dir(dir).ok())
+                .zip(
+                    File::open(&j.staged)
+                        .and_then(|file| cleanup::FileIdentity::from_file(&file))
+                        .ok(),
+                )
+                .is_some_and(|(dir_id, current)| current.matches_persisted(expected, dir_id))
         })
     {
         if !holds_content(&j.staged, &j.sha256, j.bytes)? {
@@ -6537,5 +6555,88 @@ mod model_switch_tests {
         let meeting = fx.lib.load_meeting(&outcome.meeting_id).unwrap();
         let dest = fx.lib.meeting_audio_path(&meeting).unwrap().unwrap();
         assert_eq!(file_sha256(&dest).unwrap(), (sha, bytes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_recovery_accepts_shifted_st_dev_and_rejects_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let stage_interrupted_move = || {
+            let fx = Fixture::new();
+            let file = fx.wav("reboot-move.wav", &[(Some(0), 2.0)]);
+            let orig_ino = fs::metadata(&file).unwrap().ino();
+            MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+            let opts = ImportOptions {
+                handling: Some(Handling::Move),
+                ..Default::default()
+            };
+            import_file(&fx.env(), &mut models(), &file, &opts).unwrap_err();
+            MOVE_FAIL_AT.set(None);
+            assert!(!file.exists(), "source was moved into staging");
+
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+            let dir = queue.job_dir(&job.id);
+            let jpath = dir.join(MOVE_JOURNAL);
+            let mut raw: serde_json::Value = fsutil::read_json(&jpath).unwrap();
+            let dev = raw["staged_identity"][0].as_u64().unwrap() ^ 1;
+            raw["staged_identity"][0] = serde_json::json!(dev);
+            fsutil::write_json_atomic(&jpath, &raw).unwrap();
+            let journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+            assert!(journal.renamed);
+            (fx, file, dir, journal, orig_ino)
+        };
+
+        // Positive: shifted st_dev allows persisted open, hard-link restore, and staging removal.
+        let (fx, file, dir, journal, orig_ino) = stage_interrupted_move();
+        let container = cleanup::FileIdentity::from_dir(&dir).unwrap();
+        let shifted = journal.staged_identity.unwrap();
+        assert!(open_named_audio(&journal.staged, shifted, Some(container)).is_ok());
+
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+        assert_eq!(
+            fs::metadata(&file).unwrap().ino(),
+            orig_ino,
+            "restore_staged must hard-link the original inode when st_dev shifted"
+        );
+        assert!(
+            !journal.staged.exists(),
+            "remove_owned_staging must unlink staged file when st_dev shifted"
+        );
+        assert!(!dir.join(MOVE_JOURNAL).exists());
+
+        // Negative: replaced staged file with identical bytes (new st_ino) is neither
+        // opened as owned, hard-linked back, nor unlinked from staging.
+        let (fx, file, dir, journal, orig_ino) = stage_interrupted_move();
+        let bytes = fs::read(&journal.staged).unwrap();
+        let old_hold = File::open(&journal.staged).unwrap();
+        let replacement = dir.join(".replacement");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, &journal.staged).unwrap();
+        let new_staged_ino = fs::metadata(&journal.staged).unwrap().ino();
+        assert_ne!(new_staged_ino, orig_ino);
+        drop(old_hold);
+
+        let container = cleanup::FileIdentity::from_dir(&dir).unwrap();
+        let shifted = journal.staged_identity.unwrap();
+        assert!(open_named_audio(&journal.staged, shifted, Some(container)).is_err());
+
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+        assert!(file.is_file());
+        assert_ne!(
+            fs::metadata(&file).unwrap().ino(),
+            new_staged_ino,
+            "restore_staged must not hard-link a replaced inode"
+        );
+        assert_eq!(
+            fs::read(&journal.staged).unwrap(),
+            bytes,
+            "remove_owned_staging must keep a replaced staged inode"
+        );
     }
 }

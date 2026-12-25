@@ -1158,3 +1158,130 @@ mod hook_proptests {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let shift_file_id = |file_id: &str| {
+        let (dev, ino) = file_id.split_once('-').unwrap();
+        let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
+        format!("{shifted:x}-{ino}")
+    };
+    let make_shifted_journal = |root: &Path| {
+        let dir = root.join("s-20261225-100000-abcd");
+        fs::create_dir_all(dir.join("mic")).unwrap();
+        let chunk = dir.join("mic").join("000000.f32");
+        let payload = [7u8; 16];
+        fs::write(&chunk, payload).unwrap();
+        let mark = crate::ledger::full_bytes_mark(&payload);
+        let real_id = cleanup::file_identity(&fs::File::open(&chunk).unwrap()).unwrap();
+        let shifted_id = shift_file_id(&real_id);
+        let manifest = serde_json::json!({
+            "version": crate::lifecycle::SESSION_MANIFEST_VERSION,
+            "session_id": "s-20261225-100000-abcd",
+            "state": "stopped",
+            "started_at": "2026-12-25T10:00:00Z",
+            "mic": { "chunks": [{ "seq": 0, "owned": true, "mark": mark, "file_id": shifted_id }] },
+        });
+        fs::write(
+            dir.join(crate::lifecycle::SESSION_MANIFEST),
+            manifest.to_string(),
+        )
+        .unwrap();
+        (dir, chunk)
+    };
+    let run_capture_removal = |lib: &Library, root: &Path, dir: &Path| {
+        lib.write(|tx| {
+            cleanup::fenced(lib.root(), || {
+                let mut removal = Removal::new(Target::Session("s".into()), None, dir);
+                removal.capture_in(root, dir);
+                let left = removal.left().to_vec();
+                let mark = crate::ledger::capture_mark(dir).unwrap();
+                removal.fence_capture(dir, Some(mark), None);
+                let removed = removal.remove_saved_capture(tx)?;
+                Ok((removed, left))
+            })
+        })
+        .unwrap()
+    };
+
+    // 1. Shifted st_dev with exact st_ino and FullFile mark removes cleanly.
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let (dir, _chunk) = make_shifted_journal(&root);
+    let (removed, left) = run_capture_removal(&lib, &root, &dir);
+    assert!(
+        removed && left.is_empty(),
+        "shifted st_dev should remove cleanly: removed={removed}, left={left:?}"
+    );
+    assert!(!dir.exists());
+
+    // 2a. Replaced by a new file with identical bytes (new st_ino) stays Left::Changed.
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let (dir, chunk) = make_shifted_journal(&root);
+    let old_hold = fs::File::open(&chunk).unwrap();
+    let old_ino = old_hold.metadata().unwrap().ino();
+    let replacement = dir.join("mic").join("replacement.tmp");
+    fs::write(&replacement, [7u8; 16]).unwrap();
+    fs::rename(&replacement, &chunk).unwrap();
+    assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
+    drop(old_hold);
+    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    assert!(
+        left.contains(&(chunk.clone(), Left::Changed)),
+        "replaced inode with identical bytes must stay Left::Changed: {left:?}"
+    );
+    assert_eq!(fs::read(&chunk).unwrap(), [7u8; 16]);
+
+    // 2b. Modified in place (O_TRUNC, same st_ino) stays Left::Changed.
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let (dir, chunk) = make_shifted_journal(&root);
+    let orig_ino = fs::metadata(&chunk).unwrap().ino();
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&chunk)
+            .unwrap();
+        f.write_all(&[9u8; 16]).unwrap();
+    }
+    assert_eq!(fs::metadata(&chunk).unwrap().ino(), orig_ino);
+    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    assert!(
+        left.contains(&(chunk.clone(), Left::Changed)),
+        "in-place modified chunk must stay Left::Changed: {left:?}"
+    );
+    assert_eq!(fs::read(&chunk).unwrap(), [9u8; 16]);
+
+    // 2c. Replaced by a symlink stays Left::Changed and leaves target untouched.
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let (dir, chunk) = make_shifted_journal(&root);
+    let outside = tmp.path().join("outside.f32");
+    fs::write(&outside, [7u8; 16]).unwrap();
+    let outside_shifted =
+        shift_file_id(&cleanup::file_identity(&fs::File::open(&outside).unwrap()).unwrap());
+    let manifest_path = dir.join(crate::lifecycle::SESSION_MANIFEST);
+    let mut raw: serde_json::Value = crate::fsutil::read_json(&manifest_path).unwrap();
+    raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(outside_shifted);
+    fs::write(&manifest_path, raw.to_string()).unwrap();
+    fs::remove_file(&chunk).unwrap();
+    std::os::unix::fs::symlink(&outside, &chunk).unwrap();
+    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    assert!(
+        left.contains(&(chunk.clone(), Left::Changed)),
+        "symlinked chunk must stay Left::Changed: {left:?}"
+    );
+    assert!(
+        fs::symlink_metadata(&chunk)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside).unwrap(), [7u8; 16]);
+}

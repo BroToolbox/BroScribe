@@ -921,6 +921,8 @@ fn recover_manifest(
         }
         return Ok(manifest);
     }
+    let session_identity =
+        broscribe_core::cleanup::FileIdentity::from_dir(dir).map_err(|e| Error::io_at(dir, e))?;
     let mut last_ns = 0u64;
     for track in Track::ALL {
         let rates: Vec<(u32, u32)> = manifest
@@ -941,7 +943,7 @@ fn recover_manifest(
                 };
                 // A crash can leave audio ahead of its checkpoint. Recover
                 // its usable frames but retain any file we cannot verify.
-                let frames = match recover_created_chunk(&path, &chunk, &meta)? {
+                let frames = match recover_created_chunk(&path, &chunk, &meta, session_identity)? {
                     Some((frames, mark, checkpoint_mark)) => {
                         chunk.mark = Some(mark);
                         journal.checkpoint_mark = Some(checkpoint_mark);
@@ -1001,8 +1003,14 @@ fn recover_created_chunk(
     path: &Path,
     chunk: &ChunkEntry,
     meta: &fs::Metadata,
+    session_identity: broscribe_core::cleanup::FileIdentity,
 ) -> Result<Option<(u64, Mark, Mark)>> {
-    let Some(expected) = chunk.file_id.as_deref().filter(|_| chunk.owned) else {
+    let Some(expected) = chunk
+        .file_id
+        .as_deref()
+        .filter(|_| chunk.owned)
+        .and_then(broscribe_core::cleanup::FileIdentity::from_journal)
+    else {
         return Ok(None);
     };
     if !meta.is_file() {
@@ -1013,8 +1021,9 @@ fn recover_created_chunk(
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
         Err(e) => return Err(Error::io_at(path, e)),
     };
-    let id = broscribe_core::cleanup::file_identity(&file).map_err(|e| Error::io_at(path, e))?;
-    if id != expected {
+    let actual = broscribe_core::cleanup::FileIdentity::from_file(&file)
+        .map_err(|e| Error::io_at(path, e))?;
+    if !actual.matches_persisted(expected, session_identity) {
         return Ok(None);
     }
     let proof = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
@@ -3643,5 +3652,142 @@ mod tests {
             !wal_path.exists(),
             "recovery must unlink stale session.wal after syncing the stopped manifest dir"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_cleanup_accepts_shifted_st_dev_and_rejects_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let shift_manifest_dev = |dir: &Path| {
+            let mpath = dir.join(MANIFEST_FILE);
+            let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
+            let fid = raw["mic"]["chunks"][0]["file_id"].as_str().unwrap();
+            let (dev, ino) = fid.split_once('-').unwrap();
+            let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
+            raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{shifted:x}-{ino}"));
+            broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
+        };
+
+        // Positive: shifted st_dev with exact st_ino and mark verifies and removes.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(20, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        w.finish(1_000_000_000, "user").unwrap();
+        let chunk = chunk_path(&dir, Track::Mic, 0);
+        shift_manifest_dev(&dir);
+
+        let listed = clean_offline_files(&dir, true, false).unwrap();
+        assert!(
+            listed.contains(&chunk),
+            "dry-run must verify chunk: {listed:?}"
+        );
+        assert!(chunk.is_file());
+        let removed = clean_offline_files(&dir, true, true).unwrap();
+        assert!(
+            removed.contains(&chunk),
+            "apply must remove chunk: {removed:?}"
+        );
+        assert!(!chunk.exists());
+
+        // Negative: replaced file with identical bytes (new st_ino) is refused.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(20, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        w.finish(1_000_000_000, "user").unwrap();
+        let chunk = chunk_path(&dir, Track::Mic, 0);
+        shift_manifest_dev(&dir);
+        let bytes = fs::read(&chunk).unwrap();
+        let old_hold = File::open(&chunk).unwrap();
+        let old_ino = old_hold.metadata().unwrap().ino();
+        let replacement = dir.join("mic").join("replacement.tmp");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, &chunk).unwrap();
+        assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
+        drop(old_hold);
+
+        assert!(
+            !clean_offline_files(&dir, true, false)
+                .unwrap()
+                .contains(&chunk)
+        );
+        assert!(
+            !clean_offline_files(&dir, true, true)
+                .unwrap()
+                .contains(&chunk)
+        );
+        assert_eq!(fs::read(&chunk).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_recovery_accepts_shifted_st_dev_and_rejects_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let shift_manifest_dev = |dir: &Path| {
+            let mpath = dir.join(MANIFEST_FILE);
+            let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
+            let fid = raw["mic"]["chunks"][0]["file_id"].as_str().unwrap();
+            let (dev, ino) = fid.split_once('-').unwrap();
+            let shifted = u64::from_str_radix(dev, 16).unwrap() ^ 1;
+            raw["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{shifted:x}-{ino}"));
+            broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
+        };
+
+        // Positive: open chunk with .open-checkpoint and shifted st_dev recovers & cleans up.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(10, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        assert!(!dir.join(WAL_FILE).exists());
+        let chunk = chunk_path(&dir, Track::Mic, 0);
+        // Append one torn byte to confirm recovery trims verified shifted-st_dev chunks.
+        OpenOptions::new()
+            .append(true)
+            .open(&chunk)
+            .unwrap()
+            .write_all(&[0xAA])
+            .unwrap();
+        shift_manifest_dev(&dir);
+
+        let recovered = recover(&dir).unwrap();
+        assert!(recovered.mic.chunks[0].owned);
+        assert!(recovered.mic.chunks[0].mark.is_some());
+        assert!(recovered.mic.checkpoint_mark.is_some());
+        assert_eq!(recovered.mic.chunks[0].frames, Some(10));
+        assert_eq!(fs::metadata(&chunk).unwrap().len(), 40);
+        remove(&dir).unwrap();
+        assert!(!dir.exists());
+
+        // Negative: replaced open chunk with identical bytes (new st_ino) is refused.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(10, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        let chunk = chunk_path(&dir, Track::Mic, 0);
+        shift_manifest_dev(&dir);
+        let bytes = fs::read(&chunk).unwrap();
+        let old_hold = File::open(&chunk).unwrap();
+        let old_ino = old_hold.metadata().unwrap().ino();
+        let replacement = dir.join("mic").join("replacement.tmp");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, &chunk).unwrap();
+        assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
+        drop(old_hold);
+
+        let recovered = recover(&dir).unwrap();
+        assert!(!recovered.mic.chunks[0].owned);
+        assert!(recovered.mic.chunks[0].file_id.is_none());
+        assert!(recovered.mic.chunks[0].mark.is_none());
+        remove(&dir).unwrap();
+        assert_eq!(fs::read(&chunk).unwrap(), bytes);
     }
 }

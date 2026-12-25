@@ -1424,13 +1424,14 @@ impl CaptureWalk {
         shown: &Path,
         manifest: &CaptureManifest,
         wal_mark: Option<&crate::ledger::Mark>,
-        track: Option<Option<&CaptureTrack>>,
+        track: Option<(Option<&CaptureTrack>, FileIdentity)>,
     ) -> Result<Contents> {
         let name = location.file_name().expect("contained leaf");
         let version = parent.entry(name).map_err(|e| Error::io_at(shown, e))?;
         if version.kind != Kind::Folder {
             return Err(super::unproven(shown, Doubt::NotRegular.words()));
         }
+        let folder_identity = version.identity();
         let folder = parent.child(name).map_err(|e| Error::io_at(shown, e))?;
         let mut entries = super::entries(location)?;
         entries.sort_by_key(fs::DirEntry::file_name);
@@ -1447,7 +1448,14 @@ impl CaptureWalk {
                     } else {
                         &manifest.system
                     };
-                    Some(self.folder(&folder, &at, &path, manifest, None, Some(listed.as_ref()))?)
+                    Some(self.folder(
+                        &folder,
+                        &at,
+                        &path,
+                        manifest,
+                        None,
+                        Some((listed.as_ref(), folder_identity)),
+                    )?)
                 }
                 (None, Some(crate::lifecycle::SESSION_MANIFEST)) if version.kind == Kind::File => {
                     Some(Contents {
@@ -1501,7 +1509,9 @@ impl CaptureWalk {
                         value: Content::File(hash_file(&folder, &at, version)?),
                     })
                 }
-                (Some(listed), _) => self.chunk(&folder, &at, &path, version, listed, text)?,
+                (Some((listed, session_identity)), _) => {
+                    self.chunk(&folder, &at, &path, version, listed, session_identity, text)?
+                }
                 _ => {
                     self.left.push((path, Left::Unlisted));
                     None
@@ -1519,6 +1529,7 @@ impl CaptureWalk {
     }
 
     /// A chunk file: verified only when its identity and content mark match.
+    #[allow(clippy::too_many_arguments)]
     fn chunk(
         &mut self,
         folder: &Dir,
@@ -1526,6 +1537,7 @@ impl CaptureWalk {
         path: &Path,
         version: Stamp,
         listed: Option<&CaptureTrack>,
+        session_identity: FileIdentity,
         name: Option<&str>,
     ) -> Result<Option<Contents>> {
         if name == Some(super::OPEN_CHUNK_PROOF) {
@@ -1554,7 +1566,11 @@ impl CaptureWalk {
                 file_id: Some(file_id),
                 ..
             }) if version.kind == Kind::File
-                && FileIdentity::from_journal(file_id) == Some(version.identity())
+                && FileIdentity::from_journal(file_id).is_some_and(|expected| {
+                    version
+                        .identity()
+                        .matches_persisted(expected, session_identity)
+                })
                 && hash_file_for(folder, at, version, mark.is_full_file())
                     .ok()
                     .as_ref()
@@ -2947,6 +2963,10 @@ impl StoreRoot {
         self.verify_or_remove_file(path, expected, Some(identity), true)
     }
 
+    pub(crate) fn identity(&self) -> std::io::Result<FileIdentity> {
+        Dir::open(&self.canonical)?.stamp().map(Stamp::identity)
+    }
+
     /// Checks the same identity and content stamp for a removal preview.
     pub fn verify_or_remove_file(
         &self,
@@ -2967,8 +2987,14 @@ impl StoreRoot {
             if version.kind != Kind::File {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
-            if identity.is_some_and(|expected| version.identity() != expected) {
-                return Ok(false);
+            if let Some(expected) = identity {
+                let store_identity = self.identity()?;
+                if !version
+                    .identity()
+                    .matches_persisted(expected, store_identity)
+                {
+                    return Ok(false);
+                }
             }
             if hash_file_for(&parent, &checked, version, expected.is_full_file())
                 .as_ref()
