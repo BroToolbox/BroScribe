@@ -6017,3 +6017,100 @@ fn a_delete_blocked_by_a_misplaced_voice_file_names_that_file_only() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn discard_retry_handles_shifted_st_dev_on_live_sidecar_and_rejects_replaced_inode() {
+    use crate::live_identity::{LiveAction, LiveRange, NewDecision, record_decision, sidecar_path};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let setup = || {
+        let fx = Fx::new();
+        fx.journal(SESSION);
+        fx.lib
+            .write(|tx| {
+                record_decision(
+                    tx,
+                    SESSION,
+                    NewDecision {
+                        turn_id: "mic-0".into(),
+                        epoch: 0,
+                        turn_revision: 1,
+                        action: LiveAction::Clear,
+                        person_id: None,
+                        range: LiveRange {
+                            track: "mic".into(),
+                            from_sample: 0,
+                            to_sample: 16_000,
+                            from: None,
+                            to: None,
+                        },
+                    },
+                )
+            })
+            .unwrap();
+        fx.lib
+            .write(|tx| replace_discard_intent(tx, &fx.journal_root(), SESSION, false))
+            .unwrap();
+
+        // Simulate APFS reboot st_dev shift persisted before the pending entry was recorded.
+        let intent_path = discard_intent_path(&fx.journal_root(), SESSION).unwrap();
+        let mut intent: serde_json::Value = crate::fsutil::read_json(&intent_path).unwrap();
+        let dev = intent["live_sidecar"][0][0].as_u64().unwrap() ^ 1;
+        intent["live_sidecar"][0][0] = serde_json::json!(dev);
+        let bytes = serde_json::to_vec(&intent).unwrap();
+        write_discard_fence(&fx.journal_root(), SESSION, &digest_discard(&bytes)).unwrap();
+        crate::fsutil::write_atomic_with_mode(&intent_path, &bytes, Some(0o600)).unwrap();
+
+        let manifest_path = fx.journal_root().join(SESSION).join(SESSION_MANIFEST);
+        let mut manifest: serde_json::Value = crate::fsutil::read_json(&manifest_path).unwrap();
+        let fid = manifest["mic"]["chunks"][0]["file_id"].as_str().unwrap();
+        let (cdev, cino) = fid.split_once('-').unwrap();
+        let cshifted = u64::from_str_radix(cdev, 16).unwrap() ^ 1;
+        manifest["mic"]["chunks"][0]["file_id"] = serde_json::json!(format!("{cshifted:x}-{cino}"));
+        crate::fsutil::write_json_atomic(&manifest_path, &manifest).unwrap();
+
+        let first = discard_session(
+            &fx.lib,
+            &fx.probe,
+            &fx.opts(),
+            SESSION,
+            CaptureOwnership::Agent { live: true },
+        )
+        .unwrap();
+        assert!(first.pending.is_some());
+
+        let sidecar = sidecar_path(fx.lib.root(), SESSION).unwrap();
+        (fx, sidecar)
+    };
+
+    // Positive: shifted st_dev removes both journal and live sidecar cleanly.
+    let (fx, sidecar) = setup();
+    let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+    assert!(retry.complete, "{retry:?}");
+    assert!(retry.left_in_place.is_empty(), "{retry:?}");
+    assert!(!sidecar.exists());
+    assert!(!fx.journal_root().join(SESSION).exists());
+
+    // Negative: live sidecar replaced with identical bytes (new st_ino) stays Left::Changed.
+    let (fx, sidecar) = setup();
+    let bytes = fs::read(&sidecar).unwrap();
+    let old_hold = fs::File::open(&sidecar).unwrap();
+    let old_ino = old_hold.metadata().unwrap().ino();
+    let replacement = sidecar.with_extension("replacement");
+    fs::write(&replacement, &bytes).unwrap();
+    fs::rename(&replacement, &sidecar).unwrap();
+    assert_ne!(fs::metadata(&sidecar).unwrap().ino(), old_ino);
+    drop(old_hold);
+
+    let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
+    assert!(retry.complete, "{retry:?}");
+    assert_eq!(
+        retry.left_in_place,
+        [cleanup::LeftItem {
+            path: sidecar.clone(),
+            reason: cleanup::Left::Changed,
+        }]
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), bytes);
+}

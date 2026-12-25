@@ -3402,17 +3402,25 @@ pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result
             if *expected == crate::ledger::Mark::UnfinishedStage {
                 return Ok(JobChild::Kept(Left::UnverifiedStaging));
             }
+            if !regular_file(path)? {
+                return Ok(JobChild::Kept(Left::Changed));
+            }
             // A stage with a recorded identity must still be that very file:
             // identical bytes restored under its name are not ours.
             let identity = job
                 .zip(name)
                 .and_then(|(job, name)| job.stage_ids.get(name).copied());
             let same_file = identity.is_none_or(|expected| {
-                fs::File::open(path)
-                    .and_then(|file| crate::cleanup::FileIdentity::from_file(&file))
-                    .is_ok_and(|current| current == expected)
+                path.parent()
+                    .and_then(|dir| crate::cleanup::FileIdentity::from_dir(dir).ok())
+                    .zip(
+                        fs::File::open(path)
+                            .and_then(|file| crate::cleanup::FileIdentity::from_file(&file))
+                            .ok(),
+                    )
+                    .is_some_and(|(dir_id, current)| current.matches_persisted(expected, dir_id))
             });
-            if regular_file(path)? && same_file && expected.matches_file(path).unwrap_or(false) {
+            if same_file && expected.matches_file(path).unwrap_or(false) {
                 Ok(match name {
                     Some(JobArtifact::HINTS_FILE | JobArtifact::MEETING_ID_FILE) => {
                         JobChild::Metadata(expected)
@@ -4909,18 +4917,25 @@ impl LeaseHandle {
                 .filter(|(name, _)| job.owned_files.get(*name) == Some(&Mark::UnfinishedStage))
                 .map(|(name, id)| (name.clone(), *id))
                 .collect();
+            if killed.is_empty() {
+                return Ok(());
+            }
+            let store = crate::cleanup::StoreRoot::open(&dir)?;
+            let dir_id = store.as_ref().and_then(|store| store.identity().ok());
             for (name, identity) in killed {
                 let path = dir.join(&name);
                 let gone = match fs::File::open(&path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => true,
                     Err(_) => false,
                     Ok(mut file) => {
-                        crate::cleanup::FileIdentity::from_file(&file).ok() == Some(identity)
-                            && crate::cleanup::StoreRoot::open(&dir)?.is_some_and(|store| {
-                                crate::ledger::handle_mark(&path, &mut file)
-                                    .and_then(|m| store.remove_owned_file(&path, &m, identity))
-                                    .unwrap_or(false)
-                            })
+                        dir_id.is_some_and(|dir_id| {
+                            crate::cleanup::FileIdentity::from_file(&file)
+                                .is_ok_and(|current| current.matches_persisted(identity, dir_id))
+                        }) && store.as_ref().is_some_and(|store| {
+                            crate::ledger::handle_mark(&path, &mut file)
+                                .and_then(|m| store.remove_owned_file(&path, &m, identity))
+                                .unwrap_or(false)
+                        })
                     }
                 };
                 if gone {
@@ -7736,5 +7751,104 @@ mod tests {
         assert_eq!(swept, 1);
         assert!(!q.job_dir(&draft2).exists());
         assert!(q.job_dir(&final2).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_stage_ids_accept_shifted_st_dev_and_reject_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[]);
+
+        let shift_stage_devs = |job_dir: &Path| {
+            let path = job_dir.join(JOB_JSON);
+            let mut raw: serde_json::Value = fsutil::read_json(&path).unwrap();
+            for val in raw["stage_ids"].as_object_mut().unwrap().values_mut() {
+                let dev = val[0].as_u64().unwrap() ^ 1;
+                val[0] = serde_json::json!(dev);
+            }
+            fsutil::write_json_atomic(&path, &raw).unwrap();
+        };
+
+        // 1. inspect_job_child & clean_job_dir: shifted st_dev passes, replaced inode stays Left::Changed.
+        let id1 = lib
+            .write(|tx| q.enqueue(tx, IMPORT_KIND, &"a".repeat(64), serde_json::json!({})))
+            .unwrap();
+        let lease1 = q.claim(&lib, &id1, &probe).unwrap().unwrap();
+        let dir1 = lease1.job_dir();
+        let kept_same = dir1.join("audio.same.wav");
+        let replaced = dir1.join("audio.replaced.wav");
+        for path in [&kept_same, &replaced] {
+            lease1.reserve_stage(&lib, path).unwrap();
+            fs::write(path, b"synthetic staged bytes").unwrap();
+            let fid =
+                crate::cleanup::FileIdentity::from_file(&fs::File::open(path).unwrap()).unwrap();
+            lease1.created_stage(&lib, path, fid).unwrap();
+            let mark = crate::ledger::file_mark(path).unwrap();
+            lease1.finish_stage(&lib, path, mark).unwrap();
+        }
+        lease1.release(&lib).unwrap();
+        shift_stage_devs(&dir1);
+
+        let old_hold = fs::File::open(&replaced).unwrap();
+        let old_ino = old_hold.metadata().unwrap().ino();
+        let tmp_rep = dir1.join(".replacement");
+        fs::write(&tmp_rep, b"synthetic staged bytes").unwrap();
+        fs::rename(&tmp_rep, &replaced).unwrap();
+        assert_ne!(fs::metadata(&replaced).unwrap().ino(), old_ino);
+        drop(old_hold);
+
+        let job1 = q.get(&id1).unwrap();
+        assert!(matches!(
+            inspect_job_child(Some(&job1), &kept_same).unwrap(),
+            JobChild::Owned(_, Some(_))
+        ));
+        assert!(matches!(
+            inspect_job_child(Some(&job1), &replaced).unwrap(),
+            JobChild::Kept(crate::cleanup::Left::Changed)
+        ));
+        let cleaned = clean_job_dir(&job1, &dir1, true).unwrap();
+        assert!(!kept_same.exists(), "shifted st_dev stage must be removed");
+        assert_eq!(cleaned.left, vec![replaced.clone()]);
+        assert_eq!(fs::read(&replaced).unwrap(), b"synthetic staged bytes");
+
+        // 2. clear_killed_stages: shifted st_dev clears, replaced inode stays preserved.
+        let id2 = lib
+            .write(|tx| q.enqueue(tx, IMPORT_KIND, &"b".repeat(64), serde_json::json!({})))
+            .unwrap();
+        let lease2 = q.claim(&lib, &id2, &probe).unwrap().unwrap();
+        let dir2 = lease2.job_dir();
+        let k_same = dir2.join("audio.k1.wav");
+        let k_replaced = dir2.join("audio.k2.wav");
+        for path in [&k_same, &k_replaced] {
+            lease2.reserve_stage(&lib, path).unwrap();
+            fs::write(path, b"killed copy bytes").unwrap();
+            let fid =
+                crate::cleanup::FileIdentity::from_file(&fs::File::open(path).unwrap()).unwrap();
+            lease2.created_stage(&lib, path, fid).unwrap();
+        }
+        shift_stage_devs(&dir2);
+
+        let old_hold = fs::File::open(&k_replaced).unwrap();
+        let old_ino = old_hold.metadata().unwrap().ino();
+        let tmp_rep = dir2.join(".replacement");
+        fs::write(&tmp_rep, b"killed copy bytes").unwrap();
+        fs::rename(&tmp_rep, &k_replaced).unwrap();
+        assert_ne!(fs::metadata(&k_replaced).unwrap().ino(), old_ino);
+        drop(old_hold);
+
+        lease2.clear_killed_stages(&lib).unwrap();
+        let job2 = q.get(&id2).unwrap();
+        assert!(
+            !k_same.exists(),
+            "killed stage with shifted st_dev must clear"
+        );
+        assert!(!job2.stage_ids.contains_key("audio.k1.wav"));
+        assert!(!job2.owned_files.contains_key("audio.k1.wav"));
+        assert_eq!(fs::read(&k_replaced).unwrap(), b"killed copy bytes");
+        assert!(job2.stage_ids.contains_key("audio.k2.wav"));
+        assert!(job2.owned_files.contains_key("audio.k2.wav"));
+        lease2.release(&lib).unwrap();
     }
 }

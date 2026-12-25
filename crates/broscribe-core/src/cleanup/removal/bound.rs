@@ -45,6 +45,29 @@ impl FileIdentity {
     pub fn from_file(file: &File) -> io::Result<Self> {
         native::stamp(file).map(Stamp::identity)
     }
+
+    pub fn from_dir(path: &Path) -> io::Result<Self> {
+        let target;
+        let path = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                target = parent.join(name);
+                target.as_path()
+            }
+            _ => path,
+        };
+        native::root(path)
+            .and_then(|dir| native::stamp(&dir))
+            .map(Stamp::identity)
+    }
+
+    /// Whether this live file matches an identity persisted across restarts or
+    /// reboots, anchored to its containing BroScribe folder.
+    pub fn matches_persisted(self, persisted: Self, container: Self) -> bool {
+        // Unix `st_dev` can shift across APFS/Linux remounts; matching `st_ino`
+        // on the owning folder's live volume still rejects copies, other files,
+        // and cross-mount bind mounts while keeping exact matches valid.
+        self == persisted || (cfg!(unix) && self.1 == persisted.1 && self.0 == container.0)
+    }
 }
 
 /// Identity, length and modification and change times of an opened file.
@@ -293,6 +316,70 @@ mod unix {
                 stat.st_ctime as i64,
                 stat.st_ctime_nsec as i64,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_matches_persisted_across_shifted_unix_st_dev() {
+        let persisted = FileIdentity(0x100_0011, 42u128.to_le_bytes());
+        let actual = FileIdentity(0x100_0010, 42u128.to_le_bytes());
+        let container = FileIdentity(0x100_0010, 99u128.to_le_bytes());
+        assert_ne!(actual, persisted, "strict equality keeps checking st_dev");
+        assert!(actual.matches_persisted(persisted, container));
+
+        let other_ino = FileIdentity(0x100_0010, 43u128.to_le_bytes());
+        assert!(!other_ino.matches_persisted(persisted, container));
+
+        // Exact match stays valid even if the containing folder reports another st_dev
+        // (e.g. overlayfs without xino, or .queue mounted on a separate volume).
+        let other_mount = FileIdentity(0x100_0012, 99u128.to_le_bytes());
+        assert!(persisted.matches_persisted(persisted, other_mount));
+        // Shifted st_dev still requires matching the containing folder's live st_dev
+        // (rejecting a cross-mount bind mount with the same st_ino).
+        assert!(!actual.matches_persisted(persisted, other_mount));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_identity_matches_persisted_requires_same_windows_volume_serial() {
+        let persisted = FileIdentity(0x1234_5678, 42u128.to_le_bytes());
+        let container = FileIdentity(0x1234_5678, 99u128.to_le_bytes());
+        assert!(persisted.matches_persisted(persisted, container));
+
+        let shifted_volume = FileIdentity(0x1234_5678 ^ 1, 42u128.to_le_bytes());
+        let shifted_container = FileIdentity(0x1234_5678 ^ 1, 99u128.to_le_bytes());
+        assert!(!shifted_volume.matches_persisted(persisted, shifted_container));
+
+        let other_id = FileIdentity(0x1234_5678, 43u128.to_le_bytes());
+        assert!(!other_id.matches_persisted(persisted, container));
+    }
+
+    #[test]
+    fn file_identity_from_dir_accepts_folders_and_rejects_files_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("chunk.f32");
+        std::fs::write(&file_path, b"audio").unwrap();
+
+        let dir_id = FileIdentity::from_dir(&dir).unwrap();
+        let file_id = FileIdentity::from_file(&File::open(&file_path).unwrap()).unwrap();
+        assert_eq!(dir_id.0, file_id.0);
+        assert!(FileIdentity::from_dir(&file_path).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(FileIdentity::from_dir(&link).is_err());
+            let with_slash = PathBuf::from(format!("{}/", link.display()));
+            assert!(FileIdentity::from_dir(&with_slash).is_err());
         }
     }
 }

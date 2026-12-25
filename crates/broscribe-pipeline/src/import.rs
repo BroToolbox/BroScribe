@@ -2289,10 +2289,18 @@ fn remove_owned_staging(root: &Path, job_dir: &Path, j: &MoveJournal) -> bool {
         && cleanup::StoreRoot::open(root)
             .ok()
             .flatten()
-            .is_some_and(|store| {
-                store
-                    .remove_owned_file(&j.staged, mark, identity)
-                    .unwrap_or(false)
+            .is_some_and(|root_store| {
+                matches!(
+                    root_store.recheck(job_dir, fs::Metadata::is_dir),
+                    Ok(Some(_))
+                ) && cleanup::StoreRoot::open(job_dir)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job_store| {
+                        job_store
+                            .remove_owned_file(&j.staged, mark, identity)
+                            .unwrap_or(false)
+                    })
             })
 }
 
@@ -2960,9 +2968,15 @@ fn restore_staged(j: &MoveJournal, keep_staged: bool) -> Result<bool> {
     if j.renamed
         && !keep_staged
         && j.staged_identity.is_some_and(|expected| {
-            File::open(&j.staged)
-                .and_then(|file| cleanup::FileIdentity::from_file(&file))
-                .is_ok_and(|current| current == expected)
+            j.staged
+                .parent()
+                .and_then(|dir| cleanup::FileIdentity::from_dir(dir).ok())
+                .zip(
+                    File::open(&j.staged)
+                        .and_then(|file| cleanup::FileIdentity::from_file(&file))
+                        .ok(),
+                )
+                .is_some_and(|(dir_id, current)| current.matches_persisted(expected, dir_id))
         })
     {
         if !holds_content(&j.staged, &j.sha256, j.bytes)? {
@@ -6537,5 +6551,81 @@ mod model_switch_tests {
         let meeting = fx.lib.load_meeting(&outcome.meeting_id).unwrap();
         let dest = fx.lib.meeting_audio_path(&meeting).unwrap().unwrap();
         assert_eq!(file_sha256(&dest).unwrap(), (sha, bytes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_recovery_accepts_shifted_st_dev_and_rejects_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let stage_interrupted_move = || {
+            let fx = Fixture::new();
+            let file = fx.wav("reboot-move.wav", &[(Some(0), 2.0)]);
+            let orig_ino = fs::metadata(&file).unwrap().ino();
+            MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+            let opts = ImportOptions {
+                handling: Some(Handling::Move),
+                ..Default::default()
+            };
+            import_file(&fx.env(), &mut models(), &file, &opts).unwrap_err();
+            MOVE_FAIL_AT.set(None);
+            assert!(!file.exists(), "source was moved into staging");
+
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+            let dir = queue.job_dir(&job.id);
+            let jpath = dir.join(MOVE_JOURNAL);
+            let mut raw: serde_json::Value = fsutil::read_json(&jpath).unwrap();
+            let dev = raw["staged_identity"][0].as_u64().unwrap() ^ 1;
+            raw["staged_identity"][0] = serde_json::json!(dev);
+            fsutil::write_json_atomic(&jpath, &raw).unwrap();
+            let journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+            assert!(journal.renamed);
+            (fx, file, dir, journal, orig_ino)
+        };
+
+        // Positive: shifted st_dev allows hard-link restore and staging removal.
+        let (fx, file, dir, journal, orig_ino) = stage_interrupted_move();
+
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+        assert_eq!(
+            fs::metadata(&file).unwrap().ino(),
+            orig_ino,
+            "restore_staged must hard-link the original inode when st_dev shifted"
+        );
+        assert!(
+            !journal.staged.exists(),
+            "remove_owned_staging must unlink staged file when st_dev shifted"
+        );
+        assert!(!dir.join(MOVE_JOURNAL).exists());
+
+        // Negative: replaced staged file with identical bytes (new st_ino) is neither
+        // hard-linked back nor unlinked from staging.
+        let (fx, file, dir, journal, orig_ino) = stage_interrupted_move();
+        let bytes = fs::read(&journal.staged).unwrap();
+        let old_hold = File::open(&journal.staged).unwrap();
+        let replacement = dir.join(".replacement");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, &journal.staged).unwrap();
+        let new_staged_ino = fs::metadata(&journal.staged).unwrap().ino();
+        assert_ne!(new_staged_ino, orig_ino);
+        drop(old_hold);
+
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+        assert!(file.is_file());
+        assert_ne!(
+            fs::metadata(&file).unwrap().ino(),
+            new_staged_ino,
+            "restore_staged must not hard-link a replaced inode"
+        );
+        assert_eq!(
+            fs::read(&journal.staged).unwrap(),
+            bytes,
+            "remove_owned_staging must keep a replaced staged inode"
+        );
     }
 }
