@@ -5,7 +5,7 @@ use broscribe_core::config::{Config, Locale};
 use broscribe_core::dictation::{DictationId, DictationStore};
 use broscribe_ipc::dictation::DictationEvent;
 use gpui::component::{Root, Theme, ThemeMode};
-use gpui::{TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 
 use super::popup::{DictationPopup, LanguageRow, Palette, language_rows};
 use super::*;
@@ -63,6 +63,123 @@ fn send(fakes: &DictationFakes, event: LinkEvent, vcx: &mut VisualTestContext) {
 
 fn data_dir(state: &Entity<AppState>, vcx: &mut VisualTestContext) -> std::path::PathBuf {
     state.read_with(vcx, |s, _| s.paths().data_dir.clone())
+}
+
+#[gpui::test]
+fn permission_buttons_show_one_bottom_bar_only_after_a_click(cx: &mut TestAppContext) {
+    use broscribe_platform::{
+        HotkeyPermissions, PermissionState, overlay::DictationOverlayPlacement,
+    };
+    use gpui::{Modifiers, MouseButton, point};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let overlay = Rc::new(FakeOverlay {
+        panel: true,
+        ..Default::default()
+    });
+    let fakes = attach_dictation(&state, overlay.clone(), cx);
+    *fakes.privacy.app.lock().unwrap() = Some(dir.path().join("My Copy.app"));
+    *fakes.privacy.permissions.lock().unwrap() = HotkeyPermissions {
+        input_monitoring: PermissionState::NotDetermined,
+        accessibility: PermissionState::Denied,
+    };
+    let vcx = mount(&state, cx);
+    let main = vcx.update(|window, _| window.window_handle());
+    let bars = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter(|w| *w != main)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(fakes.privacy.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        text(vcx, "dictation-status-heading"),
+        "Review dictation permissions"
+    );
+    assert!(!has(vcx, "dictation-permission-help"));
+    assert!(bars(vcx).is_empty());
+
+    // Both panels use the bottom of the display. Keep Cancel reachable.
+    click_id(vcx, "dictation-try");
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    let popup = fakes
+        .controller
+        .read_with(vcx, |ctl, _| ctl.popup_window().unwrap());
+    click_id(vcx, "dictation-notice-open-0");
+    click_id(vcx, "dictation-notice-open-1");
+    assert_eq!(bars(vcx), [popup]);
+    assert!(fakes.privacy.requests.lock().unwrap().is_empty());
+    click_id(
+        &mut VisualTestContext::from_window(popup, vcx),
+        "dictation-popup-cancel",
+    );
+    assert!(bars(vcx).is_empty());
+
+    click_id(vcx, "dictation-notice-open-0");
+    assert_eq!(
+        overlay.placement.get(),
+        Some(DictationOverlayPlacement::Bottom)
+    );
+    let [first] = bars(vcx)[..] else {
+        panic!("expected one permission bar")
+    };
+    assert!(
+        text(
+            &mut VisualTestContext::from_window(first, vcx),
+            "dictation-permission-help"
+        )
+        .contains("Input Monitoring")
+    );
+    click_id(vcx, "dictation-notice-open-1");
+    assert!(!has(vcx, "dictation-permission-help"));
+    assert_eq!(
+        *fakes.privacy.requests.lock().unwrap(),
+        [SettingsPane::InputMonitoring, SettingsPane::Accessibility]
+    );
+
+    vcx.deactivate_window();
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    vcx.run_until_parked();
+    let [second] = bars(vcx)[..] else {
+        panic!("expected one permission bar")
+    };
+    let bar = &mut VisualTestContext::from_window(second, vcx);
+    assert!(text(bar, "dictation-permission-help").contains("Accessibility"));
+    assert_eq!(text(bar, "dictation-permission-reveal"), "Show in Finder");
+    let app = bar.debug_bounds("dictation-permission-app").unwrap();
+    let start = point(app.left() + px(26.), app.center().y);
+    bar.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    bar.simulate_mouse_move(
+        start + point(px(10.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(bar.update(|_, cx| cx.has_active_drag()));
+    bar.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+
+    // A grant can arrive with System Settings still frontmost. The other
+    // missing permission must not leave the bar open or prompt again.
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+    vcx.executor().advance_clock(Duration::from_secs(2));
+    vcx.run_until_parked();
+    assert!(bars(vcx).is_empty());
+    assert_eq!(
+        text(vcx, "dictation-notice-open-0"),
+        "Open Input Monitoring"
+    );
+    assert_eq!(fakes.privacy.requests.lock().unwrap().len(), 2);
+    fakes.privacy.permissions.lock().unwrap().input_monitoring = PermissionState::Allowed;
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_permissions(cx));
+    vcx.run_until_parked();
+    assert_eq!(
+        text(vcx, "dictation-status-heading"),
+        "Ready to dictate in any app"
+    );
 }
 
 #[gpui::test]

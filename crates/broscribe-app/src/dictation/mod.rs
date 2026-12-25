@@ -25,7 +25,8 @@ use broscribe_platform::overlay::{OverlayCapability, RecordingOverlay};
 use broscribe_platform::{
     CuePlayer, DeliveryOptions, DeliveryOutcome, DictationOutput, GlobalHotkeyMonitor,
     HostPlatform, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyCapabilities, HotkeyKind,
-    HotkeyPermissions, HotkeyRegistrationIssue, HotkeySubscription, PermissionState, TargetApp,
+    HotkeyPermissions, HotkeyRegistrationIssue, HotkeySubscription, PermissionState, SettingsPane,
+    SystemSettingsOpener, TargetApp,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -34,6 +35,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Ta
 use self::chime::Cue;
 use self::link::{DictationLink, LinkCommand, LinkEvent, LinkSession};
 use crate::state::AppState;
+use crate::views::dictation::permissions::PermissionBar;
 
 /// What a dictation started from the app itself saves as its target, so
 /// Recents can say where it came from. Nothing is pasted into BroScribe.
@@ -50,6 +52,7 @@ const CUE_GRACE: Duration = Duration::from_millis(400);
 /// The platform services dictation uses, injected so tests use fakes.
 pub struct DictationPlatform {
     pub monitor: Box<dyn GlobalHotkeyMonitor>,
+    pub settings: Arc<dyn SystemSettingsOpener>,
     pub output: Arc<dyn DictationOutput>,
     pub cues: Arc<dyn CuePlayer>,
     pub overlay: Rc<dyn RecordingOverlay>,
@@ -62,6 +65,7 @@ impl DictationPlatform {
         use broscribe_platform_native::NativePlatform;
         Self {
             monitor: NativePlatform::global_hotkey_monitor(),
+            settings: Arc::new(NativePlatform::system_settings()),
             output: Arc::from(NativePlatform::dictation_output()),
             cues: NativePlatform::cue_player(),
             overlay: NativePlatform::recording_overlay(),
@@ -219,6 +223,7 @@ pub struct DictationController {
     /// Settings › Dictation is recording a shortcut: shortcut actions wait.
     recording_shortcut: bool,
     permissions: HotkeyPermissions,
+    permission_bar: Option<PermissionBar>,
     capabilities: HotkeyCapabilities,
     session: Option<Session>,
     serial: u64,
@@ -261,6 +266,7 @@ impl DictationController {
         let data_dir = state.read(cx).paths().data_dir.clone();
         let mut this = Self {
             permissions: platform.monitor.permissions(),
+            permission_bar: None,
             capabilities: platform.monitor.capabilities(),
             state: state.downgrade(),
             data_dir,
@@ -318,6 +324,54 @@ impl DictationController {
 
     pub fn host(&self) -> HostPlatform {
         self.platform.host
+    }
+
+    pub(crate) fn system_settings(&self) -> &dyn SystemSettingsOpener {
+        self.platform.settings.as_ref()
+    }
+
+    /// Only a deliberate click may prompt or show an app to drag.
+    pub(crate) fn open_permission(&mut self, pane: SettingsPane, cx: &mut Context<Self>) {
+        self.close_permission_bar(cx);
+        let settings = self.platform.settings.clone();
+        if matches!(
+            pane,
+            SettingsPane::Accessibility | SettingsPane::InputMonitoring
+        ) {
+            // A global shortcut can start dictation after the button rendered.
+            // Never cover the active popup's recording indicator or Cancel.
+            if self.is_active() {
+                return;
+            }
+            if let Some(path) = settings.permission_app() {
+                self.permission_bar = PermissionBar::open(pane, path, self.overlay().as_ref(), cx);
+            }
+        }
+        cx.background_spawn(async move {
+            if let Err(error) = settings.request_and_open(pane) {
+                tracing::warn!(code = error.code(), "opening system settings");
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_permission_bar(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.permission_bar.take() {
+            cx.defer(move |cx| bar.close(cx));
+        }
+    }
+
+    /// The bar stays up while System Settings is active. Only retry refused
+    /// shortcuts when access changes, never on every tick.
+    pub(crate) fn check_permission_bar(&mut self, cx: &mut Context<Self>) {
+        if self.platform.monitor.permissions() != self.permissions {
+            self.refresh_permissions(cx);
+        }
+        if let Some(bar) = &self.permission_bar
+            && !self.notices(cx).contains(&bar.notice)
+        {
+            self.close_permission_bar(cx);
+        }
     }
 
     pub fn session(&self) -> Option<&Session> {
@@ -657,6 +711,7 @@ impl DictationController {
         });
         self.last_failure = None;
         self.sync_cancel_hotkey();
+        self.close_permission_bar(cx);
         self.close_popup(cx);
         if config.popup != DictationPopupMode::None && self.popup_supported() {
             self.open_popup_later(serial, cx);

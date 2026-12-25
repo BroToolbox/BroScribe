@@ -89,6 +89,56 @@ fn radio_enabled(visual: &mut VisualTestContext, label: &str) -> bool {
 }
 
 #[gpui::test]
+fn permission_bar_requires_a_bundle_and_can_be_dismissed_without_a_grant(cx: &mut TestAppContext) {
+    use broscribe_platform::PermissionState;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, visual, fakes) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay {
+            panel: true,
+            ..Default::default()
+        }),
+    );
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    fakes
+        .controller
+        .update(visual, |ctl, cx| ctl.refresh_permissions(cx));
+    visual.run_until_parked();
+    assert!(has(visual, "settings-dictation-notice-open-0"));
+    assert!(!has(visual, "settings-dictation-platform-note"));
+    let before = visual.update(|_, cx| cx.windows());
+    click_id(visual, "settings-dictation-notice-open-0");
+    assert_eq!(visual.update(|_, cx| cx.windows()), before);
+
+    *fakes.privacy.app.lock().unwrap() = Some(dir.path().join("BroScribe.app"));
+    visual.update(|_, cx| crate::i18n::apply_locale(Locale::PtBr, cx));
+    visual.run_until_parked();
+    assert!(!has(visual, "dictation-permission-help"));
+    assert_eq!(visual.update(|_, cx| cx.windows()), before);
+    click_id(visual, "settings-dictation-notice-open-0");
+    let handle = visual.update(|_, cx| {
+        cx.windows()
+            .into_iter()
+            .find(|w| !before.contains(w))
+            .unwrap()
+    });
+    let bar = &mut VisualTestContext::from_window(handle, visual);
+    assert_eq!(
+        text(bar, "dictation-permission-reveal"),
+        "Mostrar no Finder"
+    );
+    assert!(text(bar, "dictation-permission-help").contains("Acessibilidade"));
+    assert_eq!(text(bar, "dictation-permission-close"), "Fechar");
+    click_id(bar, "dictation-permission-close");
+    assert_eq!(visual.update(|_, cx| cx.windows()), before);
+    assert!(has(visual, "settings-dictation-notice-open-0"));
+    assert_eq!(fakes.privacy.requests.lock().unwrap().len(), 2);
+    visual.update(|_, cx| crate::i18n::apply_locale(Locale::EnUs, cx));
+}
+
+#[gpui::test]
 fn shortcuts_toggle_record_refuse_conflicts_and_warn_when_all_are_off(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _, visual, _fakes) = open(

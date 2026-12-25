@@ -33,11 +33,24 @@ use crate::ui::kit::{self, Button, Input};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, assets};
 
-/// The open popup window; closing drops its native presence.
-pub struct PopupWindow {
+/// Shared nonactivating window and its native placement observer.
+pub(super) struct Panel {
     handle: WindowHandle<gpui::component::Root>,
-    view: Entity<DictationPopup>,
     _presence: Box<dyn OverlayPresence>,
+}
+
+impl Panel {
+    pub(super) fn close(self, cx: &mut App) {
+        let handle: gpui::AnyWindowHandle = self.handle.into();
+        let _ = handle.update(cx, |_, window, cx| {
+            crate::ui::windows::close_window_checked(window, cx);
+        });
+    }
+}
+
+pub struct PopupWindow {
+    panel: Panel,
+    view: Entity<DictationPopup>,
 }
 
 impl PopupWindow {
@@ -48,7 +61,7 @@ impl PopupWindow {
         let view = self.view.clone();
         // Through the untyped handle: the checked close reads the root view,
         // which a typed update would hold.
-        let window: gpui::AnyWindowHandle = self.handle.into();
+        let window: gpui::AnyWindowHandle = self.panel.handle.into();
         let _ = window.update(cx, |_, window, cx| {
             view.update(cx, |view, cx| view.release_keyboard(window, cx));
             crate::ui::windows::close_window_checked(window, cx);
@@ -57,7 +70,7 @@ impl PopupWindow {
 
     #[cfg(test)]
     pub(crate) fn handle(&self) -> WindowHandle<gpui::component::Root> {
-        self.handle
+        self.panel.handle
     }
 }
 
@@ -81,6 +94,27 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
     let notch = placement == DictationOverlayPlacement::Notch
         && overlay.notch_geometry_at_pointer().is_some();
     let size = content_size(None, look.mode, false);
+    let mut popup = None;
+    let panel = open_panel(overlay.as_ref(), placement, size, cx, |window, cx| {
+        let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
+        popup = Some(view.clone());
+        view
+    })?;
+    Some(PopupWindow {
+        panel,
+        view: popup?,
+    })
+}
+
+/// Create hidden so the platform can place and show the panel without
+/// first activating BroScribe or flashing a window on another display.
+pub(super) fn open_panel<V: Render + 'static>(
+    overlay: &dyn RecordingOverlay,
+    placement: DictationOverlayPlacement,
+    size: Size<Pixels>,
+    cx: &mut App,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V>,
+) -> Option<Panel> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
         kind: WindowKind::PopUp,
@@ -93,35 +127,28 @@ pub(crate) fn open(controller: Entity<DictationController>, cx: &mut App) -> Opt
         window_background: WindowBackgroundAppearance::Transparent,
         ..assets::window_options(cx)
     };
-    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let opened = cx.open_window_sync(options, {
-        let slot = slot.clone();
-        move |window, cx| {
-            crate::ui::theme::follow_appearance(window, cx);
-            let view = cx.new(|cx| DictationPopup::new(controller, notch, window, cx));
-            *slot.borrow_mut() = Some(view.clone());
-            cx.new(|cx| gpui::component::Root::new(view, window, cx))
-        }
+    let opened = cx.open_window_sync(options, |window, cx| {
+        crate::ui::theme::follow_appearance(window, cx);
+        let view = build(window, cx);
+        cx.new(|cx| gpui::component::Root::new(view, window, cx))
     });
     let handle = match opened {
         Ok(handle) => handle,
         Err(error) => {
-            tracing::warn!(%error, "opening the dictation popup");
+            tracing::warn!(%error, "opening the dictation panel");
             return None;
         }
     };
-    let view = slot.borrow_mut().take()?;
     let presented = handle.update(cx, |_, window, _| {
         overlay.present_dictation_popup(&*window, placement)
     });
     match presented {
-        Ok(Ok(presence)) => Some(PopupWindow {
+        Ok(Ok(presence)) => Some(Panel {
             handle,
-            view,
             _presence: presence,
         }),
         Ok(Err(error)) => {
-            tracing::warn!(code = error.code(), "dictation popup unavailable");
+            tracing::warn!(code = error.code(), "dictation panel unavailable");
             let window: gpui::AnyWindowHandle = handle.into();
             let _ = window.update(cx, |_, window, cx| {
                 crate::ui::windows::close_window_checked(window, cx);

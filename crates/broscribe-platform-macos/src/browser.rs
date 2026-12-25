@@ -1,11 +1,14 @@
-//! Opens web links with `NSWorkspace` (http and https only).
+//! Opens web links (http and https only) and known System Settings panes.
+
+use std::path::PathBuf;
 
 use broscribe_platform::system::check_web_url;
 use broscribe_platform::{
-    BrowserLauncher, Error, HostPlatform, Result, SettingsPane, SystemSettingsOpener,
+    AppUiReader as _, BrowserLauncher, Error, HostPlatform, Result, SettingsPane,
+    SystemSettingsOpener,
 };
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSBundle, NSString, NSURL};
 
 pub struct MacBrowserLauncher;
 
@@ -28,6 +31,24 @@ impl BrowserLauncher for MacBrowserLauncher {
 }
 
 pub struct MacSystemSettings;
+
+// IOKit/hidsystem/IOHIDLib.h, macOS 10.15+. Apple DTS recommends this
+// request for listing the app in Input Monitoring (forums/thread/828052).
+const LISTEN_EVENT: std::ffi::c_uint = 1; // kIOHIDRequestTypeListenEvent
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOHIDRequestAccess(request_type: std::ffi::c_uint) -> bool;
+}
+
+// Never offer a different installation, the login helper or a bare cargo
+// binary. The user may have moved or renamed this copy of BroScribe.
+fn permission_app(bundle: &NSBundle) -> Option<PathBuf> {
+    let path = bundle.bundleURL().to_file_path()?;
+    (path.extension()?.eq_ignore_ascii_case("app")
+        && bundle.bundleIdentifier()?.to_string() == "org.broscribe.BroScribe")
+        .then_some(path)
+}
 
 fn settings_url(pane: SettingsPane) -> Option<&'static str> {
     Some(match pane {
@@ -66,6 +87,28 @@ impl SystemSettingsOpener for MacSystemSettings {
         crate::notifier::authorization_status()
     }
 
+    fn permission_app(&self) -> Option<PathBuf> {
+        permission_app(&NSBundle::mainBundle())
+    }
+
+    fn request_and_open(&self, pane: SettingsPane) -> Result<()> {
+        // Request from the GUI process itself. macOS may suppress a repeat
+        // prompt, so still open the list for a manual grant.
+        if self.permission_app().is_some() {
+            match pane {
+                SettingsPane::InputMonitoring => {
+                    // SAFETY: the documented listen-only IOHIDRequestType.
+                    unsafe { IOHIDRequestAccess(LISTEN_EVENT) };
+                }
+                SettingsPane::Accessibility => {
+                    crate::MacAppUiReader::default().request_trust();
+                }
+                _ => {}
+            }
+        }
+        self.open(pane)
+    }
+
     fn open(&self, pane: SettingsPane) -> Result<()> {
         let url = settings_url(pane)
             .ok_or_else(|| Error::Unsupported("system settings pane unavailable".into()))?;
@@ -82,6 +125,39 @@ impl SystemSettingsOpener for MacSystemSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_app_uses_the_bundle_location_and_rejects_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, id, eligible) in [
+            ("My Copy.app", "org.broscribe.BroScribe", true),
+            ("Renamed.APP", "org.broscribe.BroScribe", true),
+            ("BroScribe Agent.app", "org.broscribe.Agent", false),
+            ("BroScribe.app", "org.example.other", false),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+            std::fs::write(
+                path.join("Contents/Info.plist"),
+                format!(
+                    r#"<plist version="1.0"><dict>
+                    <key>CFBundleIdentifier</key><string>{id}</string>
+                    <key>CFBundlePackageType</key><string>APPL</string>
+                    </dict></plist>"#
+                ),
+            )
+            .unwrap();
+            let bundle =
+                NSBundle::bundleWithPath(&NSString::from_str(path.to_str().unwrap())).unwrap();
+            // Foundation can return /var for a bundle under /private/var.
+            assert_eq!(
+                permission_app(&bundle).map(|p| p.canonicalize().unwrap()),
+                eligible.then_some(path)
+            );
+        }
+        assert_eq!(MacSystemSettings.permission_app(), None, "bare test binary");
+    }
 
     #[test]
     fn refuses_non_web_urls_without_opening_anything() {
