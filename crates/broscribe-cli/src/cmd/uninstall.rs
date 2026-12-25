@@ -15,8 +15,9 @@ use broscribe_core::{
 use broscribe_integrations::{IntegrationId, Integrations, IntegrationsConfig, RevocationOutcome};
 use broscribe_ipc::{Call, DaemonState};
 use broscribe_platform::uninstall::{
-    CredentialProfile, DeferredDefault, DeferredProfile, DeferredUpdateCleanup, DirectoryIdentity,
-    Layout, ReleaseRemovalCheck, RemovalProtection, path_within,
+    CredentialProfile, DeferredDefault, DeferredProfile, DeferredUpdateCleanup, DesktopUninstall,
+    DirectoryIdentity, Layout, ReleaseRemovalCheck, RemovalProtection, matches_persisted_directory,
+    path_within,
 };
 use broscribe_platform::{
     paths::{ENV_DATA_DIR, ENV_LIBRARY},
@@ -685,6 +686,16 @@ fn profile_evidence(data: &Path) -> StepResult<bool> {
     )
 }
 
+fn parent_directory_identity(
+    platform: &dyn DesktopUninstall,
+    path: &Path,
+) -> Result<Option<DirectoryIdentity>> {
+    path.parent()
+        .map(|parent| platform.directory_identity(&stable_path(parent)))
+        .transpose()
+        .map(Option::flatten)
+}
+
 fn profile(
     ctx: &Ctx<'_>,
     data: PathBuf,
@@ -731,8 +742,13 @@ fn profile(
     } else {
         None
     };
-    let exists = identity.is_some()
-        && !(data == default && options.created_default == identity && marker.is_none());
+    let created_default = data == default
+        && marker.is_none()
+        && identity.is_some()
+        && matches_persisted_directory(identity, options.created_default, || {
+            parent_directory_identity(platform, default)
+        })?;
+    let exists = identity.is_some() && !created_default;
     let mut skip = None;
     let mut settled_receipt = None;
     if options.retry.is_some() {
@@ -744,11 +760,15 @@ fn profile(
         }
         if skip.is_none()
             && (!exists
-                || identity != pending.identity
+                || !matches_persisted_directory(identity, pending.identity, || {
+                    parent_directory_identity(platform, &data)
+                })?
                 || marker != pending.marker
                 || protected_user_root(ctx, &data))
         {
             skip = Some(UninstallDetail::ProfileChanged);
+        } else if skip.is_none() {
+            pending.identity = identity;
         }
     } else {
         if identity.is_none() && present(&data)? {
@@ -2195,6 +2215,11 @@ fn apply(
             let identity = platform
                 .directory_identity(&default)?
                 .ok_or_else(|| error("The default folder holding the pending list changed."))?;
+            if matches_persisted_directory(Some(identity), state.created_default, || {
+                parent_directory_identity(platform.as_ref(), &default)
+            })? {
+                state.created_default = Some(identity);
+            }
             let owner = (identity, profile_id(&default)?);
             state.save(&default)?;
             Ok(owner)

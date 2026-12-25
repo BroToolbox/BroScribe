@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use broscribe_core::{Error, Result};
 use broscribe_platform::same_path;
-use broscribe_platform::uninstall::DirectoryIdentity;
+use broscribe_platform::uninstall::{DirectoryIdentity, matches_persisted_directory};
 use broscribe_platform::update::{PayloadIdentity, SignerIdentity, UpdatePlatform};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -128,9 +128,24 @@ impl InstalledInventory {
         identity: &PayloadIdentity,
         platform: &dyn UpdatePlatform,
     ) -> Result<bool> {
-        Ok(same_path(&self.root, install_root)
-            && (&self.identity == identity
-                || platform.directory_identity(tree)? == Some(self.directory)))
+        if !same_path(&self.root, install_root) {
+            return Ok(false);
+        }
+        if &self.identity == identity {
+            return Ok(true);
+        }
+        matches_persisted_directory(
+            platform.directory_identity(tree)?,
+            Some(self.directory),
+            || {
+                tree.parent()
+                    .map(|parent| {
+                        platform.directory_identity(&broscribe_platform::stable_path(parent))
+                    })
+                    .transpose()
+                    .map(Option::flatten)
+            },
+        )
     }
 
     pub(crate) fn check_identity(&self, tree: &Path, identity: &PayloadIdentity) -> Result<()> {
@@ -888,18 +903,24 @@ pub(crate) fn check_cleanup_slots(
             check_release_slot(&active, name, platform, &validate)?;
         }
         match (record, retired_id) {
-            (Some(expected), Some(actual)) if expected.slot != actual => {
-                return Err(fail(
-                    codes::RELEASE_TREE_UNSAFE,
-                    format!(
-                        "A retired update directory changed during cleanup: {}",
-                        retired.display()
-                    ),
-                ));
-            }
-            (Some(expected), Some(_)) => {
+            (Some(expected), Some(actual)) => {
+                if !matches_persisted_directory(Some(actual), Some(expected.slot), || {
+                    platform.directory_identity(staging)
+                })? {
+                    return Err(fail(
+                        codes::RELEASE_TREE_UNSAFE,
+                        format!(
+                            "A retired update directory changed during cleanup: {}",
+                            retired.display()
+                        ),
+                    ));
+                }
                 check_release_slot(&retired, name, platform, |tree| {
-                    if deletion_identity(tree, platform)? != expected.release {
+                    if !matches_persisted_directory(
+                        deletion_identity(tree, platform)?,
+                        expected.release,
+                        || Ok(Some(actual)),
+                    )? {
                         return Err(fail(
                             codes::RELEASE_TREE_UNSAFE,
                             format!(

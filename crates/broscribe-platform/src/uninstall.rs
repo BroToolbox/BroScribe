@@ -52,6 +52,45 @@ pub struct DirectoryIdentity {
     pub generation: Option<u64>,
 }
 
+impl DirectoryIdentity {
+    fn same_entry(self, other: Self) -> bool {
+        self.file == other.file && self.generation == other.generation
+    }
+
+    /// Whether this live directory matches an identity persisted across
+    /// restarts or reboots, anchored to its containing parent directory.
+    ///
+    /// Windows stays strict `==`. Unix accepts a shifted `volume` (`st_dev`)
+    /// when inode (`file`) and birthtime (`generation`, compared when present,
+    /// or `None == None` on filesystems without birthtime) match and the live
+    /// `volume` matches `parent`.
+    pub fn matches_persisted(self, persisted: Self, parent: Option<Self>) -> bool {
+        self == persisted
+            || (cfg!(unix)
+                && self.same_entry(persisted)
+                && parent.is_some_and(|parent| self.volume == parent.volume))
+    }
+}
+
+/// Whether `actual` matches a persisted directory identity, lazily looking up
+/// the parent directory only for the Unix cross-reboot fallback.
+pub fn matches_persisted_directory(
+    actual: Option<DirectoryIdentity>,
+    persisted: Option<DirectoryIdentity>,
+    parent: impl FnOnce() -> Result<Option<DirectoryIdentity>>,
+) -> Result<bool> {
+    if actual == persisted {
+        return Ok(true);
+    }
+    if cfg!(unix)
+        && let (Some(actual), Some(persisted)) = (actual, persisted)
+        && actual.same_entry(persisted)
+    {
+        return Ok(actual.matches_persisted(persisted, parent()?));
+    }
+    Ok(false)
+}
+
 pub fn directory_identity(path: &Path) -> Result<Option<DirectoryIdentity>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -343,5 +382,136 @@ mod tests {
         assert!(retire_release_tree(&root, &platform, check).is_err());
         assert!(root.join("kept-library/keep.md").is_file());
         assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_identity_matches_persisted_across_shifted_unix_volume() {
+        let persisted = DirectoryIdentity {
+            volume: 0x100_0011,
+            file: 42,
+            generation: Some(1_700_000_000),
+        };
+        let actual = DirectoryIdentity {
+            volume: 0x100_0010,
+            ..persisted
+        };
+        let parent = DirectoryIdentity {
+            volume: 0x100_0010,
+            file: 99,
+            generation: Some(1_600_000_000),
+        };
+        let other_volume = DirectoryIdentity {
+            volume: 0x100_0012,
+            ..parent
+        };
+
+        assert_ne!(actual, persisted, "strict equality keeps checking volume");
+        // Exact match succeeds regardless of parent and without querying parent.
+        assert!(persisted.matches_persisted(persisted, None));
+        assert!(persisted.matches_persisted(persisted, Some(other_volume)));
+        assert!(
+            matches_persisted_directory(Some(persisted), Some(persisted), || {
+                panic!("parent must not be queried on exact match")
+            })
+            .unwrap()
+        );
+        assert!(
+            matches_persisted_directory(None, None, || {
+                panic!("parent must not be queried on None == None")
+            })
+            .unwrap()
+        );
+
+        // Shifted Unix volume matches when anchored to the parent's live volume.
+        assert!(actual.matches_persisted(persisted, Some(parent)));
+        assert!(
+            matches_persisted_directory(Some(actual), Some(persisted), || Ok(Some(parent)))
+                .unwrap()
+        );
+        // Filesystems without birthtime still match when both generations are None.
+        let no_gen = DirectoryIdentity {
+            generation: None,
+            ..persisted
+        };
+        let no_gen_shifted = DirectoryIdentity {
+            volume: parent.volume,
+            ..no_gen
+        };
+        assert!(no_gen_shifted.matches_persisted(no_gen, Some(parent)));
+
+        // Foreign mount (mismatched parent volume) or missing parent is rejected.
+        assert!(!actual.matches_persisted(persisted, Some(other_volume)));
+        assert!(!actual.matches_persisted(persisted, None));
+        assert!(
+            !matches_persisted_directory(Some(actual), Some(persisted), || Ok(Some(other_volume)))
+                .unwrap()
+        );
+        assert!(!matches_persisted_directory(Some(actual), Some(persisted), || Ok(None)).unwrap());
+        assert!(
+            matches_persisted_directory(Some(actual), Some(persisted), || {
+                Err(Error::InvalidInput("synthetic parent fault".into()))
+            })
+            .is_err()
+        );
+
+        // Different inode, different generation, or missing side rejects without calling parent.
+        let other_inode = DirectoryIdentity { file: 43, ..actual };
+        let other_gen = DirectoryIdentity {
+            generation: Some(1_700_000_001),
+            ..actual
+        };
+        let missing_gen = DirectoryIdentity {
+            generation: None,
+            ..actual
+        };
+        for mismatch in [other_inode, other_gen, missing_gen] {
+            assert!(!mismatch.matches_persisted(persisted, Some(parent)));
+            assert!(
+                !matches_persisted_directory(Some(mismatch), Some(persisted), || {
+                    panic!("parent must not be queried when inode or generation differs")
+                })
+                .unwrap()
+            );
+        }
+        assert!(
+            !matches_persisted_directory(Some(actual), None, || {
+                panic!("parent must not be queried when persisted is None")
+            })
+            .unwrap()
+        );
+        assert!(
+            !matches_persisted_directory(None, Some(persisted), || {
+                panic!("parent must not be queried when actual is None")
+            })
+            .unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_identity_matches_persisted_is_strict_on_windows() {
+        let persisted = DirectoryIdentity {
+            volume: 0x1234_5678,
+            file: 42,
+            generation: Some(1_700_000_000),
+        };
+        let shifted = DirectoryIdentity {
+            volume: persisted.volume ^ 1,
+            ..persisted
+        };
+        let parent = DirectoryIdentity {
+            volume: shifted.volume,
+            file: 99,
+            generation: None,
+        };
+        assert!(persisted.matches_persisted(persisted, None));
+        assert!(!shifted.matches_persisted(persisted, Some(parent)));
+        assert!(
+            !matches_persisted_directory(Some(shifted), Some(persisted), || {
+                panic!("Windows must not use the Unix parent fallback")
+            })
+            .unwrap()
+        );
     }
 }

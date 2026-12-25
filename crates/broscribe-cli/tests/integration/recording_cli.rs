@@ -2434,6 +2434,225 @@ fn uninstall_retry_from_default_recovers_a_secondary_profile_after_login_removal
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
+    use broscribe_platform::uninstall::{DesktopUninstall, Layout};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct Login(Mutex<Option<PathBuf>>);
+    impl Autostart for Login {
+        fn is_enabled(&self) -> broscribe_core::Result<bool> {
+            Ok(self.0.lock().unwrap().is_some())
+        }
+        fn set_enabled(&self, enabled: bool) -> broscribe_core::Result<()> {
+            assert!(!enabled);
+            self.0.lock().unwrap().take();
+            Ok(())
+        }
+        fn login_job(&self, profile: &Path) -> LoginJob {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(LoginJob::Absent, |path| LoginJob::Registered {
+                    serves_profile: Some(path == profile),
+                })
+        }
+        fn registered_profiles(
+            &self,
+        ) -> broscribe_core::Result<Vec<broscribe_platform::RegisteredProfile>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect())
+        }
+    }
+
+    struct Credentials {
+        profile: PathBuf,
+        fail_times: Mutex<usize>,
+    }
+    impl DesktopUninstall for Credentials {
+        fn layout(&self, _: &Path) -> broscribe_core::Result<Layout> {
+            Ok(Layout::default())
+        }
+        fn secret_store(&self, _: &Path) -> Arc<dyn broscribe_platform::SecretStore> {
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default())
+        }
+        fn remove_installation(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &broscribe_platform::uninstall::ReleaseRemovalCheck<'_>,
+        ) -> broscribe_core::Result<Option<PathBuf>> {
+            unreachable!("the layout has no installation")
+        }
+        fn remove_credentials(
+            &self,
+            profiles: &[broscribe_platform::uninstall::CredentialProfile],
+            _: bool,
+        ) -> broscribe_core::Result<usize> {
+            assert!(profiles.iter().any(
+                |p| p.data_dir == self.profile && p.namespace == self.profile.to_string_lossy()
+            ));
+            let mut remaining = self.fail_times.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(broscribe_core::Error::Unsupported(
+                    "synthetic credential failure".into(),
+                ));
+            }
+            Ok(1)
+        }
+    }
+
+    let shift_pending = |marker: &Path| {
+        let mut state: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        let default_vol = state["created_default"]["volume"].as_u64().unwrap();
+        state["created_default"]["volume"] = serde_json::json!(default_vol ^ 1);
+        let profile_vol = state["profiles"][0]["identity"]["volume"].as_u64().unwrap();
+        state["profiles"][0]["identity"]["volume"] = serde_json::json!(profile_vol ^ 1);
+        std::fs::write(marker, serde_json::to_vec(&state).unwrap()).unwrap();
+    };
+
+    let setup_pending = |fail_times: usize| {
+        let mut fixture = RemovalFixture::new();
+        let secondary =
+            broscribe_platform::stable_path(&fixture._home.path().join("login-profile"));
+        broscribe_core::config::Config::default()
+            .save(&secondary)
+            .unwrap();
+        claim_profile(&secondary);
+        // Remove default so uninstall creates it solely for uninstall-pending.json.
+        std::fs::remove_dir_all(&fixture.data).unwrap();
+        fixture.deps.autostart = Box::new(Login(Mutex::new(Some(secondary.clone()))));
+        fixture.deps.agents.uninstall = Arc::new(Credentials {
+            profile: secondary.clone(),
+            fail_times: Mutex::new(fail_times),
+        });
+        let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
+        assert_eq!(code, 1, "{result}");
+        let marker = fixture.data.join("uninstall-pending.json");
+        assert!(marker.is_file());
+        shift_pending(&marker);
+        (fixture, secondary, marker)
+    };
+
+    // 1. Shifted Unix st_dev on BOTH pending.identity and created_default:
+    //    - retries cleanly with --remove-data (refreshes identities if another retry happens)
+    //    - removes secondary's config and removes the empty created_default dir via clear_pending
+    //      (even without a Folder removal step for default).
+    {
+        let (fixture, secondary, marker) = setup_pending(2);
+        let default_stable = broscribe_platform::stable_path(&fixture.data)
+            .display()
+            .to_string();
+        std::fs::create_dir(secondary.join("cache")).unwrap();
+        std::fs::write(secondary.join("cache/keep"), "synthetic file").unwrap();
+
+        // Fail once more on retry to verify state.save refreshes BOTH identities to live st_dev.
+        let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
+        assert_eq!(code, 1, "{result}");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        let live_default = broscribe_platform::uninstall::directory_identity(&fixture.data)
+            .unwrap()
+            .unwrap();
+        let live_secondary = broscribe_platform::uninstall::directory_identity(&secondary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved["created_default"]["volume"].as_u64(),
+            Some(live_default.volume)
+        );
+        assert_eq!(
+            saved["profiles"][0]["identity"]["volume"].as_u64(),
+            Some(live_secondary.volume)
+        );
+
+        // Shift volumes again before the final succeeding retry.
+        shift_pending(&marker);
+        let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
+        assert_eq!(code, 0, "{result}");
+        let steps = result["steps"].as_array().unwrap();
+        assert!(
+            !steps.iter().any(|s| s["detail_id"] == "profile_changed"),
+            "shifted Unix st_dev must not skip profile as ProfileChanged: {result}"
+        );
+        assert!(
+            !steps.iter().any(|s| s["action_id"] == "folder"
+                && s["path"].as_str() == Some(default_stable.as_str())),
+            "created_default must be removed by clear_pending, not treated as an existing profile: {result}"
+        );
+        assert!(!marker.exists());
+        assert!(!fixture.data.exists());
+        assert!(!secondary.join("config.toml").exists());
+        assert!(secondary.join("cache/keep").is_file());
+    }
+
+    // 2. Shifted Unix st_dev on created_default without --remove-data still removes the
+    //    empty created_default dir via clear_pending (refreshing state.created_default).
+    {
+        let (fixture, _secondary, marker) = setup_pending(1);
+        let (code, result) = command(&fixture.deps, &["uninstall", "--yes"]);
+        assert_eq!(code, 0, "{result}");
+        assert!(!marker.exists());
+        assert!(
+            !fixture.data.exists(),
+            "empty created_default must be removed after shifted st_dev: {result}"
+        );
+    }
+
+    // 3. Negative: replaced secondary dir skips as ProfileChanged (even with matching marker)
+    //    and a replaced unrelated default dir is NOT removed by clear_pending.
+    {
+        let (fixture, secondary, marker) = setup_pending(1);
+        let old_secondary = secondary.with_file_name("old-secondary");
+        std::fs::rename(&secondary, &old_secondary).unwrap();
+        std::fs::create_dir(&secondary).unwrap();
+        broscribe_core::config::Config::default()
+            .save(&secondary)
+            .unwrap();
+        // Copy the exact profile marker so only DirectoryIdentity changed.
+        std::fs::copy(
+            old_secondary.join(broscribe_core::maintenance::PROFILE_MARKER),
+            secondary.join(broscribe_core::maintenance::PROFILE_MARKER),
+        )
+        .unwrap();
+        let config_before = std::fs::read(secondary.join("config.toml")).unwrap();
+
+        let pending_bytes = std::fs::read(&marker).unwrap();
+        let old_default = fixture.data.with_file_name("old-default");
+        std::fs::rename(&fixture.data, &old_default).unwrap();
+        std::fs::create_dir(&fixture.data).unwrap();
+        std::fs::write(&marker, pending_bytes).unwrap();
+
+        // Retry without --remove-data so clear_pending decides whether default belongs to it.
+        let (code, result) = command(&fixture.deps, &["uninstall", "--yes"]);
+        assert_eq!(code, 0, "{result}");
+        assert!(!marker.exists());
+        assert!(
+            fixture.data.is_dir(),
+            "unrelated replacement default dir must not be removed: {result}"
+        );
+        assert_eq!(
+            std::fs::read(secondary.join("config.toml")).unwrap(),
+            config_before
+        );
+        let steps = result["steps"].as_array().unwrap();
+        assert!(
+            steps.iter().any(|s| s["detail_id"] == "profile_changed"
+                && s["path"].as_str() == Some(&secondary.display().to_string())),
+            "replaced secondary dir must skip as ProfileChanged: {result}"
+        );
+    }
+}
+
 #[test]
 fn uninstall_leaves_an_empty_discard_directory_with_retained_profile_data() {
     let fixture = RemovalFixture::new();
