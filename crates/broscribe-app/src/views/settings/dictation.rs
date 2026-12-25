@@ -582,10 +582,22 @@ impl SettingsView {
                 cx,
             ));
         }
+        let notices = self
+            .dictation_controller(cx)
+            .map(|ctl| {
+                notice_rows(
+                    "settings-dictation-notice",
+                    "settings-dictation-notice-open",
+                    &ctl,
+                    locale,
+                    cx,
+                )
+            })
+            .unwrap_or_default();
         let platform_key = if capabilities.requires_input_monitoring
             || capabilities.requires_accessibility_for_paste
         {
-            Some(Key::SettingsDictationPermissionNoteMac)
+            (!notices.needs_permission).then_some(Key::SettingsDictationPermissionNoteMac)
         } else if capabilities.notes.is_some() {
             Some(Key::SettingsDictationDesktopNote)
         } else if !capabilities.hold_supported && host != HostPlatform::MacOs {
@@ -601,17 +613,6 @@ impl SettingsView {
                     .map(|(i, shortcut)| self.render_shortcut_row(shortcut, i > 0, cx)),
             )
             .child(cancel_row);
-        let notices = self
-            .dictation_controller(cx)
-            .map(|ctl| ctl.read(cx).notices(cx))
-            .unwrap_or_default();
-        let permission_rows = notice_rows(
-            "settings-dictation-notice",
-            "settings-dictation-notice-open",
-            notices,
-            locale,
-            cx,
-        );
         settings_section(
             "settings-dictation-shortcuts-heading",
             i18n::t_in(locale, Key::SettingsDictationShortcutsHeading),
@@ -628,7 +629,7 @@ impl SettingsView {
             .whitespace_normal()
         }))
         .children(notes)
-        .children(permission_rows)
+        .children(notices.rows)
         .children(self.setting_notice(SHORTCUTS, cx))
     }
 

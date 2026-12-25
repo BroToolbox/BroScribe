@@ -30,6 +30,9 @@
 //! the `.cmd` file stays ASCII. `%` is escaped for `cmd.exe` here.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use broscribe_platform::{HostPlatform, HotkeyPermissions, SettingsPane, SystemSettingsOpener};
 
 /// Fail the index update after a canonical meeting write, on any platform.
 pub(crate) fn reject_meeting_index_updates(library: &broscribe_core::Library) {
@@ -522,18 +525,58 @@ pub(crate) fn dictation_state(
     cx.new(|cx| crate::state::AppState::new(app_init(paths, config, library, cli), cx))
 }
 
+/// A synthetic macOS privacy list. Opening or requesting never grants access.
+#[derive(Default)]
+pub(crate) struct DictationPrivacy {
+    pub permissions: Mutex<HotkeyPermissions>,
+    pub app: Mutex<Option<PathBuf>>,
+    pub requests: Mutex<Vec<SettingsPane>>,
+}
+
+impl SystemSettingsOpener for DictationPrivacy {
+    fn host_platform(&self) -> HostPlatform {
+        HostPlatform::MacOs
+    }
+
+    fn supports(&self, pane: SettingsPane) -> bool {
+        matches!(
+            pane,
+            SettingsPane::InputMonitoring | SettingsPane::Accessibility | SettingsPane::Microphone
+        )
+    }
+
+    fn permission_app(&self) -> Option<PathBuf> {
+        self.app.lock().unwrap().clone()
+    }
+
+    fn request_and_open(&self, pane: SettingsPane) -> broscribe_platform::Result<()> {
+        self.requests.lock().unwrap().push(pane);
+        self.open(pane)
+    }
+
+    fn open(&self, pane: SettingsPane) -> broscribe_platform::Result<()> {
+        assert!(self.supports(pane));
+        Ok(())
+    }
+}
+
 /// Shares a fake hotkey monitor between the controller and the test.
 pub(crate) struct SharedMonitor(
-    pub std::sync::Arc<broscribe_platform::fakes::FakeGlobalHotkeyMonitor>,
+    pub Arc<broscribe_platform::fakes::FakeGlobalHotkeyMonitor>,
+    pub Arc<DictationPrivacy>,
 );
 
 impl broscribe_platform::GlobalHotkeyMonitor for SharedMonitor {
     fn capabilities(&self) -> broscribe_platform::HotkeyCapabilities {
-        self.0.capabilities()
+        broscribe_platform::HotkeyCapabilities {
+            requires_input_monitoring: true,
+            requires_accessibility_for_paste: true,
+            ..self.0.capabilities()
+        }
     }
 
     fn permissions(&self) -> broscribe_platform::HotkeyPermissions {
-        self.0.permissions()
+        *self.1.permissions.lock().unwrap()
     }
 
     fn start(
@@ -552,6 +595,7 @@ impl broscribe_platform::GlobalHotkeyMonitor for SharedMonitor {
 #[derive(Default)]
 pub(crate) struct FakeOverlay {
     pub panel: bool,
+    pub placement: std::cell::Cell<Option<broscribe_platform::overlay::DictationOverlayPlacement>>,
     pub notch: std::cell::Cell<bool>,
     /// What a keyboard request gets; `None` is a panel that becomes key.
     pub focus: std::cell::Cell<Option<broscribe_platform::overlay::OverlayFocus>>,
@@ -583,8 +627,9 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
     fn present_dictation_popup(
         &self,
         _: &dyn broscribe_platform::overlay::HasWindowHandle,
-        _: broscribe_platform::overlay::DictationOverlayPlacement,
+        placement: broscribe_platform::overlay::DictationOverlayPlacement,
     ) -> broscribe_platform::Result<Box<dyn broscribe_platform::overlay::OverlayPresence>> {
+        self.placement.set(Some(placement));
         Ok(Box::new(FakePresence))
     }
 
@@ -618,6 +663,7 @@ impl broscribe_platform::overlay::RecordingOverlay for FakeOverlay {
 /// The fakes behind a test's dictation controller.
 pub(crate) struct DictationFakes {
     pub controller: gpui::Entity<crate::dictation::DictationController>,
+    pub privacy: Arc<DictationPrivacy>,
     pub monitor: std::sync::Arc<broscribe_platform::fakes::FakeGlobalHotkeyMonitor>,
     pub output: std::sync::Arc<broscribe_platform::fakes::FakeDictationOutput>,
     pub cues: std::sync::Arc<broscribe_platform::fakes::FakeCuePlayer>,
@@ -643,13 +689,14 @@ pub(crate) fn attach_dictation(
 ) -> DictationFakes {
     use broscribe_platform::fakes::{FakeCuePlayer, FakeDictationOutput, FakeGlobalHotkeyMonitor};
     use gpui::AppContext as _;
-    use std::sync::Arc;
     let monitor = Arc::new(FakeGlobalHotkeyMonitor::default());
+    let privacy = Arc::new(DictationPrivacy::default());
     let output = Arc::new(FakeDictationOutput::new(fake_target()));
     let cues = Arc::new(FakeCuePlayer::default());
     let link = Arc::new(crate::dictation::link::FakeLink::default());
     let platform = crate::dictation::DictationPlatform {
-        monitor: Box::new(SharedMonitor(monitor.clone())),
+        monitor: Box::new(SharedMonitor(monitor.clone(), privacy.clone())),
+        settings: privacy.clone(),
         output: output.clone(),
         cues: cues.clone(),
         overlay,
@@ -662,6 +709,7 @@ pub(crate) fn attach_dictation(
     cx.run_until_parked();
     DictationFakes {
         controller,
+        privacy,
         monitor,
         output,
         cues,

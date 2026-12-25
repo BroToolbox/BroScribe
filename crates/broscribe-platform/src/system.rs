@@ -3,7 +3,7 @@
 use std::{
     fs::{File, OpenOptions, TryLockError},
     num::NonZeroU32,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -47,6 +47,15 @@ pub trait SystemSettingsOpener: Send + Sync {
     /// Reads the application’s notification authorization without prompting.
     fn notifications_permission(&self) -> Option<&'static str> {
         None
+    }
+    /// The running app that can be added to a privacy list, if available.
+    fn permission_app(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Only for a user pressing a permission button. A native request may
+    /// prompt, and opening the pane does not imply that access was granted.
+    fn request_and_open(&self, pane: SettingsPane) -> Result<()> {
+        self.open(pane)
     }
     fn open(&self, pane: SettingsPane) -> Result<()>;
 }

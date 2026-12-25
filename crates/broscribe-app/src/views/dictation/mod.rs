@@ -1,20 +1,21 @@
 //! The Dictation tab (`Route::Dictation`): whether dictation is ready and
 //! with which shortcuts, Try it, the way to its settings, and Recent.
 
+pub(crate) mod permissions;
 pub mod popup;
 
 use std::time::Duration;
 
 use broscribe_core::dictation::{DictationEntry, DictationId};
-use broscribe_platform::{SettingsPane, SystemSettingsOpener as _};
+use broscribe_platform::{SettingsPane, SystemSettingsOpener};
 use broscribe_platform_native::NativePlatform;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, IconName, IconNamed as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px, rems,
+    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px, rems,
 };
 
 use crate::dictation::shortcuts::{self, Shortcut};
@@ -74,7 +75,7 @@ pub(crate) fn notice_key(notice: Notice) -> Key {
     }
 }
 
-fn notice_pane(notice: Notice) -> Option<(SettingsPane, Key)> {
+fn notice_pane(notice: Notice, settings: &dyn SystemSettingsOpener) -> Option<(SettingsPane, Key)> {
     let pane = match notice {
         Notice::InputMonitoring => (
             SettingsPane::InputMonitoring,
@@ -84,9 +85,7 @@ fn notice_pane(notice: Notice) -> Option<(SettingsPane, Key)> {
         Notice::Microphone => (SettingsPane::Microphone, Key::DictationOpenMicrophone),
         _ => return None,
     };
-    NativePlatform::system_settings()
-        .supports(pane.0)
-        .then_some(pane)
+    settings.supports(pane.0).then_some(pane)
 }
 
 fn notice_text(notice: Notice, locale: Locale) -> String {
@@ -100,23 +99,23 @@ fn notice_text(notice: Notice, locale: Locale) -> String {
     }
 }
 
-fn open_pane(pane: SettingsPane, cx: &App) {
-    cx.background_spawn(async move {
-        if let Err(error) = NativePlatform::system_settings().open(pane) {
-            tracing::warn!(code = error.code(), "opening system settings");
-        }
-    })
-    .detach();
+#[derive(Default)]
+pub(crate) struct NoticeRows {
+    pub rows: Vec<gpui::AnyElement>,
+    pub needs_permission: bool,
 }
 
 pub(crate) fn notice_rows<V: 'static>(
     line_id: &'static str,
     open_id: &'static str,
-    notices: impl IntoIterator<Item = Notice>,
+    controller: &Entity<DictationController>,
     locale: Locale,
     cx: &Context<V>,
-) -> Vec<gpui::AnyElement> {
-    notices
+) -> NoticeRows {
+    let ctl = controller.read(cx);
+    let mut needs_permission = false;
+    let rows = ctl
+        .notices(cx)
         .into_iter()
         .enumerate()
         .map(|(index, notice)| {
@@ -126,16 +125,26 @@ pub(crate) fn notice_rows<V: 'static>(
                 notice_text(notice, locale),
                 cx,
             );
-            let open = notice_pane(notice).map(|(pane, label)| {
+            let open = notice_pane(notice, ctl.system_settings()).map(|(pane, label)| {
+                let uses_bar = matches!(
+                    pane,
+                    SettingsPane::InputMonitoring | SettingsPane::Accessibility
+                );
+                needs_permission |= uses_bar;
+                let controller = controller.clone();
                 kit::design_button(
                     (open_id, index),
                     i18n::t_in(locale, label),
                     ActionStyle {
                         variant: ActionVariant::Outline,
+                        disabled_reason: (uses_bar && ctl.is_active())
+                            .then(|| i18n::t_in(locale, Key::DictationTryBusy).into()),
                         ..ActionStyle::default()
                     },
                     cx,
-                    move |_, _, cx| open_pane(pane, cx),
+                    move |_, _, cx| {
+                        controller.update(cx, |ctl, cx| ctl.open_permission(pane, cx));
+                    },
                 )
             });
             div()
@@ -153,7 +162,11 @@ pub(crate) fn notice_rows<V: 'static>(
                 .children(open)
                 .into_any_element()
         })
-        .collect()
+        .collect();
+    NoticeRows {
+        rows,
+        needs_permission,
+    }
 }
 
 /// A language tag's primary subtag in capitals (`pt-BR` → `PT`).
@@ -284,7 +297,11 @@ impl DictationView {
         cx.notify();
     }
 
-    fn status_card(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn status_card(
+        &self,
+        needs_permission: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let locale = i18n::locale(cx);
         let controller = self.controller(cx);
         let config = self.state.read(cx).config().dictation.clone();
@@ -316,13 +333,16 @@ impl DictationView {
             Some((Phase::Writing, ..)) => Face::Working,
             Some((Phase::Done(_), ..)) => Face::Saved,
             Some((Phase::Failed(_), ..)) => Face::Attention,
-            None if any => Face::Ready,
-            None => Face::Sleep,
+            None if !any => Face::Sleep,
+            None if needs_permission => Face::Attention,
+            None => Face::Ready,
         };
-        let heading_key = if any {
-            Key::DictationReadyHeading
-        } else {
+        let heading_key = if !any {
             Key::DictationOffHeading
+        } else if needs_permission {
+            Key::DictationPermissionHeading
+        } else {
+            Key::DictationReadyHeading
         };
         let mut keys = div()
             .id("dictation-shortcuts")
@@ -437,12 +457,24 @@ impl DictationView {
             )
     }
 
-    fn notices(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    fn notices(&self, cx: &mut Context<Self>) -> NoticeRows {
         let locale = i18n::locale(cx);
-        let mut out = Vec::new();
+        let mut out = self
+            .controller(cx)
+            .map(|controller| {
+                notice_rows(
+                    "dictation-notice",
+                    "dictation-notice-open",
+                    &controller,
+                    locale,
+                    cx,
+                )
+            })
+            .unwrap_or_default();
         let config = &self.state.read(cx).config().dictation;
         if !shortcuts::any_enabled(config) {
-            out.push(
+            out.rows.insert(
+                0,
                 kit::status_line(
                     "dictation-off-notice",
                     StatusKind::Attention,
@@ -452,16 +484,6 @@ impl DictationView {
                 .into_any_element(),
             );
         }
-        let Some(controller) = self.controller(cx) else {
-            return out;
-        };
-        out.extend(notice_rows(
-            "dictation-notice",
-            "dictation-notice-open",
-            controller.read(cx).notices(cx),
-            locale,
-            cx,
-        ));
         out
     }
 
@@ -856,8 +878,8 @@ impl Render for DictationView {
             .items_stretch()
             .gap(kit::SPACE_6)
             .p(kit::SPACE_6)
-            .child(self.status_card(cx))
-            .children(notices)
+            .child(self.status_card(notices.needs_permission, cx))
+            .children(notices.rows)
             .child(self.recents(cx));
         div()
             .size_full()
