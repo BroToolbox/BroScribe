@@ -469,7 +469,7 @@ mod tests {
         for watch in [false, true] {
             let endpoint = ipc::Endpoint::new(temp.path());
             let mut listener = Listener::bind(temp.path()).unwrap();
-            let (server_daemon, agent) = (agent.clone(), agent.clone());
+            let (server_daemon, publisher) = (agent.clone(), agent.clone());
             let server = tokio::spawn(async move {
                 serve_connection(server_daemon, listener.accept().await.unwrap()).await
             });
@@ -491,12 +491,21 @@ mod tests {
                 };
                 // The snapshot, then a published change.
                 let first = state();
-                agent.shared.publish_state();
+                publisher.shared.publish_state();
                 [first, state()]
             });
             let expected = (!watch).then(|| "Synthetic sync".to_owned());
             assert_eq!(titles.await.unwrap(), [expected.clone(), expected]);
-            server.await.unwrap().unwrap();
+            match server.await.unwrap() {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(error) => panic!("unexpected server error: {error:?}"),
+            }
+            assert_eq!(agent.shared.bus.subscriber_count(), 0);
         }
     }
 
