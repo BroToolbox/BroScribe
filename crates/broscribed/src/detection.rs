@@ -330,12 +330,15 @@ pub(crate) fn reload(shared: &crate::daemon::Shared) -> Reclassified {
         let detector = detector.as_mut().ok_or_else(|| {
             broscribe_ipc::IpcError::new("unsupported", "meeting detection is not configured")
         })?;
-        if let Some(rules) = settings.rules {
-            detector.set_rules(rules);
-        }
+        let mut events = if let Some(rules) = settings.rules {
+            detector.set_rules(rules)
+        } else {
+            Vec::new()
+        };
         let config_unreadable = settings.overrides.is_none();
         let policies = broscribe_detect::Settings::policies(settings.overrides, detector.rules());
-        detector.set_policies(policies, recording, config_unreadable)
+        events.extend(detector.set_policies(policies, recording, config_unreadable));
+        events
     };
     Ok((status(shared)?, events))
 }

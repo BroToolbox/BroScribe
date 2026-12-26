@@ -459,6 +459,12 @@ pub(crate) struct Shared {
     journal_sweep_at: Mutex<Option<Instant>>,
     /// `None` when idle, otherwise whether another sweep was requested.
     journal_retry_running: Mutex<Option<bool>>,
+    /// Serializes `publish_state` across sampling [`Self::state`] and enqueuing on `bus`
+    /// so an older snapshot stalled on queue I/O cannot overwrite a newer recording status.
+    state_publish: Mutex<()>,
+    /// Holds `state()` in tests after sampling `recording` and before queue I/O.
+    #[cfg(test)]
+    state_gate: Gate,
     /// Holds a stop between its capture closing and its handover to the
     /// pending-save row.
     #[cfg(test)]
@@ -651,6 +657,8 @@ impl Shared {
                 )
             })
             .unzip();
+        #[cfg(test)]
+        self.state_gate.pass();
         // Load startup_pending before reading stopped / journal_issues so a
         // concurrent finish_startup() cannot produce an empty inventory paired
         // with startup_pending: false.
@@ -849,6 +857,10 @@ impl Shared {
     }
 
     pub fn publish_state(&self) {
+        if self.bus.subscriber_count() == 0 {
+            return;
+        }
+        let _publish = lock(&self.state_publish);
         if self.bus.subscriber_count() == 0 {
             return;
         }
@@ -1365,6 +1377,9 @@ impl Daemon {
                 waiting: Mutex::new(HashMap::new()),
                 journal_sweep_at: Mutex::new(None),
                 journal_retry_running: Mutex::new(None),
+                state_publish: Mutex::new(()),
+                #[cfg(test)]
+                state_gate: Gate::default(),
                 #[cfg(test)]
                 stop_handover: Gate::default(),
                 #[cfg(test)]
@@ -5296,12 +5311,22 @@ fn stop_selected(
     s.bus.publish(Event::StopReader {
         session_id: session_id.clone(),
     });
-    if let Some(d) = lock(&s.detector).as_mut() {
+    let dismissed = if let Some(d) = lock(&s.detector).as_mut() {
         dismiss_covered(
             d,
             active.app.as_deref(),
             active.auto_stop.app().map(|a| a.app_id.as_str()),
-        );
+        )
+    } else {
+        Vec::new()
+    };
+    if !dismissed.is_empty() {
+        let daemon = Daemon {
+            shared: Arc::clone(s),
+        };
+        for app in dismissed {
+            daemon.expire_prompt_if_not_asking(&app);
+        }
     }
     active.live_queue.close();
     let stopped = active.handle.stop();
@@ -5394,21 +5419,24 @@ fn dismiss_covered(
     detector: &mut broscribe_detect::Detector,
     started_by: Option<&str>,
     bound: Option<&str>,
-) {
+) -> Vec<String> {
     if started_by.is_none() && bound.is_none() {
         for open in detector.open_detections() {
             if open.state == broscribe_detect::DetectState::Active {
                 detector.dismiss(&open.app_id);
             }
         }
-        return;
+        return Vec::new();
     }
+    let mut dismissed = Vec::new();
     for app in started_by
         .into_iter()
         .chain(bound.filter(|b| Some(*b) != started_by))
     {
         detector.dismiss(app);
+        dismissed.push(app.to_owned());
     }
+    dismissed
 }
 
 /// After a stop: starts every other meeting app detected while recording
@@ -16034,6 +16062,210 @@ pub(crate) mod tests {
         assert!(d.state().pending_notifications.is_empty());
         assert!(!d.shared.is_recording());
         assert!(lock(&engine.started).is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn removing_custom_rule_and_stopping_relinked_recording_expire_asks_for_reminders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+
+        let custom_detect = r#"
+[[apps]]
+id = "custom-call"
+name = "Custom Call"
+bundle_ids = ["com.example.customcall"]
+policy = "ask"
+"#;
+        std::fs::write(d.shared.cfg.data_dir.join("detect.toml"), custom_detect).unwrap();
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        let mic = Arc::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+            broscribe_platform::MicUser {
+                pid: 42,
+                bundle_id: Some("com.example.customcall".into()),
+                responsible_pid: Some(42),
+                responsible_bundle_id: Some("com.example.customcall".into()),
+            },
+        ]));
+        struct SharedMic(Arc<broscribe_platform::fakes::FakeMicUsageMonitor>);
+        impl broscribe_platform::MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        d.start_detection(
+            Box::new(SharedMic(mic.clone())),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+
+        let post_reminder = |id: &str| {
+            let now = chrono::Utc::now();
+            d.shared.remind_calendar(
+                NotificationRequest {
+                    id: id.into(),
+                    title: "Upcoming meeting".into(),
+                    body: "Starts soon".into(),
+                    notice: None,
+                    actions: Vec::new(),
+                    meeting_id: None,
+                },
+                None,
+                crate::reminders::CalendarReminder {
+                    data_dir: d.shared.cfg.data_dir.clone(),
+                    library: d.shared.lib.root().to_owned(),
+                    event_id: format!("evt-{id}"),
+                    title: Some("Synthetic Reminder".into()),
+                    app: None,
+                    start: now + chrono::TimeDelta::minutes(2),
+                    expires_at: now + chrono::TimeDelta::minutes(15),
+                },
+            );
+        };
+
+        // Part A: Removing a custom app from detect.toml while its Ask is unanswered must
+        // withdraw the Ask prompt so unrelated calendar reminders can deliver afterward.
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let params =
+            crate::detection::detected_start("custom-call".into(), Some("Custom Call".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(params).as_deref(),
+            Some("ask-custom-call")
+        );
+        assert!(d.shared.has_detection_ask());
+        std::fs::remove_file(d.shared.cfg.data_dir.join("detect.toml")).unwrap();
+        d.handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+        assert!(!d.shared.has_detection_ask());
+        post_reminder("cal-after-reload");
+        assert!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .any(|n| n.id == "cal-after-reload")
+        );
+
+        // Part B: Manual recording linked to an already-Asking app must expire its Ask prompt
+        // on stop so unrelated calendar reminders can deliver afterward.
+        mic.set(vec![broscribe_platform::MicUser {
+            pid: 99,
+            bundle_id: Some("us.zoom.xos".into()),
+            responsible_pid: Some(99),
+            responsible_bundle_id: Some("us.zoom.xos".into()),
+        }]);
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let zoom_params =
+            crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(zoom_params).as_deref(),
+            Some("ask-zoom")
+        );
+        assert!(d.shared.has_detection_ask());
+
+        let started = d
+            .handle(Request::new(
+                Call::RecordStart(RecordStartParams::default()),
+            ))
+            .await
+            .outcome
+            .unwrap();
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let binding_gen = d.state().recording.unwrap().auto_stop.generation;
+        d.handle(Request::new(Call::RecordAutoStop(RecordAutoStopParams {
+            session_id: session_id.clone(),
+            expected_generation: binding_gen,
+            enabled: true,
+            app_id: Some("zoom".into()),
+            request_id: broscribe_ipc::RequestId::random(),
+        })))
+        .await
+        .outcome
+        .unwrap();
+        d.handle(Request::new(Call::RecordStop { session_id }))
+            .await
+            .outcome
+            .unwrap();
+
+        assert!(
+            !d.shared.has_detection_ask(),
+            "dismissed ask prompt must not survive stop"
+        );
+        post_reminder("cal-after-relink-stop");
+        assert!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .any(|n| n.id == "cal-after-relink-stop")
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_publish_state_cannot_regress_paused_status_and_lagged_resync_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine);
+        let started = d
+            .handle(Request::new(
+                Call::RecordStart(RecordStartParams::default()),
+            ))
+            .await
+            .outcome
+            .unwrap();
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+        let rx = d.shared.bus.subscribe();
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *lock(&d.shared.state_gate.0) = Some((enter_tx, rel_rx));
+
+        // Publisher 1 samples Running, then pauses before finishing state()/bus.publish().
+        let s1 = Arc::clone(&d.shared);
+        let t1 = std::thread::spawn(move || s1.publish_state());
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Publisher 2 pauses the recording and attempts to publish Paused.
+        let s2 = Arc::clone(&d.shared);
+        let sid = session_id.clone();
+        let t2 = std::thread::spawn(move || {
+            with_active_session(&s2, &sid, |active| {
+                active.handle.pause()?;
+                Ok(json!({"paused": true}))
+            })
+            .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Release publisher 1; publisher 2 must enqueue Paused strictly after Running.
+        rel_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let mut statuses = Vec::new();
+        while let Some(event) = rx.try_next() {
+            if let Event::State(state) = event
+                && let Some(rec) = state.recording
+            {
+                statuses.push(rec.status);
+            }
+        }
+        assert_eq!(
+            statuses,
+            vec![RecordingStatus::Recording, RecordingStatus::Paused]
+        );
+
+        // Lagged resync also observes Paused.
+        let resync = d.resync_after(&Event::Lagged { dropped: 3 });
+        let resync_status = resync.into_iter().find_map(|event| match event {
+            Event::State(state) => state.recording.map(|r| r.status),
+            _ => None,
+        });
+        assert_eq!(resync_status, Some(RecordingStatus::Paused));
         d.finish().await;
     }
 }

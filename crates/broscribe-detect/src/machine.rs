@@ -413,9 +413,29 @@ impl DetectionMachine {
                 events.push(event);
             }
         }
-        // Apps removed from the rules table drop their state.
-        self.states.retain(|id, _| rules.app(id).is_some());
+        // Apps removed from the rules table drop their state; any open Ask expires.
+        events.extend(self.prune_removed(rules));
         events
+    }
+
+    /// Drops state for apps no longer in `rules` and emits [`DetectEvent::AskExpired`]
+    /// for each removed `Asking` state.
+    pub(crate) fn prune_removed(&mut self, rules: &DetectRules) -> Vec<DetectEvent> {
+        let mut expired = Vec::new();
+        self.states.retain(|id, state| {
+            if rules.app(id).is_some() {
+                return true;
+            }
+            if matches!(state, AppState::Asking { .. }) {
+                expired.push(id.clone());
+            }
+            false
+        });
+        expired.sort();
+        expired
+            .into_iter()
+            .map(|app_id| DetectEvent::AskExpired { app_id })
+            .collect()
     }
 
     /// Applies changed policies to open detections, so a meeting deferred
