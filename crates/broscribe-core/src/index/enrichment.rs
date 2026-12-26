@@ -33,7 +33,8 @@ use super::search::{
     typed_fts_query,
 };
 use super::{
-    Index, PendingRepair, action_status_str, db, enum_str, fold, projection_json, status_source_str,
+    Index, PendingRepair, RebuildAttemptError, action_status_str, db, enum_str, fold,
+    projection_json, status_source_str,
 };
 use crate::render::{self, PeopleLookup, VoiceWords};
 use crate::schema::{ActionStatus, Assignment, Meeting, Person, Source, Speaker, StatusSource};
@@ -212,24 +213,17 @@ fn insert_fts_rows<T: AsRef<str>>(
     id: &str,
     map_kind: &str,
     rows: impl IntoIterator<Item = (&'static str, String, T)>,
-) -> Result<()> {
-    let mut insert = conn
-        .prepare_cached(
-            "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
-        )
-        .map_err(db)?;
-    let mut map = conn
-        .prepare_cached(
-            "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid) VALUES (?1, ?2, ?3)",
-        )
-        .map_err(db)?;
+) -> rusqlite::Result<()> {
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut map = conn.prepare_cached(
+        "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid) VALUES (?1, ?2, ?3)",
+    )?;
     for (kind, item, text) in rows {
         if !text.as_ref().trim().is_empty() {
-            insert
-                .execute(params![id, kind, item, text.as_ref()])
-                .map_err(db)?;
-            map.execute(params![map_kind, id, conn.last_insert_rowid()])
-                .map_err(db)?;
+            insert.execute(params![id, kind, item, text.as_ref()])?;
+            map.execute(params![map_kind, id, conn.last_insert_rowid()])?;
         }
     }
     Ok(())
@@ -237,7 +231,7 @@ fn insert_fts_rows<T: AsRef<str>>(
 
 /// Writes the user's own words of the meeting, summarized or not. The item ID
 /// is the place in the recording after a number that keeps two at one time apart.
-fn write_notes(conn: &Connection, m: &Meeting) -> Result<()> {
+fn write_notes(conn: &Connection, m: &Meeting) -> rusqlite::Result<()> {
     let notes = m.notes.iter().map(|n| ("note", n.at_s, &n.text));
     let marks = (m.bookmarks.iter()).filter_map(|b| Some(("bookmark", b.at_s, b.label.as_ref()?)));
     let timed = (notes.chain(marks).enumerate())
@@ -267,7 +261,7 @@ pub(super) fn write_rows(
     m: &Meeting,
     window_rev: &str,
     attr_rev: Option<&str>,
-) -> Result<()> {
+) -> std::result::Result<(), RebuildAttemptError> {
     let id = m.id.as_str();
     write_notes(conn, m)?;
     let computed_attr;
@@ -280,13 +274,11 @@ pub(super) fn write_rows(
         None => "",
     };
     if !m.template_results.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO template_results(meeting_id, template_id, template_name,
-                                                        stale, revision, markdown)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO template_results(meeting_id, template_id, template_name,
+                                                    stale, revision, markdown)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
         for r in &m.template_results {
             stmt.execute(params![
                 id,
@@ -295,12 +287,11 @@ pub(super) fn write_rows(
                 crate::ops::generated_is_stale(r, || window_rev, || attr),
                 r.revision,
                 shown_speakers(m, &line_tokens(&r.line_people, &r.markdown)),
-            ])
-            .map_err(db)?;
+            ])?;
         }
     }
     let Some(e) = &m.enrichment else {
-        return refresh_fts_inner(conn, id, false);
+        return refresh_fts_raw(conn, id, false);
     };
     // Speaker references are stored as the shown speaker (a grouped member's
     // group), whose `speakers` row exists.
@@ -311,13 +302,11 @@ pub(super) fn write_rows(
         |n: &Option<String>| line_name_token(lp, n.as_deref()).map(|t| shown_speakers(m, &t));
     let summary = prose(&e.summary);
     {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO enrichments(meeting_id, provider, model, created_at, stale, revision, summary,
-                                         requested_model, model_reported)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO enrichments(meeting_id, provider, model, created_at, stale, revision, summary,
+                                     requested_model, model_reported)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
         stmt.execute(params![
             id,
             e.provider,
@@ -328,31 +317,25 @@ pub(super) fn write_rows(
             summary,
             e.requested_model,
             e.model_reported,
-        ])
-        .map_err(db)?;
+        ])?;
     }
     if !e.topics.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO topics(meeting_id, topic, topic_fold) VALUES (?1, ?2, ?3)",
-            )
-            .map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO topics(meeting_id, topic, topic_fold) VALUES (?1, ?2, ?3)",
+        )?;
         for label in &e.topics {
             let folded = fold(label);
             if !folded.is_empty() {
-                stmt.execute(params![id, label.trim(), folded])
-                    .map_err(db)?;
+                stmt.execute(params![id, label.trim(), folded])?;
             }
         }
     }
     if !e.decisions.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO decisions(meeting_id, decision_id, ord, text, at_s,
-                                                  by_speaker, by_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO decisions(meeting_id, decision_id, ord, text, at_s,
+                                              by_speaker, by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
         for (ord, d) in e.decisions.iter().enumerate() {
             stmt.execute(params![
                 id,
@@ -362,19 +345,16 @@ pub(super) fn write_rows(
                 d.at_s,
                 shown(d.by_speaker),
                 name(&d.by_name),
-            ])
-            .map_err(db)?;
+            ])?;
         }
     }
     if !e.actions.is_empty() {
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO actions(meeting_id, action_id, ord, text, at_s, owner_speaker,
-                                                owner_name, owner_name_fold, due, status,
-                                                status_source, status_updated_at, stale)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )
-            .map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO actions(meeting_id, action_id, ord, text, at_s, owner_speaker,
+                                            owner_name, owner_name_fold, due, status,
+                                            status_source, status_updated_at, stale)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
         for (ord, a) in e.actions.iter().enumerate() {
             let owner_name = name(&a.owner_name);
             stmt.execute(params![
@@ -391,11 +371,10 @@ pub(super) fn write_rows(
                 status_source_str(a.status_source),
                 a.status_updated_at.map(|t| t.to_rfc3339()),
                 a.stale,
-            ])
-            .map_err(db)?;
+            ])?;
         }
     }
-    refresh_fts_inner(conn, id, false)
+    refresh_fts_raw(conn, id, false)
 }
 
 /// Prose with its `{{S#}}` placeholders rewritten to the shown speaker.
@@ -467,25 +446,27 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
 }
 
 pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bool) -> Result<()> {
+    refresh_fts_raw(conn, id, delete_existing).map_err(RebuildAttemptError::into_error)
+}
+
+fn refresh_fts_raw(
+    conn: &Connection,
+    id: &str,
+    delete_existing: bool,
+) -> std::result::Result<(), RebuildAttemptError> {
     if delete_existing {
         super::delete_fts_rows(conn, id, PROSE)?;
     }
     let summary: Option<String> = conn
-        .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")
-        .map_err(db)?
+        .prepare_cached("SELECT summary FROM enrichments WHERE meeting_id = ?1")?
         .query_row([id], |r| r.get(0))
-        .optional()
-        .map_err(db)?;
+        .optional()?;
     let templates: Vec<(String, String)> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT template_id, markdown FROM template_results WHERE meeting_id = ?1",
-            )
-            .map_err(db)?;
-        stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?
+        let mut stmt = conn.prepare_cached(
+            "SELECT template_id, markdown FROM template_results WHERE meeting_id = ?1",
+        )?;
+        stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
     };
     if summary.is_none() && templates.is_empty() {
         return Ok(());
@@ -504,12 +485,10 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
             "SELECT action_id, text FROM actions WHERE meeting_id = ?1",
         ),
     ] {
-        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let items: Vec<(String, String)> = stmt
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db)?;
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         for (item, text) in items {
             rows.push((kind, item, text));
         }
@@ -518,11 +497,12 @@ pub(super) fn refresh_fts_inner(conn: &Connection, id: &str, delete_existing: bo
         rows.push(("template", template, markdown));
     }
     let texts = rows.iter().map(|(_, _, text)| text.as_str());
-    let names = Names::load(conn, &[id].into(), texts, render::NameStyle::Token, None)?;
+    let names = Names::load_raw(conn, &[id].into(), texts, render::NameStyle::Token, None)?;
     let rows = rows
         .into_iter()
         .map(|(kind, item, text)| (kind, item, names[id].substitute(&text)));
-    insert_fts_rows(conn, id, PROSE, rows)
+    insert_fts_rows(conn, id, PROSE, rows)?;
+    Ok(())
 }
 
 /// A meeting's speakers and the people they are named as or its generated
@@ -549,6 +529,16 @@ impl Names {
         style: render::NameStyle,
         words: Option<&VoiceWords>,
     ) -> Result<HashMap<String, Self>> {
+        Self::load_raw(conn, ids, texts, style, words).map_err(RebuildAttemptError::into_error)
+    }
+
+    fn load_raw<'t>(
+        conn: &Connection,
+        ids: &BTreeSet<&str>,
+        texts: impl IntoIterator<Item = &'t str>,
+        style: render::NameStyle,
+        words: Option<&VoiceWords>,
+    ) -> std::result::Result<HashMap<String, Self>, RebuildAttemptError> {
         let mut meetings = HashMap::with_capacity(ids.len());
         for &id in ids {
             let parsed = MeetingId::parse(id).map_err(|e| bad_row("meeting ID", e))?;
@@ -560,18 +550,16 @@ impl Names {
             token_people(text, &mut person_ids);
         }
         let ids = projection_json(ids)?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT meeting_id, speaker_id, person_id, assignment, track FROM speakers
-                 WHERE meeting_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY meeting_id, speaker_id",
-            )
-            .map_err(db)?;
-        let mut rows = stmt.query([&ids]).map_err(db)?;
-        while let Some(r) = rows.next().map_err(db)? {
-            let speaker: String = r.get(1).map_err(db)?;
-            let person: Option<String> = r.get(2).map_err(db)?;
-            let track: String = r.get(4).map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT meeting_id, speaker_id, person_id, assignment, track FROM speakers
+             WHERE meeting_id IN (SELECT value FROM json_each(?1))
+             ORDER BY meeting_id, speaker_id",
+        )?;
+        let mut rows = stmt.query([&ids])?;
+        while let Some(r) = rows.next()? {
+            let speaker: String = r.get(1)?;
+            let person: Option<String> = r.get(2)?;
+            let track: String = r.get(4)?;
             let mut s = Speaker::new(
                 SpeakerId::parse(&speaker).map_err(|e| bad_row("speaker ID", e))?,
                 &track,
@@ -580,38 +568,34 @@ impl Names {
                 .as_deref()
                 .map(|p| PersonId::parse(p).map_err(|e| bad_row("person ID", e)))
                 .transpose()?;
-            s.assignment = parse_enum::<Assignment>(r.get(3).map_err(db)?)?;
+            s.assignment = parse_enum::<Assignment>(r.get(3)?)?;
             person_ids.extend(person);
-            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
+            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0)?) {
                 m.speakers.push(s);
             }
         }
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id, setup FROM meetings WHERE id IN (SELECT value FROM json_each(?1))",
-            )
-            .map_err(db)?;
-        let mut rows = stmt.query([&ids]).map_err(db)?;
-        while let Some(r) = rows.next().map_err(db)? {
-            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0).map_err(db)?) {
-                m.setup = r.get(1).map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, setup FROM meetings WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([&ids])?;
+        while let Some(r) = rows.next()? {
+            if let Some(m) = meetings.get_mut(&r.get::<_, String>(0)?) {
+                m.setup = r.get(1)?;
             }
         }
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id, name, is_self FROM people
-                 WHERE id IN (SELECT value FROM json_each(?1))",
-            )
-            .map_err(db)?;
-        let mut rows = stmt.query([projection_json(&person_ids)?]).map_err(db)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, is_self FROM people
+             WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([projection_json(&person_ids)?])?;
         let mut people = Vec::with_capacity(person_ids.len());
-        while let Some(r) = rows.next().map_err(db)? {
-            let id: String = r.get(0).map_err(db)?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
             let mut p = Person::new(
                 PersonId::parse(&id).map_err(|e| bad_row("person ID", e))?,
-                r.get::<_, String>(1).map_err(db)?,
+                r.get::<_, String>(1)?,
             );
-            p.is_self = r.get(2).map_err(db)?;
+            p.is_self = r.get(2)?;
             people.push(p);
         }
         let people = Rc::new(PeopleLookup::new(people));
@@ -683,7 +667,7 @@ const MICROPHONE_WORDS: &[&str] = &["mic", "microfone", "micro"];
 /// The full-text query for `text`. A voice without a name matches its
 /// [`render::voice_token`] in any language, and the same words in copied
 /// prose. Word boundaries find it; SQLite handles the rest of the punctuation.
-fn label_fts_query(text: &str, prefix: bool) -> Option<String> {
+pub(super) fn label_fts_query(text: &str, prefix: bool) -> Option<String> {
     let words: Vec<_> = super::search::search_word_spans(text).collect();
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
     let mut clauses = Vec::new();
@@ -750,9 +734,9 @@ fn marked_snippet(snippet: &str) -> String {
 }
 
 /// Query text with its positional parameters.
-struct Sql {
-    text: String,
-    params: Vec<Value>,
+pub(super) struct Sql {
+    pub(super) text: String,
+    pub(super) params: Vec<Value>,
 }
 
 impl Sql {
@@ -1066,43 +1050,25 @@ impl Index {
         })
     }
 
-    /// Runs in the search's snapshot. `pending`: what waited before it. A
-    /// repair can end in between, and the snapshot still has the old rows.
-    fn generated_rows(
-        &self,
+    pub(super) fn generated_candidates_sql(
         kinds: &[GeneratedKind],
-        text: &str,
-        prefix: bool,
+        q: String,
         after: Option<&CatalogKey>,
-        limit: Option<usize>,
-        mut pending: PendingRepair,
-    ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
-        #[cfg(test)]
-        super::meanwhile();
-        let now = self.unindexed()?;
-        pending.rebuild |= now.rebuild;
-        pending.meetings.extend(now.meetings);
-        let Some(q) = label_fts_query(text, prefix) else {
-            return Ok(Vec::new());
-        };
-        use super::search::{ELLIPSIS, SNIPPET_TOKENS};
+        pending: &PendingRepair,
+    ) -> Result<Sql> {
         let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
                      SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
-                            f.meeting_id AS mid, f.kind || ':' || f.item_id AS item,
-                            t.template_name AS name,
-                            CASE WHEN f.kind IN ('summary', 'template')
-                              THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
+                            f.meeting_id AS mid, f.kind AS kind, f.item_id AS item_id,
+                            f.kind || ':' || f.item_id AS item
                      FROM enrichment_fts f
-                     LEFT JOIN template_results t ON f.kind = 'template'
-                       AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
-                     LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
                      WHERE enrichment_fts MATCH ?1
                        AND f.kind IN (SELECT value FROM json_each(?2))
                        AND (f.kind IN ('summary', 'template')
                          OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
-                   ), page AS MATERIALIZED (SELECT * FROM hits WHERE stale IS NOT NULL"
+                   )
+                   SELECT fts_row, score, mid, kind, item_id, item FROM hits"
                 .into(),
             params: vec![
                 Value::Text(q),
@@ -1122,59 +1088,200 @@ impl Index {
                     ],
                     |v| sql.bind(v),
                 );
-                sql.push(&format!(" AND {condition}"));
+                sql.push(&format!(" WHERE {condition}"));
             }
             Some(_) => return Err(invalid_key()),
         }
         sql.push(" ORDER BY score, mid, item");
-        sql.limit(limit);
-        // One more scan of the match makes the snippets of these rows only.
-        sql.push(&format!(
-            ") SELECT p.score, p.mid, p.item, p.name, p.stale, m.title, m.started_at,
-                      snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
-               FROM enrichment_fts f CROSS JOIN page p ON p.fts_row = f.rowid
-               JOIN meetings m ON m.id = p.mid
-               WHERE enrichment_fts MATCH ?1 ORDER BY p.score, p.mid, p.item"
-        ));
-        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-        let mut rows = stmt
-            .query(params_from_iter(sql.params.iter()))
-            .map_err(db)?;
+        Ok(sql)
+    }
+
+    pub(super) fn generated_snippets_sql() -> String {
+        use super::search::{ELLIPSIS, SNIPPET_TOKENS};
+        format!(
+            "SELECT f.rowid,
+                    snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
+             FROM enrichment_fts f
+             WHERE enrichment_fts MATCH ?1
+               AND f.rowid BETWEEN ?2 AND ?3
+               AND +f.rowid IN (SELECT value FROM json_each(?4))"
+        )
+    }
+
+    /// Runs in the search's snapshot. `pending`: what waited before it. A
+    /// repair can end in between, and the snapshot still has the old rows.
+    fn generated_rows(
+        &self,
+        kinds: &[GeneratedKind],
+        text: &str,
+        prefix: bool,
+        after: Option<&CatalogKey>,
+        limit: Option<usize>,
+        mut pending: PendingRepair,
+    ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
+        #[cfg(test)]
+        super::meanwhile();
+        let now = self.unindexed()?;
+        pending.rebuild |= now.rebuild;
+        pending.meetings.extend(now.meetings);
+        let Some(q) = label_fts_query(text, prefix) else {
+            return Ok(Vec::new());
+        };
+        // Stream narrow ranked candidates in explicit `(score, mid, item)`
+        // order so selection never depends on unordered CTE scan order
+        // (including under `PRAGMA reverse_unordered_selects = ON`), probing
+        // `meetings`, `template_results`, and `enrichments` lazily until
+        // `limit` non-orphan rows are collected.
+        let sql = Self::generated_candidates_sql(kinds, q.clone(), after, &pending)?;
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        struct Winner {
+            fts_row: i64,
+            score: f64,
+            meeting: String,
+            item: String,
+            template_name: Option<String>,
+            stale: bool,
+            meeting_title: Option<String>,
+            started_at: String,
+        }
+        let mut winners = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+            let mut rows = stmt
+                .query(params_from_iter(sql.params.iter()))
+                .map_err(db)?;
+            let mut meeting_stmt = self
+                .conn
+                .prepare_cached("SELECT title, started_at FROM meetings WHERE id = ?1")
+                .map_err(db)?;
+            let mut template_stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT template_name, stale FROM template_results
+                     WHERE meeting_id = ?1 AND template_id = ?2",
+                )
+                .map_err(db)?;
+            let mut summary_stmt = self
+                .conn
+                .prepare_cached("SELECT stale FROM enrichments WHERE meeting_id = ?1")
+                .map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                let fts_row: i64 = r.get(0).map_err(db)?;
+                let score: f64 = r.get(1).map_err(db)?;
+                let meeting: String = r.get(2).map_err(db)?;
+                let kind_str: String = r.get(3).map_err(db)?;
+                let item_id: String = r.get(4).map_err(db)?;
+                let item: String = r.get(5).map_err(db)?;
+                let Some((meeting_title, started_at)): Option<(Option<String>, String)> =
+                    meeting_stmt
+                        .query_row([&meeting], |mr| Ok((mr.get(0)?, mr.get(1)?)))
+                        .optional()
+                        .map_err(db)?
+                else {
+                    continue;
+                };
+                let (template_name, stale) = match kind_str.as_str() {
+                    "template" => {
+                        let Some((name, stale)): Option<(String, bool)> = template_stmt
+                            .query_row(params![&meeting, &item_id], |tr| {
+                                Ok((tr.get(0)?, tr.get(1)?))
+                            })
+                            .optional()
+                            .map_err(db)?
+                        else {
+                            continue;
+                        };
+                        (Some(name), stale)
+                    }
+                    "summary" => {
+                        let Some(stale): Option<bool> = summary_stmt
+                            .query_row([&meeting], |er| er.get(0))
+                            .optional()
+                            .map_err(db)?
+                        else {
+                            continue;
+                        };
+                        (None, stale)
+                    }
+                    _ => (None, false),
+                };
+                winners.push(Winner {
+                    fts_row,
+                    score,
+                    meeting,
+                    item,
+                    template_name,
+                    stale,
+                    meeting_title,
+                    started_at,
+                });
+                if limit.is_some_and(|n| winners.len() >= n) {
+                    break;
+                }
+            }
+        }
+        if winners.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Fetch snippets only for the winning page's rowids, bounding the FTS
+        // scan to `[min(fts_row), max(fts_row)]` (unary `+` prevents FTS5 from
+        // treating `IN (...)` as per-rowid equality lookups).
+        let mut min_row = i64::MAX;
+        let mut max_row = i64::MIN;
+        let mut rowids = Vec::with_capacity(winners.len());
+        for w in &winners {
+            min_row = min_row.min(w.fts_row);
+            max_row = max_row.max(w.fts_row);
+            rowids.push(w.fts_row);
+        }
+        let rowids_json =
+            serde_json::to_string(&rowids).map_err(|e| Error::Internal(e.to_string()))?;
+        let snippet_sql = Self::generated_snippets_sql();
+        let mut snippets: HashMap<i64, String> = HashMap::with_capacity(winners.len());
+        {
+            let mut stmt = self.conn.prepare_cached(&snippet_sql).map_err(db)?;
+            let mut rows = stmt
+                .query(params![q, min_row, max_row, rowids_json])
+                .map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                snippets.insert(r.get(0).map_err(db)?, r.get(1).map_err(db)?);
+            }
+        }
         let words = self.voice_words.clone().unwrap_or_default();
-        let mut hits = Vec::new();
-        while let Some(r) = rows.next().map_err(db)? {
-            let (meeting, item): (String, String) = (r.get(1).map_err(db)?, r.get(2).map_err(db)?);
-            let (kind, id) = item.split_once(':').unwrap_or_default();
+        let mut hits = Vec::with_capacity(winners.len());
+        for w in winners {
+            let (kind, id) = w.item.split_once(':').unwrap_or_default();
             let kind = parse_enum(kind.to_owned())?;
             let (at_s, segment_id) = match kind {
                 GeneratedKind::Note | GeneratedKind::Bookmark => {
                     let at_s = id.split_once(' ').and_then(|(_, at_s)| at_s.parse().ok());
                     let at_s: f64 = at_s.ok_or_else(|| bad_row("time", id))?;
-                    (Some(at_s), self.line_at(&meeting, at_s)?)
+                    (Some(at_s), self.line_at(&w.meeting, at_s)?)
                 }
                 _ => (None, None),
             };
-            let started_at: String = r.get(6).map_err(db)?;
-            let snippet = marked_snippet(&r.get::<_, String>(7).map_err(db)?);
+            let raw_snippet = snippets.remove(&w.fts_row).unwrap_or_default();
+            let snippet = marked_snippet(&raw_snippet);
             let snippet = match kind {
                 GeneratedKind::Summary | GeneratedKind::Template => words.expand(&snippet),
                 _ => snippet,
             };
             let hit = GeneratedHit {
-                meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
-                meeting_title: r.get(5).map_err(db)?,
-                started_at: timestamp(&started_at)?,
+                meeting_id: MeetingId::parse(&w.meeting).map_err(|e| bad_row("meeting ID", e))?,
+                meeting_title: w.meeting_title,
+                started_at: timestamp(&w.started_at)?,
                 kind,
-                key: item.clone(),
+                key: w.item.clone(),
                 at_s,
                 segment_id,
                 template_id: (kind == GeneratedKind::Template).then(|| id.to_owned()),
-                template_name: r.get(3).map_err(db)?,
-                stale: r.get(4).map_err(db)?,
+                template_name: w.template_name,
+                stale: w.stale,
                 snippet,
             };
-            let score = r.get(0).map_err(db)?;
-            hits.push((hit, CatalogKey::Generated(score, meeting, item)));
+            hits.push((hit, CatalogKey::Generated(w.score, w.meeting, w.item)));
         }
         Ok(hits)
     }

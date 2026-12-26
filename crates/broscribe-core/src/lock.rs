@@ -251,6 +251,89 @@ fn lock_until(
     }
 }
 
+/// Shared/exclusive access lock on `<library>/.index/.access.lock`.
+/// Normal reads, writes, probes and in-place rebuilds hold a shared lock
+/// (zero contention between concurrent readers and writers). Only destructive
+/// corrupt-index retirement and recreation acquires a non-blocking exclusive
+/// lock, returning `Error::LibraryBusy` before any unlink if any connection
+/// or probe is still active.
+pub(crate) struct IndexAccessLock;
+
+impl IndexAccessLock {
+    pub(crate) const FILE: &str = ".access.lock";
+
+    fn path(root: &Path) -> std::path::PathBuf {
+        root.join(paths::INDEX_DIR).join(Self::FILE)
+    }
+
+    fn verify_path(root: &Path) -> Result<Option<std::path::PathBuf>> {
+        let Some(store) = crate::cleanup::StoreRoot::open(root)? else {
+            return Ok(None);
+        };
+        let path = Self::path(root);
+        store
+            .recheck(&path, std::fs::Metadata::is_file)
+            .map_err(|(bad, why)| crate::cleanup::unproven(&bad, why.words()))?;
+        Ok(Some(path))
+    }
+
+    /// Acquires a shared lock for reading or probing an existing database.
+    /// Never creates `.index/`; fails explicitly if `.index/` is missing or
+    /// `.access.lock` cannot be opened/created so no reader or probe runs
+    /// unprotected while a writer could take exclusive recovery.
+    pub(crate) fn acquire_shared_existing(root: &Path, wait: Duration) -> Result<LockGuard> {
+        let path =
+            Self::verify_path(root)?.ok_or_else(|| Error::NotFound(root.display().to_string()))?;
+        let index_dir = root.join(paths::INDEX_DIR);
+        if !index_dir.is_dir() {
+            return Err(Error::NotFound(index_dir.display().to_string()));
+        }
+        let file = match OpenOptions::new().read(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_lock_file(&path)?,
+            Err(e) => return Err(Error::io_at(&path, e)),
+        };
+        lock_until(
+            &path,
+            Path::new("search index"),
+            Instant::now() + wait,
+            || file.try_lock_shared(),
+        )?;
+        Ok(LockGuard { file })
+    }
+
+    /// Acquires a shared lock for a writable open or in-place rebuild,
+    /// creating `.index/` and `.index/.access.lock` if needed.
+    pub(crate) fn acquire_shared(root: &Path, wait: Duration) -> Result<LockGuard> {
+        let path = Self::verify_path(root)?.unwrap_or_else(|| Self::path(root));
+        let dir = root.join(paths::INDEX_DIR);
+        crate::fsutil::create_dir_durable(&dir)?;
+        let file = open_lock_file(&path)?;
+        lock_until(
+            &path,
+            Path::new("search index"),
+            Instant::now() + wait,
+            || file.try_lock_shared(),
+        )?;
+        Ok(LockGuard { file })
+    }
+
+    /// Takes a non-blocking exclusive lock for destructive corrupt-index
+    /// retirement and recreation. Returns `Error::LibraryBusy` immediately
+    /// when any reader, writer, or probe still holds a shared lock.
+    pub(crate) fn try_exclusive(root: &Path) -> Result<LockGuard> {
+        let path = Self::verify_path(root)?.unwrap_or_else(|| Self::path(root));
+        let dir = root.join(paths::INDEX_DIR);
+        crate::fsutil::create_dir_durable(&dir)?;
+        let file = open_lock_file(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(LockGuard { file }),
+            Err(TryLockError::WouldBlock) => Err(Error::LibraryBusy("search index".into())),
+            Err(TryLockError::Error(e)) => Err(Error::io_at(&path, e)),
+        }
+    }
+}
+
 /// Proof that a lock (library, queue or app instance) is held; releases it on drop.
 #[derive(Debug)]
 pub struct LockGuard {

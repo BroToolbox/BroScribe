@@ -186,10 +186,12 @@ impl LibraryChangeFilter {
             {
                 Some(LibraryChange::Pending(Path::new(dir).join(file)))
             }
-            [first, file] if *first == INDEX_DIR && file.ends_with("-shm") => {
-                // SQLite's shared-memory index of the WAL: readers write it
-                // too, and it never holds data of its own. A commit always
-                // changes the database or its `-wal` as well.
+            [first, file]
+                if *first == INDEX_DIR && (file.ends_with("-shm") || *file == ".access.lock") =>
+            {
+                // SQLite's shared-memory index and the index access lock:
+                // readers touch them too, and neither holds data of its own.
+                // A commit always changes the database or its `-wal` as well.
                 None
             }
             [first, ..] if *first == INDEX_DIR => Some(LibraryChange::Index),

@@ -2394,14 +2394,22 @@ impl OpenPlaybackCache {
     }
 }
 
-pub(crate) fn copy_exclusive(path: &Path, source: &mut fs::File) -> std::io::Result<FileIdentity> {
+pub(crate) fn copy_exclusive_tracked(
+    path: &Path,
+    source: &mut fs::File,
+    destination_may_exist: &mut bool,
+) -> std::io::Result<FileIdentity> {
     let folder = path.parent().expect("file parent");
     let folder = if folder.as_os_str().is_empty() {
         Path::new(".")
     } else {
         folder
     };
-    Dir::open(&folder.canonicalize()?)?.copy_exclusive(path.file_name().expect("file name"), source)
+    Dir::open(&folder.canonicalize()?)?.copy_exclusive_tracked(
+        path.file_name().expect("file name"),
+        source,
+        destination_may_exist,
+    )
 }
 
 /// Returns `true` only when `path` is a regular file in its parent directory
@@ -2478,6 +2486,11 @@ pub(crate) fn read_regular_matching_mark(
         return Ok(None);
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+pub(crate) fn set_copy_exclusive_failpoint(fail_rollback: Option<bool>) {
+    bound::set_copy_failpoint(fail_rollback);
 }
 
 /// Verified exclusive scratch file ready to be named under a short lock.
@@ -3091,6 +3104,134 @@ impl StoreRoot {
         }
     }
 
+    /// Verifies `path` is a regular, non-symlink, single-link file inside this
+    /// store and returns its live `(`[`FileIdentity`]`, byte_len)` (`Ok(None)`
+    /// when absent).
+    pub(crate) fn regular_file_info(&self, path: &Path) -> Result<Option<(FileIdentity, u64)>> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(None),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf");
+        let (version, links) = match parent.entry_with_links(name) {
+            Ok(info) => info,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io_at(path, error)),
+        };
+        if version.kind != Kind::File {
+            return Err(super::unproven(path, Doubt::NotRegular.words()));
+        }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
+        Ok(Some((version.identity(), version.len())))
+    }
+
+    /// Reads a regular, non-symlink, single-link file inside this store without
+    /// following links or blocking on special files (`Ok(None)` when absent).
+    pub(crate) fn read_regular_file_optional(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.read_regular_file_bounded(path, None)
+    }
+
+    /// Reads at most `max_bytes` from a regular, non-symlink, single-link file
+    /// inside this store without following links or blocking on special files
+    /// (`Ok(None)` when absent).
+    pub(crate) fn read_regular_file_prefix(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        self.read_regular_file_bounded(path, Some(max_bytes))
+    }
+
+    fn read_regular_file_bounded(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(None),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf");
+        let (mut file, version, links) = match parent.read_file_with_links(name) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io_at(path, error)),
+        };
+        if version.kind != Kind::File {
+            return Err(super::unproven(path, Doubt::NotRegular.words()));
+        }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
+        let mut bytes = Vec::with_capacity(max_bytes.unwrap_or(0));
+        match max_bytes {
+            Some(limit) => file.take(limit as u64).read_to_end(&mut bytes),
+            None => file.read_to_end(&mut bytes),
+        }
+        .map_err(|e| Error::io_at(path, e))?;
+        Ok(Some(bytes))
+    }
+
+    /// Verifies a regular, single-link file inside this store against its
+    /// expected [`FileIdentity`] (and zero-byte length when `require_empty` is
+    /// set) and prepares a bound unlink handle without modifying disk. Refuses
+    /// changed files, non-empty files when `require_empty`, and files that
+    /// appeared without an expected identity (`expected == None`).
+    pub(crate) fn prepare_pinned_removal(
+        &self,
+        path: &Path,
+        expected: Option<FileIdentity>,
+        require_empty: bool,
+    ) -> Result<Option<PinnedRemoval>> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(None),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf").to_os_string();
+        let (version, links) = match parent.entry_with_links(&name) {
+            Ok(info) => info,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io_at(path, error)),
+        };
+        if version.kind != Kind::File {
+            return Err(super::unproven(path, Doubt::NotRegular.words()));
+        }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
+        if require_empty && version.len() != 0 {
+            return Err(super::unproven(path, "rollback journal is not empty"));
+        }
+        match expected {
+            Some(want) if version.identity() != want => {
+                return Err(super::unproven(path, "changed before removal"));
+            }
+            None => {
+                return Err(super::unproven(path, "appeared after inspection"));
+            }
+            Some(_) => {}
+        }
+        Ok(Some(PinnedRemoval {
+            path: path.to_owned(),
+            parent,
+            name,
+            version,
+        }))
+    }
+
     /// Remove an ordinary file (never following symlinks) through its open parent.
     pub fn remove_regular_file(&self, path: &Path) -> Result<bool> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
@@ -3132,6 +3273,26 @@ impl StoreRoot {
             Ok(Some(_)) => Err((self.path.clone(), Doubt::NotRegular)),
             Ok(None) => Ok(false),
             Err(_) => Err((self.path.clone(), Doubt::Unreadable)),
+        }
+    }
+}
+
+/// Verified regular, single-link file bound to its open parent directory and
+/// exact pre-removal [`Stamp`], ready to unlink in phase 2 after the whole
+/// target set has passed validation.
+pub(crate) struct PinnedRemoval {
+    path: PathBuf,
+    parent: Dir,
+    name: std::ffi::OsString,
+    version: bound::Stamp,
+}
+
+impl PinnedRemoval {
+    pub(crate) fn unlink(self) -> Result<bool> {
+        match self.parent.unlink(&self.name, self.version) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(&self.path, error)),
         }
     }
 }

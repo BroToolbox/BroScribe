@@ -106,6 +106,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connection to the library's index.
 pub struct Index {
+    // Declared before `_access_lock` so Rust closes SQLite before releasing
+    // the shared `.index/.access.lock` guard.
     conn: Connection,
     lib_root: PathBuf,
     review_config: crate::config::Config,
@@ -123,6 +125,9 @@ pub struct Index {
     /// older one when a read-only open could not upgrade it.
     /// Queries that need a newer layout check it and return nothing below.
     version: u32,
+    /// Shared `.index/.access.lock` guard excluding destructive corrupt-index
+    /// retirement while this connection is open.
+    _access_lock: Option<crate::lock::LockGuard>,
 }
 
 /// What [`Index::rebuild`] indexed.
@@ -230,6 +235,8 @@ pub enum IndexDatabase {
     /// Created alongside existing meetings or people (or without a schema)
     /// and never rebuilt: [`Index::open_readonly`] refuses it.
     Incomplete,
+    /// Damaged or not a readable SQLite database; must be removed and rebuilt.
+    Corrupt,
     /// A layout this version cannot read.
     Incompatible,
     /// An older layout (9 to 12) still to upgrade, or one upgraded in place
@@ -451,11 +458,49 @@ thread_local! {
     /// Runs once inside the next step of an upgrade, with the library held,
     /// or inside the next search of notes, with its snapshot open.
     static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once right after `rebuild_from_files` captures `pre_probe` under the
+    /// shared lock, before `rebuild_db_once` opens SQLite.
+    static AFTER_PRE_PROBE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once right after a failed corrupt-DB probe, before releasing the
+    /// shared lock or starting retirement.
+    static AFTER_CORRUPT_PROBE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once right before corrupt-index retirement acquires its exclusive lock.
+    static BEFORE_RETIRE_CORRUPT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once right before `refuse_hot_rollback_journal` opens SQLite.
+    static BEFORE_JOURNAL_PROBE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 fn meanwhile() {
     if let Some(run) = MEANWHILE.take() {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn after_pre_probe() {
+    if let Some(run) = AFTER_PRE_PROBE.take() {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn after_corrupt_probe() {
+    if let Some(run) = AFTER_CORRUPT_PROBE.take() {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn before_retire_corrupt() {
+    if let Some(run) = BEFORE_RETIRE_CORRUPT.take() {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn before_journal_probe() {
+    if let Some(run) = BEFORE_JOURNAL_PROBE.take() {
         run();
     }
 }
@@ -473,6 +518,23 @@ impl Index {
     /// schema version is upgraded in place; any other version requires a
     /// rebuild.
     pub fn open(lib_root: &Path) -> Result<Self> {
+        let verified = verify_regular_index_paths(lib_root)?;
+        if let Some(v) = verified.as_ref() {
+            v.check_nonempty_journal_with_missing_or_empty_main(lib_root)?;
+        }
+        let access_lock = if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            // Missing or zero-byte main DB alongside `-wal`/`-shm` or empty
+            // `-journal`: require exclusive access and clear verified targets
+            // before any create-capable SQLite open.
+            let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib_root)?;
+            retire_index_files(lib_root, verified.as_ref())?;
+            exclusive
+        } else {
+            crate::lock::IndexAccessLock::acquire_shared(lib_root, BUSY_TIMEOUT)?
+        };
         let mut conn = open_rw(lib_root)?;
         // Fast path: when the index is already at the current schema version
         // with its identity initialised, skip acquiring a write transaction.
@@ -489,6 +551,12 @@ impl Index {
                     schema::create(&tx)?;
                     let lib = Library::open_existing(lib_root)?;
                     schema::set_complete(&tx, !has_indexable_files(&lib)?)?;
+                }
+                Some(0) => {
+                    return Err(crate::cleanup::unproven(
+                        &Self::path(lib_root),
+                        "is not a BroScribe search index",
+                    ));
                 }
                 Some(v) if schema::is_migratable(v) => schema::migrate(&tx, v).map_err(db)?,
                 Some(v) => {
@@ -507,6 +575,7 @@ impl Index {
             vectors: Cell::new(Some(false)),
             missed: Cell::new(false),
             version: INDEX_SCHEMA_VERSION,
+            _access_lock: Some(access_lock),
         })
     }
 
@@ -528,12 +597,25 @@ impl Index {
 
     fn open_read(lib_root: &Path, migrate: bool) -> Result<Self> {
         let path = Self::path(lib_root);
-        if !path.is_file() {
-            return Err(missing_index());
-        }
+        let access_lock = match admit_existing_shared(lib_root)? {
+            ExistingIndexGuard::Missing => return Err(missing_index()),
+            ExistingIndexGuard::OrphanedSidecars => {
+                return Err(Error::Internal(
+                    "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
+                        .into(),
+                ));
+            }
+            ExistingIndexGuard::Ready(guard) => guard,
+        };
         let mut conn = open_reader(&path)?;
         let version = match schema::stored_version(&conn)? {
             None => return Err(missing_index()),
+            Some(0) => {
+                return Err(crate::cleanup::unproven(
+                    &path,
+                    "is not a BroScribe search index",
+                ));
+            }
             Some(v) if schema::is_migratable(v) => {
                 if migrate {
                     migrate_if_writable(&mut conn, v)?
@@ -562,6 +644,7 @@ impl Index {
             vectors: Cell::new(None),
             missed: Cell::new(false),
             version,
+            _access_lock: Some(access_lock),
         })
     }
 
@@ -597,7 +680,7 @@ impl Index {
 
     pub(crate) fn replace_manual_actions(&mut self, items: &[ManualAction]) -> Result<()> {
         let t = self.write_tx()?;
-        write_manual_actions(&t, items)?;
+        write_manual_actions(&t, items).map_err(db)?;
         schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)
@@ -673,8 +756,14 @@ impl Index {
     /// vector-cache entries no window uses any more are pruned (vectors for
     /// new windows are added by the pipeline, outside the lock).
     ///
-    /// The database and its `-wal`/`-shm` files are never renamed or deleted,
-    /// so open readers keep their snapshot until they finish. Works when
+    /// Normal rebuilds run in place, so open readers keep their snapshot
+    /// until they finish. When SQLite reports a damaged database
+    /// (`SQLITE_NOTADB` or `SQLITE_CORRUPT`) on a verified single-link regular
+    /// index file, rebuild excludes active readers via `.index/.access.lock`
+    /// (returning `library_busy` before removing anything if a reader is open),
+    /// removes `broscribe.sqlite` with its `-wal`, `-shm`, and proven empty
+    /// `-journal` sidecars, and recreates the schema from files. Links, hard-linked targets, and
+    /// unrecognized populated databases are refused untouched. Works when
     /// `.index/` was deleted. Unreadable files are skipped and reported, and
     /// stay listed for [`Index::repair_pending`] (never current until they
     /// are indexed): an unreadable person by its ID (the folder's, which
@@ -692,23 +781,143 @@ impl Index {
     }
 
     fn rebuild_from_files(tx: &WriteTx<'_>, review_backfill: bool) -> Result<RebuildReport> {
-        let unfinished = tx.finish_listed_saves(&read_pending(tx.root())?.meetings);
         let lib = tx.library();
-        let mut conn = open_rw(lib.root())?;
+        // Validate `.index/` and DB targets before touching pending saves.
+        let verified = verify_regular_index_paths(lib.root())?;
+        if let Some(v) = verified.as_ref() {
+            v.check_nonempty_journal_with_missing_or_empty_main(lib.root())?;
+        }
+        let unfinished = tx.finish_listed_saves(&read_pending(tx.root())?.meetings);
+        // Bind `_access_lock` before `conn` so Rust drops `conn` before
+        // releasing `_access_lock` on every return path (including errors).
+        let (mut report, _access_lock, conn) = if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            // Missing or zero-byte main DB alongside `-wal`/`-shm` or empty
+            // `-journal`: exclude readers and clear verified targets before recreating.
+            let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
+            retire_index_files(lib.root(), verified.as_ref())?;
+            let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
+                .map_err(RebuildAttemptError::into_error)?;
+            (report, exclusive, conn)
+        } else {
+            let shared = crate::lock::IndexAccessLock::acquire_shared(lib.root(), BUSY_TIMEOUT)?;
+            let pre_probe = verify_regular_index_paths(lib.root())?;
+            if let Some(v) = pre_probe.as_ref() {
+                v.check_nonempty_journal_with_missing_or_empty_main(lib.root())?;
+            }
+            if pre_probe
+                .as_ref()
+                .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+            {
+                drop(shared);
+                let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
+                retire_index_files(lib.root(), pre_probe.as_ref())?;
+                let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
+                    .map_err(RebuildAttemptError::into_error)?;
+                (report, exclusive, conn)
+            } else {
+                #[cfg(test)]
+                after_pre_probe();
+                match Self::rebuild_db_once(tx, review_backfill, &unfinished, pre_probe.as_ref()) {
+                    Ok((report, conn)) => (report, shared, conn),
+                    Err(RebuildAttemptError::Corrupt(probe)) => {
+                        #[cfg(test)]
+                        after_corrupt_probe();
+                        drop(shared);
+                        tracing::warn!(error = %probe.error, "retiring corrupt search index before rebuild");
+                        #[cfg(test)]
+                        before_retire_corrupt();
+                        let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
+                        // Now under exclusive lock with zero live SQLite connections:
+                        // validate any metadata-only probe sidecar candidates by
+                        // exact identity + bounded header bytes before phase-1 removal.
+                        let expected = pre_probe
+                            .map(|pre| {
+                                resolve_probe_sidecars_under_exclusive(lib.root(), pre, &probe)
+                            })
+                            .transpose()?;
+                        retire_index_files(lib.root(), expected.as_ref())?;
+                        let (report, conn) =
+                            Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
+                                .map_err(RebuildAttemptError::into_error)?;
+                        (report, exclusive, conn)
+                    }
+                    Err(RebuildAttemptError::Other(e)) => return Err(e),
+                }
+            }
+        };
+
+        // Shrink the 64 MiB writer SQLite page cache before opening
+        // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
+        // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
+        let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
+        for file in unfinished.into_values() {
+            // The scan above names a record or calendar branch it cannot read.
+            let known = report.skipped.iter().any(|s| s.error == file.error);
+            if !known || file.path.ends_with(paths::MEETING_MD) {
+                report.skipped.push(file);
+            }
+        }
+        report.vectors_pruned = prune_vectors_for(tx)?;
+        drop(conn);
+        Ok(report)
+    }
+
+    fn rebuild_db_once(
+        tx: &WriteTx<'_>,
+        review_backfill: bool,
+        unfinished: &BTreeMap<MeetingId, SkippedFile>,
+        pre_probe: Option<&VerifiedIndexPaths>,
+    ) -> std::result::Result<(RebuildReport, Connection), RebuildAttemptError> {
+        let lib = tx.library();
+        let (mut conn, pre_open) = open_rw_raw(lib.root(), pre_probe)?;
+        let page_size = conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
+            .ok();
+        let result = Self::rebuild_db_in_conn(tx, &mut conn, review_backfill, unfinished);
+        match result {
+            Ok(report) => Ok((report, conn)),
+            Err(RebuildAttemptError::Corrupt(probe)) => Err(corrupt_with_probe_sidecars(
+                lib.root(),
+                conn,
+                pre_probe,
+                pre_open.as_ref(),
+                page_size,
+                probe.error,
+            )),
+            Err(RebuildAttemptError::Other(e)) => Err(RebuildAttemptError::Other(e)),
+        }
+    }
+
+    fn rebuild_db_in_conn(
+        tx: &WriteTx<'_>,
+        conn: &mut Connection,
+        review_backfill: bool,
+        unfinished: &BTreeMap<MeetingId, SkippedFile>,
+    ) -> std::result::Result<RebuildReport, RebuildAttemptError> {
+        let lib = tx.library();
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        let review_upgrade = review_upgrade_pending(&t)?;
-        match schema::stored_version(&t)? {
+            .map_err(map_rebuild_sqlite)?;
+        let review_upgrade = review_upgrade_pending_raw(&t).map_err(map_rebuild_sqlite)?;
+        match schema::stored_version_raw(&t).map_err(map_rebuild_sqlite)? {
             Some(INDEX_SCHEMA_VERSION) => {
-                schema::clear(&t)?;
-                schema::ensure_secondary_indexes(&t)?;
-                schema::renew_identity(&t).map_err(db)?;
+                schema::clear_raw(&t).map_err(map_rebuild_sqlite)?;
+                schema::ensure_secondary_indexes_raw(&t).map_err(map_rebuild_sqlite)?;
+                schema::renew_identity(&t).map_err(map_rebuild_sqlite)?;
             }
-            None => schema::create(&t)?,
+            None => schema::create_raw(&t).map_err(map_rebuild_sqlite)?,
+            Some(0) => {
+                return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+                    &Index::path(lib.root()),
+                    "is not a BroScribe search index",
+                )));
+            }
             Some(_) => {
-                schema::drop_all(&t)?;
-                schema::create(&t)?;
+                schema::drop_all_raw(&t).map_err(map_rebuild_sqlite)?;
+                schema::create_raw(&t).map_err(map_rebuild_sqlite)?;
             }
         }
 
@@ -719,10 +928,10 @@ impl Index {
             ..PendingRepair::default()
         };
         let mut people_names: HashMap<PersonId, (String, String)> = HashMap::new();
-        for id in person_ids_on_disk(lib)? {
+        for id in person_ids_on_disk(lib).map_err(RebuildAttemptError::Other)? {
             match lib.load_person(&id) {
                 Ok(person) => {
-                    write_person(&t, &person)?;
+                    write_person(&t, &person).map_err(map_rebuild_sqlite)?;
                     people_names
                         .insert(person.id.clone(), (person.name.clone(), fold(&person.name)));
                     report.people += 1;
@@ -738,7 +947,7 @@ impl Index {
         }
 
         match manual_actions::load_resolved(lib) {
-            Ok(items) => write_manual_actions(&t, &items)?,
+            Ok(items) => write_manual_actions(&t, &items).map_err(map_rebuild_sqlite)?,
             Err(error) => {
                 unindexed.manual_actions = true;
                 report.skipped.push(SkippedFile {
@@ -750,15 +959,16 @@ impl Index {
         let mut seen = HashSet::new();
         let before_scan = report.skipped.len();
         let dirs = if review_backfill {
-            lib.list_meeting_dirs()?
+            lib.list_meeting_dirs()
+                .map_err(RebuildAttemptError::Other)?
         } else {
-            scan_indexable_folders(lib, &mut report.skipped)?
+            scan_indexable_folders(lib, &mut report.skipped).map_err(RebuildAttemptError::Other)?
         };
         unindexed.rebuild = report.skipped.len() > before_scan;
 
         // Drop non-PK secondary indexes on meeting-derived tables before bulk
         // inserts and recreate them bottom-up inside this same transaction.
-        schema::drop_bulk_indexes(&t)?;
+        schema::drop_bulk_indexes_raw(&t).map_err(map_rebuild_sqlite)?;
 
         let workers = if dirs.len() >= 16 {
             std::thread::available_parallelism()
@@ -833,78 +1043,79 @@ impl Index {
         }
         // Recreate all secondary indexes bottom-up and populate utterances_fts
         // in one ordered bulk pass inside the same atomic transaction.
-        schema::create_bulk_indexes(&t)?;
+        schema::create_bulk_indexes_raw(&t).map_err(map_rebuild_sqlite)?;
         t.execute(
             "INSERT INTO utterances_fts(rowid, text) SELECT id, text FROM utterances",
             [],
         )
-        .map_err(db)?;
+        .map_err(map_rebuild_sqlite)?;
         if review_backfill && let Some(skipped) = report.skipped.first() {
             // Keep the existing keyword rows and revision together. The
             // schema still marks the backfill pending, so it can retry.
-            t.rollback().map_err(db)?;
-            return Err(Error::Service {
+            t.rollback().map_err(map_rebuild_sqlite)?;
+            return Err(RebuildAttemptError::Other(Error::Service {
                 code: "index_upgrade_incomplete",
                 message: format!(
                     "The index could not include {}. Check the file and retry.",
                     skipped.path.display()
                 ),
-            });
+            }));
         }
         // Listed before the marks that make the database complete and
         // current are committed: interrupted in between, the list still
         // names what was skipped (and an unreadable one still asks for a
         // rebuild).
-        unindexed.record_skipped(lib.root())?;
-        schema::clear_rebuild_required(&t)?;
+        unindexed
+            .record_skipped(lib.root())
+            .map_err(RebuildAttemptError::Other)?;
+        schema::clear_rebuild_required_raw(&t).map_err(map_rebuild_sqlite)?;
         if review_upgrade && !report.skipped.is_empty() {
-            schema::mark_review_rebuild_required(&t).map_err(db)?;
+            schema::mark_review_rebuild_required(&t).map_err(map_rebuild_sqlite)?;
         }
-        schema::set_complete(&t, true)?;
-        t.commit().map_err(db)?;
+        schema::set_complete_raw(&t, true).map_err(map_rebuild_sqlite)?;
+        t.commit().map_err(map_rebuild_sqlite)?;
         // Everything else was just read from the files: only what was
         // skipped stays pending.
-        write_pending(lib.root(), &unindexed)?;
+        write_pending(lib.root(), &unindexed).map_err(RebuildAttemptError::Other)?;
         tx.index_forget_all();
-
-        // Shrink the 64 MiB writer SQLite page cache before opening
-        // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
-        // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
-        let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
-        for file in unfinished.into_values() {
-            // The scan above names a record or calendar branch it cannot read.
-            let known = report.skipped.iter().any(|s| s.error == file.error);
-            if !known || file.path.ends_with(paths::MEETING_MD) {
-                report.skipped.push(file);
-            }
-        }
-        report.vectors_pruned = prune_vectors_for(tx)?;
         Ok(report)
     }
 
     /// Whether an existing index needs its Review evidence backfilled. This
     /// probe never upgrades the schema or creates an index for a new library.
     pub fn review_upgrade_pending(lib_root: &Path) -> Result<bool> {
+        let _access = match admit_existing_shared(lib_root)? {
+            ExistingIndexGuard::Missing | ExistingIndexGuard::OrphanedSidecars => return Ok(false),
+            ExistingIndexGuard::Ready(guard) => guard,
+        };
         let path = Self::path(lib_root);
-        if !path.is_file() {
-            return Ok(false);
+        match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
+            Ok(pending) => Ok(pending),
+            Err(e) if is_corrupt_sqlite(&e) => Ok(false),
+            Err(e) => Err(db(e)),
         }
-        let conn = open_reader(&path)?;
-        review_upgrade_pending(&conn)
     }
 
     /// Upgrades the Review layout, backfilling from canonical files when it
     /// lacks evidence. Another client may have finished while we waited.
     pub fn upgrade_review_evidence(tx: &WriteTx<'_>) -> Result<()> {
-        let path = Self::path(tx.root());
-        if !path.is_file() {
+        let pending = {
+            let _access = match admit_existing_shared(tx.root())? {
+                ExistingIndexGuard::Missing | ExistingIndexGuard::OrphanedSidecars => {
+                    return Ok(());
+                }
+                ExistingIndexGuard::Ready(guard) => guard,
+            };
+            let path = Self::path(tx.root());
+            match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
+                Ok(pending) => pending,
+                Err(e) if is_corrupt_sqlite(&e) => return Ok(()),
+                Err(e) => return Err(db(e)),
+            }
+        };
+        if !pending {
             return Ok(());
         }
-        let conn = open_reader(&path)?;
-        if !review_upgrade_pending(&conn)? {
-            return Ok(());
-        }
-        drop(conn);
         Self::rebuild_from_files(tx, true)?;
         Ok(())
     }
@@ -983,11 +1194,16 @@ impl Index {
     }
 
     /// Whether the index is current with the library files and answers
-    /// searches, and what must be repaired when it is not. Reads only, takes
-    /// no lock, creates nothing: a missing database is never created, and
-    /// an existing one is neither upgraded nor written. Without a database
-    /// it looks for an indexable meeting folder or person (no file is read);
-    /// with one it reads only its layout marks.
+    /// searches, and what must be repaired when it is not. Reads only and
+    /// takes no library writer lock: a missing database is never created,
+    /// and an existing one is neither upgraded nor written (when a database
+    /// exists it acquires the shared `.index/.access.lock` guard, which may
+    /// create that lock file, to coordinate with corrupt-index recovery).
+    /// Without a database it looks for an indexable meeting folder or person
+    /// (no file is read); with one it reads only its layout marks. Typed
+    /// SQLite corruption (`SQLITE_NOTADB` / `SQLITE_CORRUPT`) and missing or
+    /// zero-byte main databases with orphaned sidecars report `corrupt`;
+    /// permission, active rollback-journal, and I/O failures stay errors.
     ///
     /// - `database`: missing (with files to index), incomplete, of another
     ///   or an older layout, or upgraded in place and not rebuilt since all
@@ -1482,7 +1698,7 @@ impl Index {
                     // meetings (e.g. during repair or restore): refresh their FTS.
                     None => true,
                 };
-                write_person(&t, person)?;
+                write_person(&t, person).map_err(db)?;
                 if display_changed {
                     fts_changed.push(person.id.as_str());
                 }
@@ -1501,7 +1717,7 @@ impl Index {
     /// `meeting.md` does for unknown people. `false` when not indexed.
     pub fn remove_person(&mut self, tx: &WriteTx<'_>, id: &PersonId) -> Result<bool> {
         let t = self.write_tx()?;
-        let removed = delete_person_rows(&t, id.as_str())?;
+        let removed = delete_person_rows(&t, id.as_str()).map_err(db)?;
         refresh_person_meetings(&t, id.as_str())?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)?;
@@ -1545,12 +1761,13 @@ impl Index {
 
 /// Prunes stale entries from `.index/vectors.sqlite` using an in-SQLite
 /// read-only anti-join against the index's `windows_text` covering index.
+/// Skips absent, zero-byte, empty, or corrupt caches without initializing
+/// them so the first accepted embedding batch chooses the right page size.
 fn prune_vectors_for(tx: &WriteTx<'_>) -> Result<usize> {
-    if !VectorCache::path(tx.root()).is_file() {
+    let Some(mut cache) = VectorCache::open_if_initialized(tx.root())? else {
         return Ok(0);
-    }
+    };
     let index_path = Index::path(tx.root());
-    let mut cache = VectorCache::open(tx.root())?;
     cache.prune_against_index(tx, &index_path)
 }
 
@@ -1660,24 +1877,25 @@ fn attach_vectors(conn: &Connection, lib_root: &Path) -> bool {
 /// `query_only` once done upgrading). URI names are enabled for the
 /// read-only `ATTACH` of the vector cache only. A read-only snapshot may
 /// require opening with SQLite's read-only flag as well.
-fn open_reader(path: &Path) -> Result<Connection> {
+fn open_reader_raw(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))
-        .map_err(db)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+        .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     // Short-lived read connections use a 16 MiB page cache so concurrent UI
     // background queries don't each allocate 64 MiB private heap caches.
-    conn.execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")
-        .map_err(db)?;
+    conn.execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")?;
     // Closing the last connection would otherwise checkpoint the WAL into
     // the database and delete the `-wal` file: file changes the library
     // watcher reports as index changes, which make views read again.
     // Writers checkpoint when they close.
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(db)?;
-    schema::register_has_text(&conn).map_err(db)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    schema::register_has_text(&conn)?;
     Ok(conn)
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    open_reader_raw(path).map_err(db)
 }
 
 // Read-only inspection of the removed meetings' own cache ledgers for Copy
@@ -1742,7 +1960,18 @@ fn manually_removed_meetings(
     if ids.is_empty() {
         return Ok(ids);
     }
-    let conn = open_reader(&Index::path(root))?;
+    let path = Index::path(root);
+    let _access = match admit_existing_shared(root)? {
+        ExistingIndexGuard::Missing => return Err(missing_index()),
+        ExistingIndexGuard::OrphanedSidecars => {
+            return Err(Error::Internal(
+                "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
+                    .into(),
+            ));
+        }
+        ExistingIndexGuard::Ready(guard) => guard,
+    };
+    let conn = open_reader(&path)?;
     let mut indexed = conn
         .prepare("SELECT dir FROM meetings WHERE id = ?1")
         .map_err(db)?;
@@ -1775,130 +2004,612 @@ fn manually_removed_meetings(
     Ok(removed)
 }
 
+pub(super) struct CorruptProbe {
+    error: rusqlite::Error,
+    page_size: Option<u32>,
+    sidecars: [Option<crate::cleanup::FileIdentity>; 2],
+}
+
+pub(super) enum RebuildAttemptError {
+    Corrupt(Box<CorruptProbe>),
+    Other(Error),
+}
+
+impl RebuildAttemptError {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::Corrupt(probe) => db(probe.error),
+            Self::Other(e) => e,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for RebuildAttemptError {
+    fn from(e: rusqlite::Error) -> Self {
+        map_rebuild_sqlite(e)
+    }
+}
+
+impl From<Error> for RebuildAttemptError {
+    fn from(e: Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+fn is_corrupt_sqlite(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+fn map_rebuild_sqlite(e: rusqlite::Error) -> RebuildAttemptError {
+    if is_corrupt_sqlite(&e) {
+        RebuildAttemptError::Corrupt(Box::new(CorruptProbe {
+            error: e,
+            page_size: None,
+            sidecars: [None, None],
+        }))
+    } else {
+        RebuildAttemptError::Other(db(e))
+    }
+}
+
+fn index_db_files(db_path: &Path) -> [PathBuf; 4] {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let mut journal = db_path.as_os_str().to_os_string();
+    journal.push("-journal");
+    [
+        db_path.to_owned(),
+        PathBuf::from(wal),
+        PathBuf::from(shm),
+        PathBuf::from(journal),
+    ]
+}
+
+struct VerifiedIndexPaths {
+    store: crate::cleanup::StoreRoot,
+    /// `[broscribe.sqlite, -wal, -shm, -journal]`
+    identities: [Option<crate::cleanup::FileIdentity>; 4],
+    /// Metadata byte lengths matching `identities`.
+    lens: [Option<u64>; 4],
+}
+
+impl VerifiedIndexPaths {
+    fn main_missing_or_empty(&self) -> bool {
+        self.identities[0].is_none() || self.lens[0] == Some(0)
+    }
+
+    fn has_nonempty_journal(&self) -> bool {
+        self.identities[3].is_some() && self.lens[3].is_some_and(|n| n > 0)
+    }
+
+    fn check_nonempty_journal_with_missing_or_empty_main(&self, lib_root: &Path) -> Result<()> {
+        if self.main_missing_or_empty() && self.has_nonempty_journal() {
+            return Err(crate::cleanup::unproven(
+                &Index::path(lib_root),
+                "has an active rollback journal and cannot be opened safely without manual recovery",
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when `-wal`, `-shm`, or a proven cold 0-byte `-journal` exists
+    /// while `broscribe.sqlite` is either absent or zero-length (and no
+    /// non-empty rollback journal is present). In these states SQLite's pager
+    /// would either delete `-wal` on the first read under shared access or
+    /// fail a read-only preflight on the missing main file.
+    fn has_orphaned_sidecars(&self) -> bool {
+        let has_wal_or_shm = self.identities[1].is_some() || self.identities[2].is_some();
+        let has_empty_journal = self.identities[3].is_some() && self.lens[3] == Some(0);
+        self.main_missing_or_empty()
+            && !self.has_nonempty_journal()
+            && (has_wal_or_shm || has_empty_journal)
+    }
+}
+
+fn verify_regular_index_paths(lib_root: &Path) -> Result<Option<VerifiedIndexPaths>> {
+    let Some(store) = crate::cleanup::StoreRoot::open(lib_root)? else {
+        return Ok(None);
+    };
+    let db_path = Index::path(lib_root);
+    let files = index_db_files(&db_path);
+    let main = store.regular_file_info(&files[0])?;
+    let wal = store.regular_file_info(&files[1])?;
+    let shm = store.regular_file_info(&files[2])?;
+    let journal = store.regular_file_info(&files[3])?;
+    Ok(Some(VerifiedIndexPaths {
+        store,
+        identities: [
+            main.map(|(id, _)| id),
+            wal.map(|(id, _)| id),
+            shm.map(|(id, _)| id),
+            journal.map(|(id, _)| id),
+        ],
+        lens: [
+            main.map(|(_, len)| len),
+            wal.map(|(_, len)| len),
+            shm.map(|(_, len)| len),
+            journal.map(|(_, len)| len),
+        ],
+    }))
+}
+
+enum ExistingIndexGuard {
+    Missing,
+    OrphanedSidecars,
+    Ready(crate::lock::LockGuard),
+}
+
+/// Admits a read-only or probe operation on an existing index. Acquires the
+/// shared `IndexAccessLock` BEFORE any SQLite access (including the rollback
+/// journal preflight), rechecks the file set under that guard, and returns
+/// the same guard to keep alive through the SQLite read.
+fn admit_existing_shared(lib_root: &Path) -> Result<ExistingIndexGuard> {
+    let Some(pre) = verify_regular_index_paths(lib_root)? else {
+        return Ok(ExistingIndexGuard::Missing);
+    };
+    pre.check_nonempty_journal_with_missing_or_empty_main(lib_root)?;
+    if pre.has_orphaned_sidecars() {
+        return Ok(ExistingIndexGuard::OrphanedSidecars);
+    }
+    if pre.identities[0].is_none() {
+        return Ok(ExistingIndexGuard::Missing);
+    }
+    let guard = crate::lock::IndexAccessLock::acquire_shared_existing(lib_root, BUSY_TIMEOUT)?;
+    let Some(verified) = verify_regular_index_paths(lib_root)? else {
+        return Ok(ExistingIndexGuard::Missing);
+    };
+    verified.check_nonempty_journal_with_missing_or_empty_main(lib_root)?;
+    if verified.has_orphaned_sidecars() {
+        return Ok(ExistingIndexGuard::OrphanedSidecars);
+    }
+    if verified.identities[0].is_none() {
+        return Ok(ExistingIndexGuard::Missing);
+    }
+    if let Some(journal_len) = verified.lens[3] {
+        refuse_hot_rollback_journal(&Index::path(lib_root), journal_len)?;
+    }
+    Ok(ExistingIndexGuard::Ready(guard))
+}
+
+/// Refuses an existing database that has an active rollback `-journal` beside
+/// it before any read-write open can play the journal back into a foreign file.
+/// Callers MUST hold `IndexAccessLock` (shared or exclusive) before calling.
+fn refuse_hot_rollback_journal(db_path: &Path, journal_len: u64) -> Result<()> {
+    #[cfg(test)]
+    before_journal_probe();
+    let ro = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    );
+    match ro.and_then(|conn| schema::stored_version_raw(&conn)) {
+        Ok(Some(0)) => Err(crate::cleanup::unproven(
+            db_path,
+            "is not a BroScribe search index",
+        )),
+        Err(e)
+            if e.sqlite_error().is_some_and(|se| {
+                matches!(
+                    se.extended_code,
+                    rusqlite::ffi::SQLITE_READONLY_RECOVERY
+                        | rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                )
+            }) =>
+        {
+            Err(crate::cleanup::unproven(
+                db_path,
+                "has an active rollback journal and cannot be opened safely without manual recovery",
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if is_corrupt_sqlite(&e) && journal_len == 0 => Ok(()),
+        Err(e) if is_corrupt_sqlite(&e) => Err(crate::cleanup::unproven(
+            db_path,
+            "has an active rollback journal and cannot be opened safely without manual recovery",
+        )),
+        Err(e) => Err(db(e)),
+    }
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(any(windows, test))]
+fn is_windows_sharing_violation_code(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(WINDOWS_SHARING_VIOLATION)
+}
+
+/// Whether `e` is Windows `ERROR_SHARING_VIOLATION` (raw error code 32).
+/// Deliberately excludes permanent ACL `PermissionDenied` (`ERROR_ACCESS_DENIED`)
+/// so access denials are never mislabeled as transient reader contention.
+fn is_windows_sharing_violation(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        is_windows_sharing_violation_code(e)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+fn map_retire_error(err: Error, windows_sharing: impl Fn(&std::io::Error) -> bool) -> Error {
+    match err {
+        Error::Io { source, .. } if windows_sharing(&source) => {
+            Error::LibraryBusy(format!("search index ({source})"))
+        }
+        other => other,
+    }
+}
+
+/// Captures metadata-only identities of `-wal`/`-shm` sidecars that were
+/// absent before our probe and exist while `conn` is still open. NEVER opens
+/// or closes any file descriptor on `main`, `-wal`, or `-shm` while a SQLite
+/// connection may be open (closing a separate FD on Unix drops all POSIX
+/// `fcntl` record locks held by the process on that inode!). Bounded byte
+/// validation of these candidates is deferred until `resolve_probe_sidecars_under_exclusive`
+/// runs under exclusive `IndexAccessLock` with zero live SQLite connections.
+fn corrupt_with_probe_sidecars(
+    lib_root: &Path,
+    conn: Connection,
+    pre_probe: Option<&VerifiedIndexPaths>,
+    pre_open: Option<&VerifiedIndexPaths>,
+    page_size: Option<u32>,
+    error: rusqlite::Error,
+) -> RebuildAttemptError {
+    let mut probe_sidecars = pre_probe
+        .map(|pre| capture_probe_sidecars_metadata(lib_root, pre, pre_open))
+        .unwrap_or([None, None]);
+    drop(conn);
+    let files = index_db_files(&Index::path(lib_root));
+    for idx in [1usize, 2usize] {
+        if probe_sidecars[idx - 1].is_some()
+            && matches!(crate::cleanup::present(&files[idx]), Ok(false))
+        {
+            probe_sidecars[idx - 1] = None;
+        }
+    }
+    RebuildAttemptError::Corrupt(Box::new(CorruptProbe {
+        error,
+        page_size,
+        sidecars: probe_sidecars,
+    }))
+}
+
+/// Metadata-only (`statat` / `GetFileInformationByHandle`) capture of sidecars
+/// that were absent in BOTH `pre_probe` and the pre-SQLite-open snapshot
+/// `pre_open` and exist while `conn` is open. Files already visible before
+/// SQLite opened are excluded so concurrent arrivals can never be mistaken for
+/// probe-created sidecars.
+fn capture_probe_sidecars_metadata(
+    lib_root: &Path,
+    pre_probe: &VerifiedIndexPaths,
+    pre_open: Option<&VerifiedIndexPaths>,
+) -> [Option<crate::cleanup::FileIdentity>; 2] {
+    let files = index_db_files(&Index::path(lib_root));
+    let mut out = [None, None];
+    for idx in [1usize, 2usize] {
+        let absent_before_open = pre_open.is_none_or(|now| now.identities[idx].is_none());
+        if pre_probe.identities[idx].is_none()
+            && absent_before_open
+            && let Ok(Some((id, _))) = pre_probe.store.regular_file_info(&files[idx])
+        {
+            out[idx - 1] = Some(id);
+        }
+    }
+    out
+}
+
+/// Runs ONLY under exclusive `IndexAccessLock` after every SQLite connection
+/// has closed. Adopts a probe-created `-wal`/`-shm` identity from `probe` only
+/// if it was absent in `pre`, still holds the exact `FileIdentity` captured
+/// while `conn` was open, and matches SQLite's bounded WAL / WAL-index header
+/// (including when `main`'s 100-byte header is damaged/zeroed alongside an
+/// existing or probe-created `-wal`).
+fn resolve_probe_sidecars_under_exclusive(
+    lib_root: &Path,
+    mut pre: VerifiedIndexPaths,
+    probe: &CorruptProbe,
+) -> Result<VerifiedIndexPaths> {
+    let files = index_db_files(&Index::path(lib_root));
+    let db_page_size = probe
+        .page_size
+        .or_else(|| sqlite_header_page_size(&pre.store, &files[0]));
+
+    if pre.identities[1].is_none()
+        && let Some(captured_id) = probe.sidecars[0]
+        && let Ok(Some((live_id, len))) = pre.store.regular_file_info(&files[1])
+        && live_id == captured_id
+        && is_sqlite_probe_wal(&pre.store, &files[1], len, db_page_size)
+    {
+        pre.identities[1] = Some(captured_id);
+        pre.lens[1] = Some(len);
+    }
+
+    let wal_known = pre.identities[1].is_some();
+    if pre.identities[2].is_none()
+        && wal_known
+        && let Some(captured_id) = probe.sidecars[1]
+        && let Ok(Some((live_id, len))) = pre.store.regular_file_info(&files[2])
+        && live_id == captured_id
+        && is_sqlite_probe_shm(&pre.store, &files[2], len, db_page_size)
+    {
+        pre.identities[2] = Some(captured_id);
+        pre.lens[2] = Some(len);
+    }
+
+    Ok(pre)
+}
+
+fn valid_sqlite_page_size(size: u32) -> bool {
+    (512..=65_536).contains(&size) && size.is_power_of_two()
+}
+
+fn sqlite_header_page_size(store: &crate::cleanup::StoreRoot, db_path: &Path) -> Option<u32> {
+    let header = store.read_regular_file_prefix(db_path, 20).ok()??;
+    if header.len() < 20 || &header[..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    if header[18] != 2 || header[19] != 2 {
+        return None;
+    }
+    let raw = u16::from_be_bytes([header[16], header[17]]);
+    let size = if raw == 1 { 65_536 } else { u32::from(raw) };
+    valid_sqlite_page_size(size).then_some(size)
+}
+
+fn is_sqlite_probe_wal(
+    store: &crate::cleanup::StoreRoot,
+    path: &Path,
+    len: u64,
+    db_page_size: Option<u32>,
+) -> bool {
+    // A freshly opened WAL before the first committed frame is 0 bytes; once
+    // initialized, bytes 0..4 hold the WAL magic and bytes 8..12 hold page_size.
+    if len == 0 {
+        return true;
+    }
+    let Ok(Some(bytes)) = store.read_regular_file_prefix(path, 32) else {
+        return false;
+    };
+    if bytes.len() < 32 {
+        return false;
+    }
+    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let wal_page_size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    matches!(magic, 0x377f_0682 | 0x377f_0683)
+        && valid_sqlite_page_size(wal_page_size)
+        && db_page_size.is_none_or(|ps| wal_page_size == ps)
+}
+
+fn is_sqlite_probe_shm(
+    store: &crate::cleanup::StoreRoot,
+    path: &Path,
+    len: u64,
+    db_page_size: Option<u32>,
+) -> bool {
+    // SQLite's WalIndexHdr is 48 bytes duplicated at 0..48 and 48..96:
+    // iVersion == 3007000 (native-endian u32 at 0..4), isInit == 1 at 12,
+    // szPage (u16 at 14..16, with 1 meaning 65536), mxFrame at 16..20.
+    // On a zeroed/damaged main DB with a truncated WAL, SQLite either writes
+    // an initialized empty-WAL header (`szPage == 0 && mxFrame == 0`) or
+    // leaves the mapped 32 KiB header region zeroed if recovery aborted early.
+    if len < 32_768 || !len.is_multiple_of(32_768) {
+        return false;
+    }
+    let Ok(Some(bytes)) = store.read_regular_file_prefix(path, 96) else {
+        return false;
+    };
+    if bytes.len() < 96 || bytes[0..48] != bytes[48..96] {
+        return false;
+    }
+    if bytes[..96].iter().all(|&b| b == 0) {
+        return true;
+    }
+    let version = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let is_init = bytes[12];
+    let raw_sz = u16::from_ne_bytes([bytes[14], bytes[15]]);
+    let mx_frame = u32::from_ne_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let shm_page_size = if raw_sz == 1 {
+        65_536
+    } else {
+        u32::from(raw_sz)
+    };
+    let page_matches = (shm_page_size == 0 && mx_frame == 0)
+        || (valid_sqlite_page_size(shm_page_size)
+            && db_page_size.is_none_or(|ps| shm_page_size == ps));
+    version == 3_007_000 && is_init == 1 && page_matches
+}
+
+/// Two-phase pinned retirement of `broscribe.sqlite`, `-wal`, `-shm`, and any
+/// proven cold 0-byte `-journal`: phase 1 validates EVERY file in the set
+/// against its expected identity (refusing links, hard links, changed files,
+/// non-empty rollback journals, and newly appeared files) BEFORE phase 2
+/// unlinks any file.
+fn retire_index_files(lib_root: &Path, verified: Option<&VerifiedIndexPaths>) -> Result<()> {
+    let Some(verified) = verified else {
+        return Ok(());
+    };
+    let db_path = Index::path(lib_root);
+    let files = index_db_files(&db_path);
+    let mut prepared = Vec::with_capacity(4);
+    for (idx, path) in files.iter().enumerate() {
+        let require_empty = idx == 3;
+        if let Some(removal) =
+            verified
+                .store
+                .prepare_pinned_removal(path, verified.identities[idx], require_empty)?
+        {
+            prepared.push(removal);
+        }
+    }
+    let mut removed_any = false;
+    for removal in prepared {
+        match removal.unlink() {
+            Ok(removed) => removed_any |= removed,
+            Err(err) => return Err(map_retire_error(err, is_windows_sharing_violation)),
+        }
+    }
+    if removed_any {
+        fsutil::sync_dir(&lib_root.join(paths::INDEX_DIR))?;
+    }
+    Ok(())
+}
+
 /// How the index database stands ([`Index::health`]). Never creates,
 /// upgrades or writes it: a reader connection with `query_only` reads the
 /// layout marks. Without a database, a library with nothing to index needs
 /// none.
 fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBackfill)> {
     let path = Index::path(lib_root);
-    if !path.is_file() {
-        let indexable = match Library::open_existing(lib_root) {
-            Ok(lib) => has_indexable_files(&lib)?,
-            // No people, meeting year or index folder: nothing to index.
-            Err(Error::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        };
-        let state = if indexable {
-            IndexDatabase::Missing
-        } else {
-            IndexDatabase::NotNeeded
-        };
-        return Ok((state, schema::PendingBackfill::default()));
-    }
-    let conn = open_reader(&path)?;
-    conn.execute_batch("PRAGMA query_only = ON").map_err(db)?;
-    Ok(match schema::stored_version(&conn)? {
-        None => (
-            IndexDatabase::Incomplete,
-            schema::PendingBackfill::default(),
-        ),
-        Some(v) if v < schema::REVIEW_EVIDENCE_VERSION && schema::is_migratable(v) => {
-            (IndexDatabase::Outdated, schema::PendingBackfill::default())
-        }
-        Some(v) if (schema::REVIEW_EVIDENCE_VERSION..=INDEX_SCHEMA_VERSION).contains(&v) => {
-            if !schema::is_complete(&conn)? {
-                (
-                    IndexDatabase::Incomplete,
-                    schema::PendingBackfill::default(),
-                )
-            } else if schema::review_rebuild_required(&conn)? {
-                (IndexDatabase::Outdated, schema::PendingBackfill::default())
+    let _access = match admit_existing_shared(lib_root)? {
+        ExistingIndexGuard::Missing => {
+            let indexable = match Library::open_existing(lib_root) {
+                Ok(lib) => has_indexable_files(&lib)?,
+                // No people, meeting year or index folder: nothing to index.
+                Err(Error::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            let state = if indexable {
+                IndexDatabase::Missing
             } else {
-                let backfill = schema::PendingBackfill {
-                    meetings: if v < schema::NOTES_VERSION {
-                        conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
-                            row.get(0)
-                        })
-                        .map_err(db)?
-                    } else {
-                        schema::has_mark(&conn, schema::MEETINGS_BACKFILL)?
-                    },
-                    manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
-                        || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
-                        && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))?,
-                    people_crm: v < schema::PERSON_CRM_VERSION
-                        || schema::has_mark(&conn, schema::PEOPLE_CRM_BACKFILL)?,
-                };
-                (IndexDatabase::Ready, backfill)
-            }
+                IndexDatabase::NotNeeded
+            };
+            return Ok((state, schema::PendingBackfill::default()));
         }
-        Some(_) => (
-            IndexDatabase::Incompatible,
-            schema::PendingBackfill::default(),
-        ),
-    })
+        ExistingIndexGuard::OrphanedSidecars => {
+            // Missing or zero-byte main DB with WAL/SHM or empty journal:
+            // report Corrupt without opening SQLite.
+            return Ok((IndexDatabase::Corrupt, schema::PendingBackfill::default()));
+        }
+        ExistingIndexGuard::Ready(guard) => guard,
+    };
+    match database_state_raw(lib_root, &path) {
+        Ok(state) => Ok(state),
+        Err(RebuildAttemptError::Corrupt(_)) => {
+            Ok((IndexDatabase::Corrupt, schema::PendingBackfill::default()))
+        }
+        Err(RebuildAttemptError::Other(e)) => Err(e),
+    }
 }
 
-fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
-    match schema::stored_version(conn)? {
-        Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required(conn),
+fn database_state_raw(
+    lib_root: &Path,
+    path: &Path,
+) -> std::result::Result<(IndexDatabase, schema::PendingBackfill), RebuildAttemptError> {
+    let conn = open_reader_raw(path).map_err(map_rebuild_sqlite)?;
+    conn.execute_batch("PRAGMA query_only = ON")
+        .map_err(map_rebuild_sqlite)?;
+    Ok(
+        match schema::stored_version_raw(&conn).map_err(map_rebuild_sqlite)? {
+            None => (
+                IndexDatabase::Incomplete,
+                schema::PendingBackfill::default(),
+            ),
+            Some(0) => {
+                return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+                    path,
+                    "is not a BroScribe search index",
+                )));
+            }
+            Some(v) if v < schema::REVIEW_EVIDENCE_VERSION && schema::is_migratable(v) => {
+                (IndexDatabase::Outdated, schema::PendingBackfill::default())
+            }
+            Some(v) if (schema::REVIEW_EVIDENCE_VERSION..=INDEX_SCHEMA_VERSION).contains(&v) => {
+                if !schema::is_complete_raw(&conn).map_err(map_rebuild_sqlite)? {
+                    (
+                        IndexDatabase::Incomplete,
+                        schema::PendingBackfill::default(),
+                    )
+                } else if schema::review_rebuild_required_raw(&conn).map_err(map_rebuild_sqlite)? {
+                    (IndexDatabase::Outdated, schema::PendingBackfill::default())
+                } else {
+                    let backfill = schema::PendingBackfill {
+                        meetings: if v < schema::NOTES_VERSION {
+                            conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
+                                row.get(0)
+                            })
+                            .map_err(map_rebuild_sqlite)?
+                        } else {
+                            schema::has_mark_raw(&conn, schema::MEETINGS_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?
+                        },
+                        manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
+                            || schema::has_mark_raw(&conn, schema::MANUAL_ACTIONS_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?)
+                            && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))
+                                .map_err(RebuildAttemptError::Other)?,
+                        people_crm: v < schema::PERSON_CRM_VERSION
+                            || schema::has_mark_raw(&conn, schema::PEOPLE_CRM_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?,
+                    };
+                    (IndexDatabase::Ready, backfill)
+                }
+            }
+            Some(_) => (
+                IndexDatabase::Incompatible,
+                schema::PendingBackfill::default(),
+            ),
+        },
+    )
+}
+
+fn review_upgrade_pending_raw(conn: &Connection) -> rusqlite::Result<bool> {
+    match schema::stored_version_raw(conn)? {
+        Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required_raw(conn),
         Some(v) if schema::is_migratable(v) => {
-            Ok(v < schema::REVIEW_EVIDENCE_VERSION || schema::review_rebuild_required(conn)?)
+            Ok(v < schema::REVIEW_EVIDENCE_VERSION || schema::review_rebuild_required_raw(conn)?)
         }
         _ => Ok(false),
     }
 }
 
 /// Writes only what differs: a revision covers every column of its row.
-fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()> {
+fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> rusqlite::Result<()> {
     let mut stored: HashMap<String, (String, String)> = conn
-        .prepare("SELECT action_id, revision, text FROM manual_actions")
-        .map_err(db)?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
-        .map_err(db)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db)?;
+        .prepare("SELECT action_id, revision, text FROM manual_actions")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut write = conn.prepare(
         "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
-    ).map_err(db)?;
-    let mut add_words = conn
-        .prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")
-        .map_err(db)?;
-    let mut drop_words = conn
-        .prepare("DELETE FROM manual_actions_fts WHERE action_id = ?1")
-        .map_err(db)?;
+    )?;
+    let mut add_words =
+        conn.prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")?;
+    let mut drop_words = conn.prepare("DELETE FROM manual_actions_fts WHERE action_id = ?1")?;
     for a in items {
         let revision = a.revision();
         let before = stored.remove(&a.id);
         if before.as_ref().is_some_and(|(old, _)| *old == revision) {
             continue;
         }
-        write
-            .execute(params![
-                a.id,
-                a.text,
-                a.owner_person_id.as_ref().map(PersonId::as_str),
-                a.due.map(|d| d.to_string()),
-                a.meeting_id.as_ref().map(MeetingId::as_str),
-                enum_str(&a.status)?,
-                a.status_updated_at.map(|at| at.to_rfc3339()),
-                a.created_at.to_rfc3339(),
-                schema::start_key(&a.created_at),
-                revision
-            ])
-            .map_err(db)?;
+        write.execute(params![
+            a.id,
+            a.text,
+            a.owner_person_id.as_ref().map(PersonId::as_str),
+            a.due.map(|d| d.to_string()),
+            a.meeting_id.as_ref().map(MeetingId::as_str),
+            action_status_str(a.status),
+            a.status_updated_at.map(|at| at.to_rfc3339()),
+            a.created_at.to_rfc3339(),
+            schema::start_key(&a.created_at),
+            revision
+        ])?;
         if before.as_ref().is_none_or(|(_, text)| *text != a.text) {
             if before.is_some() {
-                drop_words.execute([&a.id]).map_err(db)?;
+                drop_words.execute([&a.id])?;
             }
-            add_words.execute([&a.id, &a.text]).map_err(db)?;
+            add_words.execute([&a.id, &a.text])?;
         }
     }
     for id in stored.keys() {
-        conn.execute("DELETE FROM manual_actions WHERE action_id = ?1", [id])
-            .map_err(db)?;
-        drop_words.execute([id]).map_err(db)?;
+        conn.execute("DELETE FROM manual_actions WHERE action_id = ?1", [id])?;
+        drop_words.execute([id])?;
     }
     Ok(())
 }
@@ -1928,7 +2639,7 @@ fn backfill_people_crm_rows(
     }
     let t = index.write_tx()?;
     for person in &to_write {
-        write_person(&t, person)?;
+        write_person(&t, person).map_err(db)?;
         report.people += 1;
     }
     schema::clear_backfill(&t, schema::PEOPLE_CRM_BACKFILL)?;
@@ -1982,37 +2693,103 @@ fn skipped_folder(root: &Path, error: Error) -> SkippedFile {
     }
 }
 
+fn configure_writer_durability(conn: &Connection, durable: bool) -> rusqlite::Result<()> {
+    if durable {
+        // Sync every WAL commit before retiring `.index/pending.json` entries.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+    } else {
+        conn.execute_batch("PRAGMA synchronous = OFF")?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+    }
+    Ok(())
+}
+
 /// A writable connection in WAL mode, creating `.index/` and the file if needed.
-fn open_rw(lib_root: &Path) -> Result<Connection> {
+/// Returns the connection together with the pre-SQLite-open regular-path snapshot.
+fn open_rw_raw(
+    lib_root: &Path,
+    pre_probe: Option<&VerifiedIndexPaths>,
+) -> std::result::Result<(Connection, Option<VerifiedIndexPaths>), RebuildAttemptError> {
+    let verified = verify_regular_index_paths(lib_root).map_err(RebuildAttemptError::Other)?;
+    let db_path = Index::path(lib_root);
+    if let Some(v) = verified.as_ref() {
+        v.check_nonempty_journal_with_missing_or_empty_main(lib_root)
+            .map_err(RebuildAttemptError::Other)?;
+    }
+    if verified
+        .as_ref()
+        .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+    {
+        return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+            &db_path,
+            "has orphaned WAL/SHM sidecars requiring exclusive recovery",
+        )));
+    }
+    if let Some(journal_len) = verified.as_ref().and_then(|v| v.lens[3]) {
+        refuse_hot_rollback_journal(&db_path, journal_len).map_err(RebuildAttemptError::Other)?;
+    }
     let dir = lib_root.join(paths::INDEX_DIR);
-    fsutil::create_dir_durable(&dir)?;
+    fsutil::create_dir_durable(&dir).map_err(RebuildAttemptError::Other)?;
     let conn = Connection::open_with_flags(
-        Index::path(lib_root),
+        &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(db)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    .map_err(map_rebuild_sqlite)?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(map_rebuild_sqlite)?;
+    // Suppress close-time WAL checkpointing until BroScribe ownership is
+    // proven so refusing a foreign WAL DB never checkpoints its frames or
+    // removes its sidecars on drop.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(map_rebuild_sqlite)?;
+    // Verify the database is either empty or a recognized BroScribe index
+    // BEFORE `PRAGMA journal_mode = WAL` so foreign rollback-journal DBs are
+    // refused byte-for-byte untouched (header bytes 18-19 stay unmodified).
+    match schema::stored_version_raw(&conn) {
+        Ok(Some(0)) => {
+            return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+                &db_path,
+                "is not a BroScribe search index",
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if is_corrupt_sqlite(&e) => {
+            return Err(corrupt_with_probe_sidecars(
+                lib_root,
+                conn,
+                pre_probe,
+                verified.as_ref(),
+                None,
+                e,
+            ));
+        }
+        Err(e) => return Err(RebuildAttemptError::Other(db(e))),
+    }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .map_err(map_rebuild_sqlite)?;
     conn.execute_batch(&format!(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
     ))
-    .map_err(db)?;
-    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-    {
-        conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;
-        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-            .map_err(db)?;
+    .map_err(map_rebuild_sqlite)?;
+    let durable = !cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
+    if let Err(e) = configure_writer_durability(&conn, durable) {
+        return Err(if is_corrupt_sqlite(&e) {
+            corrupt_with_probe_sidecars(lib_root, conn, pre_probe, verified.as_ref(), None, e)
+        } else {
+            RebuildAttemptError::Other(db(e))
+        });
     }
-    #[cfg(not(any(test, all(debug_assertions, feature = "test-no-fsync"))))]
-    {
-        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-            .map_err(db)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL")
-            .map_err(db)?;
-    }
-    schema::register_has_text(&conn).map_err(db)?;
-    Ok(conn)
+    schema::register_has_text(&conn).map_err(map_rebuild_sqlite)?;
+    Ok((conn, verified))
+}
+
+fn open_rw(lib_root: &Path) -> Result<Connection> {
+    open_rw_raw(lib_root, None)
+        .map(|(conn, _)| conn)
+        .map_err(RebuildAttemptError::into_error)
 }
 
 use crate::fold;
@@ -2105,11 +2882,20 @@ fn pending_path(lib_root: &Path) -> PathBuf {
 
 /// `.index/pending.json`; empty when missing. An unreadable one asks for a
 /// full rebuild and lists every meeting, as it may have listed any of them.
+/// Validates the file and its ancestors through `StoreRoot` before reading so
+/// symlinks, hard links, and special files (such as Unix FIFOs) are refused
+/// without blocking.
 fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
-    match fsutil::read_json::<PendingRepair>(&pending_path(lib_root)) {
+    let Some(store) = crate::cleanup::StoreRoot::open(lib_root)? else {
+        return Ok(PendingRepair::default());
+    };
+    let path = pending_path(lib_root);
+    let Some(bytes) = store.read_regular_file_optional(&path)? else {
+        return Ok(PendingRepair::default());
+    };
+    match serde_json::from_slice::<PendingRepair>(&bytes) {
         Ok(p) => Ok(p),
-        Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
-        Err(Error::Schema(_)) => {
+        Err(_) => {
             // Refused while a folder cannot be listed: the damaged list stays.
             let folders = Library::open_existing(lib_root)?.list_meeting_folders()?;
             Ok(PendingRepair {
@@ -2121,7 +2907,6 @@ fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
                 ..PendingRepair::default()
             })
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -2564,7 +3349,7 @@ fn write_prepared_meeting_bulk(
     conn: &Connection,
     prepared: &PreparedBulkMeeting,
     people_names: &HashMap<PersonId, (String, String)>,
-) -> Result<usize> {
+) -> std::result::Result<usize, RebuildAttemptError> {
     write_meeting_rows(
         conn,
         &prepared.meeting,
@@ -2579,6 +3364,7 @@ fn write_prepared_meeting_bulk(
 fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
     let data = prepare_meeting_data(m, dir.to_owned(), false)?;
     write_meeting_rows(conn, m, &data, WriteMode::Incremental)
+        .map_err(RebuildAttemptError::into_error)
 }
 
 fn write_meeting_rows(
@@ -2586,7 +3372,7 @@ fn write_meeting_rows(
     m: &Meeting,
     data: &PreparedMeetingData,
     mode: WriteMode<'_>,
-) -> Result<usize> {
+) -> std::result::Result<usize, RebuildAttemptError> {
     let id = m.id.as_str();
     let mut window_of: HashMap<u32, &str> = HashMap::with_capacity(m.segments.len());
     for w in &data.windows {
@@ -2682,31 +3468,27 @@ fn write_meeting_rows(
     let language = (!languages.is_empty()).then(|| languages.join(","));
     let recording_state = m.recording.as_ref().map(|r| recording_state_str(r.state));
     if !data.speakers.is_empty() {
-        let mut speaker_stmt = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
-                                                 suggested_person_id, suggested_score, talk_s,
-                                                 track, label, review_evidence, check_evidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )
-            .map_err(db)?;
+        let mut speaker_stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
+                                             suggested_person_id, suggested_score, talk_s,
+                                             track, label, review_evidence, check_evidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
         for s in &data.speakers {
-            speaker_stmt
-                .execute(params![
-                    id,
-                    s.speaker_id,
-                    s.person_id.as_ref().map(PersonId::as_str),
-                    s.assignment,
-                    s.score,
-                    s.suggested_person_id.as_ref().map(PersonId::as_str),
-                    s.suggested_score,
-                    s.talk_s,
-                    s.track,
-                    s.label,
-                    s.review_json,
-                    s.check_json,
-                ])
-                .map_err(db)?;
+            speaker_stmt.execute(params![
+                id,
+                s.speaker_id,
+                s.person_id.as_ref().map(PersonId::as_str),
+                s.assignment,
+                s.score,
+                s.suggested_person_id.as_ref().map(PersonId::as_str),
+                s.suggested_score,
+                s.talk_s,
+                s.track,
+                s.label,
+                s.review_json,
+                s.check_json,
+            ])?;
         }
     }
     let session = (m.source == Source::Recording
@@ -2714,37 +3496,33 @@ fn write_meeting_rows(
         .then(|| m.source_id.as_deref()?.strip_prefix("recording:"))
         .flatten();
     {
-        let mut meeting_stmt = conn
-            .prepare_cached(
-                "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
-                                      app, app_fold, language, recording_state, processing_status,
-                                      window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-            )
-            .map_err(db)?;
-        meeting_stmt
-            .execute(params![
-                id,
-                data.rel_dir,
-                m.title,
-                m.started_at.to_rfc3339(),
-                schema::start_key(&m.started_at),
-                m.duration_s,
-                source_str(m.source),
-                m.app,
-                m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
-                language,
-                recording_state,
-                processing_status_str(m.processing.status),
-                data.window_rev,
-                m.setup,
-                data.has_live_review,
-                data.review_audio_json,
-                session,
-                data.has_live_naming,
-                m.import_kind.as_str(),
-            ])
-            .map_err(db)?;
+        let mut meeting_stmt = conn.prepare_cached(
+            "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
+                                  app, app_fold, language, recording_state, processing_status,
+                                  window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        )?;
+        meeting_stmt.execute(params![
+            id,
+            data.rel_dir,
+            m.title,
+            m.started_at.to_rfc3339(),
+            schema::start_key(&m.started_at),
+            m.duration_s,
+            source_str(m.source),
+            m.app,
+            m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
+            language,
+            recording_state,
+            processing_status_str(m.processing.status),
+            data.window_rev,
+            m.setup,
+            data.has_live_review,
+            data.review_audio_json,
+            session,
+            data.has_live_naming,
+            m.import_kind.as_str(),
+        ])?;
     }
 
     // Displayed tags: user ∪ enrichment − removed (plan §10.3).
@@ -2758,16 +3536,14 @@ fn write_meeting_rows(
             } else {
                 HashSet::new()
             };
-            let mut tag_stmt = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
-                )
-                .map_err(db)?;
+            let mut tag_stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
+            )?;
             for tag in &tags {
                 let folded = fold(tag);
                 if !folded.is_empty() {
                     let trimmed = tag.trim();
-                    tag_stmt.execute(params![id, trimmed, folded]).map_err(db)?;
+                    tag_stmt.execute(params![id, trimmed, folded])?;
                     if is_bulk && seen_folds.insert(folded.clone()) {
                         fts_tags.push((folded, trimmed.to_owned()));
                     }
@@ -2782,25 +3558,21 @@ fn write_meeting_rows(
     let mut fts_participants: Vec<String> = Vec::new();
     let mut fts_person_ids: HashSet<&PersonId> = HashSet::new();
     if !m.participants.is_empty() {
-        let mut participant_stmt = conn
-            .prepare_cached(
-                "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
-                                          person_id, is_self)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .map_err(db)?;
+        let mut participant_stmt = conn.prepare_cached(
+            "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
+                                      person_id, is_self)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
         for p in &m.participants {
-            participant_stmt
-                .execute(params![
-                    id,
-                    p.name,
-                    p.name.as_deref().map(fold),
-                    p.email,
-                    p.email.as_deref().map(fold),
-                    p.person_id.as_ref().map(PersonId::as_str),
-                    p.is_self,
-                ])
-                .map_err(db)?;
+            participant_stmt.execute(params![
+                id,
+                p.name,
+                p.name.as_deref().map(fold),
+                p.email,
+                p.email.as_deref().map(fold),
+                p.person_id.as_ref().map(PersonId::as_str),
+                p.is_self,
+            ])?;
             if is_bulk {
                 fts_participants.push(format!(
                     "{} {}",
@@ -2840,82 +3612,68 @@ fn write_meeting_rows(
         }
     }
     if !relations.is_empty() {
-        let mut rel_stmt = conn
-            .prepare_cached(
-                "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
-            )
-            .map_err(db)?;
+        let mut rel_stmt = conn.prepare_cached(
+            "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
+        )?;
         for (person, relation) in relations {
-            rel_stmt
-                .execute(params![person.as_str(), id, person_relation_str(relation)])
-                .map_err(db)?;
+            rel_stmt.execute(params![person.as_str(), id, person_relation_str(relation)])?;
         }
     }
 
     if !keep_transcript {
         if !data.windows.is_empty() {
-            let mut win_stmt = conn
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
-                                                    first_segment, last_segment, start_s, end_s,
-                                                    text_sha256)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .map_err(db)?;
+            let mut win_stmt = conn.prepare_cached(
+                "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
+                                                first_segment, last_segment, start_s, end_s,
+                                                text_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
             for w in &data.windows {
                 let (Some(&first), Some(&last)) = (w.segment_ids.first(), w.segment_ids.last())
                 else {
                     continue;
                 };
-                win_stmt
-                    .execute(params![
-                        w.id,
-                        id,
-                        w.speaker.map(|s| s.to_string()),
-                        w.person_id.as_ref().map(PersonId::as_str),
-                        i64::from(first),
-                        i64::from(last),
-                        w.start,
-                        w.end,
-                        w.text_sha256,
-                    ])
-                    .map_err(db)?;
+                win_stmt.execute(params![
+                    w.id,
+                    id,
+                    w.speaker.map(|s| s.to_string()),
+                    w.person_id.as_ref().map(PersonId::as_str),
+                    i64::from(first),
+                    i64::from(last),
+                    w.start,
+                    w.end,
+                    w.text_sha256,
+                ])?;
             }
         }
         if !m.segments.is_empty() {
-            let mut utt_stmt = conn
-                .prepare_cached(
-                    "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
-                                            start_s, end_s, text, window_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                )
-                .map_err(db)?;
+            let mut utt_stmt = conn.prepare_cached(
+                "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
+                                        start_s, end_s, text, window_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
             for (seg, who) in m.segments.iter().zip(&data.attribution) {
                 let spk = seg
                     .speaker
                     .map(|s| crate::ops::effective_speaker(m, s).to_string());
                 let wid = window_of.get(&seg.id).copied().unwrap_or_default();
-                utt_stmt
-                    .execute(params![
-                        id,
-                        i64::from(seg.id),
-                        spk,
-                        who.person_id.as_ref().map(PersonId::as_str),
-                        seg.start,
-                        seg.end,
-                        seg.text,
-                        wid,
-                    ])
-                    .map_err(db)?;
+                utt_stmt.execute(params![
+                    id,
+                    i64::from(seg.id),
+                    spk,
+                    who.person_id.as_ref().map(PersonId::as_str),
+                    seg.start,
+                    seg.end,
+                    seg.text,
+                    wid,
+                ])?;
             }
             if matches!(mode, WriteMode::Incremental) {
                 conn.prepare_cached(
                     "INSERT INTO utterances_fts(rowid, text)
                      SELECT id, text FROM utterances WHERE meeting_id = ?1",
-                )
-                .map_err(db)?
-                .execute([id])
-                .map_err(db)?;
+                )?
+                .execute([id])?;
             }
         }
     }
@@ -2940,23 +3698,19 @@ fn write_meeting_rows(
             conn.prepare_cached(
                 "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
                  VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(db)?
+            )?
             .execute(params![
                 id,
                 m.title.as_deref().unwrap_or_default(),
                 tags_joined,
                 fts_participants.join(" "),
-            ])
-            .map_err(db)?;
+            ])?;
             let rowid = conn.last_insert_rowid();
             conn.prepare_cached(
                 "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
                  VALUES ('meeting', ?1, ?2)",
-            )
-            .map_err(db)?
-            .execute(params![id, rowid])
-            .map_err(db)?;
+            )?
+            .execute(params![id, rowid])?;
         }
         // This meeting's relations were written above.
         WriteMode::Incremental => refresh_meeting_fts(conn, id, false)?,
@@ -3035,15 +3789,68 @@ fn refresh_person_meetings(conn: &Connection, person: &str) -> Result<()> {
     refresh_people_meetings(conn, &[person])
 }
 
-/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
-/// changed people: deletes and re-inserts each affected meeting's FTS rows at
-/// most once.
-fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
-    if people.is_empty() {
-        return Ok(());
+/// Canonical byte length of a person ID (`p-` + 6 lowercase hex digits).
+const PERSON_ID_LEN: usize = 8;
+
+fn contains_any_person_token(text: &str, changed: &HashSet<&str>) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 2 + PERSON_ID_LEN + 2 <= bytes.len() {
+        let Some(rel) = text[i..].find("{{") else {
+            break;
+        };
+        let start = i + rel;
+        let id_start = start + 2;
+        let id_end = id_start + PERSON_ID_LEN;
+        if id_end + 2 > bytes.len() {
+            break;
+        }
+        if &bytes[id_end..id_end + 2] == b"}}"
+            && let Some(candidate) = text.get(id_start..id_end)
+            && changed.contains(candidate)
+        {
+            return true;
+        }
+        i = start + 1;
     }
+    false
+}
+
+fn is_changed_person_token(value: Option<&str>, changed: &HashSet<&str>) -> bool {
+    value
+        .and_then(|s| s.strip_prefix("{{"))
+        .and_then(|s| s.strip_suffix("}}"))
+        .is_some_and(|id| changed.contains(id))
+}
+
+fn col_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<&'a str> {
+    row.get_ref(idx).map_err(db)?.as_str().map_err(|e| {
+        db(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        ))
+    })
+}
+
+fn col_opt_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<Option<&'a str>> {
+    row.get_ref(idx).map_err(db)?.as_str_or_null().map_err(|e| {
+        db(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        ))
+    })
+}
+
+fn affected_meetings_for_people(conn: &Connection, people: &[&str]) -> Result<BTreeSet<String>> {
     let mut unique = BTreeSet::new();
-    for &person in people {
+    if people.is_empty() {
+        return Ok(unique);
+    }
+    let changed: HashSet<&str> = people.iter().copied().collect();
+    if changed.len() == 1 {
+        let person = *changed.iter().next().expect("non-empty set");
         for id in collect_strings(
             conn,
             // A line's person is its correction's, else its named speaker's.
@@ -3066,7 +3873,60 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
         )? {
             unique.insert(id);
         }
+        return Ok(unique);
     }
+    // Batch path: run the indexed relation queries per changed person, then
+    // scan each generated-text table once instead of once per person.
+    for &person in &changed {
+        for id in collect_strings(
+            conn,
+            "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'
+             UNION
+             SELECT meeting_id FROM speakers WHERE person_id = ?1
+             UNION
+             SELECT meeting_id FROM participants WHERE person_id = ?1",
+            person,
+        )? {
+            unique.insert(id);
+        }
+    }
+    for sql in [
+        "SELECT meeting_id, summary FROM enrichments",
+        "SELECT meeting_id, markdown FROM template_results",
+    ] {
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let mid = col_str(row, 0)?;
+            if !unique.contains(mid) && contains_any_person_token(col_str(row, 1)?, &changed) {
+                unique.insert(mid.to_owned());
+            }
+        }
+    }
+    for sql in [
+        "SELECT meeting_id, text, by_name FROM decisions",
+        "SELECT meeting_id, text, owner_name FROM actions",
+    ] {
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let mid = col_str(row, 0)?;
+            if !unique.contains(mid)
+                && (contains_any_person_token(col_str(row, 1)?, &changed)
+                    || is_changed_person_token(col_opt_str(row, 2)?, &changed))
+            {
+                unique.insert(mid.to_owned());
+            }
+        }
+    }
+    Ok(unique)
+}
+
+/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
+/// changed people: deletes and re-inserts each affected meeting's FTS rows at
+/// most once.
+fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
+    let unique = affected_meetings_for_people(conn, people)?;
     if unique.is_empty() {
         return Ok(());
     }
@@ -3102,18 +3962,14 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn delete_person_rows(conn: &Connection, id: &str) -> Result<bool> {
-    conn.execute("DELETE FROM person_emails WHERE person_id = ?1", [id])
-        .map_err(db)?;
-    conn.execute("DELETE FROM person_aliases WHERE person_id = ?1", [id])
-        .map_err(db)?;
-    let removed = conn
-        .execute("DELETE FROM people WHERE id = ?1", [id])
-        .map_err(db)?;
+fn delete_person_rows(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.execute("DELETE FROM person_emails WHERE person_id = ?1", [id])?;
+    conn.execute("DELETE FROM person_aliases WHERE person_id = ?1", [id])?;
+    let removed = conn.execute("DELETE FROM people WHERE id = ?1", [id])?;
     Ok(removed > 0)
 }
 
-fn write_person(conn: &Connection, p: &Person) -> Result<()> {
+fn write_person(conn: &Connection, p: &Person) -> rusqlite::Result<()> {
     let id = p.id.as_str();
     fn non_blank(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|v| !v.is_empty())
@@ -3132,21 +3988,18 @@ fn write_person(conn: &Connection, p: &Person) -> Result<()> {
             p.needs_review,
             p.hue()
         ],
-    )
-    .map_err(db)?;
+    )?;
     for email in &p.emails {
         conn.execute(
             "INSERT INTO person_emails(person_id, email, email_fold) VALUES (?1, ?2, ?3)",
             params![id, email, fold(email)],
-        )
-        .map_err(db)?;
+        )?;
     }
     for alias in &p.aliases {
         conn.execute(
             "INSERT INTO person_aliases(person_id, alias, alias_fold) VALUES (?1, ?2, ?3)",
             params![id, alias, fold(alias)],
-        )
-        .map_err(db)?;
+        )?;
     }
     Ok(())
 }

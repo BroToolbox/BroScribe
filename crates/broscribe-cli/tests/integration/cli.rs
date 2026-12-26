@@ -13335,7 +13335,7 @@ fn disk_usage_names_no_meeting_from_a_linked_or_missing_index() {
     let (owner, other) = (Fixture::new(), Fixture::new());
     import_one(&owner, "synthetic-standup.wav");
     let named = owner.json(&["library", "disk-usage", "--meetings"]);
-    let title = named["largest_meetings"][0]["title"].as_str().unwrap();
+    assert!(named["largest_meetings"][0]["title"].as_str().is_some());
     let home = &Library::open_existing(owner.lib())
         .unwrap()
         .list_meeting_dirs()
@@ -13365,15 +13365,16 @@ fn disk_usage_names_no_meeting_from_a_linked_or_missing_index() {
         let sizes = fsutil::library_breakdown(&other.lib(), &models, &is_reparse, &mut || Ok(()));
         let sizes = sizes.unwrap();
         assert_eq!(sizes.audio_bytes, 5000, "{linked}");
-        let largest = |skip_link: &dyn Fn(&std::fs::Metadata) -> bool| {
-            Index::largest_meetings_at(&other.lib(), &sizes.meeting_audio, skip_link).unwrap()
-        };
-        assert_eq!(largest(&is_reparse), [], "{linked}");
-        // Followed, the link would have named the other library's meeting.
+        assert_eq!(
+            Index::largest_meetings_at(&other.lib(), &sizes.meeting_audio, &is_reparse).unwrap(),
+            [],
+            "{linked}"
+        );
+        // Even with link skipping disabled, `Index::open_unmigrated` refuses
+        // symlinked `.index` and `.index/broscribe.sqlite` paths.
         if !linked.is_empty() {
-            assert_eq!(
-                largest(&|_| false)[0].title.as_deref(),
-                Some(title),
+            assert!(
+                Index::largest_meetings_at(&other.lib(), &sizes.meeting_audio, &|_| false).is_err(),
                 "{linked}"
             );
         }

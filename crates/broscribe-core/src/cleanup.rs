@@ -38,7 +38,9 @@ use crate::{Error, MeetingId, Result};
 mod removal;
 #[cfg(any(test, feature = "test-support"))]
 mod source_checks;
-pub(crate) use removal::copy_exclusive;
+pub(crate) use removal::copy_exclusive_tracked;
+#[cfg(test)]
+pub(crate) use removal::set_copy_exclusive_failpoint;
 pub const OPEN_CHUNK_PROOF: &str = ".open-checkpoint";
 pub use removal::CAPTURE_METADATA;
 #[cfg(any(test, feature = "test-support"))]
@@ -1620,6 +1622,7 @@ mod tests {
             "write_journal_metadata_checked(",
             "record_journal_metadata_mark",
             "write_atomic_checked(",
+            "write_atomic_checked_tracked(",
             "write_atomic_checked_with_mode(",
             "write_atomic_checked_tracked_with_mode(",
             "publish_new_file(",
@@ -1664,6 +1667,10 @@ mod tests {
             (
                 "broscribe-core/src/fsutil.rs",
                 "pub fn write_atomic_checked(",
+            ),
+            (
+                "broscribe-core/src/fsutil.rs",
+                "pub(crate) fn write_atomic_checked_tracked(",
             ),
             (
                 "broscribe-core/src/fsutil.rs",
@@ -1729,7 +1736,7 @@ mod tests {
                 "broscribe-core/src/lifecycle.rs",
                 "pub fn finish_saved_journal(",
             ),
-            ("broscribe-core/src/queue.rs", "fn store_metadata("),
+            ("broscribe-core/src/queue.rs", "fn store_metadata_locked("),
             ("broscribe-core/src/ops.rs", "fn forget_records("),
             (
                 "broscribe-core/src/ops/person_edit.rs",

@@ -78,7 +78,10 @@ impl ReferenceProtection {
 
 type RecordingRefEntries = std::collections::HashMap<PathBuf, (cleanup::FileVersion, Vec<PathBuf>)>;
 
+#[cfg(not(test))]
 const RECORDING_REF_CACHE_LIBRARIES: usize = 8;
+#[cfg(test)]
+const RECORDING_REF_CACHE_LIBRARIES: usize = 64;
 
 static RECORDING_REF_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::VecDeque<(PathBuf, RecordingRefEntries)>>,

@@ -620,13 +620,10 @@ fn import_among(
     match &mut result {
         Ok(outcome) => {
             lease.release(env.lib)?;
+            let kind = job_kind(resolved.kind);
+            queue.warm_references_for(kind, env.probe);
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(
-                    tx,
-                    job_kind(resolved.kind),
-                    env.probe,
-                    &sources,
-                )
+                queue.remove_finished_preserving_report(tx, kind, env.probe, &sources)
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }
@@ -820,6 +817,7 @@ fn discard_setup_import(
     let released = lease.release(lib);
     committed?;
     released?;
+    queue.warm_references_for(&kind, probe);
     lib.write(|tx| queue.remove_finished_preserving(tx, &kind, probe, sources))
         .map(|_| ())
 }
@@ -1123,13 +1121,10 @@ fn finish_unfinished(
         Ok(outcome) => {
             lease.release(env.lib)?;
             let source = fsutil::stable_path(path);
+            let kind = job_kind(outcome.import_kind);
+            queue.warm_references_for(kind, env.probe);
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(
-                    tx,
-                    job_kind(outcome.import_kind),
-                    env.probe,
-                    &[&source],
-                )
+                queue.remove_finished_preserving_report(tx, kind, env.probe, &[&source])
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }
@@ -3641,9 +3636,9 @@ mod tests {
             import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
             broscribe_core::library::meeting_reads() - before
         };
-        // And once more to prove that no recording is in the finished job's
-        // folder, before it is deleted.
-        assert_eq!(reads(5) - reads(0), 5 + 5);
+        // The finished Copy job folder holds only metadata, so cleanup skips
+        // the recording-reference scan.
+        assert_eq!(reads(5) - reads(0), 5);
     }
 
     #[test]
@@ -6254,6 +6249,33 @@ mod model_switch_tests {
         )
         .unwrap();
 
+        // Seed a finished import folder that actually holds a listed audio file
+        // so the unreadable meeting record keeps it and reports `kept_audio`,
+        // while metadata-only finished folders skip the reference scan.
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let prior = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    IMPORT_KIND,
+                    &"9".repeat(64),
+                    serde_json::json!({ "sha256": "9".repeat(64) }),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&fx.lib, &prior, &fx.probe).unwrap().unwrap();
+        let staged = lease.job_dir().join("staged.wav");
+        fs::write(&staged, b"synthetic staged audio").unwrap();
+        fx.lib
+            .write(|tx| queue.record_owned_file(tx, &prior, &staged))
+            .unwrap();
+        lease
+            .commit(&fx.lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        lease.release(&fx.lib).unwrap();
+        let prior_dir = queue.job_dir(&prior);
+
         let kept_events = std::sync::Mutex::new(Vec::<(PathBuf, String)>::new());
         struct Capture<'a>(&'a std::sync::Mutex<Vec<(PathBuf, String)>>);
         impl crate::ProgressSink for Capture<'_> {
@@ -6271,7 +6293,8 @@ mod model_switch_tests {
         env.progress = Some(&progress);
         let outcome = import_file(&env, &mut models(), &second, &ImportOptions::default()).unwrap();
         assert_eq!(outcome.kept_job_folders.len(), 1, "{outcome:?}");
-        assert!(outcome.kept_job_folders[0].path.is_dir());
+        assert_eq!(outcome.kept_job_folders[0].path, prior_dir);
+        assert!(staged.is_file());
         assert!(
             outcome.kept_job_folders[0]
                 .reason

@@ -90,6 +90,10 @@ impl Stamp {
     pub(super) fn identity(self) -> FileIdentity {
         FileIdentity(self.id.0, self.id.1.to_le_bytes())
     }
+
+    pub(super) fn len(self) -> u64 {
+        self.len
+    }
 }
 
 pub(super) struct Dir(File);
@@ -147,23 +151,54 @@ impl Dir {
 
     /// Copy an already-written file into a fresh name on filesystems without exclusive rename or links.
     pub fn copy_exclusive(&self, name: &OsStr, source: &mut File) -> io::Result<FileIdentity> {
+        let mut destination_may_exist = false;
+        self.copy_exclusive_tracked(name, source, &mut destination_may_exist)
+    }
+
+    /// [`Self::copy_exclusive`] that sets `*destination_may_exist = true` once
+    /// the destination is created and clears it only if rollback proves the
+    /// destination was unlinked.
+    pub fn copy_exclusive_tracked(
+        &self,
+        name: &OsStr,
+        source: &mut File,
+        destination_may_exist: &mut bool,
+    ) -> io::Result<FileIdentity> {
         let source_stamp = native::stamp(source)?;
         let modified = source.metadata()?.modified()?;
         source.rewind()?;
         let mut dest = self.create_file(name)?;
+        *destination_may_exist = true;
+        #[cfg(test)]
+        let mut skip_rollback = false;
+        #[cfg(not(test))]
+        let skip_rollback = false;
         let result = (|| {
             io::copy(source, &mut dest)?;
             verify(native::stamp(source)?, source_stamp)?;
             dest.set_modified(modified)?;
             crate::fsutil::sync_file(&dest)?;
+            #[cfg(test)]
+            if let Some(fail_rollback) = take_copy_failpoint() {
+                skip_rollback = fail_rollback;
+                return Err(io::Error::other("injected post-copy failure"));
+            }
             let stamp = native::stamp(&dest)?;
             verify(self.entry(name)?, stamp)?;
             Ok(stamp.identity())
         })();
-        if result.is_err()
-            && let Ok(stamp) = native::stamp(&dest)
-        {
-            let _ = self.unlink(name, stamp);
+        if result.is_err() && !skip_rollback {
+            let rolled_back = match native::stamp(&dest) {
+                Ok(stamp) => match self.unlink(name, stamp) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if rolled_back {
+                *destination_may_exist = false;
+            }
         }
         result
     }
@@ -182,10 +217,20 @@ impl Dir {
         native::entry(&self.0, name)
     }
 
+    pub fn entry_with_links(&self, name: &OsStr) -> io::Result<(Stamp, u64)> {
+        native::entry_with_links(&self.0, name)
+    }
+
     pub fn read_file(&self, name: &OsStr) -> io::Result<(File, Stamp)> {
         let file = native::read(&self.0, name)?;
         let stamp = native::stamp(&file)?;
         Ok((file, stamp))
+    }
+
+    pub fn read_file_with_links(&self, name: &OsStr) -> io::Result<(File, Stamp, u64)> {
+        let file = native::read(&self.0, name)?;
+        let (stamp, links) = native::stamp_with_links(&file)?;
+        Ok((file, stamp, links))
     }
 
     pub fn unlink(&self, name: &OsStr, expected: Stamp) -> io::Result<()> {
@@ -209,6 +254,24 @@ pub(super) fn verify(current: Stamp, expected: Stamp) -> io::Result<()> {
             "changed since planning",
         ))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook for `copy_exclusive_tracked`: `Some(true)` injects a post-copy
+    /// error whose rollback unlink also fails; `Some(false)` injects a post-copy
+    /// error with a normal rollback unlink.
+    static COPY_FAILPOINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_copy_failpoint(fail_rollback: Option<bool>) {
+    COPY_FAILPOINT.set(fail_rollback);
+}
+
+#[cfg(test)]
+fn take_copy_failpoint() -> Option<bool> {
+    COPY_FAILPOINT.take()
 }
 
 #[cfg(unix)]
@@ -281,8 +344,20 @@ mod unix {
         Ok(from_stat(fs::fstat(file)?))
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn stamp_with_links(file: &File) -> io::Result<(Stamp, u64)> {
+        let stat = fs::fstat(file)?;
+        Ok((from_stat(stat), stat.st_nlink as u64))
+    }
+
     pub(super) fn entry(dir: &File, name: &OsStr) -> io::Result<Stamp> {
         Ok(from_stat(fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn entry_with_links(dir: &File, name: &OsStr) -> io::Result<(Stamp, u64)> {
+        let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok((from_stat(stat), stat.st_nlink as u64))
     }
 
     pub(super) fn unlink(dir: &File, name: &OsStr, expected: Stamp) -> io::Result<()> {

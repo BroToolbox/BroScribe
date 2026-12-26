@@ -248,3 +248,340 @@ fn generated_pages_hold_every_match_once_when_ranks_tie() {
     }
     assert_eq!(found, ["t0", "t1", "t2", "t3", "t4"]);
 }
+
+#[test]
+fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_paging() {
+    use rusqlite::{params_from_iter, types::Value};
+
+    let (_tmp, lib) = setup();
+    let mut m1 = with_enrichment(
+        with_template(&lib),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-10T12:00:00Z",
+    );
+    m1.template_results.clear();
+    m1.enrichment.as_mut().unwrap().summary = "Orbit launch summary".into();
+    m1.enrichment.as_mut().unwrap().stale = false;
+    m1.set_template_result(result("t-a", "Alpha", "Orbit budget tie", &[]));
+    let mut stale_tpl = result("t-b", "Beta", "Orbit budget tie", &[]);
+    stale_tpl.stale = true;
+    m1.set_template_result(stale_tpl);
+    m1.set_template_result(result("t-c", "Gamma", "Orbit orbit orbit dense", &[]));
+    m1.notes = vec![crate::schema::Note {
+        at_s: 10.0,
+        text: "Orbit note at ten".into(),
+    }];
+    m1.notes_body = Some("Orbit saved note".into());
+    m1.bookmarks = vec![crate::schema::Bookmark {
+        at_s: 20.0,
+        label: Some("Orbit bookmark".into()),
+    }];
+
+    let mut m2 = with_enrichment(
+        lib.load_meeting(&mid(M2)).unwrap(),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-11T12:00:00Z",
+    );
+    m2.enrichment.as_mut().unwrap().summary = "Orbit launch summary".into();
+    m2.enrichment.as_mut().unwrap().stale = true;
+    m2.set_template_result(result("t-a", "Alpha Two", "Orbit budget tie", &[]));
+    m2.notes_body = Some("Orbit second meeting saved note".into());
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    // Inject orphan FTS rows that rank ahead of real rows (high term count)
+    // across template, summary, note, and bookmark kinds (including rows whose
+    // meeting_id has no row in `meetings`) to verify all orphans are excluded
+    // BEFORE counting LIMIT.
+    {
+        let rw = Index::open(lib.root()).unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES (?1, 'template', 'orphan-tpl', 'orbit orbit orbit orbit orbit orbit')",
+                [m1.id.as_str()],
+            )
+            .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999999', 'summary', '', 'orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999998', 'note', 'n-orphan 5', 'orbit orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999998', 'bookmark', 'b-orphan 7', 'orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
+    }
+
+    let idx = reader(&lib);
+    let all_kinds = [
+        GeneratedKind::Summary,
+        GeneratedKind::Template,
+        GeneratedKind::Note,
+        GeneratedKind::Bookmark,
+        GeneratedKind::SavedNote,
+    ];
+
+    // Check candidate SQL & EXPLAIN QUERY PLAN: ranking must stay narrow and
+    // never touch prose/metadata tables (`template_results`, `enrichments`,
+    // `meetings`).
+    let q = crate::index::enrichment::label_fts_query("orbi", true).unwrap();
+    let plan_sql =
+        Index::generated_candidates_sql(&all_kinds, q.clone(), None, &PendingRepair::default())
+            .unwrap();
+    for forbidden in ["template_results", "enrichments", "meetings"] {
+        assert!(
+            !plan_sql.text.contains(forbidden),
+            "candidate SQL must defer {forbidden}: {}",
+            plan_sql.text
+        );
+    }
+    let plan_rows: Vec<String> = {
+        let mut stmt = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", plan_sql.text))
+            .unwrap();
+        stmt.query_map(params_from_iter(plan_sql.params.iter()), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert!(
+        !plan_rows.iter().any(|d| {
+            d.contains("template_results") || d.contains("enrichments") || d.contains("meetings")
+        }),
+        "candidate query plan must not eagerly join prose/meeting tables: {plan_rows:#?}"
+    );
+
+    // Check snippet SQL EXPLAIN QUERY PLAN: unary `+f.rowid IN (...)` must keep
+    // ONE bounded FTS5 range scan (`BETWEEN`) with a `LIST SUBQUERY` filter
+    // instead of driving per-rowid `MATCH` lookups from `json_each`.
+    let snippet_sql = Index::generated_snippets_sql();
+    assert!(
+        snippet_sql.contains("+f.rowid IN (SELECT value FROM json_each(?4))"),
+        "snippet SQL must suppress FTS5 rowid-equality IN rewrite: {snippet_sql}"
+    );
+    let snippet_plan: Vec<String> = {
+        let mut stmt = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {snippet_sql}"))
+            .unwrap();
+        stmt.query_map(params![q, 1i64, 100i64, "[1,2,3]"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let fts_desc = snippet_plan
+        .first()
+        .and_then(|d| d.split_once("SCAN f VIRTUAL TABLE INDEX "))
+        .map(|(_, idx)| idx)
+        .unwrap_or_else(|| {
+            panic!("snippet query must drive from ONE bounded FTS5 scan: {snippet_plan:#?}")
+        });
+    assert!(
+        fts_desc.contains('<') && fts_desc.contains('>'),
+        "snippet FTS5 scan must keep both BETWEEN range bounds ('<' and '>'): {snippet_plan:#?}"
+    );
+    assert!(
+        !fts_desc.contains('='),
+        "snippet FTS5 scan must not rewrite +f.rowid IN (...) to rowid equality ('='): {snippet_plan:#?}"
+    );
+    assert!(
+        snippet_plan.iter().any(|d| d.contains("LIST SUBQUERY")),
+        "json_each rowid list must be evaluated as a filter LIST SUBQUERY: {snippet_plan:#?}"
+    );
+
+    // Reference eager-join query representing exact ordering & orphan semantics.
+    let eager_expected = |conn: &Connection,
+                          pending: &PendingRepair|
+     -> Vec<(String, String, Option<String>, bool)> {
+        let kinds_json = serde_json::to_string(&all_kinds).unwrap();
+        let pending_json = serde_json::to_string(
+            &pending
+                .meetings
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "WITH hits AS MATERIALIZED (
+                   SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
+                          f.meeting_id AS mid, f.kind || ':' || f.item_id AS item,
+                          t.template_name AS name,
+                          CASE WHEN f.kind IN ('summary', 'template')
+                            THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
+                   FROM enrichment_fts f
+                   JOIN meetings m ON m.id = f.meeting_id
+                   LEFT JOIN template_results t ON f.kind = 'template'
+                     AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
+                   LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
+                   WHERE enrichment_fts MATCH ?1
+                     AND f.kind IN (SELECT value FROM json_each(?2))
+                     AND (f.kind IN ('summary', 'template')
+                       OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
+                 )
+                 SELECT mid, item, name, stale FROM hits
+                 WHERE stale IS NOT NULL
+                 ORDER BY score, mid, item",
+            )
+            .unwrap();
+        stmt.query_map(
+            params_from_iter([
+                Value::Text(q.clone()),
+                Value::Text(kinds_json),
+                Value::Text(pending_json),
+                Value::Integer(pending.rebuild.into()),
+            ]),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, bool>(3)?)),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+
+    let summarize = |hits: &[GeneratedHit]| -> Vec<(String, String, Option<String>, bool)> {
+        hits.iter()
+            .map(|h| {
+                (
+                    h.meeting_id.as_str().to_owned(),
+                    h.key.clone(),
+                    h.template_name.clone(),
+                    h.stale,
+                )
+            })
+            .collect()
+    };
+
+    let expected_all = eager_expected(&idx.conn, &PendingRepair::default());
+    assert_eq!(
+        expected_all.len(),
+        10,
+        "10 valid hits across m1+m2 (4 orphans excluded)"
+    );
+
+    // Prove identical ordering and pagination under BOTH default scans and
+    // `PRAGMA reverse_unordered_selects = ON`.
+    for reverse in [false, true] {
+        idx.conn
+            .execute_batch(if reverse {
+                "PRAGMA reverse_unordered_selects = ON"
+            } else {
+                "PRAGMA reverse_unordered_selects = OFF"
+            })
+            .unwrap();
+
+        let direct = idx
+            .search_generated(&all_kinds, "orbi", true, None)
+            .unwrap();
+        assert_eq!(
+            summarize(&direct),
+            expected_all,
+            "reverse_unordered_selects={reverse} direct search diverged"
+        );
+        assert!(direct.iter().all(|h| !h.snippet.is_empty()));
+
+        for page_size in [1usize, 2, 3, 5, 20] {
+            let mut collected = Vec::new();
+            let mut after = None;
+            loop {
+                let page = idx
+                    .search_generated_page("orbi", page_size, after.as_ref())
+                    .unwrap();
+                if page.next_cursor.is_some() {
+                    assert_eq!(
+                        page.items.len(),
+                        page_size,
+                        "reverse={reverse} page_size={page_size} must stay full despite leading orphans"
+                    );
+                }
+                collected.extend(page.items);
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                summarize(&collected),
+                expected_all,
+                "reverse={reverse} page_size={page_size} diverged from eager reference ordering"
+            );
+        }
+    }
+
+    // Empty result and orphan-only result must handle empty winners cleanly.
+    assert!(
+        idx.search_generated_page("zzzznonexistent", 5, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    {
+        let rw = Index::open(lib.root()).unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES (?1, 'template', 'orphan-only', 'quasarunique')",
+                [m1.id.as_str()],
+            )
+            .unwrap();
+    }
+    assert!(
+        idx.search_generated_page("quasarunique", 5, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // Pending meeting exclusion preserves summaries/templates while hiding notes/bookmarks,
+    // even with `PRAGMA reverse_unordered_selects = ON`.
+    drop(idx);
+    mark_pending_batch(lib.root(), &[IndexItem::Meeting(mid(M1))]).unwrap();
+    let idx_pending = reader(&lib);
+    idx_pending
+        .conn
+        .execute_batch("PRAGMA reverse_unordered_selects = ON")
+        .unwrap();
+    let pending_state = PendingRepair {
+        meetings: BTreeSet::from([mid(M1)]),
+        ..PendingRepair::default()
+    };
+    let expected_pending = eager_expected(&idx_pending.conn, &pending_state);
+    assert_eq!(expected_pending.len(), 7, "m1's 3 notes/bookmarks excluded");
+    let mut paged_pending = Vec::new();
+    let mut after = None;
+    loop {
+        let page = idx_pending
+            .search_generated_page("orbi", 2, after.as_ref())
+            .unwrap();
+        paged_pending.extend(page.items);
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(summarize(&paged_pending), expected_pending);
+}

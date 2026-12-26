@@ -208,6 +208,30 @@ pub fn write_atomic_checked(
     replace(path, bytes, None, true, None, replace_existing)
 }
 
+/// [`write_atomic_checked`] that also records whether the destination file
+/// was published (or may exist after an unverified rollback) before any
+/// post-publish folder sync error.
+pub(crate) fn write_atomic_checked_tracked(
+    path: &Path,
+    bytes: &[u8],
+    published: &mut bool,
+    replace_existing: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    let mut published_id = None;
+    let res = replace(
+        path,
+        bytes,
+        None,
+        true,
+        Some(&mut published_id),
+        replace_existing,
+    );
+    if published_id.is_some() {
+        *published = true;
+    }
+    res
+}
+
 /// [`write_atomic_checked`] with Unix permission bits `mode` (e.g. `0o600`).
 pub fn write_atomic_checked_with_mode(
     path: &Path,
@@ -249,6 +273,17 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(crate) static FAIL_RENAME_FOR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_COPY_FOR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_copy_fallback_for(file_name: Option<&'static str>) {
+    FORCE_COPY_FOR.set(file_name);
 }
 
 /// Test hook: fail the next post-rename directory sync for `file_name` on the
@@ -324,6 +359,7 @@ fn replace(
         Ok(f)
     };
     let io = |error| Error::io_at(path, error);
+    let mut destination_may_exist = false;
     let published = write().map_err(io).and_then(|file| {
         #[cfg(windows)]
         let delays = [Some(10u64), Some(20), Some(40), Some(80), None];
@@ -354,7 +390,10 @@ fn replace(
                 // Close our temp handle before rename to avoid Windows AV/SMB sharing errors.
                 drop(file.take());
                 match fs::rename(&tmp, path) {
-                    Ok(()) => return Ok(None),
+                    Ok(()) => {
+                        destination_may_exist = true;
+                        return Ok(None);
+                    }
                     Err(err)
                         if cfg!(windows)
                             && matches!(err.raw_os_error(), Some(5 | 32))
@@ -370,7 +409,24 @@ fn replace(
                     Some(f) => f,
                     None => File::open(&tmp).map_err(io)?,
                 };
-                let id = publish_new_file_identity(path, &mut f, fs::hard_link(&tmp, path))?;
+                #[cfg(test)]
+                let link_result = if FORCE_COPY_FOR
+                    .get()
+                    .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
+                {
+                    FORCE_COPY_FOR.set(None);
+                    Err(io::Error::from(ErrorKind::Unsupported))
+                } else {
+                    fs::hard_link(&tmp, path)
+                };
+                #[cfg(not(test))]
+                let link_result = fs::hard_link(&tmp, path);
+                let id = publish_new_file_tracked_identity(
+                    path,
+                    &mut f,
+                    link_result,
+                    &mut destination_may_exist,
+                )?;
                 drop(f);
                 let _ = fs::remove_file(&tmp);
                 return Ok(id);
@@ -381,6 +437,9 @@ fn replace(
     let created_id = match published {
         Ok(id) => id,
         Err(e) => {
+            if destination_may_exist && let Some(slot) = published_out {
+                *slot = Some(None);
+            }
             if created {
                 let _ = fs::remove_file(&tmp);
             }
@@ -415,18 +474,23 @@ fn replace(
 /// handle into an exclusive destination when that operation is unsupported.
 /// The caller owns scratch cleanup and any destination directory sync.
 pub fn publish_new_file(path: &Path, file: &mut File, published: io::Result<()>) -> Result<()> {
-    publish_new_file_identity(path, file, published).map(|_| ())
+    let mut destination_may_exist = false;
+    publish_new_file_tracked_identity(path, file, published, &mut destination_may_exist).map(|_| ())
 }
 
-fn publish_new_file_identity(
+fn publish_new_file_tracked_identity(
     path: &Path,
     file: &mut File,
     published: io::Result<()>,
+    destination_may_exist: &mut bool,
 ) -> Result<Option<crate::cleanup::FileIdentity>> {
     let result = match published {
-        Ok(()) => Ok(crate::cleanup::FileIdentity::from_file(file).ok()),
+        Ok(()) => {
+            *destination_may_exist = true;
+            Ok(crate::cleanup::FileIdentity::from_file(file).ok())
+        }
         Err(error) if publication_needs_copy(&error) => {
-            crate::cleanup::copy_exclusive(path, file).map(Some)
+            crate::cleanup::copy_exclusive_tracked(path, file, destination_may_exist).map(Some)
         }
         Err(error) => Err(error),
     };

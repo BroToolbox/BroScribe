@@ -454,15 +454,13 @@ fn embed_pending(
         if batch_meta.is_empty() {
             break;
         }
-        // Re-check live cache presence on a short-lived handle dropped before
-        // inference so concurrent compaction can replace `vectors.sqlite`
-        // without causing `SQLITE_READONLY_DBMOVED` on write-back.
-        let present = if VectorCache::path(lib.root()).is_file() {
-            VectorCache::open(lib.root())?
-                .present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?
-        } else {
-            HashSet::new()
-        };
+        // Re-check live cache presence without initializing a zero-byte or
+        // corrupt file before `open_for_batch` sees the first accepted batch.
+        let present = VectorCache::present_if_initialized(
+            lib.root(),
+            &model,
+            batch_meta.iter().map(|(_, h)| h.as_str()),
+        )?;
         if !present.is_empty() {
             let mut kept_meta = Vec::with_capacity(batch_meta.len());
             let mut kept_texts = Vec::with_capacity(texts.len());
@@ -524,7 +522,8 @@ fn embed_pending(
             let stored = if accepted.is_empty() {
                 0
             } else {
-                VectorCache::open(tx.root())?.insert_owned(tx, &model, accepted)?
+                VectorCache::open_for_batch(tx.root(), &model, &accepted)?
+                    .insert_owned(tx, &model, accepted)?
             };
             Ok((stored, stale))
         })?;
@@ -1998,5 +1997,58 @@ mod tests {
             present.contains(&missing_hash),
             "newly embedded vector must be written to the live compacted cache"
         );
+    }
+
+    #[test]
+    fn embed_missing_defers_zero_byte_and_corrupt_vector_cache_init_to_4k_for_4096d() {
+        struct WideEmbedder;
+        impl TextEmbedder for WideEmbedder {
+            fn model_key(&self) -> &str {
+                "wide-4096"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.25f32; 4096]; texts.len()])
+            }
+        }
+
+        for seed in [&[][..], b"corrupt non-sqlite bytes"] {
+            // 1. Direct `embed_missing` presence probe defers init to 4 KiB.
+            let (_tmp, lib) = setup();
+            let path = VectorCache::path(lib.root());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, seed).unwrap();
+
+            let report = embed_missing(&lib, &WideEmbedder, None).unwrap();
+            assert!(report.embedded > 0, "seed len={}", seed.len());
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.len() >= 18);
+            let page_size = u16::from_be_bytes([bytes[16], bytes[17]]);
+            assert_eq!(
+                page_size, 4096,
+                "zero-byte/corrupt probe must not lock 4096-d cache to 32 KiB pages"
+            );
+
+            // 2. Full `rebuild_index` (`Index::rebuild` -> `prune_vectors_for`
+            //    -> `embed_pending`) ALSO skips initializing zero-byte/corrupt
+            //    caches during prune so the first 4096-d batch selects 4 KiB.
+            let (_tmp_rb, lib_rb) = setup();
+            let path_rb = VectorCache::path(lib_rb.root());
+            std::fs::create_dir_all(path_rb.parent().unwrap()).unwrap();
+            std::fs::write(&path_rb, seed).unwrap();
+
+            let outcome = rebuild_index(&lib_rb, Some(&WideEmbedder)).unwrap();
+            assert!(
+                outcome.vectors.is_some_and(|v| v.embedded > 0),
+                "rebuild seed len={}",
+                seed.len()
+            );
+            let bytes_rb = std::fs::read(&path_rb).unwrap();
+            assert!(bytes_rb.len() >= 18);
+            let page_size_rb = u16::from_be_bytes([bytes_rb[16], bytes_rb[17]]);
+            assert_eq!(
+                page_size_rb, 4096,
+                "rebuild prune must not lock 4096-d cache to 32 KiB pages"
+            );
+        }
     }
 }

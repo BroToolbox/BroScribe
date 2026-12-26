@@ -467,7 +467,10 @@ pub(super) fn prune(ctx: &mut Ctx<'_>, a: &PruneArgs) -> Result<()> {
             dry_run: !apply,
             ..PruneReport::default()
         },
-        Some(queue) if apply => lib.write(|tx| queue.prune(tx, probe, &criteria))?,
+        Some(queue) if apply => {
+            queue.warm_references_for_prune(probe, &criteria);
+            lib.write(|tx| queue.prune(tx, probe, &criteria))?
+        }
         Some(queue) => queue.prune_plan(probe, &criteria)?,
     };
     let mut value = to_value(&report)?;

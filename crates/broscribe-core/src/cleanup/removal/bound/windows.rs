@@ -80,6 +80,11 @@ pub(super) fn entry(dir: &File, name: &OsStr) -> io::Result<Stamp> {
     stamp(&open(dir, name, 0, 0)?)
 }
 
+pub(super) fn entry_with_links(dir: &File, name: &OsStr) -> io::Result<(Stamp, u64)> {
+    let file = open(dir, name, 0, 0)?;
+    stamp_with_links(&file)
+}
+
 fn open(dir: &File, name: &OsStr, access: u32, flags: u32) -> io::Result<File> {
     open_with(dir, name, access, flags, FILE_OPEN)
 }
@@ -200,6 +205,31 @@ fn file_id(file: &File) -> io::Result<(u64, u128)> {
     Ok((u64::from(legacy.dwVolumeSerialNumber), u128::from(index)))
 }
 
+fn number_of_links(file: &File) -> io::Result<u64> {
+    let mut info = FILE_STANDARD_INFO::default();
+    // The class and size match the writable output buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(u64::from(info.NumberOfLinks));
+    }
+    let error = io::Error::last_os_error();
+    if !unsupported_info(&error) {
+        return Err(error);
+    }
+    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut legacy) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(legacy.nNumberOfLinks))
+}
+
 pub(super) fn stamp(file: &File) -> io::Result<Stamp> {
     let basic = basic(file)?;
     Ok(Stamp {
@@ -208,6 +238,10 @@ pub(super) fn stamp(file: &File) -> io::Result<Stamp> {
         len: file.metadata()?.len(),
         times: (basic.LastWriteTime, basic.ChangeTime, basic.CreationTime, 0),
     })
+}
+
+pub(super) fn stamp_with_links(file: &File) -> io::Result<(Stamp, u64)> {
+    Ok((stamp(file)?, number_of_links(file)?))
 }
 
 pub(super) fn unlink(dir: &File, name: &OsStr, expected: Stamp) -> io::Result<()> {

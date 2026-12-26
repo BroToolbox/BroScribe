@@ -314,6 +314,7 @@
       ".index/broscribe.sqlite-wal",
       ".index/broscribe.sqlite-shm",
       ".index/broscribe.sqlite-journal",
+      ".index/.access.lock",
       ".index/vectors.sqlite",
       ".index/vectors.sqlite-journal",
       ".index/vectors.sqlite-wal",
