@@ -1923,3 +1923,125 @@ fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals()
     assert_eq!(shared_route.copy, RouteCopy::Fresh);
     assert!(shared_route.last_success.is_some());
 }
+
+#[test]
+fn microsoft_calendar_authority_fails_closed_on_malformed_settings_and_skips_credential_locks() {
+    struct BlockingGetStore {
+        inner: Arc<FakeSecretStore>,
+        pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+    impl SecretStore for BlockingGetStore {
+        fn get(&self, key: &str) -> broscribe_platform::Result<Option<String>> {
+            if let Some((entered, release)) = self.pause.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> broscribe_platform::Result<()> {
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    let h = Accounts::new();
+    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
+    let a = h.add("a");
+    let a = h.select(&a, &[own()]);
+    let synced = h.sync(&a.account);
+    assert_eq!(synced.cache.events.len(), 1);
+    let expected_authority = h.service.account_authority(&a.account).unwrap().unwrap();
+
+    // 1. Lock-free authority reads do not block behind a SecretStore::get() holding registry locks.
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let blocking_secrets = Arc::new(BlockingGetStore {
+        inner: h.secrets.clone(),
+        pause: Mutex::new(Some((enter_tx, rel_rx))),
+    });
+    let blocking_service = Arc::new(facade(
+        h.tmp.path(),
+        IntegrationId::MicrosoftGraph,
+        &h.server,
+        blocking_secrets,
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    ));
+    let bg = blocking_service.clone();
+    let acc_ref = a.account.clone();
+    let t = std::thread::spawn(move || bg.account_directory(&acc_ref, "Example"));
+    enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(blocking_service.calendar_accounts(None).unwrap().len(), 1);
+    assert_eq!(
+        blocking_service.account_authority(&a.account).unwrap(),
+        Some(expected_authority)
+    );
+    assert_eq!(
+        blocking_service
+            .cached_account_calendar(&a.account)
+            .unwrap()
+            .events
+            .len(),
+        1
+    );
+    rel_tx.send(()).unwrap();
+    t.join().unwrap().unwrap();
+
+    // 2. Malformed [integration.microsoft-graph] table keeps list_accounts forgiving for
+    //    Settings UI, while calendar_accounts/account_authority/cached_account_calendar fail closed.
+    let cfg_path = broscribe_core::config::Config::path(h.tmp.path());
+    let original_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = 42\n",
+    )
+    .unwrap();
+    let listed = h.service.list_accounts(None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, AccountStatus::ReauthRequired);
+    assert_eq!(
+        h.service.calendar_accounts(None).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service.account_authority(&a.account).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "not_configured"
+    );
+
+    // 3. Confirmed changed client_id in valid TOML returns empty / Ok(None) (not an error).
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"other-client\"\n",
+    )
+    .unwrap();
+    assert!(h.service.calendar_accounts(None).unwrap().is_empty());
+    assert_eq!(h.service.account_authority(&a.account).unwrap(), None);
+    assert!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    // 4. Confirmed removed account contributes nothing even if settings are later malformed.
+    std::fs::write(&cfg_path, &original_cfg).unwrap();
+    h.service.remove_account(&a.account, a.generation).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = 42\n",
+    )
+    .unwrap();
+    assert!(h.service.calendar_accounts(None).unwrap().is_empty());
+    assert_eq!(h.service.account_authority(&a.account).unwrap(), None);
+}

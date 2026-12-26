@@ -837,12 +837,15 @@ impl Integrations {
     }
 
     pub fn account_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>> {
-        let stored = self.stored_account(account)?;
-        if stored.view.status != AccountStatus::Active
-            || stored.view.access_error.is_some()
-            || self.require_account_current(&stored).is_err()
-        {
+        let registry = self.read_registry_readonly(integration_id(account.integration))?;
+        let stored = registry.account(account)?;
+        if stored.view.status != AccountStatus::Active || stored.view.access_error.is_some() {
             return Ok(None);
+        }
+        match self.require_account_current(stored) {
+            Ok(()) => {}
+            Err(IntegrationError::Superseded(_)) => return Ok(None),
+            Err(error) => return Err(error),
         }
         let selected_calendars = stored
             .view
@@ -851,7 +854,7 @@ impl Integrations {
             .filter(|target| {
                 target.validate().is_ok()
                     && stored.readable_targets.contains(target)
-                    && calendar_target_authorized(&stored, target)
+                    && calendar_target_authorized(stored, target)
             })
             .cloned()
             .collect();

@@ -49,6 +49,11 @@ pub trait IntegrationMaintenance: Send + Sync {
     fn remote_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>, IpcError>;
     fn remote_calendar_events(&self) -> Result<CalendarRead, IpcError>;
     fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError>;
+    /// Read-only calendar-authority account listing: avoids credential-bearing locks and
+    /// propagates authoritative settings failures for stored active accounts.
+    fn calendar_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+        self.list_accounts()
+    }
 }
 
 /// The authorized events from a read. A failed source can hide a recording
@@ -103,6 +108,11 @@ trait AccountService: Send + Sync {
     fn list_accounts(
         &self,
     ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>;
+    fn calendar_accounts(
+        &self,
+    ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>> {
+        self.list_accounts()
+    }
     fn keep_account_alive(&self, account: &AccountRef) -> broscribe_integrations::Result<()>;
     fn sync_account(
         &self,
@@ -175,6 +185,11 @@ impl AccountService for Integrations {
     ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>> {
         Integrations::list_accounts(self, None)
     }
+    fn calendar_accounts(
+        &self,
+    ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>> {
+        Integrations::calendar_accounts(self, None)
+    }
     fn keep_account_alive(&self, account: &AccountRef) -> broscribe_integrations::Result<()> {
         Integrations::keep_account_alive(self, account)
     }
@@ -212,6 +227,9 @@ pub struct AccountMaintenance {
     secrets: Arc<dyn SecretStore>,
     browser: Arc<dyn BrowserLauncher>,
     loaded: Mutex<Option<Arc<LoadedService>>>,
+    /// Per-context sync serialization shared across service reloads so an older periodic
+    /// read cannot publish over a newer manual refresh.
+    sync_locks: Mutex<std::collections::HashMap<SyncContext, Arc<Mutex<()>>>>,
     /// Cached configuration-free service used for native calendars when
     /// `config.toml` failed to load, avoiding rebuilding it every 30 s.
     fallback_service: Mutex<Option<Arc<dyn AccountService>>>,
@@ -338,6 +356,7 @@ impl AccountMaintenance {
             secrets,
             browser,
             loaded: Mutex::new(None),
+            sync_locks: Mutex::new(std::collections::HashMap::new()),
             fallback_service: Mutex::new(None),
             notifications: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(chrono::Utc::now),
@@ -395,6 +414,15 @@ impl AccountMaintenance {
         lock(&self.loaded)
             .as_ref()
             .map(|loaded| loaded.service.clone())
+    }
+
+    fn sync_lock(&self, context: &SyncContext) -> Arc<Mutex<()>> {
+        let mut locks = lock(&self.sync_locks);
+        Arc::clone(
+            locks
+                .entry(context.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Native calendars need no `config.toml` settings: when no configuration is loaded (for
@@ -475,58 +503,12 @@ impl IntegrationMaintenance for AccountMaintenance {
             .map(IntegrationId::parse)
             .transpose()
             .map_err(public_error)?;
-        let now = (self.now)();
-        let (from, to) = (
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(30),
-        );
         let report_requested = force || selected.is_some();
         let mut results = Vec::new();
-        let mut contexts = Vec::new();
-        for id in provider_contexts() {
-            if selected.is_some_and(|selected| selected != id) {
-                continue;
-            }
-            let state = match service.state(id) {
-                Ok(state) => state,
-                // One account failing never prevents the others from syncing.
-                Err(error) if selected.is_none() => {
-                    tracing::warn!(code = error.code(), "reading integration state failed");
-                    continue;
-                }
-                Err(error) => return Err(public_error(error)),
-            };
-            if state.status != broscribe_integrations::AccountStatus::Active {
-                // Background maintenance skips an inactive source. A request naming it gets
-                // the service's own direct answer (`signed_out`, `reauth_required`), given
-                // from durable state before any credential or provider use, as without the
-                // agent; it never reads as an empty success.
-                if selected.is_some() {
-                    let events = service
-                        .sync_calendar(id, from, to)
-                        .map_err(|failure| public_error(failure.error))?;
-                    results.push(SyncRow::provider(id, events));
-                }
-                continue;
-            }
-            // Nothing to read, and the service already recorded that; selecting a calendar
-            // clears that mark.
-            let idle = id == IntegrationId::Google
-                && state.native_calendar_ids.is_empty()
-                && state.capabilities.calendar == broscribe_integrations::Capability::NotRequested;
-            if idle && !report_requested {
-                continue;
-            }
-            // Google's calendar reselection, like a new sign-in, starts its backoff afresh.
-            let selection_generation = state.selection_generation;
-            contexts.push((
-                SyncContext::Provider(id),
-                id,
-                state,
-                selection_generation,
-                None,
-            ));
-        }
+        let mut contexts: Vec<(SyncContext, IntegrationId)> = provider_contexts()
+            .filter(|id| selected.is_none_or(|selected| selected == *id))
+            .map(|id| (SyncContext::Provider(id), id))
+            .collect();
         let (accounts, listed_accounts) = match service.list_accounts() {
             Ok(accounts) => (accounts, true),
             Err(error) if selected == Some(IntegrationId::MicrosoftGraph) => {
@@ -544,40 +526,122 @@ impl IntegrationMaintenance for AccountMaintenance {
                 SyncContext::Provider(_) => true,
                 SyncContext::Account(account) => live_accounts.contains(account),
             });
+            lock(&self.sync_locks).retain(|ctx, guard| match ctx {
+                SyncContext::Provider(_) => true,
+                SyncContext::Account(account) => {
+                    live_accounts.contains(account) || Arc::strong_count(guard) > 1
+                }
+            });
         }
         for account in accounts {
             let id = broscribe_integrations::integration_id(account.account.integration);
             if selected.is_some_and(|selected| selected != id) {
                 continue;
             }
-            let unavailable =
-                if account.access_error.as_deref() == Some("conditional_access_blocked") {
-                    Some("conditional_access_blocked")
-                } else if account.status != broscribe_integrations::AccountStatus::Active {
-                    Some("reauth_required")
-                } else {
-                    None
-                };
-            // Nothing to read, so nothing to save; selecting a calendar clears `last_sync`.
-            let idle = account.selected_calendars.is_empty() && account.last_sync.is_some();
-            if (unavailable.is_some() || idle) && !report_requested {
-                continue;
-            }
-            contexts.push((
-                SyncContext::Account(account.account),
-                id,
-                broscribe_integrations::AccountState {
-                    status: account.status,
-                    generation: account.generation,
-                    last_sync: account.last_sync,
-                    ..Default::default()
-                },
-                account.selection_generation,
-                unavailable,
-            ));
+            contexts.push((SyncContext::Account(account.account), id));
         }
         let mut requested_provider_error = None;
-        for (context, id, state, selection_generation, unavailable) in contexts {
+        for (context, id) in contexts {
+            // Serialize read through publication and retry accounting per SyncContext across
+            // reloads, never holding state/registry/credential locks before acquiring this.
+            let context_lock = self.sync_lock(&context);
+            let _sync_guard = lock(&context_lock);
+            let now = (self.now)();
+            let (from, to) = (
+                now - chrono::Duration::days(1),
+                now + chrono::Duration::days(30),
+            );
+            let (generation, selection_generation, last_sync, unavailable) = match &context {
+                SyncContext::Provider(id) => {
+                    let state = match service.state(*id) {
+                        Ok(state) => state,
+                        // One account failing never prevents the others from syncing.
+                        Err(error) if selected.is_none() => {
+                            tracing::warn!(code = error.code(), "reading integration state failed");
+                            continue;
+                        }
+                        Err(error) => return Err(public_error(error)),
+                    };
+                    if state.status != broscribe_integrations::AccountStatus::Active {
+                        // Background maintenance skips an inactive source. A request naming it gets
+                        // the service's own direct answer (`signed_out`, `reauth_required`), given
+                        // from durable state before any credential or provider use, as without the
+                        // agent; it never reads as an empty success.
+                        if selected.is_some() {
+                            let events = service
+                                .sync_calendar(*id, from, to)
+                                .map_err(|failure| public_error(failure.error))?;
+                            results.push(SyncRow::provider(*id, events));
+                        }
+                        continue;
+                    }
+                    // Nothing to read, and the service already recorded that; selecting a calendar
+                    // clears that mark.
+                    let idle = *id == IntegrationId::Google
+                        && state.native_calendar_ids.is_empty()
+                        && state.capabilities.calendar
+                            == broscribe_integrations::Capability::NotRequested;
+                    if idle && !report_requested {
+                        continue;
+                    }
+                    (
+                        state.generation,
+                        state.selection_generation,
+                        state.last_sync,
+                        None,
+                    )
+                }
+                SyncContext::Account(account) => {
+                    let fresh = match service.list_accounts() {
+                        Ok(accounts) => accounts.into_iter().find(|a| &a.account == account),
+                        Err(error) if selected == Some(IntegrationId::MicrosoftGraph) => {
+                            return Err(public_error(error));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                code = error.code(),
+                                "account registry sync unavailable"
+                            );
+                            continue;
+                        }
+                    };
+                    let (generation, selection_generation, last_sync, unavailable) = match fresh {
+                        None => {
+                            if !report_requested {
+                                continue;
+                            }
+                            // Account removed while queued: let sync_account report account_not_found.
+                            (0, 0, None, None)
+                        }
+                        Some(account) => {
+                            let unavailable = if account.access_error.as_deref()
+                                == Some("conditional_access_blocked")
+                            {
+                                Some("conditional_access_blocked")
+                            } else if account.status
+                                != broscribe_integrations::AccountStatus::Active
+                            {
+                                Some("reauth_required")
+                            } else {
+                                None
+                            };
+                            // Nothing to read, so nothing to save; selecting a calendar clears `last_sync`.
+                            let idle = account.selected_calendars.is_empty()
+                                && account.last_sync.is_some();
+                            if (unavailable.is_some() || idle) && !report_requested {
+                                continue;
+                            }
+                            (
+                                account.generation,
+                                account.selection_generation,
+                                account.last_sync,
+                                unavailable,
+                            )
+                        }
+                    };
+                    (generation, selection_generation, last_sync, unavailable)
+                }
+            };
             if let Some(code) = unavailable {
                 if let SyncContext::Account(account) = context {
                     let message = if code == "conditional_access_blocked" {
@@ -598,14 +662,14 @@ impl IntegrationMaintenance for AccountMaintenance {
             // System calendars are local and cheap to read: every pass reads them, and
             // their `last_sync` may be older than the last read.
             let stale = id.is_native_calendar()
-                || state.last_sync.is_none_or(|at| {
+                || last_sync.is_none_or(|at| {
                     let elapsed = now - at;
-                    elapsed >= REMOTE_SYNC_EVERY || elapsed < -FUTURE_CLOCK_SKEW
+                    !(-FUTURE_CLOCK_SKEW..REMOTE_SYNC_EVERY).contains(&elapsed)
                 });
             let (needs_retry, backing_off) = {
                 let mut failures = lock(&loaded.sync_failures);
                 if failures.get(&context).is_some_and(|failure| {
-                    failure.generation != state.generation
+                    failure.generation != generation
                         || failure.selection_generation != selection_generation
                 }) {
                     failures.remove(&context);
@@ -712,17 +776,17 @@ impl IntegrationMaintenance for AccountMaintenance {
                             // denial transaction. Use the stamp committed by that transaction
                             // directly (never a later mutable state read) so a concurrent
                             // reselection always invalidates the old selection's denial cooldown.
-                            let (generation, sel_gen) = failure
+                            let (gen_val, sel_gen) = failure
                                 .denial_stamp
                                 .map(|stamp| (stamp.generation, stamp.selection_generation))
-                                .unwrap_or((state.generation, selection_generation));
+                                .unwrap_or((generation, selection_generation));
                             SyncDisposition::DailyWait {
-                                generation,
+                                generation: gen_val,
                                 selection_generation: sel_gen,
                             }
                         } else {
                             SyncDisposition::Exponential {
-                                generation: state.generation,
+                                generation,
                                 selection_generation,
                             }
                         };
@@ -839,6 +903,13 @@ impl IntegrationMaintenance for AccountMaintenance {
         service.list_accounts().map_err(public_error)
     }
 
+    fn calendar_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+        let Some(service) = self.service() else {
+            return Ok(Vec::new());
+        };
+        service.calendar_accounts().map_err(public_error)
+    }
+
     /// Each active account's cached events, as `cached_account_calendar` publishes them:
     /// filtered by the account's live authority and fenced by a second authority read after
     /// the file read, so one pass reads each account's authority exactly where it is
@@ -851,7 +922,18 @@ impl IntegrationMaintenance for AccountMaintenance {
             });
         };
         let mut read = CalendarRead::default();
-        for account in service.list_accounts().map_err(public_error)? {
+        let accounts = match service.calendar_accounts() {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "account calendar authority unavailable"
+                );
+                read.incomplete = true;
+                return Ok(read);
+            }
+        };
+        for account in accounts {
             if account.status != broscribe_integrations::AccountStatus::Active
                 || account.access_error.as_deref() == Some("conditional_access_blocked")
             {
@@ -1152,42 +1234,53 @@ pub(crate) fn cached_calendars(
     let mut remote = service.remote_calendar_events()?;
     if include_sources {
         let mut authorities = BTreeMap::new();
-        for account in service.list_accounts()? {
-            let authority = match service.remote_authority(&account.account) {
-                Ok(authority) => authority,
-                Err(error) => {
-                    tracing::warn!(code = error.code, "account calendar authority unavailable");
-                    remote.incomplete = true;
-                    continue;
-                }
-            };
-            if let Some(authority) = authority
-                && authority.generation == account.generation
-                && authority.selection_generation == account.selection_generation
-            {
-                // Account last_sync includes unsuccessful attempts. Report the oldest
-                // successful route read only when every selected route has a timestamp.
-                let last_synced_at = account
-                    .selected_calendars
-                    .iter()
-                    .map(|target| {
-                        account
-                            .route_reads
+        match service.calendar_accounts() {
+            Ok(accounts) => {
+                for account in accounts {
+                    let authority = match service.remote_authority(&account.account) {
+                        Ok(authority) => authority,
+                        Err(error) => {
+                            tracing::warn!(
+                                code = error.code,
+                                "account calendar authority unavailable"
+                            );
+                            remote.incomplete = true;
+                            continue;
+                        }
+                    };
+                    if let Some(authority) = authority
+                        && authority.generation == account.generation
+                        && authority.selection_generation == account.selection_generation
+                    {
+                        // Account last_sync includes unsuccessful attempts. Report the oldest
+                        // successful route read only when every selected route has a timestamp.
+                        let last_synced_at = account
+                            .selected_calendars
                             .iter()
-                            .find(|read| &read.target == target)?
-                            .last_success
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .and_then(|times| times.into_iter().min());
-                authorities.insert(account.account.clone(), authority);
-                sources.push(CalendarCacheSource {
-                    integration: broscribe_integrations::integration_id(
-                        account.account.integration,
-                    ),
-                    account: Some(account.account),
-                    calendar_status: account.calendar,
-                    last_synced_at,
-                });
+                            .map(|target| {
+                                account
+                                    .route_reads
+                                    .iter()
+                                    .find(|read| &read.target == target)?
+                                    .last_success
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .and_then(|times| times.into_iter().min());
+                        authorities.insert(account.account.clone(), authority);
+                        sources.push(CalendarCacheSource {
+                            integration: broscribe_integrations::integration_id(
+                                account.account.integration,
+                            ),
+                            account: Some(account.account),
+                            calendar_status: account.calendar,
+                            last_synced_at,
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(code = error.code, "account calendar authority unavailable");
+                remote.incomplete = true;
             }
         }
         // Events and freshness must describe the same authorization. A change
@@ -5783,5 +5876,541 @@ mod tests {
         maintenance.sync(None, false).unwrap();
         assert_eq!(lock(&svc.account_attempts)[&transient_acc], 2);
         assert_eq!(lock(&svc.account_attempts)[&denied_acc], 1);
+    }
+
+    #[test]
+    fn concurrent_periodic_sync_cannot_overwrite_newer_forced_refresh_across_reloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let account_ref = remote_ref('a');
+
+        struct RacyAccountService {
+            account: Mutex<broscribe_integrations::MicrosoftAccount>,
+            published: Arc<Mutex<Vec<&'static str>>>,
+            next_label: Mutex<std::collections::VecDeque<&'static str>>,
+            pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+            now: chrono::DateTime<chrono::Utc>,
+        }
+        impl AccountService for RacyAccountService {
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState::default())
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
+                Ok(0)
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                panic!("unused")
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                Ok(None)
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                Ok(None)
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+            fn list_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                Ok(vec![lock(&self.account).clone()])
+            }
+            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn sync_account(
+                &self,
+                account: &AccountRef,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountCalendarSync>
+            {
+                let label = lock(&self.next_label).pop_front().unwrap();
+                if let Some((entered, release)) = lock(&self.pause).take() {
+                    entered.send(()).unwrap();
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                lock(&self.published).push(label);
+                let mut acc = lock(&self.account);
+                acc.last_sync = Some(self.now);
+                Ok(broscribe_integrations::AccountCalendarSync {
+                    account: account.clone(),
+                    generation: acc.generation,
+                    selection_generation: acc.selection_generation,
+                    outcome: broscribe_integrations::AccountSyncOutcome::Available,
+                    targets: Vec::new(),
+                    routes: Vec::new(),
+                    event_count: 1,
+                })
+            }
+            fn account_authority(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                Ok(None)
+            }
+            fn cached_account_calendar(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                Ok(Default::default())
+            }
+        }
+
+        let base_account = {
+            let mut acc = remote_fixture(now)
+                .accounts
+                .into_inner()
+                .unwrap()
+                .remove(&account_ref)
+                .unwrap();
+            acc.last_sync = None;
+            acc
+        };
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let svc = Arc::new(RacyAccountService {
+            account: Mutex::new(base_account.clone()),
+            published: published.clone(),
+            next_label: Mutex::new(std::collections::VecDeque::from([
+                "periodic-old",
+                "forced-new",
+            ])),
+            pause: Mutex::new(None),
+            now,
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        maintenance.install(svc.clone());
+        maintenance.now = Arc::new(move || now);
+        let maintenance = Arc::new(maintenance);
+
+        // Part A: Delayed periodic sync + concurrent forced refresh -> forced refresh runs
+        // strictly after periodic finishes and publishes last.
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *lock(&svc.pause) = Some((enter_tx, rel_rx));
+        let m1 = maintenance.clone();
+        let t1 = std::thread::spawn(move || m1.sync(None, false).unwrap());
+        enter_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let m2 = maintenance.clone();
+        let t2 = std::thread::spawn(move || m2.sync(Some("microsoft-graph"), true).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            lock(&published).is_empty(),
+            "forced refresh must wait for in-flight periodic sync instead of racing it"
+        );
+        rel_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(*lock(&published), vec!["periodic-old", "forced-new"]);
+
+        // Part B: Forced refresh completes while an unforced periodic pass is waiting on the
+        // context lock -> periodic rechecks freshness and skips without a second sync.
+        lock(&published).clear();
+        lock(&svc.account).last_sync = None;
+        *lock(&svc.next_label) = std::collections::VecDeque::from(["forced-fresh", "unexpected"]);
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *lock(&svc.pause) = Some((enter_tx, rel_rx));
+        let m1 = maintenance.clone();
+        let t1 = std::thread::spawn(move || m1.sync(Some("microsoft-graph"), true).unwrap());
+        enter_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let m2 = maintenance.clone();
+        let t2 = std::thread::spawn(move || m2.sync(None, false).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        rel_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(*lock(&published), vec!["forced-fresh"]);
+
+        // Part C: Serialization holds across service reloads (`install`).
+        lock(&published).clear();
+        lock(&svc.account).last_sync = None;
+        *lock(&svc.next_label) = std::collections::VecDeque::from(["pre-reload"]);
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *lock(&svc.pause) = Some((enter_tx, rel_rx));
+        let m1 = maintenance.clone();
+        let t1 = std::thread::spawn(move || m1.sync(None, false).unwrap());
+        enter_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let svc2 = Arc::new(RacyAccountService {
+            account: Mutex::new(base_account),
+            published: published.clone(),
+            next_label: Mutex::new(std::collections::VecDeque::from(["post-reload-forced"])),
+            pause: Mutex::new(None),
+            now,
+        });
+        maintenance.install(svc2);
+        let m2 = maintenance.clone();
+        let t2 = std::thread::spawn(move || m2.sync(Some("microsoft-graph"), true).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            lock(&published).is_empty(),
+            "post-reload sync must still serialize behind in-flight pre-reload sync"
+        );
+        rel_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(*lock(&published), vec!["pre-reload", "post-reload-forced"]);
+    }
+
+    #[tokio::test]
+    async fn malformed_microsoft_table_and_mid_read_failure_cap_auto_at_ask_keeping_healthy_rules()
+    {
+        use broscribe_core::calendar::{EventRecordingPolicy, RemoteCalendarStamp};
+        use broscribe_detect::{Policy, PolicyChoice};
+        use broscribe_integrations::upcoming::set_event_policy;
+        use chrono::{TimeDelta, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let now = Utc::now();
+        let starts = now + TimeDelta::minutes(2);
+
+        // Seed a valid config with Microsoft Graph client_id, a stored active Microsoft account,
+        // and a cached Teams event marked Don't record.
+        let valid_cfg = r#"
+[integration.microsoft-graph]
+client_id = "synthetic-client"
+tenant = "common"
+"#;
+        std::fs::write(data.join("config.toml"), valid_cfg).unwrap();
+
+        let ms_dir = broscribe_integrations::account_dir(&data, IntegrationId::MicrosoftGraph);
+        let account = remote_ref('a');
+        let acc_dir = ms_dir.join("accounts").join(account.account_id.as_str());
+        std::fs::create_dir_all(&acc_dir).unwrap();
+        let target = own_target("work");
+        let ms_event = broscribe_integrations::CalendarEvent {
+            id: "ms-teams-event".into(),
+            integration: IntegrationId::MicrosoftGraph,
+            account_generation: None,
+            google: None,
+            remote: Some(RemoteCalendarStamp {
+                account: account.clone(),
+                generation: 1,
+                selection_generation: 1,
+                target: target.clone(),
+            }),
+            ical_uid: Some("uid-ms-teams".into()),
+            series_id: None,
+            occurrence_id: Some(starts.to_rfc3339()),
+            title: Some("Synthetic Teams Standup".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            app: Some("teams".into()),
+            join_links: vec!["https://teams.microsoft.com/l/meetup-join/synthetic".into()],
+            attendees: Vec::new(),
+        };
+        let ms_policy_id = ms_event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![ms_event],
+        }
+        .save_private(&acc_dir.join("calendar.json"))
+        .unwrap();
+        set_event_policy(&data, &ms_policy_id, EventRecordingPolicy::Never, true).unwrap();
+
+        let view = broscribe_integrations::MicrosoftAccount {
+            account: account.clone(),
+            identity: broscribe_integrations::VerifiedMicrosoftIdentity {
+                authority_host: "login.microsoftonline.com".into(),
+                resource_tenant_id: "tenant-a".into(),
+                object_id: "obj-a".into(),
+                client_id: "synthetic-client".into(),
+                display_name: None,
+                tenant_display_name: None,
+                verified_addresses: vec!["reader@example.invalid".into()],
+            },
+            generation: 1,
+            selection_generation: 1,
+            status: AccountStatus::Active,
+            granted_scopes: vec!["Calendars.Read".into(), "User.Read".into()],
+            selected_calendars: vec![target.clone()],
+            calendar: broscribe_integrations::Capability::Available,
+            directory: broscribe_integrations::Capability::NotRequested,
+            shared_calendars: broscribe_integrations::Capability::NotRequested,
+            microsoft365_groups: broscribe_integrations::Capability::NotRequested,
+            last_sync: Some(now),
+            last_refresh_at: Some(now),
+            access_error: None,
+            target_results: Vec::new(),
+            route_reads: Vec::new(),
+        };
+        let registry = serde_json::json!({
+            "version": 1,
+            "accounts": [{
+                "view": view,
+                "readable_targets": [target],
+                "secret_key": format!("integration/microsoft-graph/accounts/{}/tokens/11111111111111111111111111111111", account.account_id)
+            }],
+            "pending_secrets": []
+        });
+        broscribe_core::fsutil::write_json_atomic(&ms_dir.join("accounts.json"), &registry)
+            .unwrap();
+
+        // Also seed a healthy Google Zoom event marked Don't record so we verify healthy
+        // restrictions survive when Microsoft fails.
+        let google_stamp = GoogleCalendarStamp {
+            generation: 1,
+            selection_generation: 1,
+        };
+        let google_dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+        std::fs::create_dir_all(&google_dir).unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &google_dir.join("state.json"),
+            &AccountState {
+                generation: 1,
+                selection_generation: 1,
+                status: AccountStatus::Active,
+                client_id: Some("google-client".into()),
+                native_calendar_ids: vec!["primary".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_event = broscribe_integrations::CalendarEvent {
+            id: "google-zoom-event".into(),
+            integration: IntegrationId::Google,
+            account_generation: None,
+            google: Some(google_stamp),
+            remote: None,
+            ical_uid: Some("uid-google-zoom".into()),
+            series_id: None,
+            occurrence_id: Some(starts.to_rfc3339()),
+            title: Some("Synthetic Zoom Sync".into()),
+            start: starts,
+            end: starts + TimeDelta::minutes(30),
+            app: Some("zoom".into()),
+            join_links: vec!["https://zoom.us/j/123456789".into()],
+            attendees: Vec::new(),
+        };
+        let g_policy_id = g_event.recording_policy_id().unwrap();
+        CalendarCache {
+            events: vec![g_event],
+        }
+        .save_private(&google_dir.join("calendar.json"))
+        .unwrap();
+        set_event_policy(&data, &g_policy_id, EventRecordingPolicy::Never, true).unwrap();
+
+        let valid_with_google = r#"
+[detect.policies]
+teams = "auto"
+zoom = "auto"
+
+[integration.google]
+client_id = "google-client"
+
+[integration.microsoft-graph]
+client_id = "synthetic-client"
+tenant = "common"
+"#;
+        let maintenance = Arc::new(AccountMaintenance::new(
+            data.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        ));
+        let daemon = calendar_policy_daemon(tmp.path(), Arc::new(remote_fixture(starts)), "auto");
+        std::fs::write(data.join("config.toml"), valid_with_google).unwrap();
+        maintenance.reload().unwrap();
+        daemon.set_integrations(maintenance.clone());
+
+        // Baseline: both Microsoft Teams and Google Zoom Don't record choices apply.
+        let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
+        assert!(!read.incomplete);
+        assert_eq!(
+            crate::calendar::detection_policy(&daemon.shared, &Default::default(), "teams", now).0,
+            PolicyChoice::Override(Policy::Off)
+        );
+        assert_eq!(
+            crate::calendar::detection_policy(&daemon.shared, &Default::default(), "zoom", now).0,
+            PolicyChoice::Override(Policy::Off)
+        );
+
+        // Corrupt ONLY [integration.microsoft-graph] with `tenant = 42` (valid TOML overall).
+        let malformed_ms = r#"
+[detect.policies]
+teams = "auto"
+zoom = "auto"
+
+[integration.google]
+client_id = "google-client"
+
+[integration.microsoft-graph]
+client_id = "synthetic-client"
+tenant = 42
+"#;
+        std::fs::write(data.join("config.toml"), malformed_ms).unwrap();
+
+        // Both before and after reload: Microsoft events are omitted, read is incomplete,
+        // Teams Auto is capped at IncompleteCalendar (Ask), and healthy Google Don't record stays!
+        for _ in 0..2 {
+            let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
+            assert!(read.incomplete);
+            assert!(read.cache.events.iter().all(|e| e.id != "ms-teams-event"));
+            assert!(
+                read.cache
+                    .events
+                    .iter()
+                    .any(|e| e.id == "google-zoom-event")
+            );
+            assert_eq!(
+                crate::calendar::detection_policy(
+                    &daemon.shared,
+                    &Default::default(),
+                    "teams",
+                    now
+                )
+                .0,
+                PolicyChoice::IncompleteCalendar
+            );
+            assert_eq!(
+                crate::calendar::detection_policy(&daemon.shared, &Default::default(), "zoom", now)
+                    .0,
+                PolicyChoice::Override(Policy::Off)
+            );
+            maintenance.reload().unwrap();
+        }
+
+        // Mid-read failure between listing and opening the account calendar cache:
+        std::fs::write(data.join("config.toml"), valid_with_google).unwrap();
+        maintenance.reload().unwrap();
+        let real = maintenance.service().unwrap();
+        struct CorruptBeforeCacheOpen {
+            inner: Arc<dyn AccountService>,
+            config_path: PathBuf,
+            malformed: String,
+        }
+        impl AccountService for CorruptBeforeCacheOpen {
+            fn keep_alive(&self, id: IntegrationId) -> broscribe_integrations::Result<()> {
+                self.inner.keep_alive(id)
+            }
+            fn state(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                self.inner.state(id)
+            }
+            fn sync_calendar(
+                &self,
+                id: IntegrationId,
+                from: chrono::DateTime<chrono::Utc>,
+                to: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
+                self.inner.sync_calendar(id, from, to)
+            }
+            fn native_calendar(
+                &self,
+                provider: CalendarProvider,
+                action: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                self.inner.native_calendar(provider, action)
+            }
+            fn native_generation(
+                &self,
+                provider: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                self.inner.native_generation(provider)
+            }
+            fn calendar_generation(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                self.inner.calendar_generation(id)
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                self.inner.google_authority()
+            }
+            fn list_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                self.inner.list_accounts()
+            }
+            fn calendar_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                let accounts = self.inner.calendar_accounts()?;
+                std::fs::write(&self.config_path, &self.malformed).unwrap();
+                Ok(accounts)
+            }
+            fn keep_account_alive(
+                &self,
+                account: &AccountRef,
+            ) -> broscribe_integrations::Result<()> {
+                self.inner.keep_account_alive(account)
+            }
+            fn sync_account(
+                &self,
+                account: &AccountRef,
+                from: chrono::DateTime<chrono::Utc>,
+                to: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountCalendarSync>
+            {
+                self.inner.sync_account(account, from, to)
+            }
+            fn account_authority(
+                &self,
+                account: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                self.inner.account_authority(account)
+            }
+            fn cached_account_calendar(
+                &self,
+                account: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                self.inner.cached_account_calendar(account)
+            }
+        }
+        maintenance.install(Arc::new(CorruptBeforeCacheOpen {
+            inner: real,
+            config_path: data.join("config.toml"),
+            malformed: malformed_ms.into(),
+        }));
+        let read = maintenance.remote_calendar_events().unwrap();
+        assert!(read.incomplete);
+        assert!(read.cache.events.is_empty());
     }
 }

@@ -404,6 +404,24 @@ impl Integrations {
         self.registry_access(id, true, f)
     }
 
+    /// Reads the atomically replaced `accounts.json` without acquiring the
+    /// credential-bearing provider/registry locks or running pending-secret recovery.
+    fn read_registry_readonly(&self, id: IntegrationId) -> Result<Registry> {
+        remote_integration(id)?;
+        let dir = account_dir(&self.data_dir, id);
+        check_profile_directories(&self.data_dir, &dir)?;
+        let mut registry: Registry =
+            read_json_opt(&dir.join(persistence::REGISTRY_FILE))?.unwrap_or_default();
+        if registry.version > 1 {
+            return Err(service_error(
+                "account_registry_version",
+                "account registry version is unsupported",
+            ));
+        }
+        registry.version = 1;
+        Ok(registry)
+    }
+
     fn registry_read<T>(
         &self,
         id: IntegrationId,
@@ -502,6 +520,42 @@ impl Integrations {
             ));
         }
         Ok(())
+    }
+
+    /// Read-only enumeration of active Microsoft accounts for calendar reads.
+    /// Reads atomically replaced `accounts.json` without taking credential-bearing locks or
+    /// running pending-secret recovery. Unlike [`Self::list_accounts`], an authoritative
+    /// settings load failure for a stored active account propagates as an error so callers
+    /// fail closed and mark reads incomplete, while confirmed inactive or superseded accounts
+    /// are omitted.
+    pub fn calendar_accounts(
+        &self,
+        selected: Option<IntegrationId>,
+    ) -> Result<Vec<MicrosoftAccount>> {
+        let mut accounts = Vec::new();
+        for id in [IntegrationId::MicrosoftGraph] {
+            if selected.is_some_and(|selected| selected != id) {
+                continue;
+            }
+            let registry = self.read_registry_readonly(id)?;
+            let active: Vec<&StoredAccount> = registry
+                .accounts
+                .iter()
+                .filter(|a| a.view.status == AccountStatus::Active && a.view.access_error.is_none())
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            let current = self.authoritative(id)?;
+            for stored in active {
+                match self.account_current_in(stored, &current) {
+                    Ok(()) => accounts.push(stored.view.clone()),
+                    Err(IntegrationError::Superseded(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(accounts)
     }
 
     pub fn list_accounts(&self, selected: Option<IntegrationId>) -> Result<Vec<MicrosoftAccount>> {

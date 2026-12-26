@@ -565,6 +565,14 @@ impl Integrations {
         Ok(result)
     }
 
+    /// Reads the atomically replaced `state.json` without acquiring the
+    /// credential-bearing state lock or running pending-secret recovery.
+    fn read_state_readonly(&self, id: IntegrationId) -> Result<AccountState> {
+        let dir = account_dir(&self.data_dir, id);
+        check_profile_directories(&self.data_dir, &dir)?;
+        Ok(read_json_opt(&dir.join(STATE_FILE))?.unwrap_or_default())
+    }
+
     fn state<T>(
         &self,
         id: IntegrationId,
@@ -1289,7 +1297,10 @@ impl Integrations {
     /// Observed revocation durably fences the generation and drops its copy. Never prompts.
     pub fn native_generation(&self, provider: CalendarProvider) -> Result<Option<u64>> {
         let id = IntegrationId::of_provider(provider);
-        let read = || self.state(id, |_, s| Ok((s.generation, s.status)));
+        let read = || -> Result<(u64, AccountStatus)> {
+            let s = self.read_state_readonly(id)?;
+            Ok((s.generation, s.status))
+        };
         let (generation, status) = read()?;
         // Without an opt-in the answer is known without asking macOS.
         if status != AccountStatus::Active {
@@ -1329,15 +1340,14 @@ impl Integrations {
     pub fn google_authority(&self) -> Result<Option<GoogleCalendarStamp>> {
         let id = IntegrationId::Google;
         let expected = self.effective_client_id(id);
-        self.state(id, |_, s| {
-            Ok(
-                (s.status == AccountStatus::Active && Self::client_matches(s, expected.as_deref()))
-                    .then_some(GoogleCalendarStamp {
-                        generation: s.generation,
-                        selection_generation: s.selection_generation,
-                    }),
-            )
-        })
+        let s = self.read_state_readonly(id)?;
+        Ok(
+            (s.status == AccountStatus::Active && Self::client_matches(&s, expected.as_deref()))
+                .then_some(GoogleCalendarStamp {
+                    generation: s.generation,
+                    selection_generation: s.selection_generation,
+                }),
+        )
     }
 
     /// A native provider's permission was observed revoked or limited at `generation`:
