@@ -2167,6 +2167,76 @@ impl Queue {
         Ok(true)
     }
 
+    /// Records one bounded failure attempt for `observed` under the caller's
+    /// library write transaction, cleanup fence and queue lock, only while the
+    /// job is still runnable in this profile, has no live holder or live
+    /// sibling import job, still matches the observed state, input, attempt
+    /// count, generation token, lease and update timestamp, and satisfies
+    /// `allow`. Clears any dead stale lease before writing `Failed`. Returns
+    /// `Ok(true)` when the failure was recorded.
+    pub fn fail_if_unchanged<F>(
+        &self,
+        tx: &mut WriteTx<'_>,
+        observed: &Job,
+        probe: &dyn ProcessProbe,
+        error: &str,
+        allow: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&Job) -> Result<bool>,
+    {
+        let _fence = crate::cleanup::claim_fence(&self.root)?;
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = match self.get(&observed.id) {
+            Ok(job) => job,
+            Err(Error::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let at = self.lease_now();
+        if !tx.library().can_run_job(&job)
+            || job.state != observed.state
+            || job.attempts != observed.attempts
+            || job.input != observed.input
+            || job.updated_at != observed.updated_at
+            || job.generation_run != observed.generation_run
+            || job.lease != observed.lease
+            || !job.is_claimable_at(at)
+        {
+            return Ok(false);
+        }
+        if is_import_kind(&job.kind) {
+            for kind in IMPORT_KINDS.into_iter().filter(|kind| *kind != job.kind) {
+                match self.get(&JobId::for_key(kind, &job.key)) {
+                    Ok(other) if self.holder(&other, probe, at).live() => return Ok(false),
+                    Ok(_) | Err(Error::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let holder = self.holder(&job, probe, at);
+        if holder.live() {
+            return Ok(false);
+        }
+        if !allow(&job)? {
+            return Ok(false);
+        }
+        if job.lease.is_some() && !holder.clear_after_takeover(&mut job.lease) {
+            return Ok(false);
+        }
+        if job.profile.is_none() {
+            job.profile = tx.library().job_profile().map(str::to_owned);
+        }
+        job.progress = None;
+        job.started_at.get_or_insert(at);
+        job.state = JobState::Failed;
+        job.error = Some(error.into());
+        job.attempts += 1;
+        job.dismissed_attempt = None;
+        job.updated_at = at;
+        self.write_job(&job)?;
+        Ok(true)
+    }
+
     fn fail_crashed(
         &self,
         job: &mut Job,

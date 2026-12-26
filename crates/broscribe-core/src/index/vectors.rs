@@ -203,10 +203,13 @@ impl VectorCache {
     }
 
     /// Checks which of `hashes` are already present for `model` using a short
-    /// read-only connection without taking `<library>/.lock`, creating files,
-    /// migrating schema versions, or replaying rollback journals. Returns an
-    /// empty set when the cache is absent, empty, corrupt, incomplete, or needs
-    /// recovery, leaving repair to the locked write path.
+    /// read-only connection without taking `<library>/.lock`, migrating schema
+    /// versions, or replaying rollback journals. For BroScribe's rollback-journal
+    /// `vectors.sqlite` cache this creates no files (foreign WAL-mode databases
+    /// in a writable directory are out of scope because SQLite can create
+    /// WAL/SHM sidecars on read-only open). Returns an empty set when the cache
+    /// is absent, empty, corrupt, incomplete, or needs recovery, leaving repair
+    /// to the locked write path.
     pub fn present_readonly<'a>(
         lib_root: &Path,
         model: &str,
@@ -3628,7 +3631,46 @@ mod tests {
         );
         fs::remove_file(&path).unwrap();
 
-        // 7. Current v2 cache: returns exact present hashes.
+        // 7. Genuine hot rollback journal (v1 and v2): hits SQLITE_READONLY_ROLLBACK
+        // on read-only open, returns empty conservatively, and leaves the hot
+        // journal untouched for locked recovery.
+        for already_v2 in [false, true] {
+            let hot_tmp = tempfile::tempdir().unwrap();
+            let hot_lib = Library::open(hot_tmp.path()).unwrap();
+            let hot_path = VectorCache::path(hot_lib.root());
+            let hot_journal = journal_path_for(&hot_path);
+            VectorCache::seed_hot_rollback_journal_for_test(
+                hot_lib.root(),
+                &[("m", "h1", vec![1.0, 0.0, 0.0, 0.0])],
+                already_v2,
+            );
+            let journal_before = fs::read(&hot_journal).unwrap();
+            let ro = Connection::open_with_flags(
+                &hot_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let err = meta_get(&ro, "schema_version").unwrap_err();
+            assert_eq!(
+                err.sqlite_error().map(|e| e.extended_code),
+                Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK),
+                "already_v2={already_v2}"
+            );
+            drop(ro);
+            assert!(
+                VectorCache::present_readonly(hot_lib.root(), "m", ["h1"])
+                    .unwrap()
+                    .is_empty(),
+                "already_v2={already_v2}"
+            );
+            assert_eq!(
+                fs::read(&hot_journal).unwrap(),
+                journal_before,
+                "hot rollback journal must stay untouched (already_v2={already_v2})"
+            );
+        }
+
+        // 8. Current v2 cache: returns exact present hashes.
         lib.write(|tx| {
             let mut cache = VectorCache::open(tx.root())?;
             cache.insert(tx, "m", &[("h1".into(), vec![1.0, 0.0])])?;

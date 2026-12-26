@@ -2876,9 +2876,8 @@ fn recording_end(
         } else {
             0
         };
-        manifest
-            .started_at
-            .checked_add_signed(chrono::TimeDelta::milliseconds(fallback_ms))
+        chrono::TimeDelta::try_milliseconds(fallback_ms)
+            .and_then(|delta| manifest.started_at.checked_add_signed(delta))
             .unwrap_or(manifest.started_at)
     })
 }

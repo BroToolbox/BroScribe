@@ -258,6 +258,10 @@ thread_local! {
     /// cleaned up.
     pub(crate) static BEFORE_CLEANUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Test hook run in `resume_batches` between per-batch classification and
+    /// atomic unavailable-reembed failure accounting.
+    pub(crate) static BEFORE_FAIL_UNAVAILABLE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -936,18 +940,19 @@ fn embed_one_source_hints(
 }
 
 /// Finishes every batch an earlier `import --manifest` left unfinished:
-/// enrollment and resolution over each batch's own jobs (no inference). A
-/// batch with a meeting another live process is still analyzing is left
-/// for later, with a note.
+/// enrollment, any requested re-embedding, and resolution over each batch's
+/// own jobs. A batch with a meeting another live process is still analyzing
+/// is left for later, with a note.
 pub fn resume_batches(
     env: &Env<'_>,
     embedder: &dyn broscribe_models::SpeakerEmbedder,
 ) -> Result<BatchSummary> {
     let queue = Queue::open(env.lib.root())?;
     let mut summary = BatchSummary::default();
-    let mut unavailable = BTreeMap::new();
-    let mut reembed_requested = BTreeSet::new();
+    let mut unavailable: BTreeMap<JobId, UnavailableVerdict> = BTreeMap::new();
+    let mut stale_only_batches: BTreeMap<String, BTreeMap<JobId, String>> = BTreeMap::new();
     for batch in list_batches(&queue)? {
+        let batch_id = batch.id.clone();
         let mut run = Run {
             env,
             queue: queue.clone(),
@@ -962,70 +967,116 @@ pub fn resume_batches(
             redact_decode_errors: false,
         };
         let outcome = run.finish_batch(&mut summary, embedder, true)?;
-        reembed_requested.extend(outcome.reembed_requested);
-        for (id, message) in outcome.unavailable {
-            unavailable.entry(id).or_insert(message);
+        if let Some(fingerprints) = outcome.stale_only_fingerprints {
+            stale_only_batches.insert(batch_id.clone(), fingerprints);
+        }
+        for (id, candidate) in outcome.unavailable {
+            unavailable
+                .entry(id)
+                .and_modify(|verdict| {
+                    verdict.agreed_batches.insert(batch_id.clone());
+                    verdict.candidate = candidate.clone();
+                })
+                .or_insert_with(|| UnavailableVerdict {
+                    agreed_batches: BTreeSet::from([batch_id.clone()]),
+                    candidate,
+                });
         }
     }
-    fail_unavailable_reembeds(env, &queue, &unavailable, &reembed_requested, &mut summary)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {
+        hook();
+    }
+    fail_unavailable_reembeds(env, &queue, &unavailable, &stale_only_batches, &mut summary)?;
     Ok(summary)
 }
 
 /// Counts one bounded failure attempt per checkpointed job whose meeting hit
 /// `ReembedUnavailable` during a worker resume, stopping endless worker loops
 /// after `MAX_ATTEMPTS` while keeping checkpoints and batch records for
-/// explicit reruns and honouring shared-batch and live-holder guards.
+/// explicit reruns. Revalidates batch membership, live ownership, per-batch
+/// agreement, observed job state/input/attempts, and verified checkpoint mark
+/// atomically inside the library write transaction that records the failure.
 fn fail_unavailable_reembeds(
     env: &Env<'_>,
     queue: &Queue,
-    unavailable: &BTreeMap<JobId, String>,
-    reembed_requested: &BTreeSet<JobId>,
+    unavailable: &BTreeMap<JobId, UnavailableVerdict>,
+    stale_only_batches: &BTreeMap<String, BTreeMap<JobId, String>>,
     summary: &mut BatchSummary,
 ) -> Result<()> {
     if unavailable.is_empty() {
         return Ok(());
     }
     let lib = env.lib;
-    let batches = list_batches(queue)?;
-    for (id, message) in unavailable {
-        if reembed_requested.contains(id) {
-            continue;
+    for (id, verdict) in unavailable {
+        let error = Error::InvalidInput(verdict.candidate.job_error.clone());
+        let recorded = lib.write(|tx| {
+            queue.fail_if_unchanged(
+                tx,
+                &verdict.candidate.job,
+                env.probe,
+                &error.to_string(),
+                |_| {
+                    let batches = list_batches(queue)?;
+                    if batches
+                        .iter()
+                        .any(|b| b.jobs.contains(id) && owned(b, env.probe))
+                    {
+                        return Ok(false);
+                    }
+                    let mut agreed_eligible = false;
+                    for b in &batches {
+                        if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
+                            continue;
+                        }
+                        if !b.sealed || !b.phase1_complete {
+                            continue;
+                        }
+                        if stale_only_batches.get(&b.id) == Some(&b.fingerprints) {
+                            continue;
+                        }
+                        if !verdict.agreed_batches.contains(&b.id) {
+                            return Ok(false);
+                        }
+                        agreed_eligible = true;
+                    }
+                    if !agreed_eligible {
+                        return Ok(false);
+                    }
+                    match queue.read_metadata(id, HINTS_JSON) {
+                        Ok(Some((_, mark))) => Ok(mark == verdict.candidate.checkpoint_mark),
+                        Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                },
+            )
+        })?;
+        if recorded {
+            summary
+                .failed
+                .push(job_failure(&verdict.candidate.job, &error));
         }
-        if !queue.job_dir(id).join(HINTS_JSON).is_file() {
-            continue;
-        }
-        let active_batch = batches
-            .iter()
-            .any(|b| b.jobs.contains(id) && owned(b, env.probe));
-        if active_batch {
-            continue;
-        }
-        let job = match queue.get(id) {
-            Ok(j) => j,
-            Err(Error::NotFound(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        if job.state == JobState::Done || queue.is_held(&job, env.probe) {
-            continue;
-        }
-        let Some(lease) = queue.claim(lib, id, env.probe)? else {
-            continue;
-        };
-        let error = Error::InvalidInput(message.clone());
-        let failed = lease.fail(lib, error.to_string());
-        let released = lease.release(lib);
-        failed?;
-        released?;
-        summary.failed.push(job_failure(&job, &error));
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct UnavailableCandidate {
+    job: Job,
+    checkpoint_mark: broscribe_core::ledger::Mark,
+    job_error: String,
+}
+
+struct UnavailableVerdict {
+    agreed_batches: BTreeSet<String>,
+    candidate: UnavailableCandidate,
 }
 
 #[derive(Default)]
 struct Phase3Outcome {
     foreign: BTreeSet<MeetingId>,
-    unavailable: BTreeMap<JobId, String>,
-    reembed_requested: BTreeSet<JobId>,
+    unavailable: BTreeMap<JobId, UnavailableCandidate>,
+    stale_only_fingerprints: Option<BTreeMap<JobId, String>>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -1773,12 +1824,17 @@ impl Run<'_, '_> {
             return Ok(Phase3Outcome::default());
         }
         if stale_checkpoint_found {
-            return Ok(Phase3Outcome::default());
+            return Ok(Phase3Outcome {
+                stale_only_fingerprints: Some(batch.fingerprints),
+                ..Phase3Outcome::default()
+            });
         }
         // Skip batches whose remaining ready jobs are all exhausted on
         // automatic worker resumes so unrelated batch scans never re-run
         // enrollment or re-embedding on them, while preserving checkpoints for
-        // explicit manifest reruns.
+        // explicit manifest reruns. Mixed batches intentionally keep exhausted
+        // ready entries in phase 2 so active siblings still pool their hints,
+        // while phase 3 skips exhausted entries on automatic resumes.
         if resuming
             && !ready.is_empty()
             && ready
@@ -2213,14 +2269,23 @@ impl Run<'_, '_> {
         let mut unfinished = false;
         for job in jobs {
             let result = (|| -> Result<()> {
-                let Some((hints, _)) = self.read_verified_hints(&job.id)? else {
+                let Some((hints, checkpoint_mark)) = self.read_verified_hints(&job.id)? else {
                     return Ok(());
+                };
+                // Snapshot the job right alongside its verified checkpoint
+                // mark (after phase 2 metadata writes and before any slow
+                // re-embedding) so worker failure accounting verifies nothing
+                // restarted or replaced this job in the interim.
+                let observed = match self.queue.get(&job.id) {
+                    Ok(j) => j,
+                    Err(Error::NotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e),
                 };
                 // Skip exhausted jobs during automatic worker resumes so
                 // unrelated scans never re-run re-embedding on them, while
                 // keeping their checkpoint and `reembed` entry for explicit
                 // manifest reruns.
-                if resuming && job.state == JobState::Failed && !job.claimable_state() {
+                if resuming && observed.state == JobState::Failed && !observed.claimable_state() {
                     if reembed.contains(&hints.meeting_id) {
                         outcome.foreign.insert(hints.meeting_id);
                     }
@@ -2282,12 +2347,24 @@ impl Run<'_, '_> {
                             "its recording file is missing: put it back where it was, then run \
                              the manifest again"
                         };
+                        let job_error = format!(
+                            "meeting {} has speaker centroids of {other}, not {}, and \
+                             cannot be re-embedded: {step}",
+                            hints.meeting_id, self.model
+                        );
                         let note = format!(
                             "meeting {}{named} has speaker centroids of {other}, not {}, and \
                              cannot be re-embedded: {step}",
                             hints.meeting_id, self.model
                         );
-                        outcome.unavailable.insert(job.id.clone(), note.clone());
+                        outcome.unavailable.insert(
+                            job.id.clone(),
+                            UnavailableCandidate {
+                                job: observed.clone(),
+                                checkpoint_mark,
+                                job_error,
+                            },
+                        );
                         summary.notes.push(note);
                         return Ok(());
                     }
@@ -2309,14 +2386,20 @@ impl Run<'_, '_> {
                              that model",
                             hints.meeting_id, self.model
                         );
-                        outcome.unavailable.insert(job.id.clone(), note.clone());
+                        outcome.unavailable.insert(
+                            job.id.clone(),
+                            UnavailableCandidate {
+                                job: observed.clone(),
+                                checkpoint_mark,
+                                job_error: note.clone(),
+                            },
+                        );
                         summary.notes.push(note);
                         return Ok(());
                     }
                     summary.rerun_requested = true;
                     summary.retry_reason = Some(BatchRetryReason::ReembedMeetings);
                     summary.reembed_meetings.push(hints.meeting_id.clone());
-                    outcome.reembed_requested.insert(job.id.clone());
                     summary.notes.push(format!(
                         "meeting {} has speaker centroids of {other}, not {}: not resolved \
                          yet; run the batch again to re-embed it with {} and resolve it",

@@ -529,11 +529,16 @@ impl OpenAiHttpProvider {
         let mut reply = reply_content(&self.http.id, &text, scope)?;
         check_reply(&mut reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.http.id)))?;
-        if !include_temperature {
-            self.temperature_unsupported.store(true, Ordering::Relaxed);
-        }
         if !structured {
             self.json_schema_unsupported.store(true, Ordering::Relaxed);
+        }
+        // Only cache `temperature_unsupported` when omitting `temperature`
+        // succeeded at the same response format we started with; falling back
+        // from `(json_schema, temp)` -> `(json_schema, no temp)` ->
+        // `(json_object, no temp)` only proves `json_schema` failed, so the
+        // next call probes `(json_object, temperature: 0)` once.
+        if !include_temperature && structured == use_structured {
+            self.temperature_unsupported.store(true, Ordering::Relaxed);
         }
         Ok(reply)
     }
@@ -1011,13 +1016,14 @@ pub(crate) mod tests {
         .into_bytes();
 
         for reject_status in [400u16, 422u16] {
+            // 1. Server rejects only `json_schema` and accepts `json_object`
+            // with `temperature: 0`: Call 1 falls back to `(json_object, no temp)`
+            // and caches only `json_schema_unsupported`, so Calls 2..3 keep
+            // `temperature: 0` with `json_object`.
             let (base, server) = serve_sequence(vec![
-                // Call 1: json_schema+temperature rejected -> json_schema without
-                // temperature rejected -> fallback json_object without temperature succeeds
                 (reject_status, String::new(), b"{}".to_vec()),
                 (reject_status, String::new(), b"{}".to_vec()),
                 (200, String::new(), ok_reply.clone()),
-                // Call 2 & Call 3 (e.g. map chunk 2 + reduce): skip json_schema and temperature
                 (200, String::new(), ok_reply.clone()),
                 (200, String::new(), ok_reply.clone()),
             ]);
@@ -1045,7 +1051,7 @@ pub(crate) mod tests {
             assert_eq!(
                 requests.len(),
                 5,
-                "status {reject_status}: 3 + 1 + 1 requests"
+                "status {reject_status} (schema-only): 3 + 1 + 1 requests"
             );
             assert!(requests[0].contains("\"json_schema\""));
             assert!(requests[0].contains("\"temperature\":0"));
@@ -1055,10 +1061,56 @@ pub(crate) mod tests {
             assert!(!requests[2].contains("\"temperature\""));
             assert!(requests[3].contains("\"json_object\""));
             assert!(!requests[3].contains("\"json_schema\""));
-            assert!(!requests[3].contains("\"temperature\""));
+            assert!(requests[3].contains("\"temperature\":0"));
             assert!(requests[4].contains("\"json_object\""));
             assert!(!requests[4].contains("\"json_schema\""));
+            assert!(requests[4].contains("\"temperature\":0"));
+
+            // 2. Server rejects both `json_schema` and `temperature: 0`:
+            // Call 1 caches `json_schema_unsupported`, Call 2 probes
+            // `(json_object, temp: 0)` once and caches `temperature_unsupported`,
+            // and Call 3 sends a single `(json_object, no temp)` request.
+            let (base, server) = serve_sequence(vec![
+                (reject_status, String::new(), b"{}".to_vec()),
+                (reject_status, String::new(), b"{}".to_vec()),
+                (200, String::new(), ok_reply.clone()),
+                (reject_status, String::new(), b"{}".to_vec()),
+                (200, String::new(), ok_reply.clone()),
+                (200, String::new(), ok_reply.clone()),
+            ]);
+            let cfg = ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+                ..Default::default()
+            };
+            let p =
+                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                    .unwrap();
+            for chunk in 0..3 {
+                let out = p
+                    .complete_json(
+                        &format!("synthetic both {chunk}"),
+                        &schema,
+                        Duration::from_secs(10),
+                    )
+                    .unwrap();
+                assert_eq!(out.value, json!({"summary": "ok"}));
+            }
+            let requests = server.join().unwrap();
+            assert_eq!(
+                requests.len(),
+                6,
+                "status {reject_status} (schema + temp): 3 + 2 + 1 requests"
+            );
+            assert!(requests[3].contains("\"json_object\""));
+            assert!(requests[3].contains("\"temperature\":0"));
+            assert!(requests[4].contains("\"json_object\""));
             assert!(!requests[4].contains("\"temperature\""));
+            assert!(requests[5].contains("\"json_object\""));
+            assert!(!requests[5].contains("\"json_schema\""));
+            assert!(!requests[5].contains("\"temperature\""));
         }
     }
 
@@ -1073,13 +1125,37 @@ pub(crate) mod tests {
 
         // Loopback server enforcing the reasoning-model rule: reject any body
         // containing `temperature` with HTTP 400, accept `json_schema` without it.
+        // Stoppable and deadline-bounded so an unexpected request count fails
+        // fast instead of hanging in `join()`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop_guard = StopOnDrop(stop.clone());
         let reply_for_thread = ok_reply.clone();
         let server = std::thread::spawn(move || {
             let mut bodies = Vec::new();
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !stop_server.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0usize;
                 loop {
@@ -1133,6 +1209,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(out.value, json!({"summary": "ok"}));
         }
+        stop.store(true, Ordering::Release);
         let bodies = server.join().unwrap();
         assert_eq!(
             bodies.len(),
