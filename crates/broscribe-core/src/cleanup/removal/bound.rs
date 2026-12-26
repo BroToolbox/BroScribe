@@ -236,6 +236,16 @@ impl Dir {
     pub fn unlink(&self, name: &OsStr, expected: Stamp) -> io::Result<()> {
         native::unlink(&self.0, name, expected)
     }
+
+    pub fn replace_file(
+        &self,
+        from: &OsStr,
+        to: &OsStr,
+        scratch_path: &Path,
+        target_path: &Path,
+    ) -> io::Result<()> {
+        native::replace_file(&self.0, from, to, scratch_path, target_path)
+    }
 }
 
 /// The volume and file number of an open file.
@@ -370,6 +380,16 @@ mod unix {
             AtFlags::empty()
         };
         Ok(fs::unlinkat(dir, name, flags)?)
+    }
+
+    pub(super) fn replace_file(
+        dir: &File,
+        from: &OsStr,
+        to: &OsStr,
+        _scratch_path: &Path,
+        _target_path: &Path,
+    ) -> io::Result<()> {
+        Ok(fs::renameat(dir, from, dir, to)?)
     }
 
     // Stat field widths differ between Unix ABIs.

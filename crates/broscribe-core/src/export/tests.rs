@@ -1260,3 +1260,78 @@ fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
         "replacing an empty directory at the same path must produce a new identity"
     );
 }
+
+#[test]
+fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_swap() {
+    use crate::cleanup::CheckedExportDir;
+    use std::ffi::OsStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let lib = tmp.path().join("lib");
+    let out = tmp.path().join("exports");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+
+    let checked = CheckedExportDir::open_outside(&data, &lib, &out).unwrap();
+    let name = OsStr::new("meeting.md");
+    checked.write_private_file(name, b"first version").unwrap();
+    assert_eq!(std::fs::read(out.join(name)).unwrap(), b"first version");
+
+    // Replacing an existing file overwrites atomically, keeps mode 0600, and
+    // leaves no hidden scratch files behind.
+    checked.write_private_file(name, b"second version").unwrap();
+    assert_eq!(std::fs::read(out.join(name)).unwrap(), b"second version");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(out.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let entries: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![name.to_os_string()]);
+
+    // Replacing a symlink at the destination leaf replaces the link itself
+    // rather than following it into a protected folder.
+    #[cfg(unix)]
+    {
+        let protected = lib.join("meeting.json");
+        std::fs::write(&protected, b"protected").unwrap();
+        let link = OsStr::new("link.md");
+        std::os::unix::fs::symlink(&protected, out.join(link)).unwrap();
+        checked.write_private_file(link, b"export bytes").unwrap();
+        assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+        assert!(
+            std::fs::symlink_metadata(out.join(link))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(out.join(link)).unwrap(), b"export bytes");
+    }
+
+    // Swapping the validated parent to a symlink into library or data_dir fails
+    // closed with `destination_changed` and leaves both protected roots untouched.
+    #[cfg(unix)]
+    for (label, protected_root) in [("library", &lib), ("data_dir", &data)] {
+        let swap_dir = tmp.path().join(format!("swap-replace-{label}"));
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        let pinned = CheckedExportDir::open_outside(&data, &lib, &swap_dir).unwrap();
+        let moved = tmp.path().join(format!("swap-replace-{label}-orig"));
+        std::fs::rename(&swap_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(protected_root, &swap_dir).unwrap();
+        let leaf = OsStr::new("redirected.md");
+        let err = pinned.write_private_file(leaf, b"private").unwrap_err();
+        assert_eq!(err.code(), "destination_changed", "{label}: {err}");
+        assert!(!protected_root.join(leaf).exists());
+        assert!(!moved.join(leaf).exists());
+    }
+}

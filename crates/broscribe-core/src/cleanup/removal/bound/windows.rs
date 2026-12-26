@@ -19,6 +19,20 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 pub(super) fn rename_noclobber(source: &Path, target: &Path) -> io::Result<()> {
+    rename_with(source, target, 0)
+}
+
+pub(super) fn replace_file(
+    _dir: &File,
+    _from: &OsStr,
+    _to: &OsStr,
+    source: &Path,
+    target: &Path,
+) -> io::Result<()> {
+    rename_with(source, target, MOVEFILE_REPLACE_EXISTING)
+}
+
+fn rename_with(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
     let wide = |path: &Path| -> io::Result<Vec<u16>> {
         let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
         if path.contains(&0) {
@@ -31,7 +45,7 @@ pub(super) fn rename_noclobber(source: &Path, target: &Path) -> io::Result<()> {
     let target = wide(target)?;
     // The scratch is already an ordinary file. Changing its attributes before
     // a failed rename would invalidate its verified change time on retry.
-    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

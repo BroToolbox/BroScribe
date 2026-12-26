@@ -228,16 +228,7 @@ fn write_clip(
         return Err(Error::InvalidInput("clip requires 0 <= start < end".into()));
     }
     let (checked_dir, name) = if ctx.request_library.is_some() {
-        let dest = super::export::mcp_export_path(ctx.data_dir(), lib.root(), path, "wav")?;
-        let parent = dest
-            .parent()
-            .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?
-            .to_path_buf();
-        let name = dest
-            .file_name()
-            .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?
-            .to_os_string();
-        (CheckedExportDir::open(parent)?, name)
+        super::export::mcp_export_destination(ctx.data_dir(), lib.root(), path, "wav")?
     } else {
         let name = path
             .file_name()

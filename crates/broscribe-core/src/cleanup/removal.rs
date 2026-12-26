@@ -2591,6 +2591,42 @@ impl PreparedFile {
         target_dir.sync().map_err(io)?;
         Ok(Some(identity))
     }
+
+    fn publish_replace(
+        &mut self,
+        dest: &Path,
+        target_name: &std::ffi::OsStr,
+        dir_identity: FileIdentity,
+    ) -> Result<()> {
+        let io = |e| Error::io_at(dest, e);
+        let current = Dir::open(&self.folder).map_err(|_| destination_changed())?;
+        if current.stamp().map_err(io)?.identity() != dir_identity {
+            return Err(destination_changed());
+        }
+        if current.entry(&self.name).map_err(io)? != self.stamp {
+            return Err(super::unproven(dest, "changed while copying"));
+        }
+        let Some(scratch) = self.scratch.as_mut() else {
+            return Err(Error::Internal("prepared file already published".into()));
+        };
+        if crate::ledger::handle_mark(dest, scratch.as_file_mut())? != self.mark {
+            return Err(super::unproven(dest, "changed while copying"));
+        }
+        let scratch = self.scratch.take().expect("checked above");
+        if let Err(error) = self
+            .dir
+            .replace_file(&self.name, target_name, scratch.path(), dest)
+        {
+            self.scratch = Some(scratch);
+            return Err(io(error));
+        }
+        drop(scratch);
+        if self.dir.entry(target_name).map_err(io)?.identity() != self.stamp.identity() {
+            return Err(super::unproven(dest, "changed while publishing"));
+        }
+        self.dir.sync().map_err(io)?;
+        Ok(())
+    }
 }
 
 impl Drop for PreparedFile {
@@ -2742,6 +2778,19 @@ impl CheckedExportDir {
         }
     }
 
+    fn reverify(&self, dest: &Path) -> Result<Dir> {
+        let current = Dir::open(&self.path).map_err(|_| destination_changed())?;
+        if current
+            .stamp()
+            .map_err(|e| Error::io_at(dest, e))?
+            .identity()
+            != self.stamp.identity()
+        {
+            return Err(destination_changed());
+        }
+        Ok(current)
+    }
+
     /// Re-verifies this exact directory still sits at `self.path` without
     /// following symlinks, then writes and publishes `name` atomically with
     /// no-clobber and directory sync (mode 0600 on Unix; destination folder
@@ -2750,19 +2799,35 @@ impl CheckedExportDir {
         validate_export_file_name(name)?;
         let dest = self.path.join(name);
         let io = |e| Error::io_at(&dest, e);
-        let changed = || Error::Service {
-            code: "destination_changed",
-            message: "The destination folder changed while saving the file.".into(),
-        };
-        let current = Dir::open(&self.path).map_err(|_| changed())?;
-        if current.stamp().map_err(io)?.identity() != self.stamp.identity() {
-            return Err(changed());
-        }
+        let current = self.reverify(&dest)?;
         publish_verified_file(current, &dest, |file| {
             file.write_all(bytes).map_err(io)?;
             Ok(crate::ledger::bytes_mark(bytes))
         })?;
         Ok(())
+    }
+
+    /// Re-verifies this exact directory still sits at `self.path` without
+    /// following symlinks, then writes and atomically replaces `name` through
+    /// the pinned directory handle with directory sync (mode 0600 on Unix;
+    /// destination folder permissions on Windows).
+    pub fn write_private_file(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
+        validate_export_file_name(name)?;
+        let dest = self.path.join(name);
+        let io = |e| Error::io_at(&dest, e);
+        let current = self.reverify(&dest)?;
+        let mut prepared = prepare_verified_file(current, &self.path, &dest, |file| {
+            file.write_all(bytes).map_err(io)?;
+            Ok(crate::ledger::bytes_mark(bytes))
+        })?;
+        prepared.publish_replace(&dest, name, self.stamp.identity())
+    }
+}
+
+fn destination_changed() -> Error {
+    Error::Service {
+        code: "destination_changed",
+        message: "The destination folder changed while saving the file.".into(),
     }
 }
 
