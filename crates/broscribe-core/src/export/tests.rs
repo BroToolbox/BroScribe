@@ -1313,9 +1313,10 @@ fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_s
         assert!(!moved.join(leaf).exists());
     }
 
-    // On Windows, `CheckedExportDir::open` refuses an ancestor junction even
+    // On Windows, `CheckedExportDir::open` refuses leaf and ancestor junctions
     // while permitting non-name-surrogate cloud folders, and `write_private_file`
-    // atomically replaces an existing file held open with delete sharing.
+    // atomically replaces open regular files (including 1-char names) while
+    // refusing pre-existing file symlinks.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -1335,6 +1336,31 @@ fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_s
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"after open");
 
+        // 1-code-unit filename must satisfy NT's minimum FILE_RENAME_INFORMATION length.
+        checked
+            .write_private_file(OsStr::new("x"), b"single-char")
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("x")).unwrap(), b"single-char");
+
+        let protected = lib.join("meeting.json");
+        std::fs::write(&protected, b"protected").unwrap();
+        let link_leaf = out.join("reparse-leaf.md");
+        if std::os::windows::fs::symlink_file(&protected, &link_leaf).is_ok() {
+            assert!(
+                checked
+                    .write_private_file(OsStr::new("reparse-leaf.md"), b"blocked")
+                    .is_err()
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_leaf)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+        }
+
+        std::fs::create_dir_all(out.join("nested")).unwrap();
         let junction = tmp.path().join("export-junction");
         let status = std::process::Command::new("cmd")
             .args([
@@ -1349,7 +1375,11 @@ fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_s
         if status.success() {
             assert!(
                 CheckedExportDir::open(junction.clone()).is_err(),
-                "CheckedExportDir::open must reject a Windows directory junction"
+                "CheckedExportDir::open must reject a leaf Windows directory junction"
+            );
+            assert!(
+                CheckedExportDir::open(junction.join("nested")).is_err(),
+                "CheckedExportDir::open must reject an intermediate ancestor junction"
             );
             let _ = std::fs::remove_dir(&junction);
         }

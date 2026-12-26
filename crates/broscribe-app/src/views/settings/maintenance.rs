@@ -1380,7 +1380,7 @@ fn preview_spec_in(
             ));
             let unreadable = answer["unreadable"].as_u64().unwrap_or(0);
             if unreadable > 0 {
-                spec.caveat = Some(line(
+                spec.changes.push(line(
                     "settings-summary-unreadable",
                     plural_in(locale, PluralKey::MaintenanceBulkUnreadable, unreadable),
                 ));
@@ -4307,7 +4307,7 @@ mod tests {
                 "after_save": {
                     "remote_search_provider": null,
                     "retention": {
-                        "dry_run": true, "policy": "keep", "recordings": 0,
+                        "dry_run": true, "policy": "days:7", "recordings": 2,
                         "kept_for_live_jobs": 0, "leftovers_removed": 0,
                         "due_dates_updated": 0, "enrollment_files_removed": 0,
                         "unreadable": 0, "unreadable_people": 0, "unreadable_jobs": 0,
@@ -4316,12 +4316,32 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(
+            preview_with_unreadable.changes.iter().any(|(id, text)| {
+                *id == gpui::ElementId::from("settings-summary-unreadable")
+                    && text == "1 meeting could not be read and was skipped."
+            }),
+            "{:?}",
+            preview_with_unreadable.changes
+        );
+        assert!(
+            preview_with_unreadable
+                .goes
+                .iter()
+                .any(|(_, text)| text.contains("2 recordings due")),
+            "{:?}",
+            preview_with_unreadable.goes
+        );
         assert_eq!(
             preview_with_unreadable
                 .caveat
                 .as_ref()
-                .map(|(_, text)| text.as_str()),
-            Some("1 meeting could not be read and was skipped.")
+                .map(|(id, text)| (id, text.as_str())),
+            Some((
+                &gpui::ElementId::from("settings-follow-up-backups"),
+                ssd_caveat_in(Locale::EnUs)
+            )),
+            "unreadable count must not overwrite the retention SSD/backup caveat"
         );
     }
 }
