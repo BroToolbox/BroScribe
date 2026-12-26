@@ -19,9 +19,9 @@ use crate::audio_ring::{
 use crate::default_nodes::DefaultNodes;
 use crate::mic_watch::MicWatch;
 use crate::pipewire_error::{
-    CLOCK_MONITOR, RetiredProxies, TargetIdentity, is_bound_sink_class, mic_error_is_fatal,
-    node_matches_target, note_core_error, reaped_monitors, select_target_identity, stale_monitors,
-    startup_ready,
+    ActiveNegotiations, CLOCK_MONITOR, RetiredProxies, TargetIdentity, is_bound_sink_class,
+    mic_error_is_fatal, node_matches_target, note_core_error, reaped_monitors,
+    select_target_identity, stale_monitors, startup_ready,
 };
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
@@ -386,6 +386,8 @@ struct Node {
     properties: HashMap<String, String>,
     /// `None` until PipeWire reports the node's state.
     running: Option<bool>,
+    /// Monotonic local generation assigned on each PipeWire registry addition.
+    generation: u64,
 }
 type BoundProxies = Rc<RefCell<HashSet<u32>>>;
 type HeldBinding = (Rc<Cell<bool>>, Box<dyn std::any::Any>);
@@ -442,6 +444,7 @@ impl Graph {
         let (d, removed_defaults) = (defaults.clone(), defaults.clone());
         let (b, br) = (bindings.clone(), bindings.clone());
         let (rg_retiring, rr_retiring) = (retiring.clone(), retiring.clone());
+        let next_generation = Cell::new(0u64);
         let r = registry.clone();
         let listener = registry
             .add_listener_local()
@@ -506,6 +509,8 @@ impl Graph {
                         }
                     }
                     pw::types::ObjectType::Node => {
+                        let generation = next_generation.get().wrapping_add(1);
+                        next_generation.set(generation);
                         let props = properties
                             .iter()
                             .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -515,6 +520,7 @@ impl Graph {
                             Node {
                                 properties: props,
                                 running: None,
+                                generation,
                             },
                         );
                         if let Ok(node) = r.bind::<pw::node::Node, _>(global) {
@@ -962,6 +968,7 @@ fn capture_targets(
         }
         let identity = select_target_identity(
             *id,
+            node.generation,
             &node.properties,
             nodes
                 .iter()
@@ -1104,7 +1111,7 @@ struct Monitor {
 impl Monitor {
     fn new(
         core: &pw::core::CoreRc,
-        target_object: Option<&str>,
+        clock_sink: Option<&str>,
         target: Option<TargetIdentity>,
         record: bool,
         clock: bool,
@@ -1114,7 +1121,7 @@ impl Monitor {
         if clock {
             props.insert("node.always-process", "true");
         }
-        if let Some(target_object) = target_object {
+        if let Some(target_object) = target.as_ref().map(TargetIdentity::as_str).or(clock_sink) {
             props.insert("target.object", target_object);
         }
         let stream = pw::stream::StreamRc::new(core.clone(), "BroScribe system capture", props)
@@ -1334,7 +1341,9 @@ fn system_worker(
     });
     let mut mixer = Mixer::new(ClockAnchor::monotonic()?);
     let mut announced = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
+    let mut active_negotiations = ActiveNegotiations::default();
     let mut graph_revision = u64::MAX;
     // A graph or route error also ends a segment. Preserve its valid tail.
     let capture = (|| -> Result<()> {
@@ -1369,7 +1378,7 @@ fn system_worker(
                     if let std::collections::hash_map::Entry::Vacant(entry) = monitors.entry(id) {
                         entry.insert(Monitor::new(
                             &core,
-                            Some(target.as_str()),
+                            None,
                             Some(target),
                             true,
                             false,
@@ -1389,7 +1398,10 @@ fn system_worker(
                     .collect();
                 let nodes = graph.nodes.borrow();
                 reaped_monitors(&failed, |id, target| {
-                    node_matches_target(target, nodes.get(&id).map(|n| &n.properties))
+                    node_matches_target(
+                        target,
+                        nodes.get(&id).map(|n| (n.generation, &n.properties)),
+                    )
                 })
             };
             let mut decision = classify_failed(&monitors);
@@ -1425,29 +1437,54 @@ fn system_worker(
             {
                 break;
             }
-            let configured = {
-                let nodes = graph.nodes.borrow();
-                startup_ready(
-                    monitors.iter().map(|(&id, m)| {
-                        (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
-                    }),
-                    |id, target| {
-                        let node = nodes.get(&id)?;
-                        node_matches_target(target, Some(&node.properties)).then_some(node.running)
-                    },
-                )
-            };
-            if !announced && configured {
-                ready
-                    .send(Ok(()))
-                    .map_err(|e| crate::platform_error("starting system capture", e))?;
-                announced = true;
-            }
-            if !announced && Instant::now() >= deadline {
-                return Err(crate::platform_error(
-                    "starting system capture",
-                    "PipeWire format negotiation timed out",
-                ));
+            if announced {
+                let now = Instant::now();
+                let timed_out = {
+                    let nodes = graph.nodes.borrow();
+                    active_negotiations.check(
+                        monitors.iter().map(|(&id, m)| {
+                            (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
+                        }),
+                        |id, target| {
+                            let node = nodes.get(&id)?;
+                            node_matches_target(target, Some((node.generation, &node.properties)))
+                                .then_some(node.running)
+                        },
+                        now,
+                        NEGOTIATION_TIMEOUT,
+                    )
+                };
+                if timed_out.is_some() {
+                    return Err(crate::platform_error(
+                        "capturing system audio",
+                        "PipeWire active stream format negotiation timed out",
+                    ));
+                }
+            } else {
+                let configured = {
+                    let nodes = graph.nodes.borrow();
+                    startup_ready(
+                        monitors.iter().map(|(&id, m)| {
+                            (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
+                        }),
+                        |id, target| {
+                            let node = nodes.get(&id)?;
+                            node_matches_target(target, Some((node.generation, &node.properties)))
+                                .then_some(node.running)
+                        },
+                    )
+                };
+                if configured {
+                    ready
+                        .send(Ok(()))
+                        .map_err(|e| crate::platform_error("starting system capture", e))?;
+                    announced = true;
+                } else if Instant::now() >= deadline {
+                    return Err(crate::platform_error(
+                        "starting system capture",
+                        "PipeWire format negotiation timed out",
+                    ));
+                }
             }
             mixer.drain_system(
                 &clock,
@@ -1541,10 +1578,12 @@ mod tests {
         let source = Node {
             properties: HashMap::from([("media.class".into(), "Audio/Source".into())]),
             running: Some(true),
+            generation: 1,
         };
         let anonymous = Node {
             properties: HashMap::from([("media.class".into(), "Stream/Input/Audio".into())]),
             running: Some(true),
+            generation: 2,
         };
         let mut identified = anonymous.clone();
         identified
@@ -1582,6 +1621,7 @@ mod tests {
             Node {
                 properties: all.map(|(k, v)| (k.to_string(), v.to_string())).collect(),
                 running: Some(true),
+                generation: 0,
             }
         };
         let mut nodes = HashMap::from([1, 2, 3].map(|id| (id, stream("Audio/Source", &[]))));
@@ -1653,6 +1693,7 @@ mod tests {
         Node {
             properties,
             running: Some(true),
+            generation: 0,
         }
     }
 

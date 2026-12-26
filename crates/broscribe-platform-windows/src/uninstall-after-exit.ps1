@@ -587,6 +587,26 @@ function Get-TaskTier($task) {
   return 0
 }
 
+function Get-TaskRoleRank($task) {
+  if ($task.kind -ne 'file') { return 0 }
+  $name = [IO.Path]::GetFileName($task.path)
+  $parent = [IO.Path]::GetDirectoryName($task.path)
+  $inPartial = $parent -and ([IO.Path]::GetFileName($parent) -eq '.partial')
+  if ($inPartial) {
+    if ($name -eq '.entries.json') { return 1 }
+    return 0
+  }
+  if ($name -eq '.verified') { return 1 }
+  return 0
+}
+
+function Sort-CleanupTasks($tasks) {
+  return @($tasks | Sort-Object `
+    { Get-TaskTier $_ }, `
+    { -($_.path.Split([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Length) }, `
+    { Get-TaskRoleRank $_ })
+}
+
 function Remove-Owned($folder, $kind, $skip) {
   if ($null -eq (Attributes $folder)) { return }
   if (!(Has-Type $folder $true)) { $kept.Add($folder); return }
@@ -599,11 +619,10 @@ function Remove-Owned($folder, $kind, $skip) {
       $keptParents.Add($parent)
     }
   }
-  # Delete payloads and trees before ownership records, and empty directories
-  # deepest first, so a locked payload never leaves an orphaned file behind on retry.
-  $ordered = @($tasks | Sort-Object `
-    { Get-TaskTier $_ }, `
-    { -($_.path.Split([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Length) })
+  # Delete payloads and trees before ownership records (and dependent sibling
+  # records before the markers that prove them), and empty directories deepest
+  # first, so a locked entry never leaves an orphaned file behind on retry.
+  $ordered = Sort-CleanupTasks $tasks
   Clear-ModelMoves $folder $ordered
   foreach ($task in $ordered) {
     if ($task.kind -eq 'file' -and (Has-Type $task.path $false)) {

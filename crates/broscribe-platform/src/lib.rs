@@ -73,6 +73,8 @@ pub use system::{
     LoginRegistrationGuard, Notifier, ProcessUsage, RegisteredProfile, ResourceUsage, SecretStore,
     SettingsPane, SystemInfo, SystemSettingsOpener,
 };
+#[doc(hidden)]
+pub use tracing;
 pub use trust::{TlsTrust, TrustStore};
 pub use ui::{
     AX_ROLES, AX_TRANSIENT, AnnouncementPriority, Announcer, AppUiReader, AxChange,

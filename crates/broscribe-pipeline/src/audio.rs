@@ -603,11 +603,11 @@ fn decode_checked<S: PcmSink>(
     emitted_s: impl Fn(&S) -> Option<f64>,
 ) -> Result<(S, MediaInfo, bool)> {
     let mut sink = new();
-    let info = match index {
-        None => chain.decode(path, &mut sink)?,
-        Some(i) => chain.decode_track(path, i, &mut sink)?,
+    let (info, used_decoder) = match index {
+        None => chain.decode_with_name(path, &mut sink)?,
+        Some(i) => chain.decode_track_with_name(path, i, &mut sink)?,
     };
-    if duration_mismatch(emitted_s(&sink), info.duration_s) {
+    if used_decoder != FfmpegDecoder::NAME && duration_mismatch(emitted_s(&sink), info.duration_s) {
         match chain
             .0
             .iter()
@@ -818,6 +818,43 @@ mod tests {
         let chain = DecoderChain::new(vec![Box::new(LyingDecoder)]);
         let d = decode_16k(&chain, Path::new("/tmp/x.m4a")).unwrap();
         assert_eq!(d.samples.len(), 16_000);
+
+        // When ffmpeg already produced the first result (e.g. a track with a
+        // leading offset shorter than the container duration), do not re-run it.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingFfmpeg(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl MediaDecoder for CountingFfmpeg {
+            fn name(&self) -> &str {
+                FfmpegDecoder::NAME
+            }
+            fn probe(&self, _: &Path) -> Result<MediaInfo> {
+                unreachable!()
+            }
+            fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+                self.decode_track(path, 0, sink)
+            }
+            fn decode_track(
+                &self,
+                _: &Path,
+                _: usize,
+                sink: &mut dyn PcmSink,
+            ) -> Result<MediaInfo> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sink.format(16_000)?;
+                sink.samples(&[0.1; 16_000])?;
+                Ok(MediaInfo {
+                    sample_rate: 16_000,
+                    channels: 1,
+                    duration_s: Some(2.0),
+                    container: "matroska".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let chain = DecoderChain::new(vec![Box::new(CountingFfmpeg(calls.clone()))]);
+        let d = decode_16k(&chain, Path::new("/tmp/x.mkv")).unwrap();
+        assert!(!d.redecoded_with_ffmpeg);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

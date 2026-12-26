@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// PipeWire's core proxy id (`PW_ID_CORE`).
 pub(crate) const CORE_ID: u32 = 0;
@@ -13,27 +14,32 @@ pub(crate) const CLOCK_MONITOR: u32 = u32::MAX;
 
 /// Stable target identifier passed to PipeWire's `target.object` property:
 /// `object.serial` (preferred, monotonic per PipeWire server lifetime) or an
-/// unambiguous `node.name`. Never a numeric global node ID, which PipeWire
-/// reuses across streams.
+/// unambiguous `node.name` paired with the local registry addition generation
+/// so consecutive generations of a serial-less player under the same numeric
+/// node ID and name are still distinguished. Never a numeric global node ID,
+/// which PipeWire reuses across streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetIdentity {
     Serial(String),
-    Name(String),
+    Name { name: String, generation: u64 },
 }
 
 impl TargetIdentity {
     pub(crate) fn as_str(&self) -> &str {
         match self {
-            Self::Serial(value) | Self::Name(value) => value.as_str(),
+            Self::Serial(value) => value.as_str(),
+            Self::Name { name, .. } => name.as_str(),
         }
     }
 }
 
 /// Chooses the `target.object` identity for playback node `id`: `object.serial`
-/// if present and non-empty, else `node.name` only when no other node in the
-/// graph shares that name.
+/// if present and non-empty, else `node.name` (tagged with the node's monotonic
+/// local registry `generation`) only when no other node in the graph shares
+/// that name.
 pub(crate) fn select_target_identity<'a>(
     id: u32,
+    generation: u64,
     properties: &HashMap<String, String>,
     all_nodes: impl IntoIterator<Item = (u32, &'a HashMap<String, String>)>,
 ) -> Option<TargetIdentity> {
@@ -44,24 +50,28 @@ pub(crate) fn select_target_identity<'a>(
     let unique = all_nodes.into_iter().all(|(other_id, other)| {
         other_id == id || other.get("node.name").map(String::as_str) != Some(name.as_str())
     });
-    unique.then(|| TargetIdentity::Name(name.clone()))
+    unique.then(|| TargetIdentity::Name {
+        name: name.clone(),
+        generation,
+    })
 }
 
 /// Whether the graph node currently occupying a numeric ID still has the same
 /// target identity as a previously attached monitor.
 pub(crate) fn node_matches_target(
     target: &TargetIdentity,
-    properties: Option<&HashMap<String, String>>,
+    node: Option<(u64, &HashMap<String, String>)>,
 ) -> bool {
-    let Some(properties) = properties else {
+    let Some((node_generation, properties)) = node else {
         return false;
     };
     match target {
         TargetIdentity::Serial(serial) => {
             properties.get("object.serial").map(String::as_str) == Some(serial.as_str())
         }
-        TargetIdentity::Name(name) => {
-            properties.get("object.serial").is_none_or(String::is_empty)
+        TargetIdentity::Name { name, generation } => {
+            node_generation == *generation
+                && properties.get("object.serial").is_none_or(String::is_empty)
                 && properties.get("node.name").map(String::as_str) == Some(name.as_str())
         }
     }
@@ -127,6 +137,54 @@ pub(crate) fn startup_ready<'a>(
         }
     }
     clock_ready
+}
+
+/// Tracks per-app monitors whose matching target is active (`Running`) after
+/// initial startup announcement without having negotiated a format yet.
+/// Dormant/paused targets stay passive; entries clear on negotiation, pause,
+/// removal, or target replacement, and persistent failure of an active target
+/// returns its node ID once `timeout` elapses.
+#[derive(Default)]
+pub(crate) struct ActiveNegotiations {
+    pending: HashMap<u32, (TargetIdentity, Instant)>,
+}
+
+impl ActiveNegotiations {
+    pub(crate) fn check<'a>(
+        &mut self,
+        monitors: impl IntoIterator<Item = (u32, Option<&'a TargetIdentity>, bool)>,
+        target_running: impl Fn(u32, &TargetIdentity) -> Option<Option<bool>>,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<u32> {
+        let mut active = HashSet::new();
+        let mut expired: Option<u32> = None;
+        for (id, target, negotiated) in monitors {
+            if id == CLOCK_MONITOR || negotiated {
+                continue;
+            }
+            let Some(target) = target else {
+                continue;
+            };
+            if target_running(id, target) != Some(Some(true)) {
+                continue;
+            }
+            active.insert(id);
+            let deadline = match self.pending.get(&id) {
+                Some((prev, deadline)) if prev == target => *deadline,
+                _ => {
+                    let deadline = now + timeout;
+                    self.pending.insert(id, (target.clone(), deadline));
+                    deadline
+                }
+            };
+            if now >= deadline {
+                expired = Some(expired.map_or(id, |prev| prev.min(id)));
+            }
+        }
+        self.pending.retain(|id, _| active.contains(id));
+        expired
+    }
 }
 
 /// Only `Audio/Sink` proxies are tracked as bound: their `-ENOENT`/`-ESTALE`
@@ -438,23 +496,26 @@ mod tests {
         let refs = || all.iter().map(|(&id, p)| (id, p));
 
         assert_eq!(
-            select_target_identity(10, &all[&10], refs()),
+            select_target_identity(10, 1, &all[&10], refs()),
             Some(TargetIdentity::Serial("501".into()))
         );
         assert_eq!(
-            select_target_identity(11, &all[&11], refs()),
-            Some(TargetIdentity::Name("unique-player".into()))
+            select_target_identity(11, 2, &all[&11], refs()),
+            Some(TargetIdentity::Name {
+                name: "unique-player".into(),
+                generation: 2,
+            })
         );
         // Ambiguous node.name or missing serial+name must fail explicitly (no global ID fallback).
-        assert_eq!(select_target_identity(12, &all[&12], refs()), None);
-        assert_eq!(select_target_identity(14, &all[&14], refs()), None);
+        assert_eq!(select_target_identity(12, 3, &all[&12], refs()), None);
+        assert_eq!(select_target_identity(14, 4, &all[&14], refs()), None);
 
         // Node ID 10 is reused by a new stream with serial 600 before reconciliation.
         let old_gen = TargetIdentity::Serial("501".into());
         let new_gen = TargetIdentity::Serial("600".into());
         let new_props = props(&[("object.serial", "600"), ("node.name", "zoom")]);
-        assert!(!node_matches_target(&old_gen, Some(&new_props)));
-        assert!(node_matches_target(&new_gen, Some(&new_props)));
+        assert!(!node_matches_target(&old_gen, Some((10, &new_props))));
+        assert!(node_matches_target(&new_gen, Some((10, &new_props))));
 
         let targets = HashMap::from([(10, new_gen.clone())]);
         assert_eq!(
@@ -465,7 +526,7 @@ mod tests {
 
         // Old monitor failing after ID 10 was reused is reaped rather than treated as live loss.
         let present = |id: u32, target: &TargetIdentity| {
-            let current = (id == 10).then_some(&new_props);
+            let current = (id == 10).then_some((10, &new_props));
             node_matches_target(target, current)
         };
         assert_eq!(
@@ -478,6 +539,163 @@ mod tests {
         assert_eq!(
             reaped_monitors(&[(CLOCK_MONITOR, None)], present),
             Err(CLOCK_MONITOR)
+        );
+
+        // Serial-less fallback: a player reopening under the SAME numeric ID
+        // and SAME `node.name` gets a new local registry generation, so the
+        // old monitor is reaped cleanly instead of treated as live loss while
+        // `target.object` still uses the verified `node.name`.
+        let name_props = props(&[("node.name", "unique-player")]);
+        let gen1 = select_target_identity(11, 20, &name_props, [(11, &name_props)]).unwrap();
+        let gen2 = select_target_identity(11, 21, &name_props, [(11, &name_props)]).unwrap();
+        assert_eq!(gen1.as_str(), "unique-player");
+        assert_eq!(gen2.as_str(), "unique-player");
+        assert_ne!(gen1, gen2);
+        assert!(!node_matches_target(&gen1, Some((21, &name_props))));
+        assert!(node_matches_target(&gen2, Some((21, &name_props))));
+        let name_targets = HashMap::from([(11, gen2.clone())]);
+        assert_eq!(
+            stale_monitors([(CLOCK_MONITOR, None), (11, Some(&gen1))], &name_targets),
+            vec![11]
+        );
+        let name_present = |id: u32, target: &TargetIdentity| {
+            let current = (id == 11).then_some((21, &name_props));
+            node_matches_target(target, current)
+        };
+        assert_eq!(
+            reaped_monitors(&[(11, Some(&gen1))], name_present),
+            Ok(vec![11])
+        );
+        assert_eq!(reaped_monitors(&[(11, Some(&gen2))], name_present), Err(11));
+    }
+
+    #[test]
+    fn active_negotiations_bound_resumed_targets_and_clear_on_negotiate_pause_remove_or_replace() {
+        let mut tracker = ActiveNegotiations::default();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let paused_id = TargetIdentity::Serial("201".into());
+        let replaced_id = TargetIdentity::Serial("202".into());
+
+        // Dormant paused monitor stays passive forever without arming a timeout.
+        let paused = |id: u32, target: &TargetIdentity| {
+            (id == 20 && target == &paused_id).then_some(Some(false))
+        };
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                paused,
+                t0,
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                paused,
+                t0 + Duration::from_secs(60),
+                timeout,
+            ),
+            None
+        );
+
+        // Once the paused source resumes to Running without negotiating, a
+        // bounded deadline starts.
+        let running = |id: u32, target: &TargetIdentity| {
+            (id == 20 && target == &paused_id).then_some(Some(true))
+        };
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                running,
+                t0,
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                running,
+                t0 + Duration::from_secs(4),
+                timeout,
+            ),
+            None
+        );
+        // Pausing again clears the armed deadline so a later resume gets a fresh window.
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                paused,
+                t0 + Duration::from_secs(4),
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), false)],
+                running,
+                t0 + Duration::from_secs(6),
+                timeout,
+            ),
+            None
+        );
+        // Negotiating before the fresh deadline clears it cleanly.
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (20, Some(&paused_id), true)],
+                running,
+                t0 + Duration::from_secs(10),
+                timeout,
+            ),
+            None
+        );
+
+        // Target replacement resets the deadline for the new target identity.
+        let t1 = t0 + Duration::from_secs(20);
+        assert_eq!(
+            tracker.check([(20, Some(&paused_id), false)], running, t1, timeout),
+            None
+        );
+        let running_replaced = |id: u32, target: &TargetIdentity| {
+            (id == 20 && target == &replaced_id).then_some(Some(true))
+        };
+        assert_eq!(
+            tracker.check(
+                [(20, Some(&replaced_id), false)],
+                running_replaced,
+                t1 + Duration::from_secs(4),
+                timeout,
+            ),
+            None
+        );
+        // Removal clears the deadline too.
+        assert_eq!(
+            tracker.check(
+                std::iter::empty::<(u32, Option<&TargetIdentity>, bool)>(),
+                running_replaced,
+                t1 + Duration::from_secs(6),
+                timeout,
+            ),
+            None
+        );
+
+        // Persistent unnegotiated Running target expires once `timeout` elapses.
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(
+            tracker.check([(20, Some(&paused_id), false)], running, t2, timeout),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(20, Some(&paused_id), false)],
+                running,
+                t2 + timeout,
+                timeout,
+            ),
+            Some(20)
         );
     }
 }

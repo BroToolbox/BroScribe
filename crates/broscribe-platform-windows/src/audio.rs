@@ -112,10 +112,16 @@ fn start_worker(
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            broscribe_platform::priority::raise_capture_thread(
+            if let Err(error) = broscribe_platform::ProcessPriority::set_current_thread(
                 &crate::native::WinProcessPriority,
-                &thread_name,
-            );
+                broscribe_platform::PriorityClass::Capture,
+            ) {
+                broscribe_platform::tracing::warn!(
+                    thread = %thread_name,
+                    %error,
+                    "capture worker priority unavailable"
+                );
+            }
             if let Err(e) = run(worker_state.clone(), tx.clone()) {
                 let _ = tx.try_send(Err(crate::error("starting audio capture", &e)));
                 worker_state.fail(e);

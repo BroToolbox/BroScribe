@@ -601,6 +601,10 @@ pub struct Cleanup {
     pub kept: Vec<PathBuf>,
 }
 
+fn same_name(a: &str, b: &str, ignore_case: bool) -> bool {
+    a == b || (ignore_case && a.eq_ignore_ascii_case(b))
+}
+
 fn is_ownership_record(path: &Path, ignore_case: bool) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -620,12 +624,35 @@ fn is_ownership_record(path: &Path, ignore_case: bool) -> bool {
     ];
     records
         .iter()
-        .any(|record| name == *record || (ignore_case && name.eq_ignore_ascii_case(record)))
+        .any(|record| same_name(name, record, ignore_case))
+}
+
+/// Tie-breaker within tier 1 at equal path depth:
+/// - Inside `.partial/`: delete `.verified` before `.entries.json`, because
+///   `.partial/.entries.json` is what proves ownership of staged files.
+/// - At the model root: delete `.entries.json` before `.verified`, because
+///   `.verified` is what proves ownership of the leftover published
+///   `.entries.json` after an interrupted publication.
+fn ownership_record_role_rank(path: &Path, ignore_case: bool) -> u8 {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return 0;
+    };
+    let in_partial = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|parent| parent.to_str())
+        .is_some_and(|parent| same_name(parent, ".partial", ignore_case));
+    if in_partial {
+        u8::from(same_name(name, MODEL_PARTIAL_RECORD, ignore_case))
+    } else {
+        u8::from(same_name(name, ".verified", ignore_case))
+    }
 }
 
 /// Orders deletions so payloads and trees go first (deepest first), ownership
 /// records stay on disk until every dependent file they identify is gone
-/// (deepest first), and empty directories are removed last (deepest first).
+/// (deepest first, with sibling role tie-breaking), and empty directories are
+/// removed last (deepest first).
 fn sort_cleanup_tasks(tasks: &mut [(PathBuf, Task)], ignore_case: bool) {
     tasks.sort_by_key(|(path, task)| {
         let tier = match task {
@@ -633,7 +660,16 @@ fn sort_cleanup_tasks(tasks: &mut [(PathBuf, Task)], ignore_case: bool) {
             Task::File { .. } if is_ownership_record(path, ignore_case) => 1u8,
             _ => 0u8,
         };
-        (tier, std::cmp::Reverse(path.components().count()))
+        let role_rank = if tier == 1 {
+            ownership_record_role_rank(path, ignore_case)
+        } else {
+            0
+        };
+        (
+            tier,
+            std::cmp::Reverse(path.components().count()),
+            role_rank,
+        )
     });
 }
 
@@ -2086,5 +2122,90 @@ mod parity {
         assert!(retried_data.changed);
         assert!(!model_dir.exists());
         assert!(!data_root.exists());
+    }
+
+    #[test]
+    fn interrupted_model_publication_deletes_sibling_records_in_dependency_order() {
+        let setup = |root: &Path| {
+            let model_dir = root.join("models/pub-model");
+            let partial = model_dir.join(".partial");
+            std::fs::create_dir_all(&partial).unwrap();
+            std::fs::write(model_dir.join("weights.bin"), b"published weights").unwrap();
+            std::fs::write(
+                model_dir.join(".verified"),
+                serde_json::to_vec(&json!({
+                    "id": "pub-model",
+                    "files": [{ "path": "weights.bin" }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            // Leftover root `.entries.json` from an interrupted publication:
+            // recognized only while sibling `.verified` is still present.
+            std::fs::write(
+                model_dir.join(MODEL_PARTIAL_RECORD),
+                serde_json::to_vec(&json!({
+                    "id": "pub-model",
+                    "files": ["weights.bin", ".verified"],
+                    "dirs": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            // Staged `.partial/.verified` is recognized only while sibling
+            // `.partial/.entries.json` is still present.
+            std::fs::write(partial.join("staged.bin"), b"staged weights").unwrap();
+            std::fs::write(partial.join(".verified"), b"{}").unwrap();
+            ModelPartialEntries {
+                id: "pub-model".into(),
+                files: vec!["staged.bin".into(), ".verified".into()],
+                dirs: Vec::new(),
+                sources: Vec::new(),
+                moved: Vec::new(),
+            }
+            .save(&partial)
+            .unwrap();
+            model_dir
+        };
+
+        for stop_at in [
+            ".partial/.verified",
+            ".partial/.entries.json",
+            "pub-model/.entries.json",
+            "pub-model/.verified",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let model_dir = setup(dir.path());
+            let mut plan = plan_cleanup(dir.path(), &SHAPES["data"], &[], false, false).unwrap();
+            sort_cleanup_tasks(&mut plan.1, false);
+            let pos = |suffix: &str| {
+                plan.1
+                    .iter()
+                    .position(|(p, _)| p.ends_with(suffix))
+                    .unwrap_or_else(|| panic!("missing task for {suffix}"))
+            };
+            assert!(pos(".partial/staged.bin") < pos(".partial/.verified"));
+            assert!(pos(".partial/.verified") < pos(".partial/.entries.json"));
+            assert!(pos(".partial/.entries.json") < pos("pub-model/.entries.json"));
+            assert!(pos("weights.bin") < pos("pub-model/.entries.json"));
+            assert!(pos("pub-model/.entries.json") < pos("pub-model/.verified"));
+
+            let stop_idx = pos(stop_at);
+            finish_cleanup(
+                dir.path(),
+                (Cleanup::default(), plan.1[..stop_idx].to_vec()),
+                true,
+            )
+            .unwrap();
+            // Retrying from scratch after stopping at `stop_at` must recognize
+            // and remove every remaining record with zero foreign stragglers.
+            let retried = clean(dir.path(), "data", true, &[], false).unwrap();
+            assert!(
+                retried.kept.is_empty(),
+                "stop_at={stop_at} left kept={:?}",
+                retried.kept
+            );
+            assert!(!model_dir.exists(), "stop_at={stop_at} left model dir");
+        }
     }
 }

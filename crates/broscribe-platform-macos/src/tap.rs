@@ -31,8 +31,8 @@ const RING_SECONDS: usize = 2;
 const BLOCK_CAPACITY: usize = 2_048;
 const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
 // Property listeners (kAudioHardwarePropertyProcessObjectList, default output,
-// rate, alive, tap format) set `ring.refresh` immediately on change; this
-// interval is only a belt-and-suspenders safety poll.
+// rate, alive, tap format) bump their static listener slot counters immediately
+// on change; this interval is only a belt-and-suspenders safety poll.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const OVERFLOW: u8 = 1;
 const FORMAT_CHANGED: u8 = 2;
@@ -49,6 +49,7 @@ const SLOT_RESERVED: usize = usize::MAX;
 
 struct ListenerSlot {
     token: AtomicUsize,
+    in_flight: AtomicUsize,
     route_generation: AtomicU64,
     process_list_generation: AtomicU64,
 }
@@ -57,6 +58,7 @@ impl ListenerSlot {
     const fn new() -> Self {
         Self {
             token: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             route_generation: AtomicU64::new(0),
             process_list_generation: AtomicU64::new(0),
         }
@@ -83,11 +85,22 @@ impl ListenerSlotLease {
         for offset in 0..LISTENER_SLOT_COUNT {
             let index = (start + offset) % LISTENER_SLOT_COUNT;
             let slot = &LISTENER_SLOTS[index];
+            if slot.in_flight.load(Ordering::Acquire) != 0 {
+                continue;
+            }
             if slot
                 .token
-                .compare_exchange(0, SLOT_RESERVED, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(0, SLOT_RESERVED, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
             {
+                // Re-check `in_flight` under SeqCst after reserving the slot so
+                // a callback from a prior tap that passed its token check before
+                // teardown can never still write into this slot once we snapshot
+                // its baseline counters.
+                if slot.in_flight.load(Ordering::SeqCst) != 0 {
+                    slot.token.store(0, Ordering::Release);
+                    continue;
+                }
                 let route_gen = slot.route_generation.load(Ordering::Acquire);
                 let proc_gen = slot.process_list_generation.load(Ordering::Acquire);
                 slot.token.store(token, Ordering::Release);
@@ -99,6 +112,15 @@ impl ListenerSlotLease {
         ))
     }
 
+    fn deactivate(&self) {
+        let _ = LISTENER_SLOTS[self.index].token.compare_exchange(
+            self.token,
+            SLOT_RESERVED,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
+    }
+
     fn process_list_generation(&self) -> u64 {
         LISTENER_SLOTS[self.index]
             .process_list_generation
@@ -108,12 +130,16 @@ impl ListenerSlotLease {
 
 impl Drop for ListenerSlotLease {
     fn drop(&mut self) {
-        let _ = LISTENER_SLOTS[self.index].token.compare_exchange(
-            self.token,
-            0,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+        let slot = &LISTENER_SLOTS[self.index];
+        if slot
+            .token
+            .compare_exchange(self.token, 0, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            let _ =
+                slot.token
+                    .compare_exchange(SLOT_RESERVED, 0, Ordering::Release, Ordering::Relaxed);
+        }
     }
 }
 
@@ -411,12 +437,30 @@ unsafe extern "C-unwind" fn property_changed(
     if token == 0 || token == SLOT_RESERVED || count == 0 {
         return 0;
     }
-    let Some(slot) = LISTENER_SLOTS
-        .iter()
-        .find(|slot| slot.token.load(Ordering::Acquire) == token)
-    else {
+    let mut matched = None;
+    for slot in &LISTENER_SLOTS {
+        if slot.token.load(Ordering::Acquire) != token {
+            continue;
+        }
+        // Pin `in_flight` before re-checking `token` under SeqCst so `claim()`
+        // cannot hand this slot to a later tap until this callback exits.
+        slot.in_flight.fetch_add(1, Ordering::SeqCst);
+        if slot.token.load(Ordering::SeqCst) == token {
+            matched = Some(slot);
+            break;
+        }
+        slot.in_flight.fetch_sub(1, Ordering::Release);
+    }
+    let Some(slot) = matched else {
         return 0;
     };
+    struct InFlightGuard<'a>(&'a ListenerSlot);
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+    let _in_flight = InFlightGuard(slot);
     let addresses = unsafe { std::slice::from_raw_parts(addresses.as_ptr(), count as usize) };
     for address in addresses {
         if address.mSelector == kAudioHardwarePropertyProcessObjectList {
@@ -776,9 +820,12 @@ impl NativeTap {
         }
         self.closed = true;
         let mut first_error = None;
-        // Stop matching our opaque token first so late HAL callbacks become
-        // harmless no-ops, then unregister every HAL listener.
-        let _ = self.listener_slot.take();
+        // Stop matching our opaque token while keeping the slot reserved so
+        // late HAL callbacks become no-ops and no later tap can claim this slot
+        // until we have latched `route_changed()` and disarmed the ring.
+        if let Some(slot) = self.listener_slot.as_ref() {
+            slot.deactivate();
+        }
         if let Some(mut listeners) = self.listeners.take() {
             listeners.close();
         }
@@ -796,12 +843,13 @@ impl NativeTap {
                 "unregistering system-audio IOProc",
             );
         }
-        // Latch any route failure reported before teardown, then disarm so a
-        // later session reusing the slot cannot affect this finished ring.
+        // Latch any route failure reported before teardown, disarm the ring,
+        // and only then release the static slot for future sessions.
         if self.ring.route_changed() {
             self.ring.fail(ROUTE_CHANGED);
         }
         self.ring.disarm_route();
+        let _ = self.listener_slot.take();
         if self.device != 0 {
             remember_error(
                 &mut first_error,
@@ -1259,6 +1307,53 @@ mod tests {
         deliver(&second_ring, 480, 2_000);
         assert!(second_ring.pop(48_000).is_some());
         assert_eq!(second_ring.failure.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn in_flight_callback_prevents_slot_reuse_until_it_exits() {
+        let first_token = 0x2222_0001usize;
+        let (first_lease, _, _) = ListenerSlotLease::claim(first_token).unwrap();
+        let busy_index = first_lease.index;
+
+        // Simulate a callback for tap A that matched `first_token` and pinned
+        // `in_flight` right before tap A deactivated and dropped its lease.
+        LISTENER_SLOTS[busy_index]
+            .in_flight
+            .fetch_add(1, Ordering::SeqCst);
+        first_lease.deactivate();
+        drop(first_lease);
+
+        // Sweeping across all slots must never hand `busy_index` to a later tap
+        // while callback A is still in flight.
+        let mut active_ring = None;
+        let mut active_lease = None;
+        for step in 0..(LISTENER_SLOT_COUNT * 2) {
+            let token = 0x2222_1000usize + step;
+            let (lease, route_gen, _) = ListenerSlotLease::claim(token).unwrap();
+            assert_ne!(
+                lease.index, busy_index,
+                "slot {busy_index} was reused while callback A was still in flight"
+            );
+            if step == 0 {
+                let ring = TapRing::new(48_000);
+                ring.arm_route(lease.index, route_gen);
+                active_ring = Some(ring);
+                active_lease = Some(lease);
+            }
+        }
+
+        // Callback A now finishes incrementing its own retired slot's counter
+        // and exits; no active tap's route state may be disturbed.
+        LISTENER_SLOTS[busy_index]
+            .route_generation
+            .fetch_add(1, Ordering::Release);
+        LISTENER_SLOTS[busy_index]
+            .in_flight
+            .fetch_sub(1, Ordering::Release);
+
+        let active_ring = active_ring.unwrap();
+        assert!(!active_ring.route_changed());
+        drop(active_lease);
     }
     #[test]
     #[ignore = "hardware/TCC: run only on an otherwise silent system; plays a generated 3 s tone, never meeting audio"]

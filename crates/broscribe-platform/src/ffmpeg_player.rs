@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::bounded::output_within;
 use crate::ffmpeg_decoder::{file_url, find_binary};
+use crate::media::MAX_PLAUSIBLE_DURATION_S;
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_audio_file, check_range, playback_cache_changed,
@@ -105,6 +106,7 @@ impl FfplayPlayer {
         cache_file: Option<File>,
         from_s: f64,
         end_s: Option<f64>,
+        duration_s: Option<f64>,
         start_time_s: Option<f64>,
         rate: f32,
     ) -> Result<Child> {
@@ -125,6 +127,7 @@ impl FfplayPlayer {
             tracks,
             from_s,
             end_s,
+            duration_s,
             start_time_s,
             rate,
             cache_file.is_some(),
@@ -268,11 +271,13 @@ fn parse_probe(stdout: &[u8]) -> Result<ProbedPlayback> {
 
 /// Arguments for playing the absolute audio stream indices `tracks` of `path` from `from_s`,
 /// stopping at `end_s`.
+#[allow(clippy::too_many_arguments)]
 fn ffplay_args(
     path: &Path,
     tracks: &[usize],
     from_s: f64,
     end_s: Option<f64>,
+    duration_s: Option<f64>,
     start_time_s: Option<f64>,
     rate: f32,
     verified_cache: bool,
@@ -309,11 +314,18 @@ fn ffplay_args(
         let file = escape_filter_value(&path.to_string_lossy());
         // `amovie`'s `sp` seeks relative to container `start_time` (coarse to the
         // preceding cluster/keyframe), while decoded frames retain container PTS.
-        // Trim each branch to the requested media timestamp, rebase every branch
-        // to the shared seek origin, and fill gaps/late starts with silence so
-        // `amix` preserves per-track alignment.
-        let origin_s = start_time_s.filter(|t| t.is_finite()).unwrap_or(0.0) + from_s;
-        let origin_end_s = duration.map(|d| origin_s + d);
+        // Trim each branch to the requested media timestamp (and bound unbounded
+        // mixes by `duration_s + 1 s` when known so trailing corrupt jumps cannot
+        // expand unboundedly), rebase every branch to the shared seek origin, and
+        // fill gaps >= 100 ms / late starts with silence so `amix` keeps alignment
+        // without hard-trimming small container jitter.
+        let base_s = start_time_s.filter(|t| t.is_finite()).unwrap_or(0.0);
+        let origin_s = base_s + from_s;
+        let origin_end_s = duration.map(|d| origin_s + d).or_else(|| {
+            duration_s
+                .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
+                .map(|d| (base_s + d + 1.0).max(origin_s))
+        });
         let mut graph = String::new();
         for (i, stream_index) in tracks.iter().enumerate() {
             graph.push_str(&format!(
@@ -323,7 +335,7 @@ fn ffplay_args(
                 graph.push_str(&format!(":end={end:.3}"));
             }
             graph.push_str(&format!(
-                ",asetpts=PTS-({origin_s:.3})/TB,aresample=async=1:min_hard_comp=0.002:first_pts=0[a{i}];"
+                ",asetpts=PTS-({origin_s:.3})/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a{i}];"
             ));
         }
         for i in 0..tracks.len() {
@@ -524,6 +536,7 @@ impl AudioPlayer for FfplayPlayer {
             .as_ref()
             .map(|cache| cache.clone_if_current().ok_or_else(playback_cache_changed))
             .transpose()?;
+        let duration_s = prepared.duration_s();
         let start_time_s = prepared.start_time_s();
         let child = self.spawn(
             prepared.path(),
@@ -531,6 +544,7 @@ impl AudioPlayer for FfplayPlayer {
             cache_file,
             start_s,
             end_s,
+            duration_s,
             start_time_s,
             rate,
         )?;
@@ -540,7 +554,7 @@ impl AudioPlayer for FfplayPlayer {
             cache,
             tracks,
             end_s,
-            duration_s: prepared.duration_s(),
+            duration_s,
             start_time_s,
             rate,
             state: Playback::Running {
@@ -572,6 +586,7 @@ impl AudioPlayer for FfplayPlayer {
                     current.restart_file()?,
                     from_s,
                     None,
+                    current.duration_s,
                     current.start_time_s,
                     rate,
                 )?;
@@ -624,6 +639,7 @@ impl AudioPlayer for FfplayPlayer {
             current.restart_file()?,
             at_s,
             current.end_s,
+            current.duration_s,
             current.start_time_s,
             current.rate,
         )?;
@@ -831,6 +847,7 @@ mod tests {
             2.5,
             Some(4.0),
             None,
+            None,
             1.0,
             false,
         ));
@@ -848,23 +865,42 @@ mod tests {
             1.0,
             None,
             None,
+            None,
             1.0,
             false,
         ));
         let graph = args.last().unwrap();
         assert!(args.contains(&"lavfi".to_string()));
         assert!(graph.contains(
-            ":si=1:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.002:first_pts=0[a0];"
+            ":si=1:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
         ));
         assert!(graph.contains(
-            ":si=2:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.002:first_pts=0[a1];"
+            ":si=2:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a1];"
         ));
         assert!(graph.ends_with("[a0][a1]amix=inputs=2:normalize=0[out0]"));
+        // Unbounded playback with known container duration caps `atrim:end` before
+        // `aresample` so trailing corrupt jumps cannot expand unboundedly.
+        let unbounded_known = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(10.0),
+            Some(5.0),
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(unbounded_known.contains(
+            ":si=1:sp=1.000,atrim=start=6.000:end=16.000,asetpts=PTS-(6.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
+        ));
         let args = ffplay_args(
             Path::new("/a.m4a"),
             &[1, 2],
             1.0,
             Some(1.3),
+            Some(10.0),
             Some(5.0),
             1.0,
             false,
@@ -897,6 +933,7 @@ mod tests {
                             tracks: &[usize],
                             from_s: f64,
                             end_s: Option<f64>,
+                            duration_s: Option<f64>,
                             start_time_s: Option<f64>,
                             rate: f32|
          -> Vec<f32> {
@@ -905,6 +942,7 @@ mod tests {
                 tracks,
                 from_s,
                 end_s,
+                duration_s,
                 start_time_s,
                 rate,
                 false,
@@ -980,6 +1018,7 @@ mod tests {
             &probed.tracks,
             12.4,
             Some(14.4),
+            probed.duration_s,
             probed.start_time_s,
             1.0,
         );
@@ -990,7 +1029,15 @@ mod tests {
         );
 
         // Resume at 12.4 s and rate change to 1.5x (unbounded) must also align cleanly.
-        let fast = render_graph(&mkv, &probed.tracks, 12.4, None, probed.start_time_s, 1.5);
+        let fast = render_graph(
+            &mkv,
+            &probed.tracks,
+            12.4,
+            None,
+            probed.duration_s,
+            probed.start_time_s,
+            1.5,
+        );
         let fast_onset = first_tone_s(&fast).expect("tone must be present after rate change");
         assert!(
             (fast_onset - (0.10 / 1.5)).abs() < 0.03,
@@ -1030,6 +1077,7 @@ mod tests {
             &probed_gap.tracks,
             0.0,
             Some(4.0),
+            probed_gap.duration_s,
             probed_gap.start_time_s,
             1.0,
         );
@@ -1045,6 +1093,7 @@ mod tests {
             &probed_gap.tracks,
             1.5,
             Some(3.5),
+            probed_gap.duration_s,
             probed_gap.start_time_s,
             1.0,
         );
@@ -1321,6 +1370,7 @@ mod tests {
                 &[0],
                 Some(File::open(&wav).unwrap()),
                 0.,
+                None,
                 None,
                 None,
                 1.,

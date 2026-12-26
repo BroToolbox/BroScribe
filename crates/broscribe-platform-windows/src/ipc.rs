@@ -8,6 +8,7 @@ use std::{
     io::{self, Read, Write},
     mem::size_of,
     os::windows::io::RawHandle,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -393,8 +394,49 @@ pub fn write_nonblocking(handle: RawHandle, bytes: &[u8]) -> io::Result<usize> {
     write_handle(HANDLE(handle), bytes)
 }
 
+/// Maximum time `WM_ENDSESSION` waits for orderly shutdown (`daemon.finish()`)
+/// before returning control to Windows.
+const SESSION_END_GRACE: Duration = Duration::from_secs(5);
+
+struct EndState {
+    ended: bool,
+    done: bool,
+}
+
+struct SessionEndShared {
+    /// Valid `HWND` while the hidden window exists; cleared under this lock in
+    /// `WM_NCDESTROY` so `Drop` never posts `WM_CLOSE` to a destroyed or
+    /// recycled handle.
+    live_hwnd: Mutex<Option<usize>>,
+    state: Mutex<EndState>,
+    done_cv: Condvar,
+}
+
+impl SessionEndShared {
+    fn mark_done(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.done = true;
+        self.done_cv.notify_all();
+    }
+}
+
+/// Completion handle handed to the `WM_ENDSESSION` callback. Keep it alive
+/// until orderly shutdown (stopping capture, flushing audio journals, closing
+/// state) finishes; dropping it releases `WM_ENDSESSION` so Windows can finish
+/// ending the session.
+pub struct SessionEndAck {
+    shared: Arc<SessionEndShared>,
+}
+
+impl Drop for SessionEndAck {
+    fn drop(&mut self) {
+        self.shared.mark_done();
+    }
+}
+
 struct SessionEndState {
-    on_end: Option<Box<dyn FnOnce() + Send>>,
+    on_end: Option<Box<dyn FnOnce(SessionEndAck) + Send>>,
+    shared: Arc<SessionEndShared>,
 }
 
 /// Hidden top-level Win32 window on a dedicated message-pump thread that
@@ -403,21 +445,32 @@ struct SessionEndState {
 /// GUI-subsystem executables (`broscribed.exe`) do not receive
 /// `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` without an attached console;
 /// Windows notifies top-level windows via `WM_QUERYENDSESSION` / `WM_ENDSESSION`
-/// instead. Dropping the watcher posts `WM_CLOSE` and joins the thread cleanly.
+/// instead. Dropping the watcher posts `WM_CLOSE` and joins the thread cleanly
+/// on normal exit, while leaving an in-progress `WM_ENDSESSION` handler blocked
+/// until its [`SessionEndAck`] is dropped.
 pub struct SessionEndWatcher {
-    hwnd: usize,
+    shared: Arc<SessionEndShared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SessionEndWatcher {
-    pub fn start(on_end: impl FnOnce() + Send + 'static) -> io::Result<Self> {
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<usize>>(1);
+    pub fn start(on_end: impl FnOnce(SessionEndAck) + Send + 'static) -> io::Result<Self> {
+        let shared = Arc::new(SessionEndShared {
+            live_hwnd: Mutex::new(None),
+            state: Mutex::new(EndState {
+                ended: false,
+                done: false,
+            }),
+            done_cv: Condvar::new(),
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("broscribe-session-end".into())
-            .spawn(move || session_end_thread(Box::new(on_end), ready_tx))?;
+            .spawn(move || session_end_thread(Box::new(on_end), thread_shared, ready_tx))?;
         match ready_rx.recv() {
-            Ok(Ok(hwnd)) => Ok(Self {
-                hwnd,
+            Ok(Ok(())) => Ok(Self {
+                shared,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -437,15 +490,37 @@ impl SessionEndWatcher {
 impl Drop for SessionEndWatcher {
     fn drop(&mut self) {
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        if self.hwnd != 0 {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(self.hwnd as *mut c_void)),
-                    WM_CLOSE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.ended {
+                // `WM_ENDSESSION` already fired and is waiting for `SessionEndAck`
+                // to be dropped once `daemon.finish()` completes. Never mark done,
+                // post `WM_CLOSE`, or join here (which would release Windows early
+                // or deadlock the shutdown caller).
+                return;
+            }
+            state.done = true;
+            self.shared.done_cv.notify_all();
+        }
+        {
+            // Hold `live_hwnd` across the asynchronous `PostMessageW` so
+            // `WM_NCDESTROY` cannot finish destroying and recycling this `HWND`
+            // underneath us.
+            let hwnd = self
+                .shared
+                .live_hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(raw_hwnd) = *hwnd {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(raw_hwnd as *mut c_void)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -454,8 +529,9 @@ impl Drop for SessionEndWatcher {
 }
 
 fn session_end_thread(
-    on_end: Box<dyn FnOnce() + Send>,
-    ready: std::sync::mpsc::SyncSender<io::Result<usize>>,
+    on_end: Box<dyn FnOnce(SessionEndAck) + Send>,
+    shared: Arc<SessionEndShared>,
+    ready: std::sync::mpsc::SyncSender<io::Result<()>>,
 ) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -485,6 +561,7 @@ fn session_end_thread(
     }
     let mut init: Option<Box<SessionEndState>> = Some(Box::new(SessionEndState {
         on_end: Some(on_end),
+        shared: Arc::clone(&shared),
     }));
     // Must be a hidden top-level window (not HWND_MESSAGE) so Windows delivers
     // `WM_QUERYENDSESSION` and `WM_ENDSESSION` broadcasts on logoff/shutdown.
@@ -510,7 +587,8 @@ fn session_end_thread(
             return;
         }
     };
-    if ready.send(Ok(hwnd.0 as usize)).is_err() {
+    *shared.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as usize);
+    if ready.send(Ok(())).is_err() {
         let _ = unsafe { DestroyWindow(hwnd) };
         return;
     }
@@ -520,7 +598,14 @@ fn session_end_thread(
             let _ = DispatchMessageW(&msg);
         }
     }
-    let _ = unsafe { DestroyWindow(hwnd) };
+    let still_live = shared
+        .live_hwnd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if still_live {
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 }
 
 unsafe extern "system" fn session_end_wnd_proc(
@@ -563,11 +648,33 @@ unsafe extern "system" fn session_end_wnd_proc(
                 let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SessionEndState;
                 if !raw.is_null() {
                     // SAFETY: valid on this window's thread until `WM_NCDESTROY`.
-                    if let Some(on_end) = unsafe { (*raw).on_end.take() } {
-                        on_end();
+                    let (shared, on_end) =
+                        unsafe { (Arc::clone(&(*raw).shared), (*raw).on_end.take()) };
+                    let already_done = {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.done {
+                            true
+                        } else {
+                            state.ended = true;
+                            false
+                        }
+                    };
+                    if !already_done && let Some(on_end) = on_end {
+                        on_end(SessionEndAck {
+                            shared: Arc::clone(&shared),
+                        });
+                        // Keep `WM_ENDSESSION` blocked (bounded) until the agent
+                        // finishes stopping capture/flushing journals and drops
+                        // `SessionEndAck`.
+                        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = shared
+                            .done_cv
+                            .wait_timeout_while(state, SESSION_END_GRACE, |s| !s.done);
                     }
                 }
-                let _ = unsafe { DestroyWindow(hwnd) };
+                // Stop the message pump after returning from `WM_ENDSESSION`;
+                // `session_end_thread` destroys the window once `GetMessageW` exits.
+                unsafe { PostQuitMessage(0) };
             }
             Some(LRESULT(0))
         }
@@ -579,7 +686,15 @@ unsafe extern "system" fn session_end_wnd_proc(
             let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SessionEndState;
             if !raw.is_null() {
                 // SAFETY: USERDATA owned this single Box allocation.
-                unsafe { drop(Box::from_raw(raw)) };
+                let state = unsafe { Box::from_raw(raw) };
+                // Clear `live_hwnd` before returning from `WM_NCDESTROY` so
+                // user32 cannot recycle this handle while `Drop` still holds it.
+                *state
+                    .shared
+                    .live_hwnd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                drop(state);
             }
             unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))
@@ -596,30 +711,35 @@ unsafe extern "system" fn session_end_wnd_proc(
 mod tests {
     use super::*;
     use std::sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
 
     #[test]
-    fn session_end_watcher_handles_query_cancelled_and_confirmed_end_session() {
+    fn session_end_watcher_handles_query_cancelled_and_waits_for_ack_on_confirmed_end_session() {
         use windows::Win32::UI::WindowsAndMessaging::{
             SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
         };
 
         // Dropping an idle watcher destroys the hidden window and joins cleanly.
-        let idle = SessionEndWatcher::start(|| {}).unwrap();
+        let idle = SessionEndWatcher::start(|_ack| {}).unwrap();
         drop(idle);
 
         let fired = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let flag = Arc::clone(&fired);
-        let watcher = SessionEndWatcher::start(move || {
+        let watcher = SessionEndWatcher::start(move |ack| {
             flag.store(true, Ordering::Release);
-            let _ = tx.send(());
+            let _ = ack_tx.send(ack);
         })
         .unwrap();
-        let hwnd = HWND(watcher.hwnd as *mut c_void);
+        let raw_hwnd = watcher
+            .shared
+            .live_hwnd
+            .lock()
+            .unwrap()
+            .expect("live session-end HWND");
+        let hwnd = HWND(raw_hwnd as *mut c_void);
 
         // WM_QUERYENDSESSION consents (returns 1) without triggering shutdown.
         let consent =
@@ -631,11 +751,42 @@ mod tests {
         let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
         assert!(!fired.load(Ordering::Acquire));
 
-        // WM_ENDSESSION with wParam != 0 fires the shutdown callback.
-        let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0))) };
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("WM_ENDSESSION should trigger shutdown callback");
+        // WM_ENDSESSION with wParam != 0 delivers `SessionEndAck` and stays
+        // blocked until the ack is dropped, even after `SessionEndWatcher`
+        // itself is dropped by `termination()`.
+        let (returned_tx, returned_rx) = mpsc::sync_channel(1);
+        let sender = std::thread::spawn(move || {
+            let target = HWND(raw_hwnd as *mut c_void);
+            let _ =
+                unsafe { SendMessageW(target, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0))) };
+            let _ = returned_tx.send(());
+        });
+
+        let ack = ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("WM_ENDSESSION should deliver SessionEndAck");
         assert!(fired.load(Ordering::Acquire));
+        assert!(
+            returned_rx
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "WM_ENDSESSION returned before SessionEndAck was dropped"
+        );
+
+        // Dropping the watcher must neither deadlock nor release WM_ENDSESSION.
         drop(watcher);
+        assert!(
+            returned_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "dropping SessionEndWatcher prematurely released WM_ENDSESSION"
+        );
+
+        // Dropping `ack` (matching `daemon.finish()` completing) releases it promptly.
+        drop(ack);
+        returned_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WM_ENDSESSION should return once SessionEndAck drops");
+        sender.join().unwrap();
     }
 }

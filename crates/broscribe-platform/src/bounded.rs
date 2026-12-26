@@ -205,7 +205,6 @@ mod tests {
     #[test]
     fn quick_tools_return_their_output() {
         let mut command = test_binary();
-        hide_console_window(&mut command);
         command.args([
             "--list",
             "--exact",

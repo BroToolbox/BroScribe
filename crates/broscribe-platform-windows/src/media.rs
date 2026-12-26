@@ -179,7 +179,7 @@ impl MediaDecoder for WinMediaDecoder {
             };
             loop {
                 let mut flags = 0;
-                let mut timestamp = 0i64;
+                let mut timestamp = i64::MIN;
                 let mut sample = None;
                 source
                     .reader
@@ -196,18 +196,21 @@ impl MediaDecoder for WinMediaDecoder {
                     return Err(Error::Decode("audio format changed within source".into()));
                 }
                 if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 && formatted {
-                    let pts =
-                        frame_position_rounded(timestamp, HNS_PER_SECOND, source.info.sample_rate);
+                    let pts = (timestamp != i64::MIN)
+                        .then_some(timestamp)
+                        .and_then(|hns| {
+                            frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
+                        });
                     let gap = timeline.gap_before(pts)?;
                     emit_silence(sink, gap, &mut mono)?;
-                    timeline.advance(pts, 0);
+                    timeline.advance(pts, gap, 0);
                 }
                 if let Some(sample) = sample {
                     ensure_format(sink, &mut formatted)?;
                     let pts = sample
                         .GetSampleTime()
                         .ok()
-                        .or_else(|| (timestamp > 0).then_some(timestamp))
+                        .or_else(|| (timestamp != i64::MIN).then_some(timestamp))
                         .and_then(|hns| {
                             frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
                         });
@@ -247,7 +250,7 @@ impl MediaDecoder for WinMediaDecoder {
                         .map_err(|e| crate::error("unlocking decoded audio", e));
                     result?;
                     unlock?;
-                    timeline.advance(pts, mono.len());
+                    timeline.advance(pts, gap, mono.len());
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     break;

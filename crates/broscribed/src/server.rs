@@ -39,10 +39,15 @@ pub async fn serve(daemon: Daemon, mut listener: Listener) -> io::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
     let termination = termination_signal();
     tokio::pin!(termination);
+    let mut termination_guard = None;
     loop {
         tokio::select! {
             () = daemon.shared.shutdown.wait() => break,
-            () = &mut termination => { daemon.trigger_shutdown(); break; }
+            guard = &mut termination => {
+                termination_guard = Some(guard);
+                daemon.trigger_shutdown();
+                break;
+            }
             connection = accept_retry(&mut listener, async |l: &mut Listener| l.accept().await) => {
                 let d = daemon.clone();
                 connections.spawn(async move { let _ = serve_connection(d, connection).await; });
@@ -54,6 +59,9 @@ pub async fn serve(daemon: Daemon, mut listener: Listener) -> io::Result<()> {
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     drop(listener);
+    if let Some(guard) = termination_guard {
+        guard.release();
+    }
     Ok(())
 }
 
@@ -65,10 +73,14 @@ pub async fn serve_control(mut listener: Listener, build: Option<AgentBuild>) ->
     let mut connections = tokio::task::JoinSet::new();
     let termination = termination_signal();
     tokio::pin!(termination);
+    let mut termination_guard = None;
     loop {
         tokio::select! {
             () = shutdown.wait() => break,
-            () = &mut termination => break,
+            guard = &mut termination => {
+                termination_guard = Some(guard);
+                break;
+            }
             connection = accept_retry(&mut listener, async |l: &mut Listener| l.accept().await) => {
                 let shutdown = shutdown.clone();
                 let build = build.clone();
@@ -82,12 +94,16 @@ pub async fn serve_control(mut listener: Listener, build: Option<AgentBuild>) ->
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     drop(listener);
+    if let Some(guard) = termination_guard {
+        guard.release();
+    }
     Ok(())
 }
 
-async fn termination_signal() {
-    if ipc::termination().await.is_err() {
-        std::future::pending::<()>().await;
+async fn termination_signal() -> ipc::TerminationGuard {
+    match ipc::termination().await {
+        Ok(guard) => guard,
+        Err(_) => std::future::pending().await,
     }
 }
 

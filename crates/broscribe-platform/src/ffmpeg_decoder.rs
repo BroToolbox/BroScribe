@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::media::{MAX_INJECTED_SILENCE_S, MAX_PLAUSIBLE_DURATION_S};
 use crate::symphonia_decoder::parse_media_date;
 use crate::{Error, MediaDecoder, MediaInfo, PcmSink, Result};
 
@@ -37,59 +38,30 @@ const PROBE_ENTRIES: &str = "stream=codec_type,sample_rate,channels,duration\
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_MAX_OUTPUT: usize = 1 << 20;
 
+/// Hard stdout safety ceiling (24 hours) when container duration is absent or
+/// implausibly large, independent of stderr log flushing.
+const MAX_UNKNOWN_DURATION_DECODE_S: f64 = 24.0 * 3600.0;
+
 /// Drains `reader` through EOF and returns at most the last `cap` bytes,
 /// bounding intermediate buffering to at most `2 * cap + 8 KiB` so noisy
 /// subprocesses cannot grow memory without bound.
-pub(crate) fn drain_tail(reader: impl Read, cap: usize) -> Vec<u8> {
-    drain_stderr_and_count_silence(reader, cap, None)
-}
-
-/// Drains `reader` through EOF, returning at most the last `cap` bytes while
-/// optionally counting frames of silence inserted by `aresample=async=1`
-/// (`libswresample`) into `silence_frames`.
-fn drain_stderr_and_count_silence(
-    mut reader: impl Read,
-    cap: usize,
-    silence_frames: Option<&AtomicU64>,
-) -> Vec<u8> {
+pub(crate) fn drain_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
     let mut buf = Vec::new();
-    let mut line = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                if let Some(counter) = silence_frames {
-                    for &b in &chunk[..n] {
-                        if b == b'\n' || b == b'\r' {
-                            if let Ok(text) = std::str::from_utf8(&line)
-                                && let Some(added) = parse_swr_silence_line(text)
-                            {
-                                counter.fetch_add(added, Ordering::Release);
-                            }
-                            line.clear();
-                        } else if line.len() < 512 {
-                            line.push(b);
-                        }
-                    }
-                }
-                if cap > 0 {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > cap.saturating_mul(2) {
-                        let drop = buf.len() - cap;
-                        buf.drain(..drop);
-                    }
+            Ok(n) if cap > 0 => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap.saturating_mul(2) {
+                    let drop = buf.len() - cap;
+                    buf.drain(..drop);
                 }
             }
+            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
-    }
-    if let Some(counter) = silence_frames
-        && let Ok(text) = std::str::from_utf8(&line)
-        && let Some(added) = parse_swr_silence_line(text)
-    {
-        counter.fetch_add(added, Ordering::Release);
     }
     if buf.len() > cap {
         let drop = buf.len() - cap;
@@ -98,19 +70,233 @@ fn drain_stderr_and_count_silence(
     buf
 }
 
-fn parse_swr_silence_line(line: &str) -> Option<u64> {
-    let (_, after_swr) = line.split_once("[SWR @")?;
-    let (_, after_adding) = after_swr.split_once("] adding ")?;
-    let count = after_adding.strip_suffix(" audio samples of silence")?;
-    count.parse::<u64>().ok()
+#[derive(Default)]
+struct SwrCounters {
+    silence: AtomicU64,
+    discarded: AtomicU64,
 }
 
-/// Upper bound on decoded frames when `aresample` inserts silence for gaps:
-/// declared track duration plus 1 s, matching `MacDecoder`'s timeline bound.
-fn decode_max_frames(duration_s: Option<f64>, rate: u32) -> Option<u64> {
-    let dur = duration_s.filter(|d| d.is_finite() && *d >= 0.0)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwrEvent {
+    AddedSilence(u64),
+    Discarded(u64),
+}
+
+/// Strips a single FFmpeg AVClass context prefix `[Name @ <hex>] ` at column 0
+/// (accepting both Unix `0x...` and Windows MSVC `0000...` `%p` pointers).
+fn strip_av_context<'a>(s: &'a str, expected_name: Option<&str>) -> Option<&'a str> {
+    let rest = s.strip_prefix('[')?;
+    let (name, rest) = rest.split_once(" @ ")?;
+    if let Some(expected) = expected_name {
+        if name != expected {
+            return None;
+        }
+    } else if name.is_empty()
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'#' | b'/' | b':' | b'.')
+        })
+    {
+        return None;
+    }
+    let (addr, rest) = rest.split_once("] ")?;
+    let hex = addr
+        .strip_prefix("0x")
+        .or_else(|| addr.strip_prefix("0X"))
+        .unwrap_or(addr);
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Strictly matches FFmpeg `-v repeat+level+verbose` libswresample log records
+/// anchored at column 0 so `[info]` metadata tags can never spoof loss counts.
+fn parse_swr_line(line: &str) -> Option<SwrEvent> {
+    let after_swr = if let Some(after_swr) = strip_av_context(line, Some("SWR")) {
+        after_swr
+    } else {
+        let after_filter = strip_av_context(line, None)?;
+        strip_av_context(after_filter, Some("SWR"))?
+    };
+    let msg = after_swr.strip_prefix("[verbose] ")?;
+    if let Some(count) = msg
+        .strip_prefix("adding ")
+        .and_then(|s| s.strip_suffix(" audio samples of silence"))
+    {
+        return count.parse::<u64>().ok().map(SwrEvent::AddedSilence);
+    }
+    if let Some(count) = msg
+        .strip_prefix("discarding ")
+        .and_then(|s| s.strip_suffix(" audio samples"))
+    {
+        return count.parse::<u64>().ok().map(SwrEvent::Discarded);
+    }
+    None
+}
+
+/// Extracts the FFmpeg `+level` tag after zero or more `[Class @ addr] `
+/// prefixes. Untagged lines (such as multi-line metadata continuations or OS
+/// loader messages) return `None`.
+fn ffmpeg_log_level(mut line: &str) -> Option<&'static str> {
+    while let Some(rest) = strip_av_context(line, None) {
+        line = rest;
+    }
+    [
+        "panic", "fatal", "error", "warning", "info", "verbose", "debug",
+    ]
+    .into_iter()
+    .find(|&tag| {
+        line.strip_prefix('[')
+            .and_then(|s| s.strip_prefix(tag))
+            .is_some_and(|s| s.starts_with("] "))
+    })
+}
+
+fn push_bounded(buf: &mut Vec<u8>, line: &[u8], cap: usize) {
+    if cap == 0 || line.is_empty() {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(line);
+    if buf.len() > cap.saturating_mul(2) {
+        let drop = buf.len() - cap;
+        buf.drain(..drop);
+    }
+}
+
+/// Drains FFmpeg `-v repeat+level+verbose` stderr through EOF, counting
+/// `aresample` silence/discard records while keeping only error diagnostics
+/// (never `[info]` input-dump metadata or `[verbose]` setup noise) in the
+/// returned tail.
+fn drain_ffmpeg_stderr(mut reader: impl Read, cap: usize, counters: &SwrCounters) -> Vec<u8> {
+    let mut error_tail = Vec::new();
+    let mut fallback_tail = Vec::new();
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 8 * 1024];
+    let mut last_level: Option<&'static str> = None;
+
+    let mut process_line = |raw: &[u8]| {
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return;
+        };
+        let trimmed = text.trim_end_matches('\r');
+        if let Some(event) = parse_swr_line(trimmed) {
+            match event {
+                SwrEvent::AddedSilence(n) => {
+                    counters.silence.fetch_add(n, Ordering::Release);
+                }
+                SwrEvent::Discarded(n) => {
+                    counters.discarded.fetch_add(n, Ordering::Release);
+                }
+            }
+        }
+        let detected = ffmpeg_log_level(trimmed);
+        if let Some(level) = detected {
+            last_level = Some(level);
+        }
+        match detected.or(last_level) {
+            Some("panic" | "fatal" | "error") => {
+                push_bounded(&mut error_tail, trimmed.as_bytes(), cap);
+            }
+            Some("warning") | None => {
+                push_bounded(&mut fallback_tail, trimmed.as_bytes(), cap);
+            }
+            Some(_) => {}
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !line.is_empty() {
+                            process_line(&line);
+                            line.clear();
+                        }
+                    } else if line.len() < 512 {
+                        line.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !line.is_empty() {
+        process_line(&line);
+    }
+    let mut out = if !error_tail.is_empty() {
+        error_tail
+    } else {
+        fallback_tail
+    };
+    if out.len() > cap {
+        let drop = out.len() - cap;
+        out.drain(..drop);
+    }
+    out
+}
+
+/// Upper bound on plausible declared track frames (+ 1 s) when validating
+/// silence jumps, guarded against huge/corrupt `duration_s` values.
+fn declared_max_frames(duration_s: Option<f64>, rate: u32) -> Option<u64> {
+    let dur =
+        duration_s.filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)?;
     let max = (dur * f64::from(rate)).ceil() + f64::from(rate);
     (max.is_finite() && max <= u64::MAX as f64).then_some(max as u64)
+}
+
+#[derive(Clone, Copy)]
+struct DecodeBounds {
+    declared_max: Option<u64>,
+    max_injected: u64,
+    hard_limit: u64,
+}
+
+impl DecodeBounds {
+    fn new(duration_s: Option<f64>, rate: u32) -> Self {
+        let declared_max = declared_max_frames(duration_s, rate);
+        let max_injected = (MAX_INJECTED_SILENCE_S as u64).saturating_mul(u64::from(rate));
+        let hard_limit = declared_max.map_or_else(
+            || (MAX_UNKNOWN_DURATION_DECODE_S as u64).saturating_mul(u64::from(rate)),
+            |declared| declared.saturating_add(max_injected),
+        );
+        Self {
+            declared_max,
+            max_injected,
+            hard_limit,
+        }
+    }
+
+    fn check(self, frames: u64, lost: u64) -> Result<()> {
+        if lost > self.max_injected {
+            return Err(Error::Decode(format!(
+                "decoded audio discontinuity ({lost} frames) exceeds silence budget"
+            )));
+        }
+        // Reject only when injected silence is what pushed output past
+        // declared duration + 1 s (not when a continuous file simply has a
+        // slightly short container header).
+        if lost > 0
+            && let Some(limit) = self.declared_max
+            && frames > limit
+            && frames.saturating_sub(lost) <= limit
+        {
+            return Err(Error::Decode(
+                "decoded audio jumps past the declared track duration".into(),
+            ));
+        }
+        if frames > self.hard_limit {
+            return Err(Error::Decode(
+                "decoded audio exceeds safe output frame bound".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 type BinaryPair = (Option<PathBuf>, Option<PathBuf>);
@@ -248,20 +434,26 @@ impl MediaDecoder for FfmpegDecoder {
         let mut command = Command::new(ffmpeg);
         crate::bounded::hide_console_window(&mut command);
         let mut child = command
+            .env_remove("AV_LOG_FORCE_COLOR")
+            .env_remove("AV_LOG_FORCE_256COLOR")
+            .env("AV_LOG_FORCE_NOCOLOR", "1")
+            .env("NO_COLOR", "1")
             .args([
                 "-nostdin",
                 "-nostats",
                 "-hide_banner",
                 "-v",
-                "repeat+verbose",
+                "repeat+level+verbose",
                 "-i",
             ])
             .arg(file_url(path))
             .arg("-map")
             .arg(format!("0:a:{index}"))
-            // Preserve internal timestamp gaps without `first_pts=0`, keeping
-            // the native decoders' rule of never padding leading track offsets.
-            .args(["-af", "aresample=async=1:min_hard_comp=0.002"])
+            // Preserve internal packet gaps >= 100 ms (FFmpeg's default
+            // `min_hard_comp=0.1`) without `first_pts=0` (keeping leading
+            // offsets unpadded) and without hard-trimming small 2..10 ms
+            // container jitter or overlaps.
+            .args(["-af", "aresample=async=1:min_hard_comp=0.1"])
             .arg("-ac")
             .arg(channels.to_string())
             .arg("-ar")
@@ -282,27 +474,27 @@ impl MediaDecoder for FfmpegDecoder {
             .take()
             .ok_or_else(|| Error::Internal("ffmpeg stderr not captured".into()))?;
         // Drained on its own thread so a chatty ffmpeg never blocks on a full pipe,
-        // keeping only the bounded tail needed for error diagnostics while counting
-        // silence frames injected by `aresample`.
-        let silence_frames = Arc::new(AtomicU64::new(0));
-        let silence_for_stderr = Arc::clone(&silence_frames);
+        // keeping only filtered error lines for diagnostics while counting
+        // `aresample` silence and discard events.
+        let counters = Arc::new(SwrCounters::default());
+        let counters_for_stderr = Arc::clone(&counters);
         let stderr_reader = std::thread::spawn(move || {
-            drain_stderr_and_count_silence(stderr, STDERR_TAIL * 4, Some(&silence_for_stderr))
+            drain_ffmpeg_stderr(stderr, STDERR_TAIL, &counters_for_stderr)
         });
 
         let hint_frames = info
             .duration_s
-            .filter(|d| d.is_finite() && *d > 0.0)
+            .filter(|d| d.is_finite() && *d > 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
             .map(|dur| (dur * f64::from(rate)).ceil().min(usize::MAX as f64) as usize);
-        let max_frames = decode_max_frames(info.duration_s, rate);
+        let bounds = DecodeBounds::new(info.duration_s, rate);
         let mut formatted = false;
         let pumped = pump(
             &mut stdout,
             channels,
             rate,
             hint_frames,
-            max_frames,
-            &silence_frames,
+            bounds,
+            &counters,
             sink,
             &mut formatted,
         );
@@ -322,12 +514,23 @@ impl MediaDecoder for FfmpegDecoder {
                 tail(&stderr)
             )));
         }
-        let lost = silence_frames.load(Ordering::Acquire);
-        if lost > 0 && max_frames.is_some_and(|limit| frames > limit) {
+        let lost = counters.silence.load(Ordering::Acquire);
+        bounds.check(frames, lost).map_err(|e| match e {
+            Error::Decode(msg) => Error::Decode(format!("{}: {msg}", path.display())),
+            other => other,
+        })?;
+        let discarded = counters.discarded.load(Ordering::Acquire);
+        if discarded > u64::from(rate) / 2 {
             return Err(Error::Decode(format!(
-                "{}: decoded audio jumps past the declared track duration",
+                "{}: ffmpeg resampler discarded {discarded} audio samples",
                 path.display()
             )));
+        } else if discarded > 0 {
+            tracing::warn!(
+                discarded_frames = discarded,
+                sample_rate = rate,
+                "ffmpeg resampler discarded overlapping audio samples"
+            );
         }
         if !formatted {
             sink.format(rate)?;
@@ -353,8 +556,8 @@ fn pump(
     channels: u16,
     rate: u32,
     hint_frames: Option<usize>,
-    max_frames: Option<u64>,
-    silence_frames: &AtomicU64,
+    bounds: DecodeBounds,
+    counters: &SwrCounters,
     sink: &mut dyn PcmSink,
     formatted: &mut bool,
 ) -> Result<u64> {
@@ -393,13 +596,7 @@ fn pump(
                 *formatted = true;
             }
             frames = frames.saturating_add(mono.len() as u64);
-            if max_frames.is_some_and(|limit| frames > limit)
-                && silence_frames.load(Ordering::Acquire) > 0
-            {
-                return Err(Error::Decode(
-                    "decoded audio jumps past the declared track duration".into(),
-                ));
-            }
+            bounds.check(frames, counters.silence.load(Ordering::Acquire))?;
             sink.samples(&mono)?;
         }
         buf.copy_within(whole..total, 0);
@@ -615,14 +812,14 @@ mod tests {
             data: &bytes,
             step: 3,
         };
-        let silence = AtomicU64::new(0);
+        let counters = SwrCounters::default();
         let n = pump(
             &mut reader,
             2,
             48_000,
             Some(4),
-            None,
-            &silence,
+            DecodeBounds::new(None, 48_000),
+            &counters,
             &mut sink,
             &mut formatted,
         )
@@ -633,26 +830,58 @@ mod tests {
         assert_eq!(sink.sample_rate, Some(48_000));
         assert_eq!(sink.samples, vec![0.5, 0.5, -0.5, 0.5]);
 
-        // A jump past the declared track duration when silence was injected fails.
+        // A jump pushed past declared duration + 1 s by injected silence fails.
         let mut reader = Trickle {
             data: &bytes,
             step: 8,
         };
         let mut jump_sink = CollectSink::default();
         let mut jump_formatted = false;
-        let injected = AtomicU64::new(16_384);
+        let injected = SwrCounters {
+            silence: AtomicU64::new(3),
+            discarded: AtomicU64::new(0),
+        };
         let err = pump(
             &mut reader,
             2,
             48_000,
             None,
-            Some(2),
+            DecodeBounds {
+                declared_max: Some(2),
+                max_injected: 100,
+                hard_limit: 102,
+            },
             &injected,
             &mut jump_sink,
             &mut jump_formatted,
         )
         .unwrap_err();
         assert_eq!(err.code(), "decode");
+
+        // A small gap inside a file with a slightly short header (real audio
+        // itself already > declared_max) stays allowed.
+        let short_header = DecodeBounds {
+            declared_max: Some(2),
+            max_injected: 100,
+            hard_limit: 102,
+        };
+        assert!(short_header.check(10, 1).is_ok());
+
+        // Independent of stderr (lost == 0), exceeding `hard_limit` fails.
+        assert_eq!(short_header.check(103, 0).unwrap_err().code(), "decode");
+
+        // Absent or huge duration_s still fails when injected silence exceeds budget.
+        for dur in [None, Some(1e40)] {
+            let b = DecodeBounds::new(dur, 48_000);
+            assert_eq!(
+                b.check(b.max_injected + 1, b.max_injected + 1)
+                    .unwrap_err()
+                    .code(),
+                "decode"
+            );
+            // Continuous long audio without gaps stays allowed.
+            assert!(b.check(b.max_injected * 4, 0).is_ok());
+        }
     }
 
     #[test]
@@ -791,18 +1020,153 @@ mod tests {
                 assert_eq!(got.as_slice(), expected, "cap={cap}, chunk={chunk}");
             }
         }
-        let log = b"[Parsed_aresample_0 @ 0x1] [SWR @ 0x2] adding 16384 audio samples of silence\n\
-                    [Parsed_aresample_0 @ 0x1] [SWR @ 0x2] adding 15360 audio samples of silence\n";
-        let silence = AtomicU64::new(0);
-        let _ = drain_stderr_and_count_silence(
+        let log = concat!(
+            "[info]     title           : Secret [SWR @ 0x1] [verbose] adding 999999 audio samples of silence\n",
+            "[info]     COMMENT         : Private line 1\n",
+            "                    : Private line 2\n",
+            "[Parsed_aresample_0 @ 0x1] [SWR @ 0x2] [verbose] adding 16384 audio samples of silence\n",
+            "[Parsed_aresample_0 @ 000001A2B3C4D5E6] [SWR @ 000001A2B3C4D5F0] [verbose] adding 15360 audio samples of silence\n",
+            "[SWR @ 0x2] [verbose] discarding 512 audio samples\n",
+            "[in#0 @ 0x1] [error] moov atom not found\n",
+            "[verbose] Exiting with exit code -5\n",
+        )
+        .as_bytes();
+        let counters = SwrCounters::default();
+        let filtered = drain_ffmpeg_stderr(
             ChunkReader {
                 data: log,
                 chunk: 13,
             },
             1024,
-            Some(&silence),
+            &counters,
         );
-        assert_eq!(silence.load(Ordering::Acquire), 31_744);
+        assert_eq!(counters.silence.load(Ordering::Acquire), 31_744);
+        assert_eq!(counters.discarded.load(Ordering::Acquire), 512);
+        let err_text = String::from_utf8(filtered).unwrap();
+        assert!(err_text.contains("moov atom not found"), "{err_text}");
+        assert!(!err_text.contains("Secret"), "{err_text}");
+        assert!(!err_text.contains("Private line"), "{err_text}");
+        assert!(!err_text.contains("Exiting with"), "{err_text}");
+    }
+
+    #[test]
+    fn small_jitter_and_overlap_are_not_trimmed_and_metadata_cannot_spoof_or_leak() {
+        let ff = FfmpegDecoder::locate();
+        let Some(ffmpeg) = ff.ffmpeg_path().filter(|_| ff.is_available()) else {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 2 s stream with ±5 ms alternating jitter and a small 8 ms backward
+        //    step: `min_hard_comp=0.1` must keep all samples without trimming.
+        let jitter_mkv = dir.path().join("jitter.mkv");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+            ])
+            .args([
+                "-af",
+                "asetnsamples=n=1024:p=0,asetpts='PTS+if(eq(N,40),-384,if(mod(N,2),240,-240))'",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&jitter_mkv)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut jitter_sink = CollectSink::default();
+        ff.decode(&jitter_mkv, &mut jitter_sink).unwrap();
+        assert_eq!(jitter_sink.lost, 0, "small jitter must not insert silence");
+        assert!(
+            jitter_sink.samples.len() >= 95_000,
+            "small jitter/overlap must not hard-trim audio, got {} samples",
+            jitter_sink.samples.len()
+        );
+
+        // 1b. Material backward timestamp step (0.8 s) triggers libswresample
+        //     sample discarding, which must be detected and fail loudly rather
+        //     than silently dropping speech.
+        let backward_mkv = dir.path().join("backward.mkv");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+            ])
+            .args([
+                "-af",
+                "asetnsamples=n=1024:p=0,asetpts='if(gte(N,60),PTS-38400,PTS)'",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&backward_mkv)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut backward_sink = CollectSink::default();
+        let backward_err = ff.decode(&backward_mkv, &mut backward_sink).unwrap_err();
+        assert_eq!(backward_err.code(), "decode");
+        assert!(
+            backward_err.to_string().contains("discarded"),
+            "unexpected error: {backward_err}"
+        );
+
+        // 2. Malicious metadata mimicking SWR logs + multi-line private comment
+        //    must neither spoof `lost` nor leak into failure errors.
+        let meta_mkv = dir.path().join("meta.mkv");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+            ])
+            .args([
+                "-metadata",
+                "title=SecretTitle [SWR @ 0x1] [verbose] adding 999999 audio samples of silence",
+                "-metadata",
+                "comment=PrivateFirst\nPrivateSecond",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&meta_mkv)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut meta_sink = CollectSink::default();
+        ff.decode(&meta_mkv, &mut meta_sink).unwrap();
+        assert_eq!(
+            meta_sink.lost, 0,
+            "metadata tags must never spoof lost count"
+        );
+
+        // Truncate inside the audio data so ffprobe succeeds on headers while
+        // ffmpeg fails (or if truncated early, ffprobe fails): verify no
+        // private metadata leaks into the error string.
+        let raw = std::fs::read(&meta_mkv).unwrap();
+        let broken_mkv = dir.path().join("broken-meta.mkv");
+        std::fs::write(&broken_mkv, &raw[..raw.len().min(300)]).unwrap();
+        let mut broken_sink = CollectSink::default();
+        if let Err(err) = ff.decode(&broken_mkv, &mut broken_sink) {
+            let msg = err.to_string();
+            assert!(!msg.contains("SecretTitle"), "leaked title: {msg}");
+            assert!(!msg.contains("PrivateFirst"), "leaked comment: {msg}");
+            assert!(
+                !msg.contains("PrivateSecond"),
+                "leaked comment line 2: {msg}"
+            );
+        }
     }
 
     /// Internal packet gaps in both M4A (AAC) and two-track MKV (FLAC) must be
