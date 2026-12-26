@@ -449,6 +449,7 @@ impl MainWindow {
         follow_reading_size(&state, cx);
         register_main_window(window, cx);
         let library = cx.new(|cx| LibraryView::new_embedded(state.clone(), window, cx));
+        state.update(cx, |state, cx| state.observe_main_window(cx));
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
         let update_display = |view: &crate::views::update::UpdateView, cx: &App| {

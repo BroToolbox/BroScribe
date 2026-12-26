@@ -130,6 +130,28 @@ fn input_text(input: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Outcome of reading a watched generation job for background notifications.
+/// Skips queue-wide rank sorting and pending display metadata when a job is
+/// still in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum NotificationJobRead {
+    Pending,
+    Cancelled,
+    Superseded,
+    Failed(Option<String>),
+    Finished(Option<DateTime<FixedOffset>>),
+}
+
+enum ReadMode {
+    Interactive,
+    Notification,
+}
+
+enum RawRead {
+    Interactive(JobRead),
+    Notification(NotificationJobRead),
+}
+
 /// Reads `job` and, once it is finished, the meeting's result for `target`.
 /// Reads `job.json` and `meeting.json` (without its transcript): background
 /// executor only.
@@ -140,41 +162,47 @@ pub fn read_job(
     target: &GenerationTarget,
     expected: Option<&str>,
 ) -> Result<JobRead> {
-    GenerationBatchReader::new(lib)
-        .read_job_inner(job, meeting, target, expected, false)
-        .0
+    match GenerationBatchReader::new(lib)
+        .read_job_inner(job, meeting, target, expected, ReadMode::Interactive)
+        .0?
+    {
+        RawRead::Interactive(read) => Ok(read),
+        RawRead::Notification(_) => unreachable!("interactive read returns JobRead"),
+    }
 }
 
-/// Batch reader for watched generation jobs: opens `.queue` once and snapshots
-/// queue ranks at most once across all watched jobs (lazily, only if at least
-/// one watched job is `Queued`) instead of scanning `.queue/` once per job.
+/// Batch reader for watched generation jobs: opens `.queue` once across a
+/// notification check and avoids sorting queue ranks when watched jobs are
+/// still queued.
 pub(crate) struct GenerationBatchReader<'a> {
     lib: &'a Library,
     queue: Option<Option<Queue>>,
-    ranks: Option<std::collections::HashMap<JobId, usize>>,
 }
 
 impl<'a> GenerationBatchReader<'a> {
     pub(crate) fn new(lib: &'a Library) -> Self {
-        Self {
-            lib,
-            queue: None,
-            ranks: None,
-        }
+        Self { lib, queue: None }
     }
 
-    /// Like [`read_job`], also returning the meeting's title from the same
-    /// segment-free meeting read when the job is terminal (skipping the
-    /// meeting read for pending, retrying, cancelled, superseded, and error
-    /// outcomes).
-    pub(crate) fn read_job_with_title(
+    /// Reads one watched job for the notification watcher, returning the
+    /// meeting's title from the same segment-free read when terminal and
+    /// skipping queue-wide rank scans while queued.
+    pub(crate) fn read_for_notification(
         &mut self,
         job: &JobId,
         meeting: &MeetingId,
         target: &GenerationTarget,
         expected: Option<&str>,
-    ) -> (Result<JobRead>, Option<String>) {
-        self.read_job_inner(job, meeting, target, expected, true)
+    ) -> (Result<NotificationJobRead>, Option<String>) {
+        let (read, title) =
+            self.read_job_inner(job, meeting, target, expected, ReadMode::Notification);
+        let read = read.map(|raw| match raw {
+            RawRead::Notification(read) => read,
+            RawRead::Interactive(_) => {
+                unreachable!("notification read returns NotificationJobRead")
+            }
+        });
+        (read, title)
     }
 
     fn read_job_inner(
@@ -183,11 +211,12 @@ impl<'a> GenerationBatchReader<'a> {
         meeting: &MeetingId,
         target: &GenerationTarget,
         expected: Option<&str>,
-        with_title: bool,
-    ) -> (Result<JobRead>, Option<String>) {
+        mode: ReadMode,
+    ) -> (Result<RawRead>, Option<String>) {
         let lib = self.lib;
+        let notification = matches!(mode, ReadMode::Notification);
         let load_title = || {
-            with_title
+            notification
                 .then(|| {
                     lib.load_meeting_without_segments(meeting)
                         .ok()
@@ -204,8 +233,13 @@ impl<'a> GenerationBatchReader<'a> {
         let finished = || match lib.load_meeting_without_segments(meeting) {
             Ok(m) => {
                 let created = target.result_created(&m);
-                let title = with_title.then_some(m.title).flatten();
-                (Ok(JobRead::Finished(created)), title)
+                let title = notification.then_some(m.title).flatten();
+                let raw = if notification {
+                    RawRead::Notification(NotificationJobRead::Finished(created))
+                } else {
+                    RawRead::Interactive(JobRead::Finished(created))
+                };
+                (Ok(raw), title)
             }
             Err(e) => (Err(e), None),
         };
@@ -214,37 +248,46 @@ impl<'a> GenerationBatchReader<'a> {
         };
         let read = match queue.get(job) {
             Ok(j) if expected.is_some_and(|run| j.generation_run.as_deref() != Some(run)) => {
-                return (Ok(JobRead::Superseded), None);
+                let raw = if notification {
+                    RawRead::Notification(NotificationJobRead::Superseded)
+                } else {
+                    RawRead::Interactive(JobRead::Superseded)
+                };
+                return (Ok(raw), None);
             }
             Ok(j) if j.error.as_deref() == Some(broscribe_core::queue::GENERATION_CANCELLED) => {
-                return (Ok(JobRead::Cancelled), None);
+                let raw = if notification {
+                    RawRead::Notification(NotificationJobRead::Cancelled)
+                } else {
+                    RawRead::Interactive(JobRead::Cancelled)
+                };
+                return (Ok(raw), None);
             }
             Ok(j) => match j.state {
                 JobState::Queued | JobState::Running | JobState::Analyzed => {
+                    if notification {
+                        return (
+                            Ok(RawRead::Notification(NotificationJobRead::Pending)),
+                            None,
+                        );
+                    }
                     let running = j.state != JobState::Queued;
                     let ahead = if running {
                         Ok(0)
-                    } else if let Some(ranks) = &self.ranks {
-                        Ok(ranks.get(job).copied().unwrap_or(0))
                     } else {
-                        queue.snapshot().map(|snapshot| {
-                            let ranks = snapshot.ranks();
-                            let rank = ranks.get(job).copied().unwrap_or(0);
-                            self.ranks = Some(ranks);
-                            rank
-                        })
+                        queue.snapshot().map(|snapshot| snapshot.jobs_ahead(job))
                     };
                     match ahead {
                         Ok(ahead) => {
                             return (
-                                Ok(JobRead::Pending(PendingJob {
+                                Ok(RawRead::Interactive(JobRead::Pending(PendingJob {
                                     generation_run: j.generation_run,
                                     running,
                                     since: j.updated_at,
                                     ahead,
                                     provider: input_text(&j.input, "provider"),
                                     model: input_text(&j.input, "model"),
-                                })),
+                                }))),
                                 None,
                             );
                         }
@@ -252,9 +295,26 @@ impl<'a> GenerationBatchReader<'a> {
                     }
                 }
                 JobState::Failed if j.is_claimable() => {
-                    return (Ok(JobRead::Retrying(j.error)), None);
+                    let raw = if notification {
+                        RawRead::Notification(NotificationJobRead::Pending)
+                    } else {
+                        RawRead::Interactive(JobRead::Retrying(j.error))
+                    };
+                    return (Ok(raw), None);
                 }
-                JobState::Failed => Ok(JobRead::Failed(j.error)),
+                JobState::Failed => {
+                    if notification {
+                        if j.error.as_deref() == Some(broscribe_core::queue::REVOKED) {
+                            return (
+                                Ok(RawRead::Notification(NotificationJobRead::Failed(j.error))),
+                                None,
+                            );
+                        }
+                        Ok(RawRead::Notification(NotificationJobRead::Failed(j.error)))
+                    } else {
+                        Ok(RawRead::Interactive(JobRead::Failed(j.error)))
+                    }
+                }
                 JobState::Done => return finished(),
             },
             Err(Error::NotFound(_)) => return finished(),
@@ -1463,5 +1523,64 @@ mod submission_tests {
         watcher.cancel_submission(second);
         assert!(watcher.accept(job.clone(), first, watched));
         assert!(watcher.finish(&job, first).is_some());
+    }
+
+    #[test]
+    fn notification_reader_skips_queue_rank_scan_while_interactive_read_keeps_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let meeting = lib.new_meeting_id().unwrap();
+        let job = lib
+            .write(|tx| {
+                for i in 0..3 {
+                    queue.enqueue(tx, "import", &format!("ahead-{i}"), serde_json::json!({}))?;
+                }
+                let job = queue.enqueue(
+                    tx,
+                    ENRICH_KIND,
+                    meeting.as_str(),
+                    serde_json::json!({ "provider": "local", "model": "synthetic" }),
+                )?;
+                let mut stored = queue.get(&job)?;
+                stored.generation_run = Some("run-1".into());
+                broscribe_core::fsutil::write_json_atomic(
+                    &queue.job_dir(&job).join(broscribe_core::queue::JOB_JSON),
+                    &stored,
+                )?;
+                Ok(job)
+            })
+            .unwrap();
+
+        // Interactive read keeps the exact jobs-ahead count and pending details.
+        let interactive = read_job(
+            &lib,
+            &job,
+            &meeting,
+            &GenerationTarget::Summary,
+            Some("run-1"),
+        )
+        .unwrap();
+        match interactive {
+            JobRead::Pending(pending) => {
+                assert!(!pending.running);
+                assert_eq!(pending.ahead, 3);
+                assert_eq!(pending.provider.as_deref(), Some("local"));
+                assert_eq!(pending.model.as_deref(), Some("synthetic"));
+            }
+            other => panic!("expected Pending, got {other:?}"),
+        }
+
+        // Notification read returns Pending without needing queue ranks, while
+        // still validating generation_run and cancellation.
+        let mut batch = GenerationBatchReader::new(&lib);
+        let (read, title) =
+            batch.read_for_notification(&job, &meeting, &GenerationTarget::Summary, Some("run-1"));
+        assert_eq!(read.unwrap(), NotificationJobRead::Pending);
+        assert_eq!(title, None);
+        let (read, title) =
+            batch.read_for_notification(&job, &meeting, &GenerationTarget::Summary, Some("run-0"));
+        assert_eq!(read.unwrap(), NotificationJobRead::Superseded);
+        assert_eq!(title, None);
     }
 }

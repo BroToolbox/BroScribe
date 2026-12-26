@@ -678,6 +678,7 @@ fn launched(
     ui::install_announcer(NativePlatform::announcer(), cx);
     let mac = NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs;
     let state = cx.new(|cx| AppState::new(init, cx));
+    state.update(cx, |state, cx| state.observe_main_window(cx));
     let initial_locale =
         crate::i18n::resolve_app_language(&state.read(cx).config().app.language, cx);
     crate::i18n::apply_locale(initial_locale, cx);

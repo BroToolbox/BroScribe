@@ -32,8 +32,8 @@ use gpui::{
 };
 
 use crate::generation::{
-    GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher, JobRead,
-    NotificationSink, Outcome, WatchedJob, finished_result,
+    GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher,
+    NotificationJobRead, NotificationSink, Outcome, WatchedJob, finished_result,
 };
 use crate::i18n;
 use crate::jobs::activity::ActivityFeed;
@@ -81,7 +81,7 @@ pub(crate) struct MeetingPlace {
 
 /// What one watched generation job read: the job, and the meeting's title
 /// once it finished.
-type GenerationRead = (JobId, u64, Result<JobRead>, Option<String>);
+type GenerationRead = (JobId, u64, Result<NotificationJobRead>, Option<String>);
 
 /// The wall clock the app's queue checks use (replaced in tests).
 type Clock = Rc<dyn Fn() -> DateTime<FixedOffset>>;
@@ -696,6 +696,9 @@ pub struct AppState {
     search_refresh_pending: bool,
     /// Settings covers the Meetings list; the route stays.
     search_covered: bool,
+    /// Once the shell or a `MainWindow` registers presence tracking, closed
+    /// windows also suppress Meetings searches until a main window reopens.
+    track_main_window: bool,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -879,6 +882,11 @@ impl AppState {
                 .update(cx, |feed, cx| feed.set_local_items("imports", items, cx));
         })
         .detach();
+        let main_window = crate::ui::main_window_presence(cx);
+        cx.observe(&main_window, |state, _, cx| {
+            state.sync_main_window_presence(cx);
+        })
+        .detach();
         Self {
             paths: init.paths,
             launch_library_setting: init.config.library.clone(),
@@ -890,6 +898,7 @@ impl AppState {
             search: MeetingSearch::default(),
             search_refresh_pending: false,
             search_covered: false,
+            track_main_window: false,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -2717,7 +2726,7 @@ impl AppState {
             watched
                 .into_iter()
                 .map(|(job, run, w)| {
-                    let (read, title) = reader.read_job_with_title(
+                    let (read, title) = reader.read_for_notification(
                         &job,
                         &w.meeting_id,
                         &w.target,
@@ -2744,21 +2753,27 @@ impl AppState {
                 continue;
             };
             let outcome = match read {
-                // An attempt failed but the scheduler runs it again: the
-                // job is not over.
-                Ok(JobRead::Pending(_) | JobRead::Retrying(_)) => continue,
-                Ok(JobRead::Cancelled | JobRead::Superseded) => {
+                // Still queued, running, or retrying: the job is not over.
+                Ok(NotificationJobRead::Pending) => continue,
+                Ok(NotificationJobRead::Cancelled | NotificationJobRead::Superseded) => {
+                    self.generation.finish(&job, run);
+                    continue;
+                }
+                // A deleted meeting revokes its jobs; end the watch silently.
+                Ok(NotificationJobRead::Failed(error))
+                    if error.as_deref() == Some(broscribe_core::queue::REVOKED) =>
+                {
                     self.generation.finish(&job, run);
                     continue;
                 }
                 // The stored error in words, never as stored (WRT-04).
-                Ok(JobRead::Failed(error)) => {
+                Ok(NotificationJobRead::Failed(error)) => {
                     Outcome::Failed(Some(GenerationFailure::from_stored(
                         error.as_deref().unwrap_or_default(),
                         watched.target.kind(),
                     )))
                 }
-                Ok(JobRead::Finished(created)) => {
+                Ok(NotificationJobRead::Finished(created)) => {
                     let failures: Vec<_> = self
                         .jobs
                         .recent_failures
@@ -2775,6 +2790,11 @@ impl AppState {
                             )
                         });
                     finished_result(watched.baseline, created, || failure)
+                }
+                // The job and its meeting are both gone (deleted): stop watching silently.
+                Err(Error::NotFound(_)) => {
+                    self.generation.finish(&job, run);
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!(code = e.code(), "reading a generation job");
@@ -2979,7 +2999,7 @@ impl AppState {
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
-            if self.search_refresh_pending && self.search_shown() {
+            if self.search_refresh_pending && self.search_shown(cx) {
                 self.rerun_search(cx);
                 return;
             }
@@ -2989,15 +3009,44 @@ impl AppState {
 
     // ---- search ----
 
-    fn search_shown(&self) -> bool {
-        !self.search_covered && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    fn search_shown(&self, cx: &App) -> bool {
+        !self.search_covered
+            && (!self.track_main_window || crate::ui::main_window_is_open(cx))
+            && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    }
+
+    /// Enables main-window visibility gating for Meetings searches (called by
+    /// the desktop shell and `MainWindow::new`, leaving headless tests free to
+    /// test search behavior without mounting a window).
+    pub(crate) fn observe_main_window(&mut self, cx: &mut Context<Self>) {
+        self.track_main_window = true;
+        self.sync_main_window_presence(cx);
+    }
+
+    fn sync_main_window_presence(&mut self, cx: &mut Context<Self>) {
+        if !self.track_main_window {
+            if !crate::ui::main_window_is_open(cx) {
+                return;
+            }
+            self.track_main_window = true;
+        }
+        if crate::ui::main_window_is_open(cx) {
+            if self.search_refresh_pending && self.search_shown(cx) {
+                self.rerun_search(cx);
+            }
+        } else {
+            if self.search.generation() > 0 || self.search.loading().is_some() {
+                self.search_refresh_pending = true;
+            }
+            self.search.cancel();
+        }
     }
 
     /// Settings covers or uncovers the Meetings list; a refresh that waited
     /// runs once it is shown again.
     pub(crate) fn cover_search(&mut self, covered: bool, cx: &mut Context<Self>) {
         self.search_covered = covered;
-        if self.search_refresh_pending && self.search_shown() {
+        if self.search_refresh_pending && self.search_shown(cx) {
             self.rerun_search(cx);
         }
     }
@@ -3037,7 +3086,7 @@ impl AppState {
     /// under Settings so startup and background library churn avoid off-route
     /// Meetings queries and hidden CLI `broscribe search` subprocesses.
     pub(crate) fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
-        if !self.search_shown() {
+        if !self.search_shown(cx) {
             self.search.cancel();
             self.search_refresh_pending = true;
         } else {
@@ -5304,5 +5353,263 @@ license = "MIT"
             2,
             "kick arriving during a failing scan must still trigger one fresh pass"
         );
+    }
+
+    #[gpui::test]
+    fn deleted_meeting_and_revoked_generation_watches_end_silently_while_transient_errors_retry(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
+        use broscribe_core::queue::{ENRICH_KIND, JOB_JSON, JobState, Queue, REVOKED};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let notices = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = notices.clone();
+        state.update(cx, |s, _| {
+            s.set_generation_sink(Rc::new(move |notice, _, _| {
+                seen.borrow_mut()
+                    .push(notice.watched.meeting_id.to_string());
+            }));
+        });
+
+        // 1. Deleted meeting (both job and meeting folder absent) ends silently with zero warnings.
+        let deleted_id = lib.new_meeting_id().unwrap();
+        let deleted_job = crate::generation::GenerationTarget::Summary.job_id(&deleted_id);
+        let (log, _guard) = crate::test_support::LogCapture::start();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                deleted_job,
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: deleted_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.generations().is_empty()));
+        assert!(notices.borrow().is_empty());
+        assert!(
+            !log.text().contains("reading a generation job"),
+            "deleted meeting must not log repeated warnings: {}",
+            log.text()
+        );
+        // Subsequent check does zero meeting scans because the watch ended.
+        reset_read_counters();
+        state.update(cx, |s, cx| s.check_generations(cx));
+        cx.run_until_parked();
+        assert_eq!(scan_meeting_folders_count(), 0);
+
+        // 2. Revoked failed job (before folder cleanup) also ends silently without failure notice.
+        let revoked_id = lib.new_meeting_id().unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let revoked_job = lib
+            .write(|tx| {
+                let id =
+                    queue.enqueue(tx, ENRICH_KIND, revoked_id.as_str(), serde_json::json!({}))?;
+                let mut job = queue.get(&id)?;
+                job.state = JobState::Failed;
+                job.attempts = broscribe_core::queue::MAX_ATTEMPTS;
+                job.error = Some(REVOKED.into());
+                broscribe_core::fsutil::write_json_atomic(
+                    &queue.job_dir(&id).join(JOB_JSON),
+                    &job,
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                revoked_job,
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: revoked_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.generations().is_empty()));
+        assert!(notices.borrow().is_empty());
+
+        // 3. Transient unreadable job record stays watched so a later read can recover.
+        let transient_id = lib.new_meeting_id().unwrap();
+        let transient_job = crate::generation::GenerationTarget::Summary.job_id(&transient_id);
+        let bad_dir = queue.job_dir(&transient_job);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(JOB_JSON), b"{corrupt").unwrap();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                transient_job.clone(),
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: transient_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            state.read_with(cx, |s, _| s.generations().is_watching(&transient_job)),
+            "transient read errors must keep the watch active"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_main_window_pauses_meetings_searches_and_reopen_refreshes_once(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_cli = Arc::clone(&search_calls);
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            library.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let mut init = crate::test_support::app_init(
+            paths,
+            Config::default(),
+            library,
+            dir.path().join("broscribe"),
+        );
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            if req.full_joined().contains("search") {
+                calls_for_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({ "results": [], "next_cursor": null }))
+        });
+        cx.update(crate::ui::theme::init);
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+
+        // Open main window on Meetings and run a text search.
+        let window = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        state.update(cx, |s, cx| {
+            s.navigate(Route::Meetings, cx);
+            s.search_meetings(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+
+        // Close the main window while staying on Route::Meetings; multiple library
+        // changes must run zero searches.
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| crate::ui::main_window_is_open(cx)));
+        for _ in 0..3 {
+            state.update(cx, |s, cx| {
+                s.library_changed(
+                    &Changes {
+                        index: true,
+                        ..Changes::default()
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            1,
+            "closed main window must not rerun Meetings text searches"
+        );
+        assert!(state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Reopening the main window runs the deferred search exactly once.
+        let reopened = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            2,
+            "reopening the main window must run exactly one refresh"
+        );
+        assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Closing the window while a search is in flight cancels it, and
+        // closing under Settings still refreshes once on reopen when uncovered.
+        let _held = state.update(cx, |s, cx| {
+            let job = s.hold_search_query_for_test(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+            s.cover_search(true, cx);
+            job
+        });
+        assert!(state.read_with(cx, |s, _| s.search().loading().is_some()));
+        reopened
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            state.read_with(cx, |s, _| s.search().loading().is_none()),
+            "closing the last main window must cancel in-flight searches"
+        );
+        assert!(state.read_with(cx, |s, _| s.search_refresh_pending));
+        state.update(cx, |s, cx| {
+            s.library_changed(
+                &Changes {
+                    index: true,
+                    ..Changes::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+        let _reopened_after_settings = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            3,
+            "reopening after closing under Settings must uncover and refresh once"
+        );
+        assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
     }
 }
