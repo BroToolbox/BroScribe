@@ -192,6 +192,18 @@ pub fn write_atomic_checked_with_mode(
     replace(path, bytes, mode, true, None, replace_existing)
 }
 
+/// [`write_atomic_checked_with_mode`] that also sets `*published = true` once the new
+/// file is in place (before the durability folder sync runs).
+pub(crate) fn write_atomic_checked_tracked_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    published: &mut bool,
+    replace_existing: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    replace(path, bytes, mode, true, Some(published), replace_existing)
+}
+
 /// [`write_atomic`] whose rename is not made durable: the new content is
 /// synced before the rename, so a crash leaves the old or the new file whole,
 /// but after a power loss the old one may come back. For records where the
@@ -204,6 +216,8 @@ pub(crate) fn write_atomic_volatile(path: &Path, bytes: &[u8]) -> Result<()> {
 thread_local! {
     pub(crate) static FAIL_DIR_SYNC_FOR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static FAIL_RENAME_FOR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Test hook: fail the next post-rename directory sync for `file_name` on the
@@ -212,6 +226,31 @@ thread_local! {
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn fail_next_dir_sync_for(file_name: Option<&'static str>) {
     FAIL_DIR_SYNC_FOR.set(file_name);
+}
+
+/// Test hook: fail the next atomic publication before rename/link for `file_name`
+/// on the current thread (only active in tests / debug `test-no-fsync` builds).
+#[doc(hidden)]
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub fn fail_next_rename_for(file_name: Option<&'static str>) {
+    FAIL_RENAME_FOR.set(file_name);
+}
+
+fn rename_replacing(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Brief retry when a scanner or indexer holds the target open (ERROR_SHARING_VIOLATION).
+        for delay_ms in [10u64, 20, 40, 80] {
+            match fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(32) => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    fs::rename(tmp, path)
 }
 
 fn replace(
@@ -264,8 +303,20 @@ fn replace(
     };
     let io = |error| Error::io_at(path, error);
     let published = write().map_err(io).and_then(|mut file| {
-        if replace_existing()? {
-            fs::rename(&tmp, path).map_err(io)?;
+        let should_replace = replace_existing()?;
+        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        if FAIL_RENAME_FOR
+            .get()
+            .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
+        {
+            FAIL_RENAME_FOR.set(None);
+            return Err(Error::io_at(
+                path,
+                io::Error::other("injected pre-rename publication error"),
+            ));
+        }
+        if should_replace {
+            rename_replacing(&tmp, path).map_err(io)?;
         } else {
             publish_new_file(path, &mut file, fs::hard_link(&tmp, path))?;
             let _ = fs::remove_file(&tmp);

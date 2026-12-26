@@ -16268,4 +16268,332 @@ policy = "ask"
         assert_eq!(resync_status, Some(RecordingStatus::Paused));
         d.finish().await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reader_recovery_re_resolves_pid_only_after_confirmed_exit() {
+        use broscribe_readers::{
+            CallObservation, CallState, IncompleteReason, ReaderBatch, ReaderHealth,
+        };
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+            std::process::id(),
+        ));
+        probe.set_alive(700, true);
+        let mut cfg = DaemonConfig::new(
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            WorkerCommand::new("/bin/false"),
+        );
+        cfg.data_dir_overridden = true;
+        let d = Daemon::new(
+            cfg,
+            Arc::new(Engine::default()),
+            probe.clone(),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        d.finish_startup();
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((app, pid), gen1) = current_reader(&d);
+        assert_eq!((app.as_str(), pid), ("zoom", 700));
+        while sub.try_next().is_some() {}
+
+        // Mark reader as having reported a failed snapshot (as when the host drops it).
+        d.handle(Request::new(Call::ReaderEvents {
+            session_id: session_id.clone(),
+            batch: ReaderBatch {
+                session_id: session_id.clone(),
+                app: "zoom".into(),
+                pid: 700,
+                reader_generation: gen1,
+                call_observation: CallObservation {
+                    sequence: 1,
+                    snapshot_started_at_ms: 1_000,
+                    state: CallState::Unknown,
+                    complete: false,
+                },
+                health: ReaderHealth {
+                    incomplete: Some(IncompleteReason::Failed),
+                    ..Default::default()
+                },
+                events: Vec::new(),
+            },
+        }))
+        .await
+        .outcome
+        .unwrap();
+
+        let mut now = Instant::now();
+        // 1. Old PID 700 is still alive -> must NOT swap to 701 even if 701 is on mic.
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
+        assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
+        while sub.try_next().is_some() {}
+
+        // 2. Old PID 700 exits, but two Zoom PIDs hold the mic (ambiguous) -> do NOT swap.
+        probe.set_alive(700, false);
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM), (702, ZOOM)]);
+        assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
+        while sub.try_next().is_some() {}
+
+        // 3. Single restarted Zoom PID 701 holds the mic -> re-resolve, new incarnation, publish StartReader.
+        probe.set_alive(701, true);
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
+        let ((new_app, new_pid), gen2) = current_reader(&d);
+        assert_eq!((new_app.as_str(), new_pid), ("zoom", 701));
+        assert!(gen2 > gen1);
+        let mut starts = Vec::new();
+        while let Some(ev) = sub.try_next() {
+            if let Event::StartReader {
+                pid,
+                reader_generation,
+                ..
+            } = ev
+            {
+                starts.push((pid, reader_generation));
+            }
+        }
+        assert_eq!(starts, vec![(701, gen2)]);
+
+        // A batch from the restarted PID at the new generation succeeds.
+        d.handle(Request::new(Call::ReaderEvents {
+            session_id: session_id.clone(),
+            batch: ReaderBatch {
+                session_id,
+                app: "zoom".into(),
+                pid: 701,
+                reader_generation: gen2,
+                call_observation: CallObservation {
+                    sequence: 1,
+                    snapshot_started_at_ms: 20_000,
+                    state: CallState::Active,
+                    complete: true,
+                },
+                health: ReaderHealth::default(),
+                events: Vec::new(),
+            },
+        }))
+        .await
+        .outcome
+        .unwrap();
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_mark_writes_recover_for_captions_and_roster_while_refusing_foreign_edits() {
+        use broscribe_readers::{
+            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
+            RosterEvent, RosterMember,
+        };
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((_, pid), gen1) = current_reader(&d);
+        let journal_dir = d.shared.cfg.journal_root().join(&session_id);
+        let captions_path = journal_dir.join("captions.jsonl");
+        let roster_path = journal_dir.join("roster.json");
+        // Seed a minimal session.json so owned_journal_file and proof bindings work.
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        if !journal_dir.join("session.json").exists() {
+            std::fs::write(
+                journal_dir.join("session.json"),
+                format!(
+                    "{{\"version\":1,\"session_id\":\"{session_id}\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{{}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let make_batch = |seq: u64, events: Vec<ReaderEvent>| ReaderBatch {
+            session_id: session_id.clone(),
+            app: "zoom".into(),
+            pid,
+            reader_generation: gen1,
+            call_observation: CallObservation {
+                sequence: seq,
+                snapshot_started_at_ms: seq * 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            health: ReaderHealth::default(),
+            events,
+        };
+        let caption = |text: &str| {
+            ReaderEvent::Caption(CaptionEvent {
+                caption_id: format!("cap-{text}"),
+                revision: 1,
+                speaker_name: "Alice Example".into(),
+                is_self: false,
+                text: text.into(),
+                observed_s: 1.0,
+                start_s: 0.5,
+                end_s: 1.0,
+            })
+        };
+        let roster = |name: &str| {
+            ReaderEvent::Roster(RosterEvent {
+                observed_s: 1.0,
+                members: vec![RosterMember {
+                    name: name.into(),
+                    email: None,
+                    is_self: false,
+                }],
+            })
+        };
+
+        // 1. Captions: pre-rename proof failure on first creation unlinks captions.jsonl.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(1, vec![caption("first")])
+            )
+            .is_err()
+        );
+        assert!(
+            !captions_path.exists(),
+            "first-creation captions.jsonl must be removed when proof fails"
+        );
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(2, vec![caption("first")]),
+        )
+        .unwrap();
+        let after_first = std::fs::read(&captions_path).unwrap();
+
+        // 2. Captions: pre-rename proof failure on append truncates back to previous length.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(3, vec![caption("second")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), after_first);
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(4, vec![caption("second")]),
+        )
+        .unwrap();
+
+        // 3. Captions: post-rename dir-sync failure on `.mark` adopts the new mark cleanly.
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(".captions.jsonl.mark"));
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(5, vec![caption("third")]),
+        )
+        .unwrap();
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(6, vec![caption("fourth")]),
+        )
+        .unwrap();
+        assert!(
+            broscribe_core::lifecycle::owned_journal_file(&journal_dir, "captions.jsonl")
+                .unwrap()
+                .is_some()
+        );
+
+        // 4. Roster: pre-rename proof failure rolls back creation & updates; post-rename sync adopts.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(7, vec![roster("Alice Example")])
+            )
+            .is_err()
+        );
+        assert!(!roster_path.exists());
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(8, vec![roster("Alice Example")]),
+        )
+        .unwrap();
+        let roster_v1 = std::fs::read(&roster_path).unwrap();
+
+        broscribe_core::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(9, vec![roster("Bob Example")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&roster_path).unwrap(), roster_v1);
+
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(".roster.json.mark"));
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(10, vec![roster("Bob Example")]),
+        )
+        .unwrap();
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(11, vec![roster("Carol Example")]),
+        )
+        .unwrap();
+        assert!(
+            broscribe_core::lifecycle::owned_journal_file(&journal_dir, "roster.json")
+                .unwrap()
+                .is_some()
+        );
+
+        // 5. Foreign tampering on captions.jsonl is still refused and never truncated.
+        let mut tampered = std::fs::read(&captions_path).unwrap();
+        tampered.extend_from_slice(b"foreign-line\n");
+        std::fs::write(&captions_path, &tampered).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(12, vec![caption("fifth")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), tampered);
+        d.finish().await;
+    }
 }

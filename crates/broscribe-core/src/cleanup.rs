@@ -133,10 +133,84 @@ pub fn write_journal_metadata_checked(
     let bytes = crate::fsutil::json_bytes(path, value)?;
     let next = crate::ledger::full_bytes_mark(&bytes);
     check_journal_metadata_proof(path, expected)?;
-    crate::fsutil::write_atomic_checked_with_mode(path, &bytes, Some(0o600), || {
-        crate::ledger::check_file_write(path, expected)
-    })?;
-    record_journal_metadata_mark_checked(path, expected, &next)?;
+    let previous_bytes = match expected {
+        Some(prev) => read_if_present(path)?
+            .filter(|existing| crate::ledger::full_bytes_mark(existing) == *prev),
+        None => None,
+    };
+    let mut data_published = false;
+    if let Err(error) = crate::fsutil::write_atomic_checked_tracked_with_mode(
+        path,
+        &bytes,
+        Some(0o600),
+        &mut data_published,
+        || crate::ledger::check_file_write(path, expected),
+    ) {
+        // Post-rename directory sync failed after `path` was replaced: roll back
+        // only our exact transition so data and proof do not diverge.
+        if data_published
+            && expected != Some(&next)
+            && check_journal_metadata_proof(path, expected).is_ok()
+            && next.matches_file(path).unwrap_or(false)
+        {
+            if let Some(prev_bytes) = previous_bytes.as_deref() {
+                let _ = crate::fsutil::write_atomic_checked_with_mode(
+                    path,
+                    prev_bytes,
+                    Some(0o600),
+                    || crate::ledger::check_file_write(path, Some(&next)),
+                );
+            } else if expected.is_none() {
+                let _ = fs::remove_file(path);
+                if let Some(dir) = path.parent() {
+                    let _ = crate::fsutil::sync_dir(dir);
+                }
+            }
+        }
+        return Err(error);
+    }
+    if let Err(error) = record_journal_metadata_mark_checked(path, expected, &next) {
+        // Post-rename directory sync failed on `.mark`: both files already match
+        // `next`, so retry durability and adopt `next`.
+        if verified_journal_metadata_mark(path).as_ref() == Some(&next)
+            && next.matches_file(path).unwrap_or(false)
+        {
+            if let Some(dir) = path.parent()
+                && let Err(sync_err) = crate::fsutil::sync_dir(dir)
+            {
+                tracing::warn!(
+                    code = sync_err.code(),
+                    "retrying journal proof directory sync failed"
+                );
+            }
+            if verified_journal_metadata_mark(path).as_ref() == Some(&next)
+                && next.matches_file(path).unwrap_or(false)
+            {
+                return Ok(next);
+            }
+        }
+        // Proof did not advance: restore previous bytes (or remove newly created
+        // file) only while both files still reflect our exact transition.
+        if expected != Some(&next)
+            && check_journal_metadata_proof(path, expected).is_ok()
+            && next.matches_file(path).unwrap_or(false)
+        {
+            if let Some(prev_bytes) = previous_bytes.as_deref() {
+                let _ = crate::fsutil::write_atomic_checked_with_mode(
+                    path,
+                    prev_bytes,
+                    Some(0o600),
+                    || crate::ledger::check_file_write(path, Some(&next)),
+                );
+            } else if expected.is_none() {
+                let _ = fs::remove_file(path);
+                if let Some(dir) = path.parent() {
+                    let _ = crate::fsutil::sync_dir(dir);
+                }
+            }
+        }
+        return Err(error);
+    }
     Ok(next)
 }
 
@@ -1781,5 +1855,67 @@ mod tests {
             damaged_meeting_owner_fields(br#"{"x":["ok \u0041 \uD83D\uDE00"],"source":"import"}"#),
             DamagedMeetingOwner::Other
         );
+    }
+
+    #[test]
+    fn write_journal_metadata_checked_recovers_failed_proof_and_refuses_foreign_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Seed a minimal session.json so journal proofs can bind to the capture.
+        fs::write(
+            dir.join("session.json"),
+            b"{\"version\":1,\"session_id\":\"s1\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{}}\n",
+        )
+        .unwrap();
+        let path = dir.join("roster.json");
+        let proof = journal_proof_path(&path);
+
+        // 1. Pre-rename proof failure on first creation unlinks the new data file so a retry succeeds.
+        crate::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(write_journal_metadata_checked(&path, &serde_json::json!({"v": 1}), None).is_err());
+        assert!(
+            !path.exists(),
+            "newly created data file must be rolled back"
+        );
+        assert!(!proof.exists());
+
+        let m1 = write_journal_metadata_checked(&path, &serde_json::json!({"v": 1}), None).unwrap();
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+        let v1_bytes = fs::read(&path).unwrap();
+
+        // 2. Pre-rename proof failure on update restores previous bytes so the next write succeeds.
+        crate::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), v1_bytes);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+
+        // 3. Post-rename dir-sync failure on data file rolls back data to v1.
+        crate::fsutil::fail_next_dir_sync_for(Some("roster.json"));
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), v1_bytes);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+
+        // 4. Post-rename dir-sync failure on `.mark` adopts the committed new mark after retrying sync.
+        crate::fsutil::fail_next_dir_sync_for(Some(".roster.json.mark"));
+        let m2 =
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).unwrap();
+        assert_ne!(m2, m1);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m2));
+
+        // 5. Subsequent write under adopted m2 succeeds cleanly.
+        let m3 =
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 3}), Some(&m2)).unwrap();
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m3));
+
+        // 6. Foreign modification is still refused and never overwritten.
+        fs::write(&path, b"foreign-edit").unwrap();
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 4}), Some(&m3)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"foreign-edit");
     }
 }

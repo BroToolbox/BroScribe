@@ -1691,7 +1691,7 @@ pub fn verify_and_append_full_mark(
     prev: &Mark,
     appended: &[u8],
 ) -> Result<Option<Mark>> {
-    use std::io::Write as _;
+    use std::io::{Seek as _, SeekFrom, Write as _};
     let Mark::FullFile {
         len: prev_len,
         sha256: prev_sha,
@@ -1700,9 +1700,17 @@ pub fn verify_and_append_full_mark(
         if !prev.matches_handle(path, file)? {
             return Ok(None);
         }
-        file.write_all(appended)
+        let old_len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+        file.seek(SeekFrom::End(0))
             .map_err(|e| Error::io_at(path, e))?;
-        fsutil::sync_file_data(file).map_err(|e| Error::io_at(path, e))?;
+        if let Err(e) = file
+            .write_all(appended)
+            .and_then(|()| fsutil::sync_file_data(file))
+        {
+            let _ = file.set_len(old_len);
+            let _ = fsutil::sync_file_data(file);
+            return Err(Error::io_at(path, e));
+        }
         return full_handle_mark(path, file).map(Some);
     };
     use sha2::{Digest as _, Sha256};
@@ -1735,9 +1743,16 @@ pub fn verify_and_append_full_mark(
     if seen != old_len || crate::schema::hex(&old_hasher.finalize()) != *prev_sha {
         return Ok(None);
     }
-    file.write_all(appended)
+    file.seek(SeekFrom::End(0))
         .map_err(|e| Error::io_at(path, e))?;
-    fsutil::sync_file_data(file).map_err(|e| Error::io_at(path, e))?;
+    if let Err(e) = file
+        .write_all(appended)
+        .and_then(|()| fsutil::sync_file_data(file))
+    {
+        let _ = file.set_len(old_len);
+        let _ = fsutil::sync_file_data(file);
+        return Err(Error::io_at(path, e));
+    }
     new_hasher.update(appended);
     Ok(Some(Mark::FullFile {
         len: new_len,
