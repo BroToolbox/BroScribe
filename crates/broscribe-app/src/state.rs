@@ -716,6 +716,7 @@ pub struct AppState {
     clock: Clock,
     cli: CliRunner,
     daemon: Option<Entity<crate::daemon::DaemonClient>>,
+    _daemon_sub: Option<gpui::Subscription>,
     dictation: Option<Entity<crate::dictation::DictationController>>,
     agent_starter: Option<gpui::WeakEntity<crate::launch::AgentStarter>>,
     notifications: Option<gpui::WeakEntity<crate::notify::NotificationHost>>,
@@ -906,6 +907,7 @@ impl AppState {
             clock: Rc::new(broscribe_core::schema::now),
             cli: init.cli,
             daemon: None,
+            _daemon_sub: None,
             dictation: None,
             agent_starter: None,
             notifications: None,
@@ -2268,10 +2270,20 @@ impl AppState {
         self.activity.update(cx, |activity, cx| {
             activity.observe_daemon(&daemon, self.library.clone(), cx);
         });
+        let daemon_sub = cx.subscribe(
+            &daemon,
+            |state, _, event: &crate::daemon::DaemonEvent, cx| {
+                if matches!(event, crate::daemon::DaemonEvent::Received(_)) {
+                    state.set_local_jobs_allowed(false, cx);
+                }
+            },
+        );
         self.daemon = Some(daemon);
+        self._daemon_sub = Some(daemon_sub);
         // Installation is checked asynchronously. Fail closed until known.
         self.local_jobs_allowed = false;
         self.deferred_wakeup = None;
+        self.worker.clear_pending_starts();
         cx.emit(AppEvent::DaemonAttached);
     }
 
@@ -2306,13 +2318,34 @@ impl AppState {
         self.daemon.as_ref()
     }
 
+    fn daemon_connected(&self, cx: &App) -> bool {
+        self.daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.read(cx).connected)
+    }
+
+    fn can_run_local_worker(&self, cx: &App) -> bool {
+        self.local_jobs_allowed && !self.daemon_connected(cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_jobs_allowed(&self) -> bool {
+        self.local_jobs_allowed
+    }
+
     pub fn set_local_jobs_allowed(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        let allowed = allowed && !self.daemon_connected(cx);
         self.local_jobs_allowed = allowed;
         if allowed {
             self.process_jobs(cx);
         } else {
-            // The agent runs (and wakes) the queue now.
+            // The agent owns (or is taking over) the queue now.
             self.deferred_wakeup = None;
+            self.worker.clear_pending_starts();
+            if matches!(self.jobs.worker, WorkerState::Restarting { .. }) {
+                self.jobs.worker = WorkerState::Idle;
+                cx.notify();
+            }
         }
     }
 
@@ -3417,7 +3450,9 @@ impl AppState {
         if let Some(daemon) = &self.daemon {
             if daemon.read(cx).connected {
                 // The agent runs the queue and wakes its waiting jobs.
+                self.local_jobs_allowed = false;
                 self.deferred_wakeup = None;
+                self.worker.clear_pending_starts();
                 daemon.update(cx, |daemon, cx| {
                     daemon.send(broscribe_ipc::Call::KickQueue, cx)
                 });
@@ -3441,30 +3476,41 @@ impl AppState {
 
     /// Reads the queue off the main thread: reports crashed jobs, keeps the
     /// wake-up for jobs waiting for their time and, when `start`, starts
-    /// the worker if there is work. A `start` request made while a check is
-    /// in flight is honoured by that check.
+    /// the worker if there is work. A `start` request arriving while a check
+    /// is already in flight is tracked separately and runs one fresh pass if
+    /// the older snapshot did not start a worker.
     fn check_queue(&mut self, start: bool, cx: &mut Context<Self>) {
-        if !self.local_jobs_allowed
+        if !self.can_run_local_worker(cx)
             || self.worker.is_running()
             || (start && self.worker.crashes >= MAX_CONSECUTIVE_CRASHES)
         {
             return;
         }
-        self.worker.start_after_check |= start;
         if self.worker.checking {
+            self.worker.start_requested_during_check |= start;
             return;
         }
         self.worker.checking = true;
+        self.worker.start_after_check = start;
+        self.worker.start_requested_during_check = false;
         let now = (self.clock)();
         let library = self.library.clone();
         let task = self.cli.spawn(cx.background_executor(), async move {
             jobs::has_pending_jobs(&library, &*NativePlatform::process_probe(), now)
         });
+        #[cfg(test)]
+        let gate = self.worker.take_check_gate();
         cx.spawn(async move |this, cx| {
             let pending = task.await;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             this.update(cx, |state, cx| {
                 state.worker.checking = false;
                 let start = std::mem::take(&mut state.worker.start_after_check);
+                let retry_start = std::mem::take(&mut state.worker.start_requested_during_check);
+                let mut tried_spawn = false;
                 match pending {
                     Ok(check) => {
                         let mut recorded_crashed = false;
@@ -3477,15 +3523,23 @@ impl AppState {
                             state.resolve_job_meetings(cx);
                             cx.notify();
                         }
-                        if check.pending && start {
+                        if check.pending && (start || retry_start) && state.can_run_local_worker(cx)
+                        {
+                            tried_spawn = true;
                             state.start_worker(cx);
-                        } else if matches!(state.jobs.worker, WorkerState::Restarting { .. }) {
+                        }
+                        if !state.worker.is_running()
+                            && matches!(state.jobs.worker, WorkerState::Restarting { .. })
+                        {
                             state.jobs.worker = WorkerState::Idle;
                             cx.notify();
                         }
                         state.schedule_wakeup(check.wake_at, cx);
                     }
                     Err(e) => tracing::warn!(code = e.code(), "checking the queue"),
+                }
+                if retry_start && !tried_spawn && !state.worker.is_running() {
+                    state.process_jobs(cx);
                 }
             })
             .ok();
@@ -3499,11 +3553,7 @@ impl AppState {
     /// agent owning the queue). A due job gets [`DEFERRED_WAKEUP_MIN`], so a
     /// job no worker takes is never retried in a tight loop.
     fn schedule_wakeup(&mut self, at: Option<DateTime<FixedOffset>>, cx: &mut Context<Self>) {
-        let agent = self
-            .daemon
-            .as_ref()
-            .is_some_and(|daemon| daemon.read(cx).connected);
-        let at = at.filter(|_| self.local_jobs_allowed && !agent && !self.worker.is_running());
+        let at = at.filter(|_| self.can_run_local_worker(cx) && !self.worker.is_running());
         let Some(at) = at else {
             self.deferred_wakeup = None;
             return;
@@ -3527,7 +3577,7 @@ impl AppState {
     }
 
     fn start_worker(&mut self, cx: &mut Context<Self>) {
-        if !self.local_jobs_allowed || self.worker.is_running() {
+        if !self.can_run_local_worker(cx) || self.worker.is_running() {
             return;
         }
         self.worker.spawn();
@@ -3652,14 +3702,18 @@ impl AppState {
                 cx.background_executor().timer(CRASH_RESTART_DELAY).await;
                 this.update(cx, |state, cx| {
                     if matches!(state.jobs.worker, WorkerState::Restarting { .. }) {
-                        state.start_worker_if_pending(cx);
+                        if !state.can_run_local_worker(cx) {
+                            state.jobs.worker = WorkerState::Idle;
+                            cx.notify();
+                        }
+                        state.process_jobs(cx);
                     }
                 })
                 .ok();
             })
             .detach();
         } else if check_again {
-            self.start_worker_if_pending(cx);
+            self.process_jobs(cx);
         } else if finished {
             // Jobs it left waiting for their time: wake it up then.
             self.check_queue(false, cx);
@@ -5030,6 +5084,225 @@ license = "MIT"
                     .unwrap();
             }),
             1
+        );
+    }
+
+    #[gpui::test]
+    fn held_positive_queue_scan_and_installed_disconnect_never_start_local_worker(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use broscribe_core::queue::Queue;
+        use broscribe_ipc::{Call, Event, IpcError};
+        use broscribe_platform::AgentServiceStatus;
+        use broscribe_platform::fakes::FakeAutostart;
+
+        struct KickCounter(AtomicUsize);
+        impl crate::daemon::Transport for KickCounter {
+            fn subscribe(
+                &self,
+            ) -> std::result::Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                Err(IpcError::new("unused", "unused"))
+            }
+            fn call(&self, call: Call) -> std::result::Result<serde_json::Value, IpcError> {
+                if matches!(call, Call::KickQueue) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let transport = Arc::new(KickCounter(AtomicUsize::new(0)));
+        let daemon = cx.update(|cx| crate::daemon::DaemonClient::detached(transport.clone(), cx));
+        let service = Arc::new(FakeAutostart::default());
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+        let agent = cx.new(|cx| {
+            let mut starter = crate::launch::AgentStarter::with_autostart(
+                state.clone(),
+                daemon.clone(),
+                Some(service.clone()),
+                cx,
+            );
+            starter.set_endpoint_probe(|_| false);
+            starter
+        });
+        let launches = Rc::new(Cell::new(0_usize));
+        state.update(cx, |s, cx| {
+            let launches = launches.clone();
+            s.worker.set_launcher(move |_, _, _| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            });
+            s.attach_daemon(daemon.clone(), cx);
+            s.attach_agent_starter(&agent);
+        });
+
+        // Initial probe sees NotInstalled -> local fallback allowed.
+        agent.update(cx, |a, cx| a.refresh_service(cx));
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+        // Enqueue a job and hold a positive queue scan across daemon connect.
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "pending-1", serde_json::json!({})))
+            .unwrap();
+        let (release_scan, scan_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(scan_gate);
+            s.kick_jobs(cx);
+        });
+        while cx.dispatcher.tick(true) {}
+
+        // Service is installed and daemon connects before the held scan finishes.
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+        daemon.update(cx, |d, cx| d.received(Event::ShowMainWindow, cx));
+        release_scan.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            0,
+            "positive scan must not spawn after daemon connected"
+        );
+        assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+        // Daemon disconnects while service remains installed (Stopped): local worker stays forbidden.
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        assert_eq!(
+            agent.read_with(cx, |a, _| a.status().clone()),
+            crate::launch::AgentStartStatus::Stopped
+        );
+        state.update(cx, |s, cx| s.kick_jobs(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            0,
+            "stopped installed service must not fall back to local worker"
+        );
+
+        // Service is uninstalled while app stays open; window activation refreshes ownership.
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+        agent.update(cx, |a, cx| a.refresh_service(cx));
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        assert_eq!(
+            launches.get(),
+            1,
+            "uninstalling service restores local fallback without restart"
+        );
+
+        // Crash retry timer routed through process_jobs kicks daemon instead of spawning locally
+        // if the daemon takes over during CRASH_RESTART_DELAY.
+        let tx = state.read_with(cx, |s, _| s.worker.sender());
+        tx.send(WorkerMsg::Crashed("exit 1".into()));
+        cx.run_until_parked();
+        daemon.update(cx, |d, cx| d.received(Event::ShowMainWindow, cx));
+        cx.executor().advance_clock(CRASH_RESTART_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            1,
+            "crash retry must not spawn after daemon connects"
+        );
+        assert_eq!(
+            state.read_with(cx, |s, _| s.jobs.worker.clone()),
+            WorkerState::Idle
+        );
+        let kicks_before_rerun = transport.0.load(Ordering::SeqCst);
+
+        // Post-worker rerun also routes through process_jobs.
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        assert_eq!(launches.get(), 2);
+        state.update(cx, |s, cx| s.kick_jobs(cx)); // queues rerun on running worker
+        // Daemon connects directly without emitting an event (exercises live ownership check).
+        daemon.update(cx, |d, _| d.connected = true);
+        tx.send(WorkerMsg::Finished);
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            2,
+            "rerun must kick daemon instead of starting local worker"
+        );
+        assert!(transport.0.load(Ordering::SeqCst) > kicks_before_rerun);
+    }
+
+    #[gpui::test]
+    fn kick_during_empty_or_failed_queue_scan_triggers_fresh_pass_and_starts_worker(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use broscribe_core::queue::Queue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let launches = Rc::new(Cell::new(0_usize));
+        state.update(cx, |s, _| {
+            let launches = launches.clone();
+            s.worker.set_launcher(move |_, _, _| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            });
+        });
+
+        // 1. Held empty post-worker scan followed by enqueue + coalesced kicks.
+        let (release_empty, empty_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(empty_gate);
+            s.check_queue(false, cx);
+        });
+        // Complete the background empty-queue read before enqueueing new work.
+        while cx.dispatcher.tick(true) {}
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "late-job", serde_json::json!({})))
+            .unwrap();
+        state.update(cx, |s, cx| {
+            s.kick_jobs(cx);
+            s.kick_jobs(cx);
+        });
+        release_empty.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            1,
+            "kick arriving during an empty scan must trigger one fresh pass"
+        );
+
+        // Finish the worker and test the scan-error variant.
+        let tx = state.read_with(cx, |s, _| s.worker.sender());
+        tx.send(WorkerMsg::Finished);
+        cx.run_until_parked();
+        assert_eq!(launches.get(), 1);
+
+        // 2. Held failing queue scan followed by queue recovery + kick.
+        let queue_dir = lib.root().join(broscribe_core::paths::QUEUE_DIR);
+        std::fs::remove_dir_all(&queue_dir).unwrap();
+        std::fs::write(&queue_dir, b"not a directory").unwrap();
+        let (release_err, err_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(err_gate);
+            s.check_queue(false, cx);
+        });
+        while cx.dispatcher.tick(true) {}
+        std::fs::remove_file(&queue_dir).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "after-err", serde_json::json!({})))
+            .unwrap();
+        state.update(cx, |s, cx| s.kick_jobs(cx));
+        release_err.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            2,
+            "kick arriving during a failing scan must still trigger one fresh pass"
         );
     }
 }

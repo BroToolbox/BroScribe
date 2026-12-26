@@ -705,9 +705,8 @@ fn launched(
     let autostart: Option<Arc<dyn broscribe_platform::Autostart>> = std::env::current_exe()
         .ok()
         .map(|exe| Arc::from(NativePlatform::autostart(exe)));
-    let agent = cx.new(|cx| {
-        AgentStarter::with_autostart(state.clone(), daemon.clone(), autostart.clone(), cx)
-    });
+    let agent =
+        cx.new(|cx| AgentStarter::with_autostart(state.clone(), daemon.clone(), autostart, cx));
     state.update(cx, |state, _| state.attach_agent_starter(&agent));
     let paths = state.read(cx).paths();
     let profile = paths.data_dir_overridden.then(|| paths.data_dir.clone());
@@ -724,37 +723,7 @@ fn launched(
         state.set_generation_sink(NotificationHost::generation_sink(&notifications))
     });
     // Installation checks and socket IO never block GPUI.
-    let data_dir = state.read(cx).paths().data_dir.clone();
-    let observation_admission = state.read(cx).cli().admission();
-    let installed = cx.background_executor().spawn(async move {
-        let _admission = observation_admission;
-        let installed = match autostart {
-            Some(autostart) => autostart.is_enabled(),
-            None => std::env::current_exe()
-                .map_err(|e| broscribe_core::Error::io("locating app", e))
-                .and_then(|exe| NativePlatform::autostart(exe).is_enabled()),
-        };
-        let running = broscribe_platform_native::ipc::Client::connect_daemon(
-            &broscribe_platform_native::ipc::Endpoint::new(&data_dir),
-            std::time::Duration::from_secs(2),
-        )
-        .map(|client| client.is_some())
-        .unwrap_or(true);
-        (installed, running)
-    });
-    let fallback_state = state.clone();
-    let fallback_daemon = daemon.clone();
-    cx.spawn(async move |cx| {
-        let (installed, running) = installed.await;
-        cx.update(|cx| {
-            let allowed = crate::daemon::local_fallback_allowed(
-                installed,
-                running || fallback_daemon.read(cx).connected,
-            );
-            fallback_state.update(cx, |state, cx| state.set_local_jobs_allowed(allowed, cx));
-        });
-    })
-    .detach();
+    agent.update(cx, |agent, cx| agent.refresh_service(cx));
     // Capture folders of earlier processes only; an assistant of this one
     // may already be writing its own, so the sweep can run off the UI loop.
     let cache_dir = state.read(cx).paths().cache_dir.clone();

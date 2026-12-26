@@ -4173,6 +4173,13 @@ impl SetupAssistant {
             return;
         }
         self.helper_install = HelperInstall::Running;
+        let agent = self.state.read(cx).agent_starter();
+        if let Some(agent) = &agent {
+            agent.update(cx, |agent, cx| agent.begin_install(cx));
+        } else {
+            self.state
+                .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+        }
         cx.notify();
         let cli = self.state.read(cx).cli().clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
@@ -4194,6 +4201,9 @@ impl SetupAssistant {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            if let Some(agent) = agent {
+                agent.update(cx, |agent, cx| agent.end_install(cx));
+            }
             this.update(cx, |this, cx| {
                 match result {
                     Ok(route) => {

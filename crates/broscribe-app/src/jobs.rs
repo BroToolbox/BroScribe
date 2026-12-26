@@ -1030,8 +1030,13 @@ pub struct WorkerControl {
     /// The queue check in flight starts the worker when it finds work (a
     /// check that only schedules the next wake-up leaves it unset).
     pub(crate) start_after_check: bool,
+    /// A start request arrived while a queue check was already in flight, so
+    /// the in-flight snapshot may predate the newly queued work.
+    pub(crate) start_requested_during_check: bool,
     rerun: bool,
     pub(crate) crashes: u32,
+    #[cfg(test)]
+    check_gates: std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>,
 }
 
 impl WorkerControl {
@@ -1044,13 +1049,34 @@ impl WorkerControl {
             running: false,
             checking: false,
             start_after_check: false,
+            start_requested_during_check: false,
             rerun: false,
             crashes: 0,
+            #[cfg(test)]
+            check_gates: std::collections::VecDeque::new(),
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Discards pending local worker start/rerun intent once the daemon owns
+    /// (or is taking over) the queue.
+    pub(crate) fn clear_pending_starts(&mut self) {
+        self.start_after_check = false;
+        self.start_requested_during_check = false;
+        self.rerun = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_check_gate(&mut self, gate: futures::channel::oneshot::Receiver<()>) {
+        self.check_gates.push_back(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_check_gate(&mut self) -> Option<futures::channel::oneshot::Receiver<()>> {
+        self.check_gates.pop_front()
     }
 
     /// Asks for one more run after the current child exits (work was
