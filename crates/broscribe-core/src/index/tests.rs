@@ -4303,7 +4303,9 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         assert_eq!(check, "ok");
 
         // 4c. Positive case: corrupt middle pages with real pre-existing
-        //     legitimate SQLite `-wal`/`-shm` sidecars retire and rebuild cleanly.
+        //     legitimate SQLite `-wal`/`-shm` sidecars genuinely trigger the
+        //     corrupt-retirement path (main DB FileIdentity changes!) and
+        //     rebuild cleanly.
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
@@ -4318,12 +4320,26 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         let mut valid_bytes = fs::read(&db_path).unwrap();
         let page_size = u16::from_be_bytes([valid_bytes[16], valid_bytes[17]]) as usize;
         let page_size = if page_size == 1 { 65536 } else { page_size };
-        for byte in &mut valid_bytes[page_size..page_size * 3] {
+        // Corrupt late pages (not overwritten by the WAL frame on `meta`) so
+        // `clear_raw` genuinely hits `SQLITE_CORRUPT` instead of reading WAL.
+        let total_len = valid_bytes.len();
+        let total_pages = total_len / page_size;
+        assert!(total_pages >= 5);
+        for byte in &mut valid_bytes[(page_size * 3)..(total_len - page_size)] {
             *byte = 0xFF;
         }
         fs::write(&db_path, &valid_bytes).unwrap();
+        let store_check = crate::cleanup::StoreRoot::open(lib.root())
+            .unwrap()
+            .unwrap();
+        let before_id = store_check.regular_file_info(&db_path).unwrap().unwrap().0;
         let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
+        let after_id = store_check.regular_file_info(&db_path).unwrap().unwrap().0;
+        assert_ne!(
+            after_id, before_id,
+            "corrupt middle-page DB with real WAL/SHM must be retired & recreated (not served from WAL)"
+        );
         let check: String = Connection::open(&db_path)
             .unwrap()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -4434,6 +4450,413 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         assert_eq!(
             target_ver, "19",
             "symlinked migratable target must never be migrated by open_readonly"
+        );
+    }
+}
+
+#[test]
+fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let db_path = Index::path(lib.root());
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+    let journal_path = PathBuf::from(format!("{}-journal", db_path.display()));
+
+    // 1. Journal probe MUST wait for shared admission under `IndexAccessLock`
+    //    and never open SQLite while an exclusive recovery lock is held.
+    fs::write(&journal_path, []).unwrap();
+    for check_reader in [false, true] {
+        let released = Arc::new(AtomicBool::new(false));
+        let probe_ran = Arc::new(AtomicBool::new(false));
+        let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root()).unwrap();
+        let released_bg = Arc::clone(&released);
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            released_bg.store(true, Ordering::Release);
+            drop(exclusive);
+        });
+        let released_hook = Arc::clone(&released);
+        let probe_ran_hook = Arc::clone(&probe_ran);
+        BEFORE_JOURNAL_PROBE.set(Some(Box::new(move || {
+            assert!(
+                released_hook.load(Ordering::Acquire),
+                "rollback-journal probe must not open SQLite while exclusive IndexAccessLock is held"
+            );
+            probe_ran_hook.store(true, Ordering::Release);
+        })));
+        if check_reader {
+            let _ro = Index::open_readonly(lib.root()).unwrap();
+        } else {
+            assert_eq!(
+                Index::health(lib.root()).unwrap().database,
+                IndexDatabase::Ready
+            );
+        }
+        holder.join().unwrap();
+        assert!(
+            probe_ran.load(Ordering::Acquire),
+            "BEFORE_JOURNAL_PROBE hook should have run after exclusive release"
+        );
+    }
+    let _ = fs::remove_file(&journal_path);
+
+    // 2. Genuine foreign SQLite DB with a real HOT rollback `-journal`:
+    //    all openers refuse while leaving both main DB and `-journal` byte-for-byte intact.
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    m1.title = Some("Keep pending for journal".into());
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    let pending_before = read_pending(lib.root()).unwrap();
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_db = src_dir.path().join("foreign-hot.sqlite");
+    let src_journal = PathBuf::from(format!("{}-journal", src_db.display()));
+    {
+        let conn = Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE foreign_hot(v TEXT);
+             INSERT INTO foreign_hot VALUES ('original-row');",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE foreign_hot SET v = 'uncommitted-dirty-row';",
+        )
+        .unwrap();
+        // Copy main + hot journal while transaction is uncommitted so the
+        // copied pair is a real crash-left hot rollback journal.
+        assert!(
+            src_journal.is_file() && fs::metadata(&src_journal).unwrap().len() > 0,
+            "SQLite must have written a non-empty hot rollback journal"
+        );
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        fs::copy(&src_db, &db_path).unwrap();
+        fs::copy(&src_journal, &journal_path).unwrap();
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    let hot_main_before = fs::read(&db_path).unwrap();
+    let hot_journal_before = fs::read(&journal_path).unwrap();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        hot_main_before,
+        "foreign DB with hot rollback journal must stay byte-for-byte untouched"
+    );
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        hot_journal_before,
+        "foreign hot rollback journal must stay byte-for-byte untouched"
+    );
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+    // 3. Missing and zero-byte main DB with empty `-journal` (with and without `-wal`),
+    //    plus refusal-intact when `-journal` is non-empty.
+    for (zero_main, with_wal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        let _ = fs::remove_file(&journal_path);
+        if zero_main {
+            fs::write(&db_path, []).unwrap();
+        }
+        if with_wal {
+            fs::write(&wal_path, b"stale-wal-with-journal").unwrap();
+        }
+
+        // 3a. Non-empty `-journal` with missing/zero main: refused intact everywhere.
+        fs::write(&journal_path, b"nonempty-ambiguous-journal").unwrap();
+        assert!(Index::health(lib.root()).is_err());
+        assert!(Index::open_readonly(lib.root()).is_err());
+        assert!(Index::open(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert_eq!(
+            fs::read(&journal_path).unwrap(),
+            b"nonempty-ambiguous-journal"
+        );
+        if with_wal {
+            assert_eq!(fs::read(&wal_path).unwrap(), b"stale-wal-with-journal");
+        }
+        assert_eq!(db_path.exists(), zero_main);
+        assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+        // 3b. Cold 0-byte `-journal`: health reports Corrupt, held shared lock
+        //     blocks with library_busy, and release recovers cleanly (including
+        //     bootstrap on missing main!) with `-journal` removed.
+        fs::write(&journal_path, []).unwrap();
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Corrupt,
+            "zero_main={zero_main} with_wal={with_wal}"
+        );
+        let shared =
+            crate::lock::IndexAccessLock::acquire_shared(lib.root(), Duration::ZERO).unwrap();
+        assert_eq!(
+            Index::open(lib.root()).err().unwrap().code(),
+            "library_busy"
+        );
+        assert_eq!(
+            lib.write(|tx| Index::rebuild(tx)).unwrap_err().code(),
+            "library_busy"
+        );
+        assert!(journal_path.is_file());
+        if with_wal {
+            assert_eq!(fs::read(&wal_path).unwrap(), b"stale-wal-with-journal");
+        }
+        drop(shared);
+
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        assert!(!journal_path.exists(), "cold empty journal must be cleared");
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Ready
+        );
+        // Re-mark pending for the next iteration.
+        lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    }
+
+    // 3c. Missing main + cold 0-byte `-journal` also recovers via library
+    //     bootstrap (`Library::write` calling `Index::open` when main is absent).
+    {
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        fs::write(&journal_path, []).unwrap();
+        lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+        assert!(db_path.is_file(), "bootstrap must recreate missing main DB");
+        assert!(
+            !journal_path.exists(),
+            "bootstrap must clear cold empty journal"
+        );
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+    }
+
+    // 3d. Corrupt 4 KiB main + nonempty `-journal` refuses intact without
+    //     deleting `-journal`, whereas corrupt 4 KiB main + cold 0-byte
+    //     `-journal` recovers cleanly.
+    {
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        let zero_4k = vec![0u8; 4096];
+        fs::write(&db_path, &zero_4k).unwrap();
+        fs::write(&journal_path, b"nonempty-journal-beside-corrupt-main").unwrap();
+        assert!(Index::health(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert_eq!(fs::read(&db_path).unwrap(), zero_4k);
+        assert_eq!(
+            fs::read(&journal_path).unwrap(),
+            b"nonempty-journal-beside-corrupt-main"
+        );
+
+        fs::write(&journal_path, []).unwrap();
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Corrupt
+        );
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        assert!(!journal_path.exists());
+    }
+
+    // 4. Direct first-attempt rebuild (NO preceding `health` call!) on 4 KiB
+    //    zeroed main + nonempty truncated WAL + absent SHM recovers cleanly.
+    let (_tmp_direct, lib_direct) = setup();
+    rebuild(&lib_direct);
+    let direct_db = Index::path(lib_direct.root());
+    let direct_wal = PathBuf::from(format!("{}-wal", direct_db.display()));
+    let direct_shm = PathBuf::from(format!("{}-shm", direct_db.display()));
+    let truncated_real_wal = {
+        let conn = Connection::open(&direct_db).unwrap();
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT OR REPLACE INTO meta(key, value) VALUES ('wal_trunc', '1');",
+        )
+        .unwrap();
+        let bytes = fs::read(&direct_wal).unwrap();
+        bytes[..bytes.len().min(64)].to_vec()
+    };
+    for wal_seed in [
+        b"truncated-wal-header".as_slice(),
+        truncated_real_wal.as_slice(),
+    ] {
+        fs::write(&direct_db, vec![0u8; 4096]).unwrap();
+        fs::write(&direct_wal, wal_seed).unwrap();
+        let _ = fs::remove_file(&direct_shm);
+        // Direct rebuild with NO prior `Index::health` call!
+        let report = lib_direct.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        let check: String = Connection::open(&direct_db)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_probe_preserves_same_process_reader_posix_locks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let db_path = Index::path(lib.root());
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+
+    // Corrupt late pages (after `meetings`) and remove `-wal`/`-shm` so
+    // `rebuild_from_files` captures `pre_probe` with `-shm` absent, then a
+    // concurrent same-process reader opens `meetings` (mapping `-shm` and
+    // taking POSIX `fcntl` WAL_READ_LOCK on bytes 120..128) right before
+    // `rebuild_db_once` hits `SQLITE_CORRUPT` and enters
+    // `corrupt_with_probe_sidecars`. Opening and closing a separate FD on
+    // `main` or `-shm` inside `corrupt_with_probe_sidecars` would drop the
+    // live reader's POSIX record locks on Unix.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let mut bytes = fs::read(&db_path).unwrap();
+    let page_size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+    let page_size = if page_size == 1 { 65536 } else { page_size };
+    let total_len = bytes.len();
+    assert!(total_len >= page_size * 5);
+    for b in &mut bytes[(total_len - page_size * 2)..(total_len - page_size)] {
+        *b = 0xFF;
+    }
+    fs::write(&db_path, &bytes).unwrap();
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+
+    let check_lock_from_child = |expect_locked: bool| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "index::tests::check_posix_lock_held_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BS_LOCK_CHECK_SHM", &shm_path)
+            .env("BS_LOCK_CHECK_PID", std::process::id().to_string())
+            .env(
+                "BS_LOCK_CHECK_EXPECT",
+                if expect_locked { "1" } else { "0" },
+            )
+            .output()
+            .expect("spawn child lock verifier");
+        assert!(
+            output.status.success(),
+            "child POSIX lock check failed (expect_locked={expect_locked}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    };
+
+    let live_reader: Arc<Mutex<Option<Index>>> = Arc::new(Mutex::new(None));
+    let reader_slot = Arc::clone(&live_reader);
+    let lib_root = lib.root().to_path_buf();
+    let shm_for_hook = shm_path.clone();
+    AFTER_PRE_PROBE.set(Some(Box::new(move || {
+        // `pre_probe` saw `-shm` absent; now open a live same-process reader
+        // so `-shm` exists and holds POSIX F_RDLCK when `corrupt_with_probe_sidecars` runs.
+        let ro = Index::open_readonly(&lib_root).unwrap();
+        ro.conn.execute_batch("BEGIN").unwrap();
+        let count: i64 = ro
+            .conn
+            .query_row("SELECT count(*) FROM meetings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(shm_for_hook.is_file(), "active WAL reader must map -shm");
+        *reader_slot.lock().unwrap() = Some(ro);
+    })));
+    let corrupt_probe_ran = Arc::new(AtomicBool::new(false));
+    let corrupt_probe_flag = Arc::clone(&corrupt_probe_ran);
+    AFTER_CORRUPT_PROBE.set(Some(Box::new(move || {
+        corrupt_probe_flag.store(true, Ordering::Release);
+    })));
+
+    // Rebuild opens a second connection while `live_reader` is active, hits
+    // SQLITE_CORRUPT, runs `corrupt_with_probe_sidecars` with `pre_probe`
+    // having `-shm` absent, drops `conn` + `shared`, and returns `library_busy`.
+    let err = lib.write(|tx| Index::rebuild(tx)).unwrap_err();
+    assert_eq!(err.code(), "library_busy");
+    assert!(
+        corrupt_probe_ran.load(Ordering::Acquire),
+        "rebuild must have executed corrupt_with_probe_sidecars before library_busy"
+    );
+
+    // Child MUST STILL see our PID holding POSIX F_RDLCK on `-shm` after the
+    // failing corrupt probe AND after a same-process health check.
+    check_lock_from_child(true);
+    let _ = Index::health(lib.root());
+    check_lock_from_child(true);
+
+    // Reader finishes cleanly, lock releases, and rebuild now succeeds.
+    {
+        let ro = live_reader.lock().unwrap().take().unwrap();
+        ro.conn.execute_batch("COMMIT").unwrap();
+    }
+    check_lock_from_child(false);
+    let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert_eq!((report.meetings, report.people), (2, 3));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "child helper invoked by corrupt_probe_preserves_same_process_reader_posix_locks"]
+fn check_posix_lock_held_child_helper() {
+    use std::os::fd::AsRawFd as _;
+
+    let shm_path = PathBuf::from(std::env::var_os("BS_LOCK_CHECK_SHM").unwrap());
+    let expected_pid: libc::pid_t = std::env::var("BS_LOCK_CHECK_PID").unwrap().parse().unwrap();
+    let expect_locked = std::env::var("BS_LOCK_CHECK_EXPECT").unwrap() == "1";
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shm_path)
+        .unwrap();
+    // SQLite WAL_READ_LOCK(0..4) occupies bytes 123..128 in -shm (`WALINDEX_LOCK_OFFSET = 120`,
+    // total 8 lock bytes at 120..128).
+    let mut found_pid = None;
+    for offset in 120i64..128i64 {
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as _;
+        fl.l_whence = libc::SEEK_SET as _;
+        fl.l_start = offset as _;
+        fl.l_len = 1;
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) };
+        assert_eq!(rc, 0, "fcntl(F_GETLK) failed");
+        if fl.l_type != libc::F_UNLCK as libc::c_short && fl.l_pid == expected_pid {
+            found_pid = Some((offset, fl.l_type, fl.l_pid));
+            break;
+        }
+    }
+    if expect_locked {
+        assert!(
+            found_pid.is_some(),
+            "expected parent pid {expected_pid} to still hold a POSIX lock on {} bytes 120..128",
+            shm_path.display()
+        );
+    } else {
+        assert!(
+            found_pid.is_none(),
+            "expected parent pid {expected_pid} to have released POSIX locks, found {found_pid:?}"
         );
     }
 }

@@ -3133,6 +3133,25 @@ impl StoreRoot {
     /// Reads a regular, non-symlink, single-link file inside this store without
     /// following links or blocking on special files (`Ok(None)` when absent).
     pub(crate) fn read_regular_file_optional(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.read_regular_file_bounded(path, None)
+    }
+
+    /// Reads at most `max_bytes` from a regular, non-symlink, single-link file
+    /// inside this store without following links or blocking on special files
+    /// (`Ok(None)` when absent).
+    pub(crate) fn read_regular_file_prefix(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        self.read_regular_file_bounded(path, Some(max_bytes))
+    }
+
+    fn read_regular_file_bounded(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>> {
         use std::io::Read as _;
 
         let checked = match self.recheck(path, fs::Metadata::is_file) {
@@ -3154,20 +3173,25 @@ impl StoreRoot {
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| Error::io_at(path, e))?;
+        let mut bytes = Vec::with_capacity(max_bytes.unwrap_or(0));
+        match max_bytes {
+            Some(limit) => file.take(limit as u64).read_to_end(&mut bytes),
+            None => file.read_to_end(&mut bytes),
+        }
+        .map_err(|e| Error::io_at(path, e))?;
         Ok(Some(bytes))
     }
 
     /// Verifies a regular, single-link file inside this store against its
-    /// expected [`FileIdentity`] and prepares a bound unlink handle without
-    /// modifying disk. Refuses both changed files and files that appeared
-    /// without an expected identity (`expected == None`).
+    /// expected [`FileIdentity`] (and zero-byte length when `require_empty` is
+    /// set) and prepares a bound unlink handle without modifying disk. Refuses
+    /// changed files, non-empty files when `require_empty`, and files that
+    /// appeared without an expected identity (`expected == None`).
     pub(crate) fn prepare_pinned_removal(
         &self,
         path: &Path,
         expected: Option<FileIdentity>,
+        require_empty: bool,
     ) -> Result<Option<PinnedRemoval>> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
             Ok(Some(path)) => path,
@@ -3187,6 +3211,9 @@ impl StoreRoot {
         }
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
+        if require_empty && version.len() != 0 {
+            return Err(super::unproven(path, "rollback journal is not empty"));
         }
         match expected {
             Some(want) if version.identity() != want => {
