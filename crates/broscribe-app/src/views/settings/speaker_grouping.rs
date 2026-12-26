@@ -954,6 +954,9 @@ mod tests {
         Entity<SettingsView>,
         &mut gpui::VisualTestContext,
     ) {
+        // Tests in this module exercise queued library switches, which run on a
+        // dedicated OS thread and wake GPUI's foreground executor.
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let mut initial = Config::default();
         let model = initial.profile.speaker_embedding.clone();

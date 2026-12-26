@@ -11912,9 +11912,7 @@ mod tests {
         // Cancel button is already hidden and status copy reflects committing phase.
         draw_twice(visual);
         assert!(
-            visual
-                .debug_bounds("settings-library-switch-cancel")
-                .is_none(),
+            crate::test_support::bounds_of(visual, "settings-library-switch-cancel").is_none(),
             "Cancel must disappear immediately once foreground turn claims commit"
         );
         visual.update(|window, cx| {
