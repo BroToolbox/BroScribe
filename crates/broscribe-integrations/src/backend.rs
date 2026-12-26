@@ -227,7 +227,12 @@ impl Backend<'_> {
                             errors.iter().any(|error| {
                                 matches!(
                                     error.get("reason").and_then(Value::as_str),
-                                    Some("rateLimitExceeded" | "userRateLimitExceeded")
+                                    Some(
+                                        "rateLimitExceeded"
+                                            | "userRateLimitExceeded"
+                                            | "quotaExceeded"
+                                            | "dailyLimitExceeded"
+                                    )
                                 )
                             })
                         })
@@ -235,8 +240,15 @@ impl Backend<'_> {
         match reply.status {
             401 => IntegrationError::ReauthRequired(self.id.to_string()),
             403 if !rate_limited => IntegrationError::Forbidden(self.id.to_string()),
-            404 if self.id == IntegrationId::Google => {
-                IntegrationError::Core(broscribe_core::Error::NotFound("Google resource".into()))
+            404 if matches!(
+                self.id,
+                IntegrationId::Google | IntegrationId::MicrosoftGraph
+            ) =>
+            {
+                IntegrationError::Core(broscribe_core::Error::NotFound(format!(
+                    "{} resource",
+                    self.id.provider_name()
+                )))
             }
             403 | 408 | 429 | 500..=599 => {
                 IntegrationError::Transient(format!("provider API HTTP {}", reply.status))
@@ -304,7 +316,22 @@ impl Backend<'_> {
                     "provider pagination exceeded its bound",
                 ));
             }
-            let Some(mut page) = fetch(&url)? else {
+            let Some(mut page) = fetch(&url).map_err(|error| {
+                // Only page 1's 404 means the target calendar/resource itself is missing;
+                // a 404 on a Graph `@odata.nextLink` page is a paging failure.
+                if self.id.is_graph()
+                    && seen.len() > 1
+                    && matches!(
+                        error,
+                        IntegrationError::Core(broscribe_core::Error::NotFound(_))
+                    )
+                {
+                    IntegrationError::Service("provider API HTTP 404".into())
+                } else {
+                    error
+                }
+            })?
+            else {
                 return Ok(());
             };
             let items = match page.get_mut(collection).map(Value::take) {

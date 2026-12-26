@@ -19,6 +19,8 @@ use std::{
 
 /// A healthy Google or Microsoft account: a meeting booked or moved today must still remind.
 const REMOTE_SYNC_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// Minor skew tolerance before a persisted future `last_sync` counts as a clock rollback.
+const FUTURE_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
 
 /// Maintenance seam; production delegates expiry/daily refresh policy to the
 /// integration service. Tests provide a local fake, never remote accounts.
@@ -596,9 +598,10 @@ impl IntegrationMaintenance for AccountMaintenance {
             // System calendars are local and cheap to read: every pass reads them, and
             // their `last_sync` may be older than the last read.
             let stale = id.is_native_calendar()
-                || state
-                    .last_sync
-                    .is_none_or(|at| now - at >= REMOTE_SYNC_EVERY);
+                || state.last_sync.is_none_or(|at| {
+                    let elapsed = now - at;
+                    elapsed >= REMOTE_SYNC_EVERY || elapsed < -FUTURE_CLOCK_SKEW
+                });
             let (needs_retry, backing_off) = {
                 let mut failures = lock(&loaded.sync_failures);
                 if failures.get(&context).is_some_and(|failure| {
@@ -606,6 +609,13 @@ impl IntegrationMaintenance for AccountMaintenance {
                         || failure.selection_generation != selection_generation
                 }) {
                     failures.remove(&context);
+                }
+                if let Some(failure) = failures.get_mut(&context)
+                    && failure.last_sync_attempt > now
+                {
+                    // Wall clock rolled back: clamp so backoff/denial wait stays bounded
+                    // while valid denial cooldowns are preserved.
+                    failure.last_sync_attempt = now;
                 }
                 let failure = failures.get(&context);
                 (
@@ -5581,5 +5591,197 @@ mod tests {
             1,
             "affirmative reauth_required must wait 24h instead of retrying hourly"
         );
+    }
+
+    #[test]
+    fn clock_rollback_resyncs_future_last_sync_and_bounds_backoff_while_keeping_denial_wait() {
+        use broscribe_integrations::IntegrationError;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let clock = Arc::new(Mutex::new(start));
+
+        struct ClockRollbackAccounts {
+            google_last_sync: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+            google_attempts: Mutex<usize>,
+            accounts: Mutex<Vec<broscribe_integrations::MicrosoftAccount>>,
+            account_attempts: Mutex<BTreeMap<AccountRef, usize>>,
+            account_errors: Mutex<BTreeMap<AccountRef, fn() -> IntegrationError>>,
+            clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+        }
+        impl AccountService for ClockRollbackAccounts {
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                if id != IntegrationId::Google {
+                    return Ok(broscribe_integrations::AccountState::default());
+                }
+                Ok(broscribe_integrations::AccountState {
+                    status: broscribe_integrations::AccountStatus::Active,
+                    generation: 1,
+                    selection_generation: 1,
+                    native_calendar_ids: vec!["primary".into()],
+                    last_sync: *lock(&self.google_last_sync),
+                    ..Default::default()
+                })
+            }
+            fn sync_calendar(
+                &self,
+                id: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
+                assert_eq!(id, IntegrationId::Google);
+                *lock(&self.google_attempts) += 1;
+                *lock(&self.google_last_sync) = Some(*lock(&self.clock));
+                Ok(1)
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                panic!("unused")
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                Ok(None)
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                Ok(None)
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+            fn list_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                Ok(lock(&self.accounts).clone())
+            }
+            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn sync_account(
+                &self,
+                account: &AccountRef,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountCalendarSync>
+            {
+                *lock(&self.account_attempts)
+                    .entry(account.clone())
+                    .or_default() += 1;
+                if let Some(make_err) = lock(&self.account_errors).get(account).copied() {
+                    return Err(make_err());
+                }
+                let mut accounts = lock(&self.accounts);
+                let acc = accounts.iter_mut().find(|a| &a.account == account).unwrap();
+                acc.last_sync = Some(*lock(&self.clock));
+                Ok(broscribe_integrations::AccountCalendarSync {
+                    account: account.clone(),
+                    generation: acc.generation,
+                    selection_generation: acc.selection_generation,
+                    outcome: broscribe_integrations::AccountSyncOutcome::Available,
+                    targets: Vec::new(),
+                    routes: Vec::new(),
+                    event_count: 1,
+                })
+            }
+            fn account_authority(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                Ok(None)
+            }
+            fn cached_account_calendar(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                Ok(Default::default())
+            }
+        }
+
+        let transient_acc = remote_ref('a');
+        let denied_acc = remote_ref('b');
+        let make_account = |ch: char, last_sync| {
+            let mut acc = remote_fixture(start)
+                .accounts
+                .into_inner()
+                .unwrap()
+                .remove(&remote_ref('a'))
+                .unwrap();
+            acc.account = remote_ref(ch);
+            acc.last_sync = last_sync;
+            acc
+        };
+        let mut account_errors: BTreeMap<AccountRef, fn() -> IntegrationError> = BTreeMap::new();
+        account_errors.insert(transient_acc.clone(), || {
+            IntegrationError::Transient("outage".into())
+        });
+        account_errors.insert(denied_acc.clone(), || {
+            IntegrationError::Forbidden("microsoft-graph".into())
+        });
+        let svc = Arc::new(ClockRollbackAccounts {
+            // Google last_sync was persisted 3 hours in the future before NTP rollback.
+            google_last_sync: Mutex::new(Some(start + chrono::Duration::hours(3))),
+            google_attempts: Mutex::new(0),
+            accounts: Mutex::new(vec![make_account('a', None), make_account('b', None)]),
+            account_attempts: Mutex::new(BTreeMap::new()),
+            account_errors: Mutex::new(account_errors),
+            clock: clock.clone(),
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        maintenance.install(svc.clone());
+        maintenance.now = Arc::new({
+            let clock = clock.clone();
+            move || *lock(&clock)
+        });
+
+        // 1. Future last_sync on Google syncs immediately once clock is behind it.
+        //    Meanwhile accounts A (transient) and B (forbidden/daily_only) record attempts at `start`.
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(*lock(&svc.google_attempts), 1);
+        assert_eq!(lock(&svc.account_attempts)[&transient_acc], 1);
+        assert_eq!(lock(&svc.account_attempts)[&denied_acc], 1);
+
+        // 2. Minor skew (2s in the future) does NOT trigger a redundant sync.
+        *lock(&svc.google_last_sync) = Some(start + chrono::Duration::seconds(2));
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(*lock(&svc.google_attempts), 1);
+
+        // 3. Clock rolls back 3 hours (as if the previous attempts happened while clock was ahead).
+        let rolled_back = start - chrono::Duration::hours(3);
+        *lock(&clock) = rolled_back;
+        // Google's last_sync (now 3h in the future) syncs immediately; A and B clamp their attempt clock.
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(*lock(&svc.google_attempts), 2);
+        assert_eq!(lock(&svc.account_attempts)[&transient_acc], 1);
+        assert_eq!(lock(&svc.account_attempts)[&denied_acc], 1);
+
+        // 4. After normal 2-minute exponential backoff from the rolled-back clock, A retries
+        //    (instead of stalling 3 hours), while B preserves its 24h denial cooldown.
+        *lock(&clock) = rolled_back + chrono::Duration::minutes(3);
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(lock(&svc.account_attempts)[&transient_acc], 2);
+        assert_eq!(lock(&svc.account_attempts)[&denied_acc], 1);
     }
 }

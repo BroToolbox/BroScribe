@@ -8,7 +8,9 @@ pub(super) struct Cloud {
     grants: Mutex<String>,
     oauth_error: Mutex<Option<Value>>,
     denied: Mutex<Vec<String>>,
+    not_found: Mutex<Vec<String>>,
     transient: Mutex<Vec<String>>,
+    calendar_next_link: Mutex<Option<(String, String)>>,
     events: Mutex<Vec<Value>>,
     pagination: Mutex<Option<String>>,
     identity_missing: AtomicBool,
@@ -113,6 +115,15 @@ impl Accounts {
                 return reply(403, json!({}));
             }
             if state
+                .not_found
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| r.target.starts_with(path))
+            {
+                return reply(404, json!({"error": {"code": "ErrorItemNotFound"}}));
+            }
+            if state
                 .transient
                 .lock()
                 .unwrap()
@@ -143,6 +154,14 @@ impl Accounts {
                 if let Some((entered, release)) = state.pause.lock().unwrap().take() {
                     entered.send(()).unwrap();
                     release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                if let Some((prefix, next)) = state.calendar_next_link.lock().unwrap().clone()
+                    && r.target.starts_with(&prefix)
+                {
+                    return reply(
+                        200,
+                        json!({"value": state.events.lock().unwrap().clone(), "@odata.nextLink": next}),
+                    );
                 }
                 return reply(200, json!({"value":state.events.lock().unwrap().clone()}));
             }
@@ -1796,4 +1815,111 @@ fn an_unreadable_trust_store_fails_microsoft_reads_closed_and_keeps_removal_loca
         .unwrap();
     assert!(broken.list_accounts(None).unwrap().is_empty());
     assert_eq!(h.server.requests.lock().unwrap().len(), before);
+}
+
+#[test]
+fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals() {
+    let h = Accounts::new();
+    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
+    *h.cloud.grants.lock().unwrap() = format!("{BASE_GRANTS} Calendars.Read.Shared");
+    let a = h.add("a");
+    let a = h
+        .service
+        .grant_account_permission(
+            &a.account,
+            a.generation,
+            AccountPermission::SharedCalendars,
+            &LoginAttemptId::generate(),
+        )
+        .unwrap();
+    let shared = CalendarTarget::RecipientShared {
+        calendar_id: "shared-copy".into(),
+    };
+    let a = h.select(&a, &[own(), shared.clone()]);
+    let initial = h.sync(&a.account);
+    assert_eq!(initial.outcome, AccountSyncOutcome::Available);
+    assert_eq!(initial.cache.events.len(), 2);
+    let initial_sel_gen = initial.selection_generation;
+
+    // A 404 on a paging @odata.nextLink (page 2+) is a paging failure, NOT a deleted calendar:
+    // the previously synced events must be retained.
+    let next_url = format!(
+        "{}/api/me/calendars/shared-copy/next-page-404",
+        h.server.base
+    );
+    *h.cloud.calendar_next_link.lock().unwrap() = Some((
+        "/api/me/calendars/shared-copy/calendarView".into(),
+        next_url,
+    ));
+    *h.cloud.not_found.lock().unwrap() = vec!["/api/me/calendars/shared-copy/next-page-404".into()];
+    let paged_err = h.sync(&a.account);
+    assert_eq!(paged_err.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(
+        paged_err
+            .targets
+            .iter()
+            .find(|t| t.target == shared)
+            .unwrap()
+            .outcome,
+        CalendarTargetOutcome::Error {
+            code: "service".into()
+        }
+    );
+    assert_eq!(paged_err.cache.events.len(), 2);
+    assert_eq!(
+        paged_err
+            .routes
+            .iter()
+            .find(|r| r.target == shared)
+            .unwrap()
+            .copy,
+        RouteCopy::Retained
+    );
+    *h.cloud.calendar_next_link.lock().unwrap() = None;
+
+    // Now the shared calendar itself is deleted/unshared and returns 404 on page 1.
+    *h.cloud.not_found.lock().unwrap() = vec!["/api/me/calendars/shared-copy/calendarView".into()];
+    let missing = h.sync(&a.account);
+    assert_eq!(missing.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(
+        missing
+            .targets
+            .iter()
+            .find(|t| t.target == shared)
+            .unwrap()
+            .outcome,
+        CalendarTargetOutcome::Error {
+            code: "not_found".into()
+        }
+    );
+    // Selection is preserved, stale route is fenced and dropped, other route stays healthy.
+    assert!(missing.selection_generation > initial_sel_gen);
+    assert_eq!(missing.cache.events.len(), 1);
+    assert_eq!(
+        missing.cache.events[0].remote.as_ref().unwrap().target,
+        own()
+    );
+    let shared_route = missing.routes.iter().find(|r| r.target == shared).unwrap();
+    assert_eq!(shared_route.copy, RouteCopy::Empty);
+    assert_eq!(shared_route.cached_events, 0);
+    assert_eq!(shared_route.last_success, None);
+    let listed = h.service.list_accounts(None).unwrap().remove(0);
+    assert_eq!(listed.selected_calendars, vec![own(), shared.clone()]);
+    assert_eq!(
+        h.service
+            .account_authority(&a.account)
+            .unwrap()
+            .unwrap()
+            .selected_calendars,
+        vec![own()]
+    );
+
+    // If the calendar reappears (temporary 404), the preserved selection heals on the next sync.
+    h.cloud.not_found.lock().unwrap().clear();
+    let healed = h.sync(&a.account);
+    assert_eq!(healed.outcome, AccountSyncOutcome::Available);
+    assert_eq!(healed.cache.events.len(), 2);
+    let shared_route = healed.routes.iter().find(|r| r.target == shared).unwrap();
+    assert_eq!(shared_route.copy, RouteCopy::Fresh);
+    assert!(shared_route.last_success.is_some());
 }

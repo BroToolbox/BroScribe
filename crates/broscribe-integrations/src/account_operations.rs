@@ -630,9 +630,12 @@ impl Integrations {
         let current = self.authoritative(id)?;
         self.registry(id, |dir, r| {
             let index = r.account_index(account)?;
-            let denied: Vec<&CalendarTarget> = targets
+            let fenced: Vec<&CalendarTarget> = targets
                 .iter()
-                .filter(|t| matches!(t.outcome, CalendarTargetOutcome::Denied { .. }))
+                .filter(|t| {
+                    matches!(t.outcome, CalendarTargetOutcome::Denied { .. })
+                        || is_not_found_target(t)
+                })
                 .map(|t| &t.target)
                 .collect();
             {
@@ -647,16 +650,16 @@ impl Integrations {
                 {
                     return Err(IntegrationError::Superseded(id.to_string()));
                 }
-                if !denied.is_empty() {
+                if !fenced.is_empty() {
                     stored.denial_fence = persistence::bump(stored.denial_fence)?;
-                    if denied.iter().any(|t| stored.readable_targets.contains(t)) {
+                    if fenced.iter().any(|t| stored.readable_targets.contains(t)) {
                         stored.view.selection_generation =
                             persistence::bump(stored.view.selection_generation)?;
                     }
-                    stored.readable_targets.retain(|t| !denied.contains(&t));
+                    stored.readable_targets.retain(|t| !fenced.contains(&t));
                 }
             }
-            if !denied.is_empty() {
+            if !fenced.is_empty() {
                 persistence::save(dir, r)?;
             }
             let stored = &mut r.accounts[index];
@@ -664,7 +667,10 @@ impl Integrations {
             let mut cache = CalendarCache { events };
             let errored_targets: std::collections::HashSet<&CalendarTarget> = targets
                 .iter()
-                .filter(|result| matches!(result.outcome, CalendarTargetOutcome::Error { .. }))
+                .filter(|result| {
+                    matches!(result.outcome, CalendarTargetOutcome::Error { .. })
+                        && !is_not_found_target(result)
+                })
                 .map(|result| &result.target)
                 .collect();
             if !errored_targets.is_empty() {
@@ -1137,6 +1143,13 @@ fn route_capability(
     }
 }
 
+fn is_not_found_target(result: &CalendarTargetResult) -> bool {
+    matches!(
+        &result.outcome,
+        CalendarTargetOutcome::Error { code } if code == "not_found"
+    )
+}
+
 /// Per selected route: when it was last read successfully and whether the published cache
 /// holds this sync's events, the last successful read's (transient failure), or nothing.
 fn route_reads(
@@ -1175,6 +1188,9 @@ fn route_reads(
             let outcome = outcomes.get(target).copied();
             let (last_success, copy) = match outcome {
                 Some(CalendarTargetOutcome::Available { .. }) => (Some(now), RouteCopy::Fresh),
+                Some(CalendarTargetOutcome::Error { code }) if code == "not_found" => {
+                    (None, RouteCopy::Empty)
+                }
                 Some(CalendarTargetOutcome::Error { .. }) if cached_events != 0 => {
                     (last_success, RouteCopy::Retained)
                 }

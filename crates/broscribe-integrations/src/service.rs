@@ -224,8 +224,14 @@ enum RefreshMode {
     Forced,
 }
 
+/// Minor skew tolerance before a persisted future timestamp counts as a clock rollback.
+const FUTURE_CLOCK_SKEW_SECS: i64 = 5;
+
 fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
+    last_refresh_at.is_none_or(|at| {
+        let elapsed = now.signed_duration_since(at).num_seconds();
+        !(-FUTURE_CLOCK_SKEW_SECS..DAY).contains(&elapsed)
+    })
 }
 
 /// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus

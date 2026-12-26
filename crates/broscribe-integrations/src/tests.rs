@@ -3755,3 +3755,165 @@ fn transaction_refuses_linked_state_and_lock_leaves() {
         );
     }
 }
+
+#[test]
+fn google_quota_exceeded_403_is_transient_and_preserves_selection_while_access_not_configured_denies()
+ {
+    let id = IntegrationId::Google;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let m = mode.clone();
+    let server = Server::new(move |r| {
+        if r.target.contains("/users/me/calendarList") {
+            return match m.load(Ordering::SeqCst) {
+                3 => reply(
+                    403,
+                    json!({
+                        "error": {
+                            "code": 403,
+                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
+                        }
+                    }),
+                ),
+                _ => reply(200, json!({"items": []})),
+            };
+        }
+        if r.target.contains("/calendars/quota") {
+            return match m.load(Ordering::SeqCst) {
+                0 => reply(200, google_calendar_page("quota")),
+                1 | 2 => reply(
+                    403,
+                    json!({
+                        "error": {
+                            "code": 403,
+                            "errors": [{"reason": "quotaExceeded", "domain": "usageLimits"}]
+                        }
+                    }),
+                ),
+                _ => reply(
+                    403,
+                    json!({
+                        "error": {
+                            "code": 403,
+                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
+                        }
+                    }),
+                ),
+            };
+        }
+        if r.target.contains("/calendars/") && r.target.contains("/events?") {
+            return match m.load(Ordering::SeqCst) {
+                2 => reply(
+                    403,
+                    json!({
+                        "error": {
+                            "code": 403,
+                            "errors": [{"reason": "quotaExceeded", "domain": "usageLimits"}]
+                        }
+                    }),
+                ),
+                3 => reply(
+                    403,
+                    json!({
+                        "error": {
+                            "code": 403,
+                            "errors": [{"reason": "accessNotConfigured", "domain": "usageLimits"}]
+                        }
+                    }),
+                ),
+                _ => reply(200, google_calendar_page("work")),
+            };
+        }
+        panic!("unexpected request {}", r.target)
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let i = google_selecting(
+        tmp.path(),
+        &server,
+        &[GOOGLE_CALENDAR, "quota@example.invalid"],
+    );
+    let window = (Utc::now() - Delta::days(1), Utc::now() + Delta::days(1));
+    assert_eq!(
+        i.sync_calendar(id, window.0, window.1)
+            .unwrap()
+            .events
+            .len(),
+        2
+    );
+
+    // Mixed selection: one healthy calendar + one 403 quotaExceeded -> Transient, selection intact.
+    mode.store(1, Ordering::SeqCst);
+    let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
+    assert_eq!(err.code(), "transient");
+    let state = i.account_state(id).unwrap();
+    assert_eq!(
+        state.native_calendar_ids,
+        [GOOGLE_CALENDAR, "quota@example.invalid"]
+    );
+    assert_eq!(state.selection_generation, 0);
+    assert_eq!(state.capabilities.calendar, Capability::Error);
+    assert_eq!(served_copy(&i, tmp.path(), id).unwrap().events.len(), 2);
+
+    // All selected calendars hitting 403 quotaExceeded -> Transient, cache and selection stay.
+    mode.store(2, Ordering::SeqCst);
+    let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
+    assert_eq!(err.code(), "transient");
+    let state = i.account_state(id).unwrap();
+    assert_eq!(
+        state.native_calendar_ids,
+        [GOOGLE_CALENDAR, "quota@example.invalid"]
+    );
+    assert_eq!(state.selection_generation, 0);
+    assert_eq!(state.capabilities.calendar, Capability::Error);
+    assert_eq!(served_copy(&i, tmp.path(), id).unwrap().events.len(), 2);
+
+    // Domain `usageLimits` alone must NOT exempt permanent denials such as `accessNotConfigured`.
+    mode.store(3, Ordering::SeqCst);
+    let err = i.sync_calendar(id, window.0, window.1).unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    let state = i.account_state(id).unwrap();
+    assert_eq!(state.capabilities.calendar, Capability::Denied);
+    assert!(served_copy(&i, tmp.path(), id).unwrap().events.is_empty());
+}
+
+#[test]
+fn future_last_refresh_timestamp_triggers_daily_keep_alive() {
+    let id = IntegrationId::Google;
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = refreshes.clone();
+    let server = Server::new(move |r| {
+        if r.target == "/token" {
+            count.fetch_add(1, Ordering::SeqCst);
+            return reply(200, token());
+        }
+        panic!("unexpected request {}", r.target)
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(FakeSecretStore::default());
+    seed(
+        tmp.path(),
+        id,
+        secrets.as_ref(),
+        Utc::now().timestamp() + 3600,
+    );
+    let i = facade(
+        tmp.path(),
+        id,
+        &server,
+        secrets,
+        Arc::new(FakeBrowserLauncher::default()),
+        Arc::new(|_| {}),
+    );
+    let state_path = account_dir(tmp.path(), id).join(STATE_FILE);
+    let mut state: AccountState = crate::store::read_json_opt(&state_path).unwrap().unwrap();
+    // Minor skew within tolerance is NOT due yet.
+    state.last_refresh_at = Some(Utc::now() + Delta::seconds(2));
+    write_json_private(&state_path, &state).unwrap();
+    i.keep_alive(id).unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+
+    // Materially future timestamp (clock was hours ahead before NTP correction) IS due.
+    state.last_refresh_at = Some(Utc::now() + Delta::hours(3));
+    write_json_private(&state_path, &state).unwrap();
+    i.keep_alive(id).unwrap();
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+}
