@@ -264,6 +264,10 @@ impl KitPopover {
         self.state.read(cx).is_open()
     }
 
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.state.focus_handle(cx).contains_focused(window, cx)
+    }
+
     /// Toggle from the opener's click callback. Explicitly focus it for
     /// pointer and assistive-technology activation as well as keyboard use.
     pub fn toggle(&self, window: &mut Window, cx: &mut App) {
@@ -290,28 +294,59 @@ impl KitPopover {
         let fallback = fallback.clone();
         let opener = self.opener.clone();
         window.on_next_frame(move |window, cx| {
-            let restore = move |window: &mut Window, cx: &mut App| {
-                if opener.is_focused(window) || window.focused(cx).is_none() {
+            Self::schedule_focus_restore(
+                move |window, cx| {
+                    if opener.is_focused(window) || window.focused(cx).is_none() {
+                        fallback.focus(window, cx);
+                    }
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Dismiss a popover that has already left the view tree (for example after
+    /// an async reload removed its anchor) and move focus to `fallback` unless
+    /// focus moved elsewhere before the restore runs.
+    pub fn dismiss_detached(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        let prior_focus = window.focused(cx);
+        self.dismiss(window, cx);
+        let fallback = fallback.clone();
+        let opener = self.opener.clone();
+        Self::schedule_focus_restore(
+            move |window, cx| {
+                let current = window.focused(cx);
+                if current.is_none() || current == prior_focus || opener.is_focused(window) {
                     fallback.focus(window, cx);
                 }
-            };
-            if broscribe_platform_native::NativePlatform::host_platform()
-                == broscribe_platform::HostPlatform::Linux
-            {
-                // Give AT-SPI a turn to publish the new tree before focusing
-                // the replacement control.
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(1))
-                            .await;
-                        let _ = cx.update(restore);
-                    })
-                    .detach();
-            } else {
-                restore(window, cx);
-            }
-        });
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn schedule_focus_restore(
+        restore: impl FnOnce(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if broscribe_platform_native::NativePlatform::host_platform()
+            == broscribe_platform::HostPlatform::Linux
+        {
+            // Give AT-SPI a turn to publish the new tree before focusing
+            // the replacement control.
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                    let _ = cx.update(restore);
+                })
+                .detach();
+        } else {
+            restore(window, cx);
+        }
     }
 
     /// Render the trigger alongside the labelled non-modal dialog. The

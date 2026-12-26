@@ -2009,7 +2009,6 @@
   "library.index.missing": "O índice da biblioteca não foi encontrado. Suas reuniões estão seguras nas respectivas pastas.",
   "library.index.rebuild": "Reconstruir índice",
   "library.index.rebuilding": "Reconstruindo o índice…",
-  "library.index.rebuilt": "Índice reconstruído",
   "library.index.repair": "Reparar índice",
   "library.row.people_match": "Encontrado em pessoas: {name}",
   "library.row.quote": "“{text}”",

@@ -46,12 +46,25 @@ impl NamingPopover {
         Self(shell)
     }
 
+    pub(crate) fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.0.contains_focused(window, cx)
+    }
+
     pub(crate) fn dismiss(&self, window: &mut Window, cx: &mut App) {
         self.0.dismiss(window, cx);
     }
 
     pub(crate) fn dismiss_to(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
         self.0.dismiss_to(fallback, window, cx);
+    }
+
+    pub(crate) fn dismiss_detached(
+        &self,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.dismiss_detached(fallback, window, cx);
     }
 
     pub(crate) fn render(

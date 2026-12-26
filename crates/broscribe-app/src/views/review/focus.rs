@@ -127,6 +127,8 @@ pub struct FocusMode {
     changed_meetings: HashMap<RowKey, HashSet<MeetingId>>,
     /// Possible duplicates skipped (by their pair's IDs).
     skipped_pairs: HashSet<(String, String)>,
+    /// The voice last shown in this mode, to reset the card scroll on change.
+    shown_voice: Option<RowKey>,
 }
 
 /// The pair's key in [`FocusMode::skipped_pairs`].
@@ -488,11 +490,18 @@ impl ReviewView {
             self.clear_focus_selection();
             self.report_stale_selection(cx);
         }
+        let voice_changed = self.focus.as_mut().is_some_and(|focus| {
+            let changed = focus.shown_voice != current;
+            focus.shown_voice = current.clone();
+            changed
+        });
+        if voice_changed {
+            self.identify_scroll.set_offset(gpui::Point::default());
+        }
         if let Phase::Voice(ix) = self.focus_phase()
             && ix != self.selected
         {
             self.selected = ix;
-            self.identify_scroll.set_offset(gpui::Point::default());
             self.end_naming(cx);
             self.playback.stop(&self.state, cx);
         }
@@ -2734,6 +2743,82 @@ mod tests {
             // Duplicates belong to the global mode only.
             press(&window, cx, "s s s");
             assert_eq!(phase(&window, cx), Phase::Finished);
+        }
+
+        #[gpui::test]
+        fn identify_scroll_resets_on_same_index_voice_change_and_stays_on_refresh(
+            cx: &mut TestAppContext,
+        ) {
+            let (window, app, _lib, _s, _dir) = open_review(cx);
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(720.), px(420.)));
+            crate::ui::kit::dialog_gate::draw(&mut visual);
+            assert_eq!(
+                window
+                    .read_with(&visual, |view, _| (view.selected(), view.focus_phase()))
+                    .unwrap(),
+                (0, Phase::Voice(0))
+            );
+            assert_eq!(
+                window
+                    .read_with(&visual, |view, _| view.focus_row().unwrap().key().1)
+                    .unwrap(),
+                sid(1)
+            );
+
+            // Scroll the card down while inspecting Voice 1.
+            window
+                .update(&mut visual, |view, _, _| {
+                    view.identify_scroll
+                        .set_offset(gpui::point(px(0.), px(-120.)));
+                })
+                .unwrap();
+            crate::ui::kit::dialog_gate::draw(&mut visual);
+            let scrolled_y = window
+                .read_with(&visual, |view, _| view.identify_scroll.offset().y)
+                .unwrap();
+            assert!(
+                scrolled_y < px(0.),
+                "expected scrolled identify card, got {scrolled_y:?}"
+            );
+
+            // Refreshing while the same voice remains current preserves scroll.
+            window
+                .update(&mut visual, |view, _, cx| view.reload(cx))
+                .unwrap();
+            visual.run_until_parked();
+            assert_eq!(
+                window
+                    .read_with(&visual, |view, _| view.focus_row().unwrap().key().1)
+                    .unwrap(),
+                sid(1)
+            );
+            assert!(
+                window
+                    .read_with(&visual, |view, _| view.identify_scroll.offset().y)
+                    .unwrap()
+                    < px(0.),
+                "refresh of the same voice must preserve scroll"
+            );
+
+            // Answering Voice 1 removes it and shifts Voice 2 into index 0.
+            // Even though selected stays 0, identify_scroll must reset to top.
+            visual.simulate_keystrokes("d");
+            visual.run_until_parked();
+            window
+                .read_with(&visual, |view, _| {
+                    assert_eq!(view.selected(), 0);
+                    assert_eq!(view.focus_phase(), Phase::Voice(0));
+                    assert_eq!(view.focus_row().unwrap().key().1, sid(2));
+                    assert_eq!(
+                        view.identify_scroll.offset(),
+                        gpui::Point::default(),
+                        "next voice at same index must reset identify_scroll to top"
+                    );
+                })
+                .unwrap();
         }
     }
 }

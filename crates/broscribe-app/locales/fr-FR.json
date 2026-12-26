@@ -2009,7 +2009,6 @@
   "library.index.missing": "L’index de la bibliothèque est introuvable. Vos réunions sont en sécurité dans leurs dossiers.",
   "library.index.rebuild": "Reconstruire l’index",
   "library.index.rebuilding": "Reconstruction de l’index…",
-  "library.index.rebuilt": "Index reconstruit",
   "library.index.repair": "Réparer l’index",
   "library.row.people_match": "Résultat dans les personnes : {name}",
   "library.row.quote": "« {text} »",

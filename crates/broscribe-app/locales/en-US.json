@@ -2066,7 +2066,6 @@
   "library.index.missing": "The library index is missing. Your meetings are safe in their folders.",
   "library.index.rebuild": "Rebuild index",
   "library.index.rebuilding": "Rebuilding the index…",
-  "library.index.rebuilt": "Index rebuilt",
   "library.index.repair": "Repair index",
   "library.row.people_match": "Matched in people: {name}",
   "library.row.quote": "“{text}”",

@@ -880,7 +880,10 @@ enum Action {
     },
     /// "Can't tell" (`true`) or Restore (`false`).
     Dismiss(bool),
-    UndoDismiss(DismissalTimes),
+    UndoDismiss {
+        previous: DismissalTimes,
+        retry: Option<Box<UndoDismiss>>,
+    },
 }
 
 enum RowCommand {
@@ -927,7 +930,7 @@ impl Action {
             Self::Name { .. } => Decision::Name,
             Self::Dismiss(true) => Decision::Dismiss,
             Self::Dismiss(false) => Decision::Restore,
-            Self::UndoDismiss(_) => Decision::Undo,
+            Self::UndoDismiss { .. } => Decision::Undo,
         }
     }
 }
@@ -945,6 +948,7 @@ struct DismissalSnapshot {
 }
 
 /// "Dismissed — Undo" after "Can't tell": restores the previous dismissals.
+#[derive(Clone)]
 struct UndoDismiss {
     key: RowKey,
     meeting_title: Option<String>,
@@ -1049,6 +1053,7 @@ pub struct ReviewView {
     /// Undo offered for the last "Can't tell".
     undo: Option<UndoDismiss>,
     undo_generation: u64,
+    expired_undo_generation: u64,
     route_generation: u64,
     // Event handlers capture this when drawn, before a reload can replace a row.
     snapshot_generation: u64,
@@ -1062,6 +1067,8 @@ pub struct ReviewView {
     open_identity_check: Option<PersonId>,
     show_kept_identity_checks: bool,
     check_naming: Option<identity_checks::CheckNamingSession>,
+    /// Popover ended off the render path (e.g. background reload) awaiting focus handoff.
+    stale_naming_popover: Option<(FocusHandle, crate::ui::naming_popover::NamingPopover)>,
     /// The focused "Identify voices" mode, while it is open.
     focus: Option<focus::FocusMode>,
     waveform: focus::Waveform,
@@ -1122,6 +1129,7 @@ impl ReviewView {
                 let shown = state.read(cx).route().is_review();
                 if !shown && this.shown {
                     this.end_naming(cx);
+                    this.stale_naming_popover = None;
                     this.playback.stop(&this.state, cx);
                     this.clear_identity_preview(cx);
                     this.undo = None;
@@ -1218,6 +1226,7 @@ impl ReviewView {
             recheck_hidden: None,
             undo: None,
             undo_generation: 0,
+            expired_undo_generation: 0,
             route_generation: 0,
             snapshot_generation: 0,
             shown,
@@ -1228,6 +1237,7 @@ impl ReviewView {
             open_identity_check: None,
             show_kept_identity_checks: false,
             check_naming: None,
+            stale_naming_popover: None,
             focus: None,
             waveform: focus::Waveform::default(),
             staged_name: None,
@@ -1506,6 +1516,7 @@ impl ReviewView {
                 self.live_evidence = snapshot.live_evidence;
                 self.latest_live_naming = snapshot.latest_live_naming;
                 self.identity.snapshot = snapshot.identity;
+                let old_check_naming_group = self.check_naming_group_index().map(|(ix, _)| ix);
                 if identity_checks::playable(&self.identity_checks)
                     != identity_checks::playable(&snapshot.identity_checks)
                 {
@@ -1572,6 +1583,25 @@ impl ReviewView {
                         }
                     }
                     None => {}
+                }
+                if self.check_naming.is_some() && !self.check_naming_visible() {
+                    if let Some(session) = self.check_naming.take() {
+                        self.stale_naming_popover =
+                            Some((session.picker.read(cx).search_focus(cx), session.popover));
+                        self.naming_generation += 1;
+                    }
+                } else if let Some((group_ix, group_count)) = self.check_naming_group_index()
+                    && group_count >= render::VIRTUAL_QUEUE_MIN
+                    && (self.check_list.item_count() != group_count
+                        || old_check_naming_group != Some(group_ix))
+                {
+                    if self.check_list.item_count() != group_count {
+                        self.check_list.reset(group_count);
+                    }
+                    self.check_list.scroll_to(gpui::ListOffset {
+                        item_ix: group_ix,
+                        offset_in_item: px(0.),
+                    });
                 }
                 self.focus_sync(cx);
             }
@@ -1913,14 +1943,20 @@ impl ReviewView {
             self.select_tab(ReviewTab::Identify, cx);
             self.restore_group(generation, receipts, cx);
         } else if let Some(undo) = self.undo.take()
-            && let Some(dismissal) = undo.dismissal
+            && let Some(dismissal) = undo.dismissal.clone()
         {
             self.select_tab(ReviewTab::Identify, cx);
+            let key = undo.key.clone();
+            let meeting_title = undo.meeting_title.clone();
+            let fence = Arc::clone(&undo.fence);
             self.run_with(
-                undo.key,
-                undo.meeting_title,
-                Some(undo.fence),
-                Action::UndoDismiss(dismissal.previous),
+                key,
+                meeting_title,
+                Some(fence),
+                Action::UndoDismiss {
+                    previous: dismissal.previous,
+                    retry: Some(Box::new(undo)),
+                },
                 Some(dismissal.revision),
                 cx,
             );
@@ -2065,6 +2101,7 @@ impl ReviewView {
             return;
         };
         let group = self.displayed_group(&key).cloned();
+        self.stale_naming_popover = None;
         self.naming_generation += 1;
         let generation = self.naming_generation;
         let state = self.state.clone();
@@ -2320,7 +2357,7 @@ impl ReviewView {
         key: RowKey,
         meeting_title: Option<String>,
         fence: Option<Arc<SpeakerFence>>,
-        action: Action,
+        mut action: Action,
         revision: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -2343,6 +2380,10 @@ impl ReviewView {
             (s.library().clone(), model, thresholds, s.cli().clone())
         };
         let action_decision = action.decision();
+        let retry_undo = match &mut action {
+            Action::UndoDismiss { retry, .. } => retry.take(),
+            _ => None,
+        };
         self.saving = Some((key.clone(), action_decision));
         let route_generation = self.route_generation;
         self.message = None;
@@ -2415,10 +2456,12 @@ impl ReviewView {
                     super::apply_retention_after_edit(&cli, [&publication]);
                     Ok(Done::Rejected)
                 }
-                Action::Dismiss(_) | Action::UndoDismiss(_) => {
+                Action::Dismiss(_) | Action::UndoDismiss { .. } => {
                     ops::with_index(&lib, |tx, index| {
                         let op = match &action {
-                            Action::UndoDismiss(previous) => ReviewDismissal::Replay(previous),
+                            Action::UndoDismiss { previous, .. } => {
+                                ReviewDismissal::Replay(previous)
+                            }
                             Action::Dismiss(true) => ReviewDismissal::Dismiss,
                             _ => ReviewDismissal::Restore,
                         };
@@ -2508,6 +2551,17 @@ impl ReviewView {
                     Ok(Done::Dismissed(outcome, _)) if !outcome.dismissed => {
                         view.reselect = Some((outcome.meeting_id.clone(), outcome.speaker_id));
                     }
+                    Err(broscribe_core::Error::LibraryBusy(_)) => {
+                        if view.shown
+                            && view.route_generation == route_generation
+                            && view.undo.is_none()
+                            && let Some(retry) = retry_undo
+                            && retry.generation == view.undo_generation
+                            && retry.generation > view.expired_undo_generation
+                        {
+                            view.undo = Some(*retry);
+                        }
+                    }
                     _ => {}
                 }
                 match result {
@@ -2580,6 +2634,7 @@ impl ReviewView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REVIEW_UNDO_WINDOW).await;
             this.update(cx, |view, cx| {
+                view.expired_undo_generation = view.expired_undo_generation.max(generation);
                 if view
                     .undo
                     .as_ref()
@@ -2659,7 +2714,7 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.naming.is_some() || !self.select_in_tab(&key, cx) {
+        if self.naming.is_some() || self.check_naming.is_some() || !self.select_in_tab(&key, cx) {
             return;
         }
         let (fence, revision, commands) = if self.tab == ReviewTab::Dismissed {
@@ -3855,6 +3910,140 @@ mod tests {
             .update(cx, |view, _, _| assert!(view.undo.is_none()))
             .unwrap();
         assert!(dismissed_at(&lib, &s, 1));
+    }
+
+    #[gpui::test]
+    fn single_undo_dismiss_survives_library_busy_until_expiry_or_stale(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
+        let library = Library::open(dir.path().join("lib"))
+            .unwrap()
+            .with_lock_wait(std::time::Duration::ZERO);
+        let s = fixtures::seed(&library);
+        let lib = library.clone();
+        let app = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+                        dir.path(),
+                    ))
+                    .unwrap(),
+                    Default::default(),
+                    library,
+                    dir.path().join("no-such-cli"),
+                ),
+                cx,
+            )
+        });
+        app.update(cx, |st, cx| {
+            st.set_local_jobs_allowed(false, cx);
+            st.open_review(cx);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window({
+            let app = app.clone();
+            |window, cx| ReviewView::new(app, window, cx)
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |view, _, cx| view.dismiss_selected(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(dismissed_at(&lib, &s, 1));
+        let initial_gen = window
+            .update(cx, |view, _, _| view.undo.as_ref().unwrap().generation)
+            .unwrap();
+
+        // While the library writer lock is held, Undo fails with LibraryBusy
+        // and keeps the single-dismissal offer intact (without extending expiry).
+        lib.write(|_| {
+            window
+                .update(cx, |view, _, cx| view.undo_dismiss(cx))
+                .unwrap();
+            cx.run_until_parked();
+            Ok(())
+        })
+        .unwrap();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(
+                    view.undo.as_ref().map(|u| u.generation),
+                    Some(initial_gen),
+                    "LibraryBusy must keep the original UndoDismiss offer"
+                );
+            })
+            .unwrap();
+        assert!(dismissed_at(&lib, &s, 1));
+
+        // Retrying after the lock clears restores the speaker and clears Undo.
+        window
+            .update(cx, |view, _, cx| view.undo_dismiss(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!dismissed_at(&lib, &s, 1));
+        window
+            .update(cx, |view, _, _| assert!(view.undo.is_none()))
+            .unwrap();
+
+        // Stale speaker evidence (non-LibraryBusy failure) does NOT restore Undo.
+        window
+            .update(cx, |view, _, cx| view.dismiss_selected(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(dismissed_at(&lib, &s, 1));
+        ops::with_index(&lib, |tx, index| {
+            let mut m = tx.load_meeting(&s.meeting)?;
+            m.speaker_mut(sid(1))
+                .unwrap()
+                .rejected_person_ids
+                .push(s.ana.clone());
+            tx.save_meeting(&m)?;
+            index.upsert_meeting(tx, &m)
+        })
+        .unwrap();
+        window
+            .update(cx, |view, _, cx| view.undo_dismiss(cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.undo.is_none(),
+                    "speaker_changed must not restore the UndoDismiss offer"
+                );
+            })
+            .unwrap();
+
+        // Expiry is not extended when LibraryBusy happens near the end of the window.
+        window
+            .update(cx, |view, _, cx| view.dismiss_selected(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(REVIEW_UNDO_WINDOW - std::time::Duration::from_secs(1));
+        lib.write(|_| {
+            window
+                .update(cx, |view, _, cx| view.undo_dismiss(cx))
+                .unwrap();
+            cx.run_until_parked();
+            Ok(())
+        })
+        .unwrap();
+        window
+            .update(cx, |view, _, _| assert!(view.undo.is_some()))
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.undo.is_none(),
+                    "original nine-minute window must still expire after LibraryBusy"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

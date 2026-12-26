@@ -11,7 +11,7 @@ use crate::ui::kit::Input;
 use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::Picker;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
-use crate::ui::{text_line, title};
+use crate::ui::{Spoken as _, text_line, title};
 use crate::views::import_sheet::{ImportRunStatus, file_label};
 use broscribe_core::index::MetadataMatch;
 use broscribe_core::schema::ProcessingStatus;
@@ -43,7 +43,7 @@ pub(crate) fn render(view: &Entity<LibraryView>, _: &App) -> AnyElement {
 pub(crate) struct IndexBanner(pub Entity<LibraryView>);
 
 impl gpui::RenderOnce for IndexBanner {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         self.0.update(cx, |library, cx| {
             let banner = library.index_banner_state(cx);
             div()
@@ -59,6 +59,7 @@ impl gpui::RenderOnce for IndexBanner {
                         cx,
                     ))
                 })
+                .children(library.index_rebuilt_announcement(window, cx))
         })
     }
 }
@@ -444,11 +445,12 @@ impl LibraryView {
                         .collect(),
                     selected_date,
                     cx,
-                    |this, value, _, cx| {
-                        this.custom_date_open = value == "custom";
-                        if this.custom_date_open {
+                    |this, value, window, cx| {
+                        if value == "custom" {
+                            this.custom_date_open = true;
                             cx.notify();
                         } else {
+                            this.clear_custom_date(window, cx);
                             this.filters.date = DateFilter::PRESETS
                                 .iter()
                                 .find(|(_, key, _)| *key == value)
@@ -1209,6 +1211,29 @@ impl LibraryView {
                 )
             })
             .into_any_element()
+    }
+
+    pub(super) fn index_rebuilt_announcement(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let seq = self.index_rebuilt_announcement?;
+        let view = cx.weak_entity();
+        window.defer(cx, move |_, cx| {
+            let _ = view.update(cx, |library, _| {
+                if library.index_rebuilt_announcement == Some(seq) {
+                    library.index_rebuilt_announcement = None;
+                }
+            });
+        });
+        Some(
+            div()
+                .id(("library-index-rebuilt-announcement", seq))
+                .absolute()
+                .size_0()
+                .spoken(Role::Status, i18n::t(Key::MaintenanceDoneRebuild, cx)),
+        )
     }
 
     pub(super) fn index_attention(&self, missing: bool, cx: &Context<Self>) -> Div {
@@ -2328,6 +2353,11 @@ impl Render for LibraryView {
                     let (kind, text) = repair.status(locale);
                     el.child(kit::status_line("library-index-status", kind, text, cx))
                 },
+            )
+            .children(
+                (!self.embedded)
+                    .then(|| self.index_rebuilt_announcement(window, cx))
+                    .flatten(),
             )
             .when_some(
                 error.as_ref().filter(|_| !page_failed && !needs_repair),

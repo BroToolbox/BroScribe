@@ -3904,3 +3904,119 @@ fn a_saved_voice_to_check_fits_a_narrow_window_at_the_largest_text(cx: &mut Test
         }
     }
 }
+
+#[gpui::test]
+fn leaving_people_preserves_in_flight_identity_undo_on_success_and_failure(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, ana, zoe) = saved_voices_fixture(dir.path());
+    let lib = lib.with_lock_wait(Duration::ZERO);
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    app.update(cx, |app, cx| app.navigate(Route::people(), cx));
+    let mut people = None;
+    let window = cx.add_window(|window, cx| {
+        let entity = cx.new(|cx| PeopleView::new(app.clone(), window, cx).embedded(setup_deps()));
+        people = Some(entity.clone());
+        Root::new(entity, window, cx)
+    });
+    let people = people.unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    select(&people, &zoe, &mut visual);
+    let sample_count = || lib.load_voiceprints(&zoe.id).unwrap().embeddings.len();
+    let initial_samples = sample_count();
+
+    // 1. An unclicked Ready offer still expires when leaving People.
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(sample_count(), initial_samples - 1);
+    assert!(people.read_with(&visual, |view, _| matches!(
+        view.identity_undo,
+        Some(IdentityUndo::Ready { .. })
+    )));
+    app.update(&mut visual, |app, cx| app.navigate(Route::Meetings, cx));
+    visual.run_until_parked();
+    assert!(
+        people.read_with(&visual, |view, _| view.identity_undo.is_none()),
+        "leaving People must drop an unclicked Ready undo offer"
+    );
+
+    // 2. Leaving People while an Undo is in flight (Replaying) keeps the
+    // request alive so its success replaces "Undoing…" instead of sticking.
+    app.update(&mut visual, |app, cx| app.navigate(Route::people(), cx));
+    visual.run_until_parked();
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    let after_second_remove = sample_count();
+    people.update(&mut visual, |view, cx| view.undo_identity_action(cx));
+    assert!(people.read_with(&visual, |view, _| matches!(
+        view.identity_undo,
+        Some(IdentityUndo::Replaying(_))
+    )));
+    app.update(&mut visual, |app, cx| app.navigate(Route::Meetings, cx));
+    visual.run_until_parked();
+    app.update(&mut visual, |app, cx| app.navigate(Route::people(), cx));
+    visual.run_until_parked();
+    assert_eq!(sample_count(), after_second_remove + 1);
+    people.read_with(&visual, |view, _| {
+        assert!(view.identity_undo.is_none());
+        assert_eq!(
+            view.message_kind,
+            StatusKind::Done,
+            "returning to People must show the completed undo status, not stuck Pending"
+        );
+    });
+
+    // 3. Leaving People while an Undo fails (LibraryBusy) keeps the error and
+    // retry offer intact across further state notifications until returning.
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    let after_third_remove = sample_count();
+    lib.write(|_| {
+        people.update(&mut visual, |view, cx| view.undo_identity_action(cx));
+        app.update(&mut visual, |app, cx| app.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        Ok(())
+    })
+    .unwrap();
+    // Another state notification while still away must not wipe the restored retry offer.
+    app.update(&mut visual, |app, cx| app.navigate(Route::Today, cx));
+    visual.run_until_parked();
+    app.update(&mut visual, |app, cx| app.navigate(Route::people(), cx));
+    visual.run_until_parked();
+    assert_eq!(sample_count(), after_third_remove);
+    people.read_with(&visual, |view, _| {
+        assert_eq!(
+            view.message_kind,
+            StatusKind::Failed,
+            "returning to People must show the failed undo error"
+        );
+        assert!(
+            matches!(view.identity_undo, Some(IdentityUndo::Ready { .. })),
+            "failed in-flight undo must restore the retry offer"
+        );
+    });
+    // Retrying now succeeds.
+    people.update(&mut visual, |view, cx| view.undo_identity_action(cx));
+    visual.run_until_parked();
+    assert_eq!(sample_count(), after_third_remove + 1);
+
+    // 4. Selecting another person while an Undo is in flight does not attach
+    // completion feedback or a retry offer to the new selection.
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    lib.write(|_| {
+        people.update(&mut visual, |view, cx| view.undo_identity_action(cx));
+        people.update(&mut visual, |view, cx| view.select(ana.id.clone(), cx));
+        visual.run_until_parked();
+        Ok(())
+    })
+    .unwrap();
+    people.read_with(&visual, |view, _| {
+        assert_eq!(view.selected.as_ref(), Some(&ana.id));
+        assert!(view.identity_undo.is_none());
+        assert!(view.message.is_none());
+    });
+}

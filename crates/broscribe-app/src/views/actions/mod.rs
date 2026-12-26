@@ -29,7 +29,6 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Surface {
     view: Entity<ActionsView>,
-    search_words: Option<String>,
     _menu: Subscription,
 }
 
@@ -54,11 +53,7 @@ impl Surface {
                 cx.notify();
             }
         });
-        Self {
-            view,
-            search_words: None,
-            _menu: menu,
-        }
+        Self { view, _menu: menu }
     }
 
     pub(crate) fn new_action_focus(&self, cx: &gpui::App) -> FocusHandle {
@@ -109,6 +104,20 @@ impl Surface {
             .update(cx, |view, cx| view.arrive(filters, advanced, window, cx));
     }
 
+    pub(crate) fn show_search(
+        &self,
+        words: String,
+        window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) {
+        let filters = Filters {
+            words,
+            ..Default::default()
+        };
+        self.view
+            .update(cx, |view, cx| view.arrive(filters, false, window, cx));
+    }
+
     pub(crate) fn follow_day(&self, cx: &mut Context<MainWindow>) {
         self.view.update(cx, |view, cx| {
             if view.active {
@@ -153,21 +162,8 @@ impl Surface {
         window: &mut Window,
         cx: &mut Context<MainWindow>,
     ) {
-        let next_search = match route {
-            Route::Search { query } => Some(query.clone()),
-            _ => None,
-        };
-        let from_search = std::mem::replace(&mut self.search_words, next_search);
         self.view.update(cx, |view, cx| {
-            let active = matches!(route, Route::Actions);
-            if active && let Some(words) = from_search {
-                view.resume_focus = None;
-                view.set_pane(Pane::Actions);
-                view.words
-                    .update(cx, |input, cx| input.set_value(words, window, cx));
-                view.words_changed(false, cx);
-            }
-            view.show(active, keep_focus, window, cx);
+            view.show(matches!(route, Route::Actions), keep_focus, window, cx);
         });
     }
 
@@ -462,12 +458,14 @@ impl ActionsView {
     }
 
     fn set_filters(&mut self, filters: Filters, window: &mut Window, cx: &mut Context<Self>) {
+        let dates = filters.dates;
+        let words = filters.words.clone();
         self.filters = filters;
         self.dates.update(cx, |date, cx| {
-            date.set_date(kit::DateSelection::Range(None), window, cx)
+            date.set_date(kit::DateSelection::Range(dates), window, cx)
         });
         self.words
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_value(words, window, cx));
         self.filter_changed(false, cx);
     }
 
@@ -894,16 +892,25 @@ fn one_line(text: &str) -> String {
 }
 
 fn person_label(
+    locale: i18n::Locale,
     catalog: &Catalog,
     person_id: Option<&PersonId>,
     fallback: Option<&str>,
 ) -> Option<String> {
     person_id
         .and_then(|id| catalog.by_person.get(id))
-        .map(|&index| catalog.people[index].name.clone())
-        .or_else(|| fallback.map(str::to_owned))
-        .map(|name| one_line(&name))
-        .filter(|name| !name.is_empty())
+        .and_then(|&index| {
+            let person = &catalog.people[index];
+            let name = one_line(&person.name);
+            if !name.is_empty() {
+                Some(name)
+            } else if person.is_self {
+                Some(i18n::t_in(locale, CopyKey::ActionsMe).to_owned())
+            } else {
+                None
+            }
+        })
+        .or_else(|| fallback.map(one_line).filter(|name| !name.is_empty()))
 }
 
 fn format_visible_actions(
@@ -921,6 +928,7 @@ fn format_visible_actions(
         .map(|item| TaskDraft {
             title: item.text.clone(),
             owner: person_label(
+                locale,
                 catalog,
                 item.owner_person_id.as_ref(),
                 item.owner.as_deref(),
@@ -988,7 +996,12 @@ fn format_visible_decisions(
             previous = Some(&item.meeting_id);
         }
         let text = one_line(&item.text);
-        match person_label(catalog, item.by_person_id.as_ref(), item.by.as_deref()) {
+        match person_label(
+            locale,
+            catalog,
+            item.by_person_id.as_ref(),
+            item.by.as_deref(),
+        ) {
             Some(who) => out.push_str(&format!("- {text} ({who})\n")),
             None => out.push_str(&format!("- {text}\n")),
         }

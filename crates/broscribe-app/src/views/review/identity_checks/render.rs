@@ -385,13 +385,16 @@ impl ReviewView {
         let voice = CheckLabel::Voice(decision.speaker_id, check.meeting_title.clone());
         let label = voice.text_in(locale);
         let name_check = check.clone();
+        let snapshot = self.displayed_snapshot();
         let name_trigger = button(
             id("name"),
             i18n::t(Key::ReviewName, cx),
             enabled,
             cx,
             move |this: &mut Self, window, cx| {
-                this.start_check_naming(name_check.clone(), window, cx);
+                if this.require_displayed_snapshot(snapshot, cx) {
+                    this.start_check_naming(name_check.clone(), window, cx);
+                }
             },
         )
         .outline()

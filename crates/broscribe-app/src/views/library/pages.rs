@@ -136,6 +136,9 @@ pub struct MeetingSearch {
     error: Option<SearchError>,
     page_failed: bool,
     index_missing: bool,
+    /// Bumped only by a completed non-missing read or a confirmed healthy
+    /// off-route `Index::health` probe (never by `start()` or `cancel()`).
+    healthy_index_generation: u64,
     metadata_count: usize,
     /// Transcript pages behind the list, which a refresh reads again. Kept
     /// when a refresh fails to read them.
@@ -198,6 +201,53 @@ impl MeetingSearch {
 
     pub fn index_missing(&self) -> bool {
         self.index_missing
+    }
+
+    pub fn has_index_problem(&self) -> bool {
+        self.index_missing
+            || self
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "index_repair")
+    }
+
+    pub fn healthy_index_generation(&self) -> u64 {
+        self.healthy_index_generation
+    }
+
+    /// Retires stale index-problem flags after an off-route read-only
+    /// `Index::health` probe confirms the library index is healthy, without
+    /// running a full Meetings search.
+    pub fn apply_healthy_index_probe(&mut self) -> bool {
+        self.healthy_index_generation += 1;
+        let mut changed = false;
+        if self.index_missing {
+            self.index_missing = false;
+            self.shown_query = None;
+            changed = true;
+        }
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "index_repair")
+        {
+            self.error = None;
+            changed = true;
+        }
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_library_changed_error_for_test(&mut self) {
+        self.index_missing = false;
+        self.error = Some(SearchError {
+            code: "library_changed",
+            cause: SearchCause::Label(Key::LibrarySearchChanging),
+        });
+        self.revision += 1;
     }
 
     pub fn metadata_count(&self) -> usize {
@@ -398,6 +448,9 @@ impl MeetingSearch {
                 self.error = None;
                 self.page_failed = false;
                 self.index_missing = batch.index_missing;
+                if !batch.index_missing {
+                    self.healthy_index_generation += 1;
+                }
                 self.transcript_error = batch.transcript_error;
                 self.shown_query = Some(self.query_id);
                 if !before.is_some_and(|(hits, metadata, transcripts, sessions, missing)| {

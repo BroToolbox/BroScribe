@@ -2497,3 +2497,406 @@ async fn review_surfaces_unreadable_profiles_notice_even_without_alerts(
     let notice = tree.find("identity-checks-incomplete-profiles");
     assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
 }
+
+#[gpui::test]
+fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    click(
+        &mut visual,
+        &format!("identity-check-toggle/{}", s.ana),
+        Role::Button,
+    );
+    click(&mut visual, "identity-check/m-000101/S1/name", Role::Button);
+    visual.run_until_parked();
+
+    // While check_naming is open, right-clicking a queue row must not open row_popup.
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(view.check_naming.is_some());
+            let row_key = view.rows()[0].key();
+            view.open_row_menu(row_key, gpui::point(px(20.), px(20.)), win, cx);
+            assert!(
+                view.row_popup.is_none(),
+                "row menu must stay closed while check_naming is active"
+            );
+        })
+        .unwrap();
+
+    // An external change resolves the alert out from under the open picker.
+    let m1 = MeetingId::parse("m-000101").unwrap();
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    ops::with_index(&lib, |tx, index| {
+        ops::name_speaker(tx, index, &m1, sid(1), s.jose.as_str(), vec![], &model)?;
+        Ok(())
+    })
+    .unwrap();
+    window
+        .update(&mut visual, |view, _, cx| view.reload(cx))
+        .unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    visual.run_until_parked();
+    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(
+                view.check_naming.is_none(),
+                "stale check_naming session must end after alert disappears"
+            );
+            assert!(
+                view.focus_handle.contains_focused(win, cx),
+                "reachable review focus must be restored after stale check_naming closes"
+            );
+            assert!(view.undo_has_focus(win, cx));
+        })
+        .unwrap();
+
+    // Kept alerts also reconcile: keep m-000102, open check_naming on it, then
+    // alter its fence externally and reload.
+    click(&mut visual, "identity-check/m-000102/S1/keep", Role::Button);
+    visual.run_until_parked();
+    click(&mut visual, "identity-checks-kept-toggle", Role::Button);
+    visual.run_until_parked();
+    click(
+        &mut visual,
+        "identity-check/kept/m-000102/S1/name",
+        Role::Button,
+    );
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.check_naming.is_some())
+            .unwrap()
+    );
+    let m2 = MeetingId::parse("m-000102").unwrap();
+    ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&m2)?;
+        meeting.speaker_namespace = "reanalysed-fence".into();
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    window
+        .update(&mut visual, |view, _, cx| view.reload(cx))
+        .unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    visual.run_until_parked();
+    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(
+                view.check_naming.is_none(),
+                "stale kept check_naming session must end when speaker fence changes"
+            );
+            assert!(view.focus_handle.contains_focused(win, cx));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn stale_previous_frame_check_name_click_does_not_open_picker(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    click(
+        &mut visual,
+        &format!("identity-check-toggle/{}", s.ana),
+        Role::Button,
+    );
+    visual.run_until_parked();
+
+    // Locate the Name… button in the currently rendered frame and press mouse
+    // down without releasing yet.
+    let stale_alert = window
+        .read_with(&visual, |view, _| {
+            view.identity_checks
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .alerts
+                .iter()
+                .find(|a| a.decision.meeting_id.as_str() == "m-000101")
+                .unwrap()
+                .clone()
+        })
+        .unwrap();
+    // Prepare the refreshed snapshot (with m-000101 already renamed away) ahead
+    // of time, then run MouseDown -> apply_rows -> MouseUp inside a single
+    // window update so no intermediate paint replaces the previous frame's
+    // Name… button listener before MouseUp fires.
+    let m1 = MeetingId::parse("m-000101").unwrap();
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    ops::with_index(&lib, |tx, index| {
+        ops::name_speaker(tx, index, &m1, sid(1), s.jose.as_str(), vec![], &model)?;
+        Ok(())
+    })
+    .unwrap();
+    let refreshed =
+        ops::identity_checks(&lib, None, &broscribe_core::config::Config::default()).unwrap();
+    assert!(
+        !refreshed.alerts.iter().any(|a| a.decision.meeting_id == m1),
+        "m-000101 alert should be gone after external rename"
+    );
+
+    crate::ui::kit::dialog_gate::draw(&mut visual);
+    let button_center = visual.update(|win, _| {
+        gpui::base::test_support::snapshots(win)
+            .into_iter()
+            .find(|n| {
+                n.role() == Some(Role::Button)
+                    && n.path()
+                        .last()
+                        .is_some_and(|p| p.to_string() == "identity-check/m-000101/S1/name")
+            })
+            .expect("Name… button snapshot")
+            .bounds()
+            .center()
+    });
+    let review = window.entity(&visual).unwrap();
+    visual.update(|win, cx| {
+        win.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position: button_center,
+                button: gpui::MouseButton::Left,
+                modifiers: gpui::Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        review.update(cx, |view, cx| {
+            let snapshot = ReviewSnapshot {
+                names: ReviewNames::default(),
+                rows: Vec::new(),
+                decision_count: 0,
+                short_preview: None,
+                without_transcript: Vec::new(),
+                dismissed: Vec::new(),
+                identity: identity::Snapshot::default(),
+                identity_checks: Some(Ok(refreshed)),
+                live: Vec::new(),
+                live_evidence: live_conflicts::Evidence::default(),
+                latest_live_naming: None,
+            };
+            view.generation += 1;
+            let generation = view.generation;
+            assert!(view.apply_rows(generation, Ok(snapshot), cx));
+            assert!(view.message().is_none());
+        });
+        win.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position: button_center,
+                button: gpui::MouseButton::Left,
+                modifiers: gpui::Modifiers::none(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(
+                view.check_naming.is_none(),
+                "stale previous-frame Name… click must not open check_naming"
+            );
+            assert!(
+                view.message().is_some(),
+                "previous-frame click listener must fire and report stale selection"
+            );
+            // Direct invocation with a removed alert must also be refused.
+            view.message = None;
+            view.start_check_naming(stale_alert, win, cx);
+            assert!(
+                view.check_naming.is_none(),
+                "start_check_naming must reject alerts absent from current checks"
+            );
+            assert!(view.message().is_some());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn virtualized_check_list_shrink_keeps_deep_check_naming_picker_visible(cx: &mut TestAppContext) {
+    use broscribe_core::ops::{
+        IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks, SpeakerFence,
+    };
+    use broscribe_core::schema::{VoiceprintKind, VoiceprintSource};
+
+    let (window, _app, _lib, _s, _dir) = open_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    // Short viewport so a 30-group virtual list cannot draw all groups at once.
+    visual.simulate_resize(gpui::size(px(960.), px(480.)));
+
+    let make_checks = |start: usize, count: usize| -> IdentityChecks {
+        let mut alerts = Vec::new();
+        let mut groups = Vec::new();
+        for i in start..(start + count) {
+            let person_id = PersonId::parse(&format!("p-{:06x}", i + 1)).unwrap();
+            let meeting_id = MeetingId::parse(&format!("m-{:06x}", i + 1)).unwrap();
+            let alert_ix = alerts.len();
+            alerts.push(IdentityAlert {
+                decision: IdentityCheckDecision {
+                    meeting_id: meeting_id.clone(),
+                    speaker_id: sid(1),
+                    person_id: person_id.clone(),
+                    revision: format!("rev-{i}"),
+                },
+                person_name: format!("Synthetic Person {i}"),
+                meeting_title: Some(format!("Synthetic Check {i}")),
+                speaker_fence: SpeakerFence {
+                    speaker_namespace: format!("ns-{i}"),
+                    grouping_revision: String::new(),
+                },
+                group_members: vec![sid(1)],
+                talk_s: 8.0,
+                score: 0.25,
+                similarity_floor: 0.60,
+                reference_recordings: 3,
+                recordings_below_floor: 3,
+                occurrence_sample: None,
+                reference_sample: VoiceprintSource {
+                    meeting_id: None,
+                    kind: VoiceprintKind::Confirmation,
+                    sha256: None,
+                    start: 0.0,
+                    end: 1.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_track: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                reference_clip: None,
+                closer_person: None,
+            });
+            groups.push(IdentityCheckGroup {
+                person_id,
+                person_name: format!("Synthetic Person {i}"),
+                alert_indices: vec![alert_ix],
+                sample_outlier_indices: Vec::new(),
+                meeting_count: 1,
+            });
+        }
+        IdentityChecks {
+            alerts,
+            sample_outliers: Vec::new(),
+            groups,
+            compared: count,
+            kept: Vec::new(),
+            kept_sample_outliers: Vec::new(),
+            unreadable_meetings: 0,
+            unreadable_profiles: 0,
+        }
+    };
+
+    let apply_checks = |visual: &mut gpui::VisualTestContext, checks: IdentityChecks| {
+        window
+            .update(visual, |view, _, cx| {
+                let snapshot = ReviewSnapshot {
+                    names: ReviewNames::default(),
+                    rows: Vec::new(),
+                    decision_count: 0,
+                    short_preview: None,
+                    without_transcript: Vec::new(),
+                    dismissed: Vec::new(),
+                    identity: identity::Snapshot::default(),
+                    identity_checks: Some(Ok(checks)),
+                    live: Vec::new(),
+                    live_evidence: live_conflicts::Evidence::default(),
+                    latest_live_naming: None,
+                };
+                view.generation += 1;
+                let generation = view.generation;
+                assert!(view.apply_rows(generation, Ok(snapshot), cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+    };
+
+    // Load 30 groups, jump to the last group (index 29), expand it and open Name….
+    apply_checks(&mut visual, make_checks(0, 30));
+    let last_person = PersonId::parse(&format!("p-{:06x}", 30)).unwrap();
+    let last_meeting = format!("m-{:06x}", 30);
+    window
+        .update(&mut visual, |view, _, cx| {
+            view.open_identity_check = Some(last_person.clone());
+            view.check_list.reset(30);
+            view.check_list.scroll_to(gpui::ListOffset {
+                item_ix: 29,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    crate::ui::kit::dialog_gate::click(
+        &mut visual,
+        &format!("identity-check/{last_meeting}/S1/name"),
+        Role::Button,
+    );
+    visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    tree.find("person-picker");
+    let scroll_before = window
+        .read_with(&visual, |view, _| {
+            assert!(view.check_naming.is_some());
+            view.check_list.logical_scroll_top()
+        })
+        .unwrap();
+
+    // 1. An ordinary unchanged refresh keeps the picker open and scroll intact.
+    apply_checks(&mut visual, make_checks(0, 30));
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    tree.find("person-picker");
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.check_naming.is_some());
+            assert_eq!(view.check_list.logical_scroll_top(), scroll_before);
+        })
+        .unwrap();
+
+    // 2. Removing the first group shrinks the virtualized list from 30 to 29
+    // and shifts the open group from index 29 to index 28. The picker must
+    // remain rendered and active at its new index (never orphaned invisibly).
+    apply_checks(&mut visual, make_checks(1, 29));
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    tree.find("person-picker");
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.check_naming.is_some());
+            assert_eq!(view.check_list.item_count(), 29);
+        })
+        .unwrap();
+
+    // Escape closes the still-reachable picker cleanly and unblocks Review.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |view, _| {
+            assert!(view.check_naming.is_none());
+        })
+        .unwrap();
+}

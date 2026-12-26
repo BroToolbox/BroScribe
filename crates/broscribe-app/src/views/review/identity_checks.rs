@@ -107,6 +107,61 @@ impl ReviewView {
         }
     }
 
+    fn check_alert_visible(
+        &self,
+        decision: &IdentityCheckDecision,
+        speaker_fence: &SpeakerFence,
+    ) -> bool {
+        if self.tab != super::ReviewTab::Identify || self.focus.is_some() {
+            return false;
+        }
+        let Some(Ok(checks)) = self.identity_checks.as_ref() else {
+            return false;
+        };
+        let matches = |alert: &IdentityAlert| {
+            &alert.decision == decision && &alert.speaker_fence == speaker_fence
+        };
+        let in_open_group = self.open_identity_check.as_ref().is_some_and(|open| {
+            checks
+                .groups
+                .iter()
+                .find(|group| &group.person_id == open)
+                .is_some_and(|group| {
+                    group
+                        .alert_indices
+                        .iter()
+                        .any(|&index| matches(&checks.alerts[index]))
+                })
+        });
+        let in_kept = self.show_kept_identity_checks && checks.kept.iter().any(matches);
+        in_open_group || in_kept
+    }
+
+    pub(super) fn check_naming_visible(&self) -> bool {
+        self.check_naming.as_ref().is_some_and(|session| {
+            self.check_alert_visible(&session.decision, &session.speaker_fence)
+        })
+    }
+
+    /// Position `(group_index, group_count)` of the expanded group hosting the
+    /// active `check_naming` session, if it lives inside `checks.groups`.
+    pub(super) fn check_naming_group_index(&self) -> Option<(usize, usize)> {
+        let session = self.check_naming.as_ref()?;
+        let open = self.open_identity_check.as_ref()?;
+        let Some(Ok(checks)) = self.identity_checks.as_ref() else {
+            return None;
+        };
+        let ix = checks.groups.iter().position(|group| {
+            &group.person_id == open
+                && group.alert_indices.iter().any(|&index| {
+                    let alert = &checks.alerts[index];
+                    alert.decision == session.decision
+                        && alert.speaker_fence == session.speaker_fence
+                })
+        })?;
+        Some((ix, checks.groups.len()))
+    }
+
     pub(super) fn cancel_check_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.check_naming.take() {
             session.popover.dismiss(window, cx);
@@ -115,7 +170,7 @@ impl ReviewView {
         }
     }
 
-    fn start_check_naming(
+    pub(super) fn start_check_naming(
         &mut self,
         check: IdentityAlert,
         window: &mut Window,
@@ -125,8 +180,13 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
+        if !self.check_alert_visible(&check.decision, &check.speaker_fence) {
+            self.report_stale_selection(cx);
+            return;
+        }
         self.playback.stop(&self.state, cx);
         self.cancel_naming(window, cx);
+        self.stale_naming_popover = None;
         self.row_popup = None;
         self.naming_generation += 1;
         let generation = self.naming_generation;

@@ -39,6 +39,12 @@ impl Surface {
                         view.show_tag_meetings(tag.clone(), window, cx);
                     });
                 }
+                SearchEvent::OpenActions(words) => {
+                    // Filters first: showing the page then reads once.
+                    shell.actions.show_search(words.clone(), window, cx);
+                    shell.go(Route::Actions, cx);
+                    shell.sync_route(window, cx);
+                }
                 SearchEvent::OpenGenerated(id, tab) => {
                     // The section, not the usual page entry, takes the focus.
                     shell.list_selection = true;

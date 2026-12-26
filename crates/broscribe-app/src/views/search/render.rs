@@ -129,9 +129,7 @@ impl gpui::Render for SearchView {
                             .ghost()
                             .label(i18n::t(Key::SearchAllActionItems, cx))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.navigate(crate::state::Route::Actions, cx);
-                                });
+                                cx.emit(SearchEvent::OpenActions(this.query.clone()));
                             })),
                     ),
             )
