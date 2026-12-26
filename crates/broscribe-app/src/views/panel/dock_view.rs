@@ -53,6 +53,9 @@ impl RecordingPanel {
     /// Reads the registered people (and who has stored voice samples) for
     /// the dock once per people revision, on the background executor.
     pub(super) fn sync_dock_people(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.model(cx).recording.is_none() {
+            return;
+        }
         let Some(library_revision) = self.library_link_revision(cx) else {
             return;
         };

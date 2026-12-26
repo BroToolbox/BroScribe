@@ -2075,7 +2075,7 @@ pub struct RecordingPanel {
     confirmed: BTreeMap<String, RosterPerson>,
     /// A live person chip chosen to fix: replaced by the next confirmation.
     selected_person: Option<String>,
-    roster_key: (Option<String>, Vec<String>),
+    roster_key: (Option<String>, Vec<String>, u64),
     consent_reminder: bool,
     controls: BTreeMap<ControlKey, ControlState>,
     generation: u64,
@@ -13812,6 +13812,84 @@ mod tests {
                     crate::views::delete_meeting::DeletePhase::Failed(_)
                 ),
                 "confirm across retargeted symlink must transition to Failed"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn people_edit_refreshes_confirmed_roster_names_emails_and_dock_without_dropping_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let h = Harness::new(cx);
+        let ana_id = h._s.ana.clone();
+        let ana = ana_id.as_str().to_owned();
+        let lib = h.state.read_with(cx, |s, _| s.library().clone());
+        let Event::State(mut state) = recording("s1") else {
+            unreachable!()
+        };
+        state.library = lib.root().display().to_string();
+        let rec = state.recording.as_mut().unwrap();
+        rec.participants = vec![ana.clone()];
+        rec.observed_roster = vec![
+            serde_json::from_value(json!({
+                "name": "Ana Renamed", "email": "ana.renamed@example.com", "is_self": false
+            }))
+            .unwrap(),
+        ];
+        h.event(cx, Event::State(state));
+
+        h.act(cx, |view, _, cx| {
+            view.selected_person = Some("p-selected".into());
+            let member = &view.model(cx).recording.as_ref().unwrap().observed_roster[0];
+            assert_eq!(view.confirmed[&ana].name, "Ana Silva");
+            assert!(
+                !observed_confirmed(member, &view.confirmed),
+                "old email must not match new observed address yet"
+            );
+        });
+
+        // Edit Ana's name and email in People while the recording keeps the same participant IDs.
+        lib.write(|tx| {
+            let mut person = tx.library().load_person(&ana_id)?;
+            person.name = "Ana Renamed".into();
+            person.emails = vec!["ana.renamed@example.com".into()];
+            tx.save_person(&person)?;
+            broscribe_core::index::Index::open(tx.library().root())?.upsert_person(tx, &person)?;
+            Ok(())
+        })
+        .unwrap();
+        h.state.update(cx, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    people: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        h.act(cx, |view, _, cx| {
+            let member = &view.model(cx).recording.as_ref().unwrap().observed_roster[0];
+            assert_eq!(view.confirmed[&ana].name, "Ana Renamed");
+            assert_eq!(
+                view.confirmed[&ana].emails,
+                vec!["ana.renamed@example.com".to_owned()]
+            );
+            assert!(
+                observed_confirmed(member, &view.confirmed),
+                "updated email must match observed attendee"
+            );
+            assert_eq!(
+                view.selected_person.as_deref(),
+                Some("p-selected"),
+                "People edit must not reset selected_person for the same session"
+            );
+            assert!(
+                view.dock_known
+                    .iter()
+                    .any(|p| p.id == ana && p.name == "Ana Renamed"),
+                "visible active recording dock must also refresh known people"
             );
         });
     }

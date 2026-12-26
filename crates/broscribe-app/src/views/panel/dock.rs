@@ -20,7 +20,7 @@
 //!   only per-turn actions stay Name, Confirm and Clear (design.md, *Live
 //!   speaker identity*).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use broscribe_core::names::folded_name;
 use broscribe_ipc::live::{
@@ -344,17 +344,24 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         );
     }
     // A name the chips can't resolve to one person.
-    let namesakes = |p: &DockPerson| {
-        let name = folded_name(&p.name);
-        out.iter().filter(|o| same_name(&o.name, &p.name)).count() > 1
-            || !name.is_empty() && inputs.known.iter().any(|k| k.folded == name)
-    };
-    let ambiguous: Vec<bool> = out
+    let folded_out: Vec<String> = out.iter().map(|p| folded_name(&p.name)).collect();
+    let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(folded_out.len());
+    for folded in &folded_out {
+        if !folded.is_empty() {
+            *name_counts.entry(folded.as_str()).or_insert(0) += 1;
+        }
+    }
+    let known_names: HashSet<&str> = inputs
+        .known
         .iter()
-        .map(|p| p.person_id.is_none() && namesakes(p))
+        .map(|k| k.folded.as_str())
+        .filter(|name| !name.is_empty())
         .collect();
-    for (person, ambiguous) in out.iter_mut().zip(ambiguous) {
-        person.ambiguous = ambiguous;
+    for (person, folded) in out.iter_mut().zip(&folded_out) {
+        person.ambiguous = person.person_id.is_none()
+            && !folded.is_empty()
+            && (name_counts.get(folded.as_str()).copied().unwrap_or(0) > 1
+                || known_names.contains(folded.as_str()));
     }
     out
 }
@@ -1360,5 +1367,58 @@ mod tests {
         assert_eq!(first_name("Tomás Reyes"), "Tomás");
         assert_eq!(first_name("noor@example.test"), "noor");
         assert_eq!(first_name("  Iris "), "Iris");
+    }
+
+    #[test]
+    fn ambiguity_handles_accents_namesakes_known_contacts_and_empty_names() {
+        let known_list = [known("p-ana", "Ana Silva", "ana@known.test", false)];
+        let observed = [
+            // Accent/case namesakes with distinct emails stay separate and ambiguous.
+            member("Tomás Reyes", Some("tomas1@example.test")),
+            member("Tomas reyes", Some("tomas2@example.test")),
+            // Same name as a known contact with a different email: unregistered & ambiguous.
+            member("Ana Silva", Some("ana@other.test")),
+            // Registered known contact matched by email: never ambiguous.
+            member("Ana Silva", Some("ana@known.test")),
+            // Distinct unregistered attendee: unambiguous.
+            member("Noor Haddad", Some("noor@example.test")),
+            // Punctuation-only names have non-empty raw text but fold to empty and are never ambiguous.
+            member("---", Some("blank1@example.test")),
+            member("...", Some("blank2@example.test")),
+        ];
+        let got = people(DockInputs {
+            observed: &observed,
+            known: &known_list,
+            ..Default::default()
+        });
+        let by_email = |email: &str| {
+            got.iter()
+                .find(|p| p.email.as_deref() == Some(email))
+                .unwrap()
+        };
+        assert!(by_email("tomas1@example.test").ambiguous);
+        assert!(by_email("tomas2@example.test").ambiguous);
+        assert!(by_email("ana@other.test").ambiguous);
+        assert!(by_email("ana@other.test").person_id.is_none());
+        assert!(!by_email("ana@known.test").ambiguous);
+        assert_eq!(
+            by_email("ana@known.test").person_id.as_deref(),
+            Some("p-ana")
+        );
+        assert!(!by_email("noor@example.test").ambiguous);
+        assert!(!by_email("blank1@example.test").ambiguous);
+        assert!(!by_email("blank2@example.test").ambiguous);
+
+        // Large distinct unregistered calendar roster preserves order with zero ambiguity.
+        let large: Vec<_> = (0..100)
+            .map(|i| member(&format!("Guest {i}"), Some(&format!("g{i}@example.test"))))
+            .collect();
+        let resolved = people(DockInputs {
+            observed: &large,
+            known: &known_list,
+            ..Default::default()
+        });
+        assert_eq!(resolved.len(), 100);
+        assert!(resolved.iter().all(|p| !p.ambiguous));
     }
 }

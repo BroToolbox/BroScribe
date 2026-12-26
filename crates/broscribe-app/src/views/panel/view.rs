@@ -330,6 +330,8 @@ impl RecordingPanel {
                 let effective_languages = config.effective_preferred_languages();
                 let local_job_running = Self::local_worker_running(state);
                 this.sync_live_reviews(cx);
+                this.sync_roster(cx);
+                this.sync_dock_people(cx);
                 let mut notify = false;
                 if this.consent_reminder != reminder {
                     this.consent_reminder = reminder;
@@ -360,6 +362,9 @@ impl RecordingPanel {
                     this.sync_ticker(cx);
                     this.sync_live_calendar(window, cx);
                     if visible {
+                        this.sync_live_reviews(cx);
+                        this.sync_roster(cx);
+                        this.sync_dock_people(cx);
                         cx.notify();
                     }
                 }
@@ -444,7 +449,7 @@ impl RecordingPanel {
             state,
             confirmed: BTreeMap::new(),
             selected_person: None,
-            roster_key: (None, Vec::new()),
+            roster_key: (None, Vec::new(), 0),
             controls: BTreeMap::new(),
             generation: 0,
             session_key: None,
@@ -2437,7 +2442,7 @@ impl RecordingPanel {
         // search cannot act on a reopened picker after a reconnect.
         self.picker = None;
         self.confirmed.clear();
-        self.roster_key = (None, Vec::new());
+        self.roster_key = (None, Vec::new(), 0);
         self.dock_order.1.clear();
         self.dock_known = Rc::default();
         self.dock_known_generation = self.dock_known_generation.wrapping_add(1);
@@ -2446,6 +2451,7 @@ impl RecordingPanel {
         self.sync_roster(cx);
         self.sync_dock_people(cx);
         self.live_reviews.clear();
+        self.live_review_revision = None;
         self.sync_live_reviews(cx);
         if !matches {
             for control in self.controls.values_mut() {
@@ -3434,6 +3440,9 @@ impl RecordingPanel {
             self.live_review_revision = None;
             return;
         }
+        if !self.visible {
+            return;
+        }
         let state = self.state.read(cx);
         let revision = (state.meetings_revision(), state.people_revision());
         if self.live_review_revision.replace(revision) != Some(revision) {
@@ -3501,11 +3510,13 @@ impl RecordingPanel {
         let Some(library_revision) = self.library_link_revision(cx) else {
             return;
         };
+        let people_revision = self.state.read(cx).people_revision();
         let recording = self.daemon.read(cx).panel.recording.as_ref();
-        let key = recording.map_or((None, Vec::new()), |recording| {
+        let key = recording.map_or((None, Vec::new(), 0), |recording| {
             (
                 Some(recording.session_id.clone()),
                 recording.participants.clone(),
+                people_revision,
             )
         });
         if self.roster_key == key {
