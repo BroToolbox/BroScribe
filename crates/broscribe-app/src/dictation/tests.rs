@@ -248,8 +248,103 @@ fn copy_only_and_our_own_window_never_paste_or_press_enter(cx: &mut TestAppConte
         let delivery = fakes.output.take_deliveries().pop().unwrap();
         assert!(!delivery.options.paste, "own window: {own}");
         assert!(!delivery.options.press_enter, "own window: {own}");
-        assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied)));
+        let code = if own { "internal_target" } else { "copy_only" };
+        assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied(code))));
+        assert_eq!(
+            DictationStore::new(&data_dir).list().unwrap()[0].outcome,
+            DictationDeliveryRecord::Copied {
+                reason: Some(code.into())
+            }
+        );
         cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn delivery_explanations_survive_reopening_the_history(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    for (reason, code) in [
+        (CopyReason::TargetChanged, "target_changed"),
+        (CopyReason::PermissionMissing, "permission_missing"),
+        (CopyReason::ElevatedTarget, "elevated_target"),
+        (CopyReason::PasteUnavailable, "paste_unavailable"),
+    ] {
+        *fakes.output.paste_failure.lock().unwrap() = Some(reason);
+        fakes.monitor.emit(HotkeyAction::Toggle);
+        cx.run_until_parked();
+        started(&fakes, cx);
+        if reason == CopyReason::PermissionMissing {
+            fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+        }
+        completed(&fakes, &data, cx);
+        if reason == CopyReason::PermissionMissing {
+            assert!(fakes.controller.read_with(cx, |ctl, cx| {
+                ctl.notices(cx).contains(&Notice::Accessibility)
+            }));
+        }
+        assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied(code))));
+        assert_eq!(
+            DictationStore::new(&data).list().unwrap()[0].outcome,
+            DictationDeliveryRecord::Copied {
+                reason: Some(code.into())
+            }
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    fakes.output.target.lock().unwrap().secure_input = true;
+    completed(&fakes, &data, cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Protected)));
+    assert_eq!(
+        DictationStore::new(&data).list().unwrap()[0].outcome,
+        DictationDeliveryRecord::SavedOnly {
+            reason: Some("secure_field".into())
+        }
+    );
+}
+
+#[gpui::test]
+fn failed_delivery_preserves_the_saved_entry_even_if_the_update_fails(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    fakes
+        .output
+        .deliver_fails
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for block_update in [false, true] {
+        fakes.monitor.emit(HotkeyAction::Toggle);
+        cx.run_until_parked();
+        started(&fakes, cx);
+        let release = fakes
+            .controller
+            .update(cx, |ctl, _| ctl.hold_next_delivery());
+        completed(&fakes, &data, cx);
+        if block_update {
+            // The initial save succeeded. Prevent just the follow-up write.
+            let lock = data.join("dictation/.lock");
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(lock).unwrap();
+        }
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(phase(&fakes, cx), Some(Phase::Failed(Failure::Delivery)));
+        let entries = DictationStore::new(&data).list().unwrap();
+        assert_eq!(entries[0].text, "Synthetic words.");
+        assert_eq!(
+            entries[0].outcome,
+            DictationDeliveryRecord::SavedOnly {
+                reason: (!block_update).then(|| "delivery_failed".into())
+            }
+        );
+        cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
     }
 }
@@ -551,19 +646,30 @@ fn without_a_known_app_in_front_the_text_is_only_copied(cx: &mut TestAppContext)
         .output
         .capture_fails
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    fakes.monitor.emit(HotkeyAction::Toggle);
-    cx.run_until_parked();
-    assert_eq!(fakes.link.starts.lock().unwrap()[0].target_app, None);
-    started(&fakes, cx);
-    completed(&fakes, &data_dir, cx);
-    let delivery = fakes.output.take_deliveries().pop().unwrap();
-    assert!(
-        !delivery.options.paste,
-        "never paste into an unknown window"
-    );
-    assert!(!delivery.options.press_enter, "never press Return there");
-    assert!(delivery.options.expected_target.is_none());
-    assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied)));
+    // Wayland has no target either, but paste is unsupported in every window.
+    use DictationAfterAction::{Copy, Paste};
+    let unsupported = Some(CopyReason::Unsupported);
+    for (action, fallback, code) in [
+        (Paste, None, "target_unknown"),
+        (Paste, unsupported, "unsupported"),
+        (Copy, unsupported, "copy_only"),
+    ] {
+        *fakes.output.paste_failure.lock().unwrap() = fallback;
+        edit_config(&state, cx, |c| c.dictation.after_action = action);
+        fakes.monitor.emit(HotkeyAction::Toggle);
+        cx.run_until_parked();
+        assert_eq!(
+            fakes.link.starts.lock().unwrap().last().unwrap().target_app,
+            None
+        );
+        started(&fakes, cx);
+        completed(&fakes, &data_dir, cx);
+        let options = fakes.output.take_deliveries().pop().unwrap().options;
+        assert!(!options.paste && !options.press_enter && options.expected_target.is_none());
+        assert_eq!(phase(&fakes, cx), Some(Phase::Done(Done::Copied(code))));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]

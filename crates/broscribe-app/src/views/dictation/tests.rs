@@ -306,6 +306,106 @@ fn recent_rows_copy_copy_the_original_and_remove(cx: &mut TestAppContext) {
     assert!(has(vcx, "dictation-recent-empty"));
 }
 
+#[gpui::test]
+fn original_is_available_without_translation_and_follows_the_entry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let store = DictationStore::new(&data);
+    let plain = save_recent(&data, "Unchanged.", None, None);
+    for (text, original, ai_rewritten) in [
+        ("Unchanged.", "Unchanged.", true),
+        ("A short note.", "A short, um, note.", false),
+        ("Please call.", "please call", true),
+    ] {
+        let entry = DictationEntry {
+            id: DictationId::generate(),
+            text: text.into(),
+            original_text: Some(original.into()),
+            ai_rewritten,
+            ..plain.clone()
+        };
+        store.append(entry, None, plain.created_at).unwrap();
+    }
+    attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    let vcx = mount(&state, cx);
+    assert!(!has(vcx, "dictation-recent-copy-original-2"));
+    assert!(!has(vcx, "dictation-recent-original-0"));
+    // Buttons need the complete key press, including the release.
+    let activate = |vcx: &mut VisualTestContext, label: &str| {
+        assert!(kit::tab_to(vcx, label));
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        vcx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+    };
+    activate(vcx, "Show original");
+    assert_eq!(text(vcx, "dictation-recent-original-0"), "please call");
+    assert!(!has(vcx, "dictation-recent-target-0"));
+    activate(vcx, "Copy original");
+    let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("please call"));
+    click_id(vcx, "dictation-recent-remove-0");
+    assert!(!has(vcx, "dictation-recent-original-0"));
+    click_id(vcx, "dictation-recent-toggle-original-0");
+    assert_eq!(
+        text(vcx, "dictation-recent-original-0"),
+        "A short, um, note."
+    );
+    click_id(vcx, "dictation-recent-toggle-original-0");
+    assert!(!has(vcx, "dictation-recent-original-0"));
+}
+
+#[gpui::test]
+fn a_saved_permission_fallback_offers_settings_only_on_request(cx: &mut TestAppContext) {
+    use broscribe_platform::PermissionState;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    for reason in [None, Some("unrecognized"), Some("permission_missing")] {
+        let entry = save_recent(&data, "Synthetic note.", None, None);
+        DictationStore::new(&data)
+            .record_delivery(
+                &entry.id,
+                DictationDeliveryRecord::Copied {
+                    reason: reason.map(str::to_owned),
+                },
+            )
+            .unwrap();
+    }
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Denied;
+    let vcx = mount(&state, cx);
+    assert_eq!(
+        text(vcx, "dictation-recent-outcome-0"),
+        "Copied · Paste needs permission"
+    );
+    for index in [1, 2] {
+        assert_eq!(
+            text(vcx, &format!("dictation-recent-outcome-{index}")),
+            "Copied"
+        );
+        assert!(!has(vcx, &format!("dictation-recent-permission-{index}")));
+    }
+    assert!(fakes.privacy.requests.lock().unwrap().is_empty());
+    click_id(vcx, "dictation-recent-permission-0");
+    assert_eq!(
+        *fakes.privacy.requests.lock().unwrap(),
+        [SettingsPane::Accessibility]
+    );
+    fakes.privacy.permissions.lock().unwrap().accessibility = PermissionState::Allowed;
+    fakes
+        .controller
+        .update(vcx, |ctl, cx| ctl.refresh_permissions(cx));
+    vcx.run_until_parked();
+    assert!(!has(vcx, "dictation-recent-permission-0"));
+    assert!(has(vcx, "dictation-recent-outcome-0"));
+}
+
 /// Scroll-region coverage for the tab, and French at 880 px: every action
 /// stays inside the page.
 #[gpui::test]

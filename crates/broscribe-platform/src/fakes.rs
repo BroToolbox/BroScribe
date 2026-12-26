@@ -1680,6 +1680,8 @@ pub struct FakeDictationOutput {
     pub target: Mutex<TargetApp>,
     /// While set, finding the app in front fails.
     pub capture_fails: std::sync::atomic::AtomicBool,
+    /// Simulate a clipboard write error even when paste is disabled.
+    pub deliver_fails: std::sync::atomic::AtomicBool,
     /// Choose a platform-specific reason for falling back to the clipboard.
     pub paste_failure: Mutex<Option<CopyReason>>,
     deliveries: Mutex<Vec<FakeDelivery>>,
@@ -1690,6 +1692,7 @@ impl FakeDictationOutput {
         Self {
             target: Mutex::new(target),
             capture_fails: std::sync::atomic::AtomicBool::new(false),
+            deliver_fails: std::sync::atomic::AtomicBool::new(false),
             paste_failure: Mutex::default(),
             deliveries: Mutex::default(),
         }
@@ -1716,7 +1719,11 @@ impl DictationOutput for FakeDictationOutput {
     }
 
     fn deliver(&self, text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
+        if self.deliver_fails.load(Ordering::Relaxed) {
+            return Err(Error::Unsupported("clipboard unavailable".into()));
+        }
         let target = lock(&self.target);
+        let failure = *lock(&self.paste_failure);
         let outcome = if target.secure_input
             || opts
                 .expected_target
@@ -1724,6 +1731,8 @@ impl DictationOutput for FakeDictationOutput {
                 .is_some_and(|t| t.secure_input)
         {
             DeliveryOutcome::SavedOnlySecureField
+        } else if failure == Some(CopyReason::Unsupported) {
+            DeliveryOutcome::Copied(CopyReason::Unsupported)
         } else if !opts.paste {
             DeliveryOutcome::Copied(CopyReason::CopyOnlyMode)
         } else if opts.expected_target.as_ref().is_some_and(|t| {
@@ -1731,7 +1740,7 @@ impl DictationOutput for FakeDictationOutput {
         }) {
             DeliveryOutcome::Copied(CopyReason::TargetChanged)
         } else {
-            lock(&self.paste_failure).map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
+            failure.map_or(DeliveryOutcome::Pasted, DeliveryOutcome::Copied)
         };
         lock(&self.deliveries).push(FakeDelivery {
             text: text.into(),
