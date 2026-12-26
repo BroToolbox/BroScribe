@@ -81,7 +81,9 @@ pub(crate) fn reconcile(
                 .map(|&(_, _, i)| i)
                 .filter(|&i| {
                     let s = &meeting.segments[i];
-                    s.track == r.range.track && overlap((s.start, s.end), span(r)) > ROUNDING_S
+                    crate::transcript::has_text(&s.text)
+                        && s.track == r.range.track
+                        && overlap((s.start, s.end), span(r)) > ROUNDING_S
                 })
                 .collect();
             hits.sort_unstable();

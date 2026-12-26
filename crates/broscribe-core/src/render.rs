@@ -1010,10 +1010,14 @@ pub(crate) fn turn_for(
         .speaker
         .map(|id| crate::ops::effective_speaker(meeting, id));
     let person_id = who.line_person().cloned().or_else(|| {
-        speaker
-            .and_then(|s| meeting.speaker(s))
-            .and_then(|s| s.named_person())
-            .cloned()
+        (!crate::transcript::is_unattributed(overlapping_speech, who.line_person()))
+            .then(|| {
+                speaker
+                    .and_then(|s| meeting.speaker(s))
+                    .and_then(|s| s.named_person())
+                    .cloned()
+            })
+            .flatten()
     });
     Turn {
         start: first.start,
@@ -1942,5 +1946,97 @@ mod name_safety_tests {
         let (parsed_blank, _) = parse_person_md(blank).unwrap();
         assert_eq!(parsed_blank.company, None);
         assert_eq!(parsed_blank.role, None);
+    }
+
+    #[test]
+    fn uncorrected_overlapping_speech_clears_turn_and_json_export_person_id() {
+        let ana = PersonId::parse("p-a1a1a1").unwrap();
+        let bia = PersonId::parse("p-b2b2b2").unwrap();
+        let mut m = sample_meeting();
+        let s1 = m.speaker_mut(SpeakerId::new(1).unwrap()).unwrap();
+        s1.assignment = Assignment::Confirmed;
+        s1.person_id = Some(ana.clone());
+        m.segments = vec![
+            crate::schema::Segment {
+                id: 0,
+                track: "system".into(),
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                start: 1.0,
+                end: 2.0,
+                text: "Uncorrected overlap.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: vec![[1.0, 2.0]],
+            },
+            crate::schema::Segment {
+                id: 1,
+                track: "system".into(),
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                start: 3.0,
+                end: 4.0,
+                text: "Corrected overlap.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: vec![[3.0, 4.0]],
+            },
+            crate::schema::Segment {
+                id: 2,
+                track: "system".into(),
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                start: 5.0,
+                end: 6.0,
+                text: "Clean turn.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let fp1 = crate::ops::segment_fingerprint(&m.segments[1]);
+        m.utterance_people.push(crate::schema::UtterancePerson {
+            track: fp1.track,
+            start: fp1.start,
+            end: fp1.end,
+            text_sha256: fp1.text_sha256,
+            person_id: bia.clone(),
+            at: m.created_at,
+            live_decision: None,
+        });
+        let people = PeopleLookup::new(vec![
+            Person::new(ana.clone(), "Ana Example"),
+            Person::new(bia.clone(), "Bia Example"),
+        ]);
+
+        let attribution = crate::ops::effective_attribution(&m);
+        let turns = transcript_turns_as(&m, &attribution, &people, NameStyle::Json);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].name, crate::transcript::OVERLAP_LABEL);
+        assert!(turns[0].overlapping_speech);
+        assert_eq!(turns[0].person_id, None);
+        assert_eq!(turns[1].name, "Bia Example");
+        assert!(turns[1].overlapping_speech);
+        assert_eq!(turns[1].person_id.as_ref(), Some(&bia));
+        assert_eq!(turns[2].name, "Ana Example");
+        assert!(!turns[2].overlapping_speech);
+        assert_eq!(turns[2].person_id.as_ref(), Some(&ana));
+
+        let exported = crate::export::render_export(
+            &m,
+            &people,
+            &[crate::export::ExportSection::Transcript],
+            crate::export::ExportFormat::Json,
+            false,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&exported.content).unwrap();
+        let lines = value["transcript"].as_array().unwrap();
+        assert_eq!(lines[0]["speaker"], crate::transcript::OVERLAP_LABEL);
+        assert_eq!(lines[0]["overlapping_speech"], true);
+        assert!(lines[0]["person_id"].is_null());
+        assert_eq!(lines[1]["speaker"], "Bia Example");
+        assert_eq!(lines[1]["overlapping_speech"], true);
+        assert_eq!(lines[1]["person_id"], bia.as_str());
+        assert_eq!(lines[2]["speaker"], "Ana Example");
+        assert!(lines[2].get("overlapping_speech").is_none());
+        assert_eq!(lines[2]["person_id"], ana.as_str());
     }
 }

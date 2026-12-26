@@ -1760,3 +1760,155 @@ fn only_a_replay_that_can_withdraw_samples_opens_voice_files() {
     );
     assert_eq!(lib.load_meeting(&m.id).unwrap().utterance_people.len(), 1);
 }
+
+#[test]
+fn emptied_sentence_is_not_reattributed_by_recheck_and_restores_live_promotion() {
+    for shared_decision in [false, true] {
+        let mut s1 = spk(1, Some(basis(0)));
+        s1.track = "system".into();
+        let mut m = meeting(MA, 10, vec![s1]);
+        m.segments = vec![
+            Segment {
+                id: 0,
+                track: "system".into(),
+                speaker: Some(sid(1)),
+                start: 1.0,
+                end: 3.0,
+                text: "First sentence.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "system".into(),
+                speaker: Some(sid(1)),
+                start: 3.0,
+                end: 5.0,
+                text: "Second sentence.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        let records = if shared_decision {
+            vec![record(
+                1,
+                ANA,
+                (1.0, 5.0),
+                LiveOutcome::Unmapped,
+                Vec::new(),
+            )]
+        } else {
+            vec![
+                record(1, ANA, (1.0, 3.0), LiveOutcome::Unmapped, Vec::new()),
+                record(2, ANA, (3.0, 5.0), LiveOutcome::Unmapped, Vec::new()),
+            ]
+        };
+        let (_tmp, lib) = setup(
+            vec![(Person::new(pid(ANA), ANA_NAME), Vec::new())],
+            vec![m.clone()],
+        );
+        crate::live_identity::apply_records(&lib, &mut m, records).unwrap();
+        let live_cfg = LiveConfig {
+            promotion_min_lines: std::num::NonZeroUsize::new(2),
+            ..LiveConfig::default()
+        };
+        reconcile_live_speakers(&lib, &mut m, &live_cfg).unwrap();
+        assert_eq!(m.utterance_people.len(), 2, "shared={shared_decision}");
+        assert!(
+            m.speaker(sid(1)).unwrap().live_promotion.is_some(),
+            "two lines promote S1 (shared={shared_decision})"
+        );
+        with_index(&lib, |tx, idx| save_and_index(tx, idx, &mut m)).unwrap();
+
+        // Empty the first sentence while retaining the second.
+        let fp0 = segment_fingerprint(&m.segments[0]);
+        with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: fp0,
+                    text: String::new(),
+                }],
+                None,
+                Some(MODEL),
+            )
+        })
+        .unwrap();
+        let mut after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.utterance_people.len(), 1, "shared={shared_decision}");
+        assert!(
+            after.speaker(sid(1)).unwrap().live_promotion.is_none(),
+            "emptying first sentence retracts 2-line promotion (shared={shared_decision})"
+        );
+
+        // Two successive rechecks must not recreate the deleted sentence's
+        // attribution or re-promote S1 from a single visible line.
+        for pass in 1..=2 {
+            crate::live_identity::recheck_meeting(&lib, &mut after).unwrap();
+            reconcile_live_speakers(&lib, &mut after, &live_cfg).unwrap();
+            assert_eq!(
+                after.utterance_people.len(),
+                1,
+                "recheck #{pass} must not reattribute emptied segment (shared={shared_decision})"
+            );
+            assert!(
+                after.speaker(sid(1)).unwrap().live_promotion.is_none(),
+                "recheck #{pass} must not confirm S1 from one visible line (shared={shared_decision})"
+            );
+            assert_eq!(
+                after.speaker(sid(1)).unwrap().live_suggestion_lines,
+                Some(1),
+                "recheck #{pass} keeps 1-line suggestion (shared={shared_decision})"
+            );
+        }
+
+        // Even an older meeting that still carries an existing textless
+        // UtterancePerson entry awaiting reconciliation must not count it.
+        let empty_fp = segment_fingerprint(&after.segments[0]);
+        let mut legacy = after.clone();
+        legacy.utterance_people.push(schema::UtterancePerson {
+            track: empty_fp.track.clone(),
+            start: empty_fp.start,
+            end: empty_fp.end,
+            text_sha256: empty_fp.text_sha256.clone(),
+            person_id: pid(ANA),
+            at: schema::now(),
+            live_decision: Some(1),
+        });
+        assert_eq!(
+            UserSpeakerEvidence::of(&legacy).raw_lines(sid(1)).len(),
+            1,
+            "UserSpeakerEvidence must ignore textless segments (shared={shared_decision})"
+        );
+        reconcile_live_speakers(&lib, &mut legacy, &live_cfg).unwrap();
+        assert!(
+            legacy.speaker(sid(1)).unwrap().live_promotion.is_none(),
+            "lingering textless UtterancePerson must not confirm S1 (shared={shared_decision})"
+        );
+
+        // Save rechecked meeting and Restore the emptied sentence: both the
+        // attribution and the 2-line live promotion return cleanly.
+        with_index(&lib, |tx, idx| save_and_index(tx, idx, &mut after)).unwrap();
+        with_index(&lib, |tx, idx| {
+            restore_transcript_text(tx, idx, &m.id, &[empty_fp], None, Some(MODEL))
+        })
+        .unwrap();
+        let mut restored = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(restored.segments[0].text, "First sentence.");
+        crate::live_identity::recheck_meeting(&lib, &mut restored).unwrap();
+        reconcile_live_speakers(&lib, &mut restored, &live_cfg).unwrap();
+        assert_eq!(
+            restored.utterance_people.len(),
+            2,
+            "Restore + recheck restores live attribution (shared={shared_decision})"
+        );
+        assert!(
+            restored.speaker(sid(1)).unwrap().live_promotion.is_some(),
+            "Restore + recheck restores 2-line live promotion (shared={shared_decision})"
+        );
+    }
+}

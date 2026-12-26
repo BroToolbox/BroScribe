@@ -261,6 +261,9 @@ impl UserSpeakerEvidence {
         let mut shown = BTreeMap::<_, Vec<_>>::new();
         if !meeting.utterance_people.is_empty() {
             for (segment, attribution) in meeting.segments.iter().zip(attribution) {
+                if !crate::transcript::has_text(&segment.text) {
+                    continue;
+                }
                 let (Some(speaker), Some(person)) = (segment.speaker, attribution.line_person())
                 else {
                     continue;
