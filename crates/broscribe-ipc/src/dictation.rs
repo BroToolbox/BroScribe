@@ -20,6 +20,9 @@ pub enum DictationMode {
     #[default]
     Toggle,
     Ai,
+    /// A distinct mode so older agents reject it instead of applying
+    /// configured translations or cleanup.
+    Literal,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,12 @@ pub enum WorkerRequest {
         ai_rewrite: bool,
         translate_to: Option<String>,
     },
+    /// Older workers must not mistake a literal request for a normal finish.
+    FinishLiteral {
+        #[serde(flatten)]
+        fence: WorkerFence,
+        wav: PathBuf,
+    },
     Cancel,
     Shutdown,
 }
@@ -154,7 +163,9 @@ pub enum WorkerRequest {
 impl WorkerRequest {
     pub fn fence(&self) -> Option<&WorkerFence> {
         match self {
-            Self::TranscribeChunk { fence, .. } | Self::Finish { fence, .. } => Some(fence),
+            Self::TranscribeChunk { fence, .. }
+            | Self::Finish { fence, .. }
+            | Self::FinishLiteral { fence, .. } => Some(fence),
             _ => None,
         }
     }
@@ -223,6 +234,10 @@ mod tests {
     fn dictation_start_and_history_cursor_round_trip() {
         let id = DictationId::generate();
         for call in [
+            Call::DictationStart(DictationStart {
+                mode: DictationMode::Literal,
+                ..Default::default()
+            }),
             Call::DictationStart(DictationStart {
                 mode: DictationMode::Hold,
                 target_app: Some("org.example.editor".into()),

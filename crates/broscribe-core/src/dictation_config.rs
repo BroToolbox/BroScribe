@@ -11,9 +11,12 @@ use crate::{Error, Result};
 #[serde(default)]
 pub struct DictationConfig {
     pub hold_enabled: bool,
+    /// Deliver the recognizer's text unchanged for this shortcut.
+    pub hold_literal: bool,
     /// Unset uses Fn on macOS and RightCtrl on Windows and Linux.
     pub hold_key: Option<String>,
     pub toggle_enabled: bool,
+    pub toggle_literal: bool,
     /// Unset uses Option+Space on macOS and Ctrl+Shift+Space on Windows and Linux.
     pub toggle_key: Option<String>,
     pub ai_enabled: bool,
@@ -49,8 +52,10 @@ impl Default for DictationConfig {
     fn default() -> Self {
         Self {
             hold_enabled: true,
+            hold_literal: false,
             hold_key: None,
             toggle_enabled: true,
+            toggle_literal: false,
             toggle_key: None,
             ai_enabled: false,
             ai_key: None,

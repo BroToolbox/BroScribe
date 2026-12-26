@@ -413,6 +413,32 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
         }
         SettingsCmd::Notifications { action } => notifications(ctx, action),
         SettingsCmd::Calendar { action } => calendar(ctx, action),
+        SettingsCmd::DictationLiteral { hold, toggle } => {
+            let edit = (hold.is_some() || toggle.is_some()).then_some(move |c: &mut Config| {
+                if let Some(value) = hold {
+                    c.dictation.hold_literal = matches!(value, OnOff::On);
+                }
+                if let Some(value) = toggle {
+                    c.dictation.toggle_literal = matches!(value, OnOff::On);
+                }
+                Ok(())
+            });
+            let (config, _) = super::update_config(ctx, edit)?;
+            let hold = config.dictation.hold_literal;
+            let toggle = config.dictation.toggle_literal;
+            ctx.emit(
+                json!({"hold_literal": hold, "toggle_literal": toggle}),
+                |out| {
+                    let state = |on| if on { "on" } else { "off" };
+                    writeln!(
+                        out,
+                        "Literal dictation for hold is {} and for toggle is {}.",
+                        state(hold),
+                        state(toggle)
+                    )
+                },
+            )
+        }
         SettingsCmd::DictationRetention { action } => dictation_retention(ctx, action),
     }
 }

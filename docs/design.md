@@ -1292,6 +1292,19 @@ Cleanup keeps repeated words by default and treats English “um” as a
 hesitation only with evidence of a pause or restart. These decisions stay
 local to the current dictation.
 
+Literal dictation is opt-in for each of the hold and toggle shortcuts in
+Settings → Dictation → Text. The app resolves the choice before the start
+chime. Changing it only affects the next dictation. The dedicated AI shortcut
+and Try it keep their usual behavior. The CLI selects it explicitly with
+`dictate start --literal`, which conflicts with `--ai` and `--translate`.
+The recognizer still uses the configured model, language and vocabulary.
+Its text passes through without cleanup, correction, translation, AI rewrite
+or an added space. Paste, clipboard and Return preferences still apply.
+The popup shows Literal in place of the translation picker. The agent
+ignores saved translation targets and rejects requests to add one. Distinct
+start and finish variants make older agents and workers reject a literal
+request instead of silently running the usual transformations.
+
 Dictation translation and AI rewrite run in the dictation worker. They send text
 through `RequestScope::Dictation`, which checks cancellation and applies manual
 provider approval with a fresh consent and destination check at dispatch. Audio
@@ -1908,8 +1921,12 @@ The agenda reports the selected policy or the configured app default in `policy`
 ## 11. Agent interface
 
 `broscribe dictate status|warmup|unload` controls the dictation worker.
-`broscribe dictate start [--ai] [--translate <tag>] [--duration <secs>]` captures
-microphone audio and prints the final text. At a terminal, Enter finishes an
+`broscribe settings dictation-literal [--hold on|off] [--toggle on|off]`
+reports both shortcut preferences and updates only the ones supplied.
+`broscribe dictate start [--ai] [--translate <tag>] [--duration <secs>]`
+captures microphone audio and prints the final text.
+`broscribe dictate start --literal [--duration <secs>]` prints the recognizer's
+text regardless of desktop preferences. At a terminal, Enter finishes an
 untimed capture. Ctrl+C closes the connection and cancels it. The CLI leaves
 clipboard and paste actions to the desktop client. If a transformation fails
 after recognition, the CLI returns the recovered text with a nonzero exit

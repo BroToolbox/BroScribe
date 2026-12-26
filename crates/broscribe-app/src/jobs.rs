@@ -3057,6 +3057,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
             "browser-calls",
             "notifications",
             "calendar",
+            "dictation-literal",
             "dictation-retention",
         ],
     ),

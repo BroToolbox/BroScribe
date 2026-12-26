@@ -174,9 +174,11 @@ impl Worker<'_> {
             .as_deref_mut()
             .ok_or_else(|| Error::NotConfigured("dictation ASR needs warmup".into()))?;
         apply_hotwords(asr, &config.hotwords)?;
+        let literal = matches!(request, WorkerRequest::FinishLiteral { .. });
         let (fence, wav, transforms) = match request {
             WorkerRequest::Warmup => return Ok(WorkerReply::Ready),
-            WorkerRequest::TranscribeChunk { fence, wav } => (fence, wav, None),
+            WorkerRequest::TranscribeChunk { fence, wav }
+            | WorkerRequest::FinishLiteral { fence, wav } => (fence, wav, None),
             WorkerRequest::Finish {
                 fence,
                 wav,
@@ -191,6 +193,19 @@ impl Worker<'_> {
         let audio = decode_16k(&self.decoders, &wav)?;
         let language = config.dictation.language.as_deref();
         let (raw, cleanup_language) = recognize(asr, &audio.samples, language, cancelled)?;
+        // Literal requests have no path to cleanup, translation or providers.
+        if literal {
+            return Ok(WorkerReply::Finished {
+                fence,
+                result: DictationText {
+                    text: raw,
+                    original_text: None,
+                    source_language: language.map(str::to_owned),
+                    target_language: None,
+                    ai_rewritten: false,
+                },
+            });
+        }
         let Some((rewrite, target)) = transforms else {
             return Ok(WorkerReply::Partial { fence, text: raw });
         };
@@ -655,9 +670,32 @@ mod tests {
 
         std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
 
-        let plain = WorkerFence {
+        let literal = WorkerFence {
             dictation_id: DictationId::generate(),
             seq: 1,
+        };
+        let reply = worker
+            .handle(
+                WorkerRequest::FinishLiteral {
+                    fence: literal.clone(),
+                    wav: wav.clone(),
+                },
+                &cancel,
+                &mut |_| panic!("literal dictation should return the final text directly"),
+            )
+            .unwrap();
+        assert!(matches!(
+            reply,
+            WorkerReply::Finished { fence, result }
+            if fence == literal && result.text == "quero um café. the the answer"
+                && result.original_text.is_none() && !result.ai_rewritten
+                && result.target_language.is_none() && result.source_language.as_deref() == Some("en")
+        ));
+        assert!(worker.exec_ctx.is_none() && worker.secret_store.is_none());
+
+        let plain = WorkerFence {
+            dictation_id: DictationId::generate(),
+            seq: 2,
         };
         let reply = worker
             .handle(
@@ -682,7 +720,7 @@ mod tests {
         let mut progress = Vec::new();
         let rewrite = WorkerFence {
             dictation_id: DictationId::generate(),
-            seq: 2,
+            seq: 3,
         };
         let err = worker
             .handle(

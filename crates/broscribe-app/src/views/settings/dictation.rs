@@ -1173,6 +1173,45 @@ impl SettingsView {
     fn render_dictation_text(&self, cx: &mut Context<Self>) -> Div {
         let locale = i18n::locale(cx);
         let config = self.state.read(cx).config().dictation.clone();
+        let literal_title = i18n::t_in(locale, Key::SettingsDictationLiteralTitle);
+        let mut shortcuts = kit::stack()
+            .id("settings-dictation-literal")
+            .spoken(Role::Group, literal_title)
+            .gap(kit::SPACE_2);
+        for (id, shortcut, checked) in [
+            (
+                "settings-dictation-literal-hold",
+                Shortcut::Hold,
+                config.hold_literal,
+            ),
+            (
+                "settings-dictation-literal-toggle",
+                Shortcut::Toggle,
+                config.toggle_literal,
+            ),
+        ] {
+            shortcuts = shortcuts.child(kit::focus_target(
+                kit::Checkbox::new(id)
+                    .debug_selector(move || id.into())
+                    .label(i18n::t_in(locale, shortcut_name(shortcut)))
+                    .checked(checked)
+                    .disabled(self.saving.contains(TEXT))
+                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.save_dictation(
+                            TEXT,
+                            move |c| {
+                                if shortcut == Shortcut::Hold {
+                                    c.hold_literal = on;
+                                } else {
+                                    c.toggle_literal = on;
+                                }
+                            },
+                            cx,
+                        );
+                    })),
+            ));
+        }
         let card = settings_card(cx).child(settings_card_row(false, cx).child(
             self.dictation_switch_row(
                 "settings-dictation-hesitations",
@@ -1186,6 +1225,17 @@ impl SettingsView {
                 cx,
             ),
         ));
+        let card = card.child(settings_card_row(true, cx).child(kit::field_row(
+            "settings-dictation-literal-title",
+            literal_title,
+            Some((
+                "settings-dictation-literal-note".into(),
+                i18n::t_in(locale, Key::SettingsDictationLiteralNote).into(),
+            )),
+            self.use_vertical_fields(cx),
+            |_| shortcuts,
+            cx,
+        )));
         settings_section(
             "settings-dictation-text-heading",
             i18n::t_in(locale, Key::SettingsDictationTextHeading),
