@@ -223,6 +223,7 @@ impl MeetingSearch {
         let mut changed = false;
         if self.index_missing {
             self.index_missing = false;
+            self.shown_query = None;
             changed = true;
         }
         if self
@@ -237,6 +238,16 @@ impl MeetingSearch {
             self.revision += 1;
         }
         changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_library_changed_error_for_test(&mut self) {
+        self.index_missing = false;
+        self.error = Some(SearchError {
+            code: "library_changed",
+            cause: SearchCause::Label(Key::LibrarySearchChanging),
+        });
+        self.revision += 1;
     }
 
     pub fn metadata_count(&self) -> usize {

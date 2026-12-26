@@ -709,6 +709,8 @@ pub struct AppState {
     /// Revision counter and task for bounded off-route read-only `Index::health` probes.
     index_health_probe: u64,
     index_health_probe_task: Option<Task<()>>,
+    #[cfg(test)]
+    index_health_probe_hold: Option<oneshot::Receiver<()>>,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -913,6 +915,8 @@ impl AppState {
             track_main_window: false,
             index_health_probe: 0,
             index_health_probe_task: None,
+            #[cfg(test)]
+            index_health_probe_hold: None,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -3157,42 +3161,123 @@ impl AppState {
 
     /// Runs a bounded, revision-checked read-only `Index::health` probe while
     /// Meetings is hidden so confirmed index repairs retire stale shell banners
-    /// without running off-route text searches.
-    pub(crate) fn probe_index_health_if_hidden(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// without running off-route text searches. Returns `true` when a probe was
+    /// scheduled.
+    pub(crate) fn probe_index_health_if_hidden(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Any new probe decision supersedes an earlier in-flight probe even if
+        // this call does not schedule a replacement (for example while an index
+        // upgrade check is running).
+        self.index_health_probe += 1;
+        self.index_health_probe_task = None;
         if self.search_shown(cx)
             || (!force && !self.search.has_index_problem())
             || self.index_upgrade.progress_key().is_some()
         {
-            return;
+            return false;
         }
-        self.index_health_probe += 1;
         let probe_gen = self.index_health_probe;
         let search_gen = self.search.generation();
+        let meetings_rev = self.meetings_revision;
         let root = self.library.root().to_path_buf();
+        #[cfg(test)]
+        let hold = self.index_health_probe_hold.take();
         let task = cx
             .background_executor()
             .spawn(async move { broscribe_core::index::Index::health(&root) });
         let expected_root = self.library.root().to_path_buf();
         self.index_health_probe_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
             let _ = this.update(cx, |state, cx| {
-                if state.index_health_probe != probe_gen {
-                    return;
-                }
-                state.index_health_probe_task = None;
-                if state.library.root() != expected_root || state.search.generation() != search_gen
-                {
-                    return;
-                }
-                if let Ok(health) = result
-                    && health.database != broscribe_core::index::IndexDatabase::Missing
-                    && health.meetings_and_people_current()
-                {
-                    state.search.apply_healthy_index_probe();
-                    cx.notify();
-                }
+                state.apply_index_health_probe(
+                    probe_gen,
+                    &expected_root,
+                    search_gen,
+                    meetings_rev,
+                    result,
+                    cx,
+                );
             });
         }));
+        true
+    }
+
+    fn apply_index_health_probe(
+        &mut self,
+        probe_gen: u64,
+        expected_root: &std::path::Path,
+        search_gen: u64,
+        meetings_rev: u64,
+        result: broscribe_core::Result<broscribe_core::index::IndexHealth>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.index_health_probe != probe_gen {
+            return;
+        }
+        self.index_health_probe_task = None;
+        if self.library.root() != expected_root
+            || self.search.generation() != search_gen
+            || self.meetings_revision != meetings_rev
+        {
+            return;
+        }
+        if let Ok(health) = result
+            && health.database != broscribe_core::index::IndexDatabase::Missing
+            && health.meetings_and_people_current()
+        {
+            self.search.apply_healthy_index_probe();
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_index_health_probe(&mut self) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        self.index_health_probe_hold = Some(hold);
+        release
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_index_upgrade_for_test(
+        &mut self,
+        upgrade: IndexUpgrade,
+        cx: &mut Context<Self>,
+    ) {
+        self.index_upgrade = upgrade;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_index_health_probe_for_test(
+        &mut self,
+        meetings_rev: u64,
+        health: broscribe_core::index::IndexHealth,
+        cx: &mut Context<Self>,
+    ) {
+        let probe_gen = self.index_health_probe;
+        let expected_root = self.library.root().to_path_buf();
+        let search_gen = self.search.generation();
+        self.apply_index_health_probe(
+            probe_gen,
+            &expected_root,
+            search_gen,
+            meetings_rev,
+            Ok(health),
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_library_changed_search_error_for_test(&mut self, cx: &mut Context<Self>) {
+        self.search.set_library_changed_error_for_test();
+        cx.notify();
     }
 
     /// Refreshes the Meetings search, deferring while Meetings is off-route or
@@ -3300,6 +3385,7 @@ impl AppState {
                 state.rerun_search_if_visible(cx);
                 state.refresh_review_count(cx);
                 state.refresh_meetings_count(cx);
+                cx.notify();
             });
         })
         .detach();

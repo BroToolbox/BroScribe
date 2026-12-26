@@ -307,11 +307,23 @@ impl KitPopover {
     }
 
     /// Dismiss a popover that has already left the view tree (for example after
-    /// an async reload removed its anchor) and move focus to `fallback`.
+    /// an async reload removed its anchor) and move focus to `fallback` unless
+    /// focus moved elsewhere before the restore runs.
     pub fn dismiss_detached(&self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        let prior_focus = window.focused(cx);
         self.dismiss(window, cx);
         let fallback = fallback.clone();
-        Self::schedule_focus_restore(move |window, cx| fallback.focus(window, cx), window, cx);
+        let opener = self.opener.clone();
+        Self::schedule_focus_restore(
+            move |window, cx| {
+                let current = window.focused(cx);
+                if current.is_none() || current == prior_focus || opener.is_focused(window) {
+                    fallback.focus(window, cx);
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn schedule_focus_restore(

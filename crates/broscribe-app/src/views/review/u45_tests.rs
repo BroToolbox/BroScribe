@@ -2542,6 +2542,11 @@ fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut
     visual.run_until_parked();
     let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
     visual.run_until_parked();
+    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    visual.run_until_parked();
 
     window
         .update(&mut visual, |view, win, cx| {
@@ -2587,6 +2592,11 @@ fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut
         .unwrap();
     visual.run_until_parked();
     let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    visual.run_until_parked();
+    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1));
     visual.run_until_parked();
     window
         .update(&mut visual, |view, win, cx| {
