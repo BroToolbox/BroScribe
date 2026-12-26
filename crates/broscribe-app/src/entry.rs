@@ -462,8 +462,11 @@ pub fn main() -> ExitCode {
     // This root is never tied to a window; asynchronous effects own clones too.
     let _admission = init.admission.clone();
 
+    let restart_args = args.restart_arguments(&init.paths.data_dir);
     let shell: Rc<RefCell<Option<Shell>>> = Rc::new(RefCell::new(None));
-    let app = gpui::application().with_assets(ui::assets::Assets);
+    let app = gpui::application()
+        .with_assets(ui::assets::Assets)
+        .with_restart_arguments(restart_args);
     app.on_reopen({
         let shell = shell.clone();
         move |cx| {
@@ -869,14 +872,7 @@ fn launched(
                             handoff.reply("busy");
                         } else {
                             let checking = cx.background_executor().spawn(async move {
-                                let config =
-                                    broscribe_core::config::Config::load(&data_dir).ok()?;
-                                let desired = config
-                                    .library
-                                    .unwrap_or(default_library)
-                                    .canonicalize()
-                                    .ok()?;
-                                Some(desired == open_library.canonicalize().ok()?)
+                                library_reload_same(&data_dir, &default_library, &open_library)
                             });
                             cx.spawn(async move |cx| {
                                 let same = checking.await;
@@ -893,10 +889,7 @@ fn launched(
                                     ) {
                                         handoff.reply("busy");
                                     } else {
-                                        handoff.done();
-                                        if !same {
-                                            cx.restart();
-                                        }
+                                        finish_reload_handoff(handoff, same, App::restart, cx);
                                     }
                                 });
                             })
@@ -1220,6 +1213,64 @@ fn launched(
     cx.on_app_quit(ui_state::flush_on_quit).detach();
 
     state.update(cx, |state, cx| state.refresh_all(cx));
+}
+
+/// Whether the configured library equals the open one. Requires a valid
+/// destination; a missing or unresolvable old library counts as different
+/// so switching away from a moved/unmounted folder succeeds, while other I/O
+/// errors fail closed.
+fn library_reload_same(
+    data_dir: &std::path::Path,
+    default_library: &std::path::Path,
+    open_library: &std::path::Path,
+) -> Option<bool> {
+    let config = broscribe_core::config::Config::load(data_dir).ok()?;
+    let desired = config
+        .library
+        .unwrap_or_else(|| default_library.to_path_buf())
+        .canonicalize()
+        .ok()?;
+    match open_library.canonicalize() {
+        Ok(open) => Some(desired == open),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Some(false)
+        }
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "checking the open library for reload");
+            None
+        }
+    }
+}
+
+/// Replies `done` to a `ReloadLibrary` handoff and, when switching libraries,
+/// sequences `restart` after a bounded listener flush acknowledgement.
+fn finish_reload_handoff(
+    handoff: broscribe_platform::Handoff,
+    same: bool,
+    restart: impl FnOnce(&mut App) + 'static,
+    cx: &mut App,
+) {
+    let flushed = handoff.done_flushed();
+    if same {
+        return;
+    }
+    if let Some(flushed) = flushed {
+        let timeout = cx
+            .background_executor()
+            .timer(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
+        cx.spawn(async move |cx| {
+            futures::future::select(flushed, timeout).await;
+            cx.update(restart);
+        })
+        .detach();
+    } else {
+        restart(cx);
+    }
 }
 
 fn accessibility_handoff(
@@ -2661,5 +2712,113 @@ mod tests {
                 &Route::meeting(seed.meeting.clone())
             );
         });
+    }
+
+    #[test]
+    fn library_reload_treats_missing_open_library_as_different_and_requires_valid_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let default_lib = dir.path().join("default-lib");
+        let new_lib = dir.path().join("new-lib");
+        let gone_lib = dir.path().join("gone-lib");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&default_lib).unwrap();
+        std::fs::create_dir_all(&new_lib).unwrap();
+
+        let mut config = Config::default();
+        config.library = Some(new_lib.clone());
+        config.save(&data).unwrap();
+
+        // Missing old library is treated as different from the valid destination.
+        assert_eq!(
+            library_reload_same(&data, &default_lib, &gone_lib),
+            Some(false)
+        );
+        // Same library returns Some(true).
+        assert_eq!(
+            library_reload_same(&data, &default_lib, &new_lib),
+            Some(true)
+        );
+        // Existing different library returns Some(false).
+        assert_eq!(
+            library_reload_same(&data, &default_lib, &default_lib),
+            Some(false)
+        );
+        // Invalid/missing destination still fails closed (None -> refused).
+        config.library = Some(dir.path().join("missing-destination"));
+        config.save(&data).unwrap();
+        assert_eq!(library_reload_same(&data, &default_lib, &new_lib), None);
+    }
+
+    #[gpui::test]
+    fn reload_handoff_waits_for_writer_flush_or_bound_before_restart(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let restarted = Rc::new(Cell::new(0usize));
+        let (handoff, reply, ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            reply.try_recv(),
+            Ok(broscribe_platform::shell::HANDOFF_DONE)
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            0,
+            "restart must wait for the listener to flush the reply"
+        );
+        ack.flushed();
+        cx.run_until_parked();
+        assert_eq!(restarted.get(), 1);
+
+        // If the writer never acknowledges, the bounded wait still triggers restart.
+        let (handoff, reply, _held_ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            reply.try_recv(),
+            Ok(broscribe_platform::shell::HANDOFF_DONE)
+        );
+        cx.executor()
+            .advance_clock(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
+        cx.run_until_parked();
+        assert_eq!(restarted.get(), 2);
+
+        // Same library replies done without restarting.
+        let (handoff, reply, ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                true,
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            reply.try_recv(),
+            Ok(broscribe_platform::shell::HANDOFF_DONE)
+        );
+        ack.flushed();
+        cx.run_until_parked();
+        assert_eq!(restarted.get(), 2);
     }
 }

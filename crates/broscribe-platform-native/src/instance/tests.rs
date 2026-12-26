@@ -287,3 +287,28 @@ fn dropping_handoff_listener_after_socket_unlink_does_not_hang() {
         started.elapsed()
     );
 }
+
+#[test]
+fn done_flushed_resolves_after_listener_writes_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut requests) = handoff_channel();
+    let _listener = NativeInstanceChannel::new(dir.path())
+        .listen(sender)
+        .unwrap();
+    let client_dir = dir.path().to_path_buf();
+    let client = std::thread::spawn(move || {
+        NativeInstanceChannel::new(&client_dir)
+            .request(HandoffRequest::ReloadLibrary, Duration::from_secs(2))
+    });
+    let handoff = next_handoff_blocking(&mut requests).expect("received reload request");
+    assert_eq!(handoff.request, HandoffRequest::ReloadLibrary);
+    let mut flushed = handoff
+        .done_flushed()
+        .expect("native listener provides flush ack");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while flushed.try_recv().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "flush ack timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(client.join().unwrap().unwrap(), "done");
+}

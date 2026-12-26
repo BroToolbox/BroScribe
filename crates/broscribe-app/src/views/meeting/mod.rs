@@ -3699,6 +3699,10 @@ impl MeetingView {
         self.data.as_ref()
     }
 
+    pub(crate) fn meeting_dir(&self) -> Option<&Path> {
+        self.data.as_ref().and_then(|d| d.meeting_dir.as_deref())
+    }
+
     pub(crate) fn write_in_flight(&self) -> bool {
         self.busy.is_some()
     }

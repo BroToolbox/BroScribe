@@ -208,6 +208,7 @@ struct HistoryEntry {
     route: Route,
     review_tab: Option<ReviewTab>,
     list: Option<LibraryPlace>,
+    meeting_dir: Option<PathBuf>,
 }
 
 impl HistoryEntry {
@@ -216,8 +217,20 @@ impl HistoryEntry {
             route: Route::People { person },
             list: None,
             review_tab: None,
+            meeting_dir: None,
         }
     }
+}
+
+struct PendingHistoryNav {
+    forward: bool,
+    extra_steps: usize,
+    _task: gpui::Task<()>,
+}
+
+enum HistoryCandidate {
+    DuplicateCurrent,
+    Meeting { id: MeetingId, dir: Option<PathBuf> },
 }
 
 fn is_meeting_list(route: &Route) -> bool {
@@ -352,6 +365,10 @@ pub struct MainWindow {
     back: VecDeque<HistoryEntry>,
     forward: VecDeque<HistoryEntry>,
     history_target: Option<HistoryEntry>,
+    navigation_gen: u64,
+    pending_history_nav: Option<PendingHistoryNav>,
+    #[cfg(test)]
+    history_nav_gates: VecDeque<futures::channel::oneshot::Receiver<()>>,
     last_meetings_place: Option<LibraryPlace>,
     list_selection: bool,
     keep_sidebar_focus: bool,
@@ -678,6 +695,7 @@ impl MainWindow {
                         this.library.update(cx, |library, cx| {
                             library.select_after_deleting(id, neighbours, cx);
                         });
+                        this.cancel_history_nav();
                         this.back
                             .retain(|entry| entry.route.selected_meeting() != Some(id));
                         this.forward
@@ -696,6 +714,7 @@ impl MainWindow {
                                 route: Route::Meetings,
                                 review_tab: None,
                                 list: None,
+                                meeting_dir: None,
                             }
                         };
                         let route = entry.route.clone();
@@ -705,6 +724,7 @@ impl MainWindow {
                         this.sync_route(window, cx);
                     }
                     if matches!(event, crate::state::AppEvent::MeetingDeleted(_)) {
+                        this.cancel_history_nav();
                         this.library.update(cx, |_, cx| cx.notify());
                     }
                     if matches!(event, crate::state::AppEvent::OpenMainWindow) && this.settings_open
@@ -860,6 +880,10 @@ impl MainWindow {
             back: VecDeque::new(),
             forward: VecDeque::new(),
             history_target: None,
+            navigation_gen: 0,
+            pending_history_nav: None,
+            #[cfg(test)]
+            history_nav_gates: VecDeque::new(),
             last_meetings_place: None,
             list_selection: false,
             keep_sidebar_focus: false,
@@ -1105,6 +1129,7 @@ impl MainWindow {
     }
 
     fn enter_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_history_nav();
         self.settings_open = true;
         self.library.update(cx, |view, cx| {
             view.set_covered_by_settings(true, window, cx)
@@ -1540,6 +1565,7 @@ impl MainWindow {
         if self.last_route.as_ref() == Some(&route) {
             return;
         }
+        self.cancel_history_nav();
         self.identify_navigation = false;
         let previous = self.last_route.clone();
         if self.settings_open
@@ -1677,6 +1703,7 @@ impl MainWindow {
                         &people,
                         window,
                         |this, _, _: &crate::views::people::OpenedFromList, window, cx| {
+                            this.cancel_history_nav();
                             if !this.forward.is_empty() {
                                 this.forward.clear();
                                 this.publish_menu(window, cx);
@@ -1878,7 +1905,13 @@ impl MainWindow {
         self.sync_sidebar_targets(cx);
     }
 
+    pub(crate) fn cancel_history_nav(&mut self) {
+        self.navigation_gen = self.navigation_gen.wrapping_add(1);
+        self.pending_history_nav = None;
+    }
+
     fn go(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.cancel_history_nav();
         let review_tab = self
             .history_target
             .as_ref()
@@ -2160,71 +2193,237 @@ impl MainWindow {
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let people_pane = self.people_history_target(cx);
-        if people_pane == Some(!forward)
-            && let Some(people) = &self.people
+        if let Some(pending) = self.pending_history_nav.as_mut()
+            && pending.forward == forward
         {
-            people.update(cx, |people, cx| {
-                people.show_single_detail(forward, window, cx)
-            });
-            cx.notify();
+            pending.extra_steps += 1;
             return;
         }
-        let current = self.history_entry(&self.shown.route, cx);
-        let library = self.state.read(cx).library();
-        // One scan serves every entry. Without one, no meeting counts as deleted.
-        let lookup = std::cell::LazyCell::new(|| library.meeting_lookup_tolerant().ok());
-        let (source, destination) = if forward {
-            (&mut self.forward, &mut self.back)
-        } else {
-            (&mut self.back, &mut self.forward)
-        };
-        while let Some(entry) = source.pop_back() {
-            if entry.route == current.route
-                || entry.route.selected_meeting().is_some_and(|id| {
-                    lookup
-                        .as_ref()
-                        .is_some_and(|lookup| matches!(lookup.exists(id), Ok(false)))
-                })
+        self.navigate_history_steps(forward, 0, window, cx);
+    }
+
+    fn navigate_history_steps(
+        &mut self,
+        forward: bool,
+        mut extra_steps: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        loop {
+            self.cancel_history_nav();
+            let people_pane = self.people_history_target(cx);
+            if people_pane == Some(!forward)
+                && let Some(people) = &self.people
             {
+                people.update(cx, |people, cx| {
+                    people.show_single_detail(forward, window, cx)
+                });
+                cx.notify();
+                if extra_steps == 0 {
+                    return;
+                }
+                extra_steps -= 1;
                 continue;
             }
-            if forward {
-                remember_visit(destination, &self.shown.route, current);
+            let current = self.history_entry(&self.shown.route, cx);
+            let source = if forward {
+                &mut self.forward
             } else {
-                // Back past the list keeps its local Forward entry behind it.
-                if people_pane == Some(false)
-                    && let Some(id) = self
-                        .people
-                        .as_ref()
-                        .and_then(|view| view.read(cx).selected_person())
-                {
-                    push_history(destination, HistoryEntry::people(Some(id.clone())));
-                }
-                push_history(destination, current);
+                &mut self.back
+            };
+            while source
+                .back()
+                .is_some_and(|entry| entry.route == current.route)
+            {
+                source.pop_back();
             }
-            let route = entry.route.clone();
-            self.history_target = Some(entry);
-            self.go(route, cx);
+            let Some(top) = source.back() else {
+                self.apply_history_fallback(forward, current, cx);
+                cx.notify();
+                return;
+            };
+            if top.route.selected_meeting().is_none() {
+                let entry = source.pop_back().expect("peeked history entry");
+                self.apply_history_entry(forward, people_pane, current, entry, cx);
+                if extra_steps == 0 {
+                    return;
+                }
+                self.sync_after_history_step(window, cx);
+                extra_steps -= 1;
+                continue;
+            }
+            let mut candidates = Vec::new();
+            for entry in source.iter().rev() {
+                if entry.route == current.route {
+                    candidates.push(HistoryCandidate::DuplicateCurrent);
+                } else if let Some(id) = entry.route.selected_meeting() {
+                    candidates.push(HistoryCandidate::Meeting {
+                        id: id.clone(),
+                        dir: entry.meeting_dir.clone(),
+                    });
+                } else {
+                    break;
+                }
+            }
+            let generation = self.navigation_gen;
+            let library = self.state.read(cx).library().clone();
+            let check = cx.background_executor().spawn(async move {
+                // One scan serves every entry whose cached folder missed.
+                // Without one, no meeting counts as deleted.
+                let lookup = std::cell::LazyCell::new(|| library.meeting_lookup_tolerant().ok());
+                let mut drop_count = 0usize;
+                for candidate in &candidates {
+                    match candidate {
+                        HistoryCandidate::DuplicateCurrent => drop_count += 1,
+                        HistoryCandidate::Meeting { id, dir } => {
+                            let fast_exists = dir.as_deref().is_some_and(|dir| {
+                                library
+                                    .load_meeting_without_segments_at(dir)
+                                    .is_ok_and(|meeting| meeting.id == *id)
+                            });
+                            if fast_exists {
+                                break;
+                            }
+                            let confirmed_deleted = lookup
+                                .as_ref()
+                                .is_some_and(|lookup| matches!(lookup.exists(id), Ok(false)));
+                            if confirmed_deleted {
+                                drop_count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop_count
+            });
+            #[cfg(test)]
+            let gate = self.history_nav_gates.pop_front();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let drop_count = check.await;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.navigation_gen != generation {
+                        return;
+                    }
+                    let extra_steps = this
+                        .pending_history_nav
+                        .take()
+                        .map_or(0, |pending| pending.extra_steps);
+                    this.finish_async_history_nav(forward, drop_count, extra_steps, window, cx);
+                });
+            });
+            self.pending_history_nav = Some(PendingHistoryNav {
+                forward,
+                extra_steps,
+                _task: task,
+            });
             return;
         }
-        if !forward {
-            let fallback = match current.route {
-                Route::Meeting { .. } => Some(Route::Meetings),
-                Route::Identify { .. } => Some(Route::Review),
-                _ => None,
-            };
-            if let Some(route) = fallback {
-                push_history(destination, current);
-                self.history_target = Some(HistoryEntry {
-                    route: route.clone(),
-                    review_tab: None,
-                    list: None,
-                });
-                self.go(route, cx);
+    }
+
+    fn finish_async_history_nav(
+        &mut self,
+        forward: bool,
+        drop_count: usize,
+        extra_steps: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let people_pane = self.people_history_target(cx);
+        let current = self.history_entry(&self.shown.route, cx);
+        let source = if forward {
+            &mut self.forward
+        } else {
+            &mut self.back
+        };
+        for _ in 0..drop_count {
+            source.pop_back();
+        }
+        match source.pop_back() {
+            Some(entry) => {
+                self.apply_history_entry(forward, people_pane, current, entry, cx);
+                if extra_steps > 0 {
+                    self.sync_after_history_step(window, cx);
+                    self.navigate_history_steps(forward, extra_steps - 1, window, cx);
+                }
+            }
+            None => {
+                self.apply_history_fallback(forward, current, cx);
+                cx.notify();
             }
         }
-        cx.notify();
+    }
+
+    fn sync_after_history_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_sidebar_targets(cx);
+        self.sync_route(window, cx);
+        let shown = ShellSnapshot::of(self.state.read(cx));
+        if shown.route != self.shown.route {
+            crate::ui_state::remember_section(&shown.route, cx);
+        }
+        self.shown = shown;
+    }
+
+    fn apply_history_entry(
+        &mut self,
+        forward: bool,
+        people_pane: Option<bool>,
+        current: HistoryEntry,
+        entry: HistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = if forward {
+            &mut self.back
+        } else {
+            &mut self.forward
+        };
+        if forward {
+            remember_visit(destination, &self.shown.route, current);
+        } else {
+            // Back past the list keeps its local Forward entry behind it.
+            if people_pane == Some(false)
+                && let Some(id) = self
+                    .people
+                    .as_ref()
+                    .and_then(|view| view.read(cx).selected_person())
+            {
+                push_history(destination, HistoryEntry::people(Some(id.clone())));
+            }
+            push_history(destination, current);
+        }
+        let route = entry.route.clone();
+        self.history_target = Some(entry);
+        self.go(route, cx);
+    }
+
+    fn apply_history_fallback(
+        &mut self,
+        forward: bool,
+        current: HistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if forward {
+            return;
+        }
+        let fallback = match current.route {
+            Route::Meeting { .. } => Some(Route::Meetings),
+            Route::Identify { .. } => Some(Route::Review),
+            _ => None,
+        };
+        if let Some(route) = fallback {
+            push_history(&mut self.forward, current);
+            self.history_target = Some(HistoryEntry {
+                route: route.clone(),
+                review_tab: None,
+                list: None,
+                meeting_dir: None,
+            });
+            self.go(route, cx);
+        }
     }
 
     fn history_entry(&self, route: &Route, cx: &App) -> HistoryEntry {
@@ -2242,10 +2441,21 @@ impl MainWindow {
         } else {
             None
         };
+        let meeting_dir = route.selected_meeting().and_then(|id| {
+            self.meeting
+                .as_ref()
+                .filter(|(shown, _)| shown == id)
+                .and_then(|(_, view)| {
+                    view.read(cx)
+                        .meeting_dir()
+                        .map(std::path::Path::to_path_buf)
+                })
+        });
         HistoryEntry {
             route: route.clone(),
             list,
             review_tab,
+            meeting_dir,
         }
     }
 
@@ -8122,14 +8332,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let kept = split_meeting(&state, "Synthetic planning", cx);
+        let kept_dir = state
+            .read_with(cx, |state, _| state.library().meeting_dir(&kept))
+            .unwrap();
         let (main, visual) = split_shell(&state, cx);
-        let meeting = |id: MeetingId| HistoryEntry {
+        let meeting = |id: MeetingId, meeting_dir: Option<PathBuf>| HistoryEntry {
             route: Route::Meeting { id },
             review_tab: None,
             list: None,
+            meeting_dir,
         };
         let back = |visual: &mut gpui::VisualTestContext, entries: Vec<HistoryEntry>| {
-            let scans = visual.update(|window, cx| {
+            let sync_scans = visual.update(|window, cx| {
                 main.update(cx, |main, cx| {
                     main.back = entries.into();
                     reset_read_counters();
@@ -8137,20 +8351,138 @@ mod tests {
                     scan_meeting_folders_count()
                 })
             });
+            assert_eq!(
+                sync_scans, 0,
+                "navigate_history must never scan meeting folders synchronously on the UI thread"
+            );
+            // Run the background validation before the destination MeetingView starts its own load.
+            while visual.executor().dispatcher().as_test().unwrap().tick(true) {}
+            let validation_scans = scan_meeting_folders_count();
             visual.run_until_parked();
             (
-                scans,
+                validation_scans,
                 state.read_with(visual, |state, _| state.route().clone()),
             )
         };
-        let deleted = || meeting(MeetingId::random());
-        let entries = vec![meeting(kept.clone()), deleted(), deleted(), deleted()];
+        let deleted = || meeting(MeetingId::random(), None);
+        let entries = vec![meeting(kept.clone(), None), deleted(), deleted(), deleted()];
         assert_eq!(
             back(visual, entries),
             (1, Route::Meeting { id: kept.clone() })
         );
         // The page already open is skipped without a look at the library.
-        assert_eq!(back(visual, vec![meeting(kept)]), (0, Route::Meetings));
+        assert_eq!(
+            back(visual, vec![meeting(kept.clone(), None)]),
+            (0, Route::Meetings)
+        );
+        // A cached meeting folder path verifies existence in O(1) with zero directory scans.
+        assert_eq!(
+            back(visual, vec![meeting(kept.clone(), Some(kept_dir))]),
+            (0, Route::Meeting { id: kept })
+        );
+    }
+
+    #[gpui::test]
+    fn async_history_navigation_fences_stale_checks_and_preserves_rapid_presses(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "First planning", cx);
+        let second = split_meeting(&state, "Second planning", cx);
+        let (main, visual) = split_shell(&state, cx);
+        let meeting = |id: MeetingId| HistoryEntry {
+            route: Route::Meeting { id },
+            review_tab: None,
+            list: None,
+            meeting_dir: None,
+        };
+        let plain = |route: Route| HistoryEntry {
+            route,
+            review_tab: None,
+            list: None,
+            meeting_dir: None,
+        };
+
+        // 1. Non-meeting Back applies synchronously without waiting for background executor.
+        visual.update(|window, cx| {
+            state.update(cx, |state, cx| state.navigate(Route::Today, cx));
+            main.update(cx, |main, cx| {
+                main.sync_route(window, cx);
+                main.shown = ShellSnapshot::of(state.read(cx));
+                main.back = VecDeque::from([plain(Route::Meetings)]);
+                main.forward.clear();
+                main.navigate_history(false, window, cx);
+            });
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+        });
+        visual.run_until_parked();
+
+        // 2. A newer navigation cancels an in-flight meeting history check without
+        // losing or corrupting the history stack.
+        let (release_stale, stale_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.back = VecDeque::from([meeting(first.clone()), meeting(second.clone())]);
+                main.forward.clear();
+                main.history_nav_gates.push_back(stale_gate);
+                main.navigate_history(false, window, cx);
+            });
+        });
+        // Navigate elsewhere before the background existence check settles.
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.go(Route::Actions, cx);
+                main.sync_route(window, cx);
+            });
+        });
+        release_stale.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Actions,
+            "stale history completion must not override newer navigation"
+        );
+
+        // 3. Rapid double-Back presses while the first check is in flight preserve
+        // full Back/Forward stack semantics and land two steps back.
+        let (release_first, first_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.back = VecDeque::from([
+                    plain(Route::Meetings),
+                    meeting(first.clone()),
+                    meeting(second.clone()),
+                ]);
+                main.forward.clear();
+                main.history_nav_gates.push_back(first_gate);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(false, window, cx);
+            });
+        });
+        release_first.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Meeting { id: first.clone() }
+        );
+        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
+            (
+                main.back
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+                main.forward
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(back_routes, vec![Route::Meetings]);
+        assert_eq!(
+            forward_routes,
+            vec![Route::Actions, Route::Meeting { id: second }]
+        );
     }
 
     #[gpui::test]

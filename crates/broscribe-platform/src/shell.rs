@@ -186,6 +186,30 @@ pub const HANDOFF_HANDLE_WAIT: Duration = Duration::from_secs(5);
 /// accept (it may still be starting), for the request to be handled and for
 /// the answer.
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(8);
+/// Bounded wait for the listener thread to finish writing a handoff reply
+/// before the app exits for a restart.
+pub const HANDOFF_FLUSH_WAIT: Duration = Duration::from_millis(500);
+
+/// Completes once the listener thread finishes flushing a handoff reply (or
+/// drops the acknowledgement).
+#[derive(Debug)]
+pub struct HandoffAck(Option<futures::channel::oneshot::Sender<()>>);
+
+impl HandoffAck {
+    pub fn flushed(mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for HandoffAck {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 /// One request delivered to the running app. [`Handoff::done`] answers the
 /// second launch; dropping it unanswered refuses.
@@ -193,18 +217,51 @@ pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct Handoff {
     pub request: HandoffRequest,
     answered: mpsc::SyncSender<&'static str>,
+    flushed: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 impl Handoff {
     /// A request and the receiver its answer arrives on.
     pub fn new(request: HandoffRequest) -> (Self, mpsc::Receiver<&'static str>) {
         let (answered, receiver) = mpsc::sync_channel(1);
-        (Self { request, answered }, receiver)
+        (
+            Self {
+                request,
+                answered,
+                flushed: None,
+            },
+            receiver,
+        )
+    }
+
+    /// A request paired with a writer acknowledgement that resolves once the
+    /// listener thread has written the reply line.
+    pub fn new_with_ack(
+        request: HandoffRequest,
+    ) -> (Self, mpsc::Receiver<&'static str>, HandoffAck) {
+        let (answered, receiver) = mpsc::sync_channel(1);
+        let (flush_tx, flush_rx) = futures::channel::oneshot::channel();
+        (
+            Self {
+                request,
+                answered,
+                flushed: Some(flush_rx),
+            },
+            receiver,
+            HandoffAck(Some(flush_tx)),
+        )
     }
 
     /// The app handled the request.
     pub fn done(self) {
         self.reply(HANDOFF_DONE);
+    }
+
+    /// The app handled the request; returns a receiver that resolves once the
+    /// listener thread finishes writing the reply (when tracked by the channel).
+    pub fn done_flushed(self) -> Option<futures::channel::oneshot::Receiver<()>> {
+        let _ = self.answered.try_send(HANDOFF_DONE);
+        self.flushed
     }
 
     /// Return a fixed protocol value to the caller.
@@ -240,17 +297,28 @@ pub fn next_handoff_blocking(requests: &mut HandoffReceiver) -> Option<Handoff> 
 /// to `wait` for it to be handled; returns the answer line (no newline).
 /// Every [`InstanceChannel`] answers through this.
 pub fn answer_request(line: &str, sender: &HandoffSender, wait: Duration) -> &'static str {
+    answer_request_with_ack(line, sender, wait).0
+}
+
+/// Like [`answer_request`], also returning a [`HandoffAck`] the listener
+/// completes once the reply line has been flushed to the peer.
+pub fn answer_request_with_ack(
+    line: &str,
+    sender: &HandoffSender,
+    wait: Duration,
+) -> (&'static str, HandoffAck) {
     let Some(request) = HandoffRequest::parse(line) else {
-        return HANDOFF_REFUSED;
+        return (HANDOFF_REFUSED, HandoffAck(None));
     };
-    let (handoff, answered) = Handoff::new(request);
+    let (handoff, answered, ack) = Handoff::new_with_ack(request);
     if sender.unbounded_send(handoff).is_err() {
-        return HANDOFF_REFUSED;
+        return (HANDOFF_REFUSED, HandoffAck(None));
     }
-    match answered.recv_timeout(wait) {
+    let value = match answered.recv_timeout(wait) {
         Ok(value) => value,
         Err(_) => HANDOFF_REFUSED,
-    }
+    };
+    (value, ack)
 }
 
 /// `Ok` when the running app answered that it handled the request.

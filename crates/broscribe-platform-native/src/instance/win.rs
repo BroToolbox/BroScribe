@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request};
+use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request_with_ack};
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_windows::{PipeSecurity, WinPipeStream, app_pipe_name, verify_pipe_client};
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -114,8 +114,10 @@ async fn answer(
         .await
         .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
     // This thread serves nothing else meanwhile.
-    let answer = answer_request(&line, sender, handle_wait);
-    write_reply(&mut server, format!("{answer}\n").as_bytes(), REQUEST_WAIT).await?;
+    let (answer, ack) = answer_request_with_ack(&line, sender, handle_wait);
+    let written = write_reply(&mut server, format!("{answer}\n").as_bytes(), REQUEST_WAIT).await;
+    ack.flushed();
+    written?;
     // Keep the instance until the peer has read the answer and closed.
     let mut rest = [0u8; 1];
     let _ = tokio::time::timeout(REQUEST_WAIT, server.read(&mut rest)).await;

@@ -68,6 +68,28 @@ impl Args {
                 .map_or(HandoffRequest::Show, HandoffRequest::Dock)
         })
     }
+
+    /// Arguments preserved across `cx.restart()` on normal startup: keeps an
+    /// explicit `--dock-data-dir` profile (resolved to an absolute path) while
+    /// dropping one-shot launch flags (`--dock-action`, `--accessory`,
+    /// `--at-login`) and `--library` so a newly saved library takes effect.
+    pub fn restart_arguments(
+        &self,
+        resolved_data_dir: &std::path::Path,
+    ) -> Vec<std::ffi::OsString> {
+        if self
+            .dock_data_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.as_os_str().is_empty())
+        {
+            vec![
+                std::ffi::OsString::from("--dock-data-dir"),
+                resolved_data_dir.as_os_str().to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Logs to stderr (`RUST_LOG` filter, `info` by default). Also forwards the
@@ -1065,6 +1087,53 @@ mod tests {
                 .at_login
         );
         assert!(Args::try_parse_from(["broscribe-app", "--at-login"]).is_err());
+    }
+
+    #[test]
+    fn restart_arguments_keep_only_explicit_profile_and_drop_one_shot_flags() {
+        let resolved = Path::new("/synthetic/resolved-profile");
+
+        let plain = Args::try_parse_from(["broscribe-app"]).unwrap();
+        assert!(plain.restart_arguments(resolved).is_empty());
+
+        let with_library_and_accessory = Args::try_parse_from([
+            "broscribe-app",
+            "--accessory",
+            "--at-login",
+            "--library",
+            "/synthetic/old-lib",
+        ])
+        .unwrap();
+        assert!(
+            with_library_and_accessory
+                .restart_arguments(resolved)
+                .is_empty()
+        );
+
+        let with_profile = Args::try_parse_from([
+            "broscribe-app",
+            "--dock-data-dir",
+            "./relative-profile",
+            "--dock-action",
+            "review-queue",
+            "--library",
+            "/synthetic/old-lib",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_profile.restart_arguments(resolved),
+            vec![
+                std::ffi::OsString::from("--dock-data-dir"),
+                resolved.as_os_str().to_owned(),
+            ]
+        );
+
+        assert!(Args::try_parse_from(["broscribe-app", "--dock-data-dir", ""]).is_err());
+        let with_empty_profile = Args {
+            dock_data_dir: Some(PathBuf::new()),
+            ..plain
+        };
+        assert!(with_empty_profile.restart_arguments(resolved).is_empty());
     }
 
     #[test]
