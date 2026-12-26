@@ -1045,7 +1045,6 @@ pub(crate) fn resume_batches_for_worker(
     let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
     let mut stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>> = BTreeMap::new();
     let mut failed_by_job: BTreeMap<JobId, MeetingFailure> = BTreeMap::new();
-    let mut resolved_jobs: BTreeSet<JobId> = BTreeSet::new();
     for batch in list_batches(&queue)? {
         let batch_id = batch.id.clone();
         let mut run = Run {
@@ -1062,8 +1061,10 @@ pub(crate) fn resume_batches_for_worker(
             redact_decode_errors: false,
         };
         let outcome = run.finish_batch(&mut summary, embedder, true)?;
+        for id in &outcome.resolved_jobs {
+            failed_by_job.remove(id);
+        }
         failed_by_job.extend(outcome.failed_by_job);
-        resolved_jobs.extend(outcome.resolved_jobs);
         if !outcome.stale_only_members.is_empty() {
             stale_only_batches.insert(batch_id.clone(), outcome.stale_only_members);
         }
@@ -1073,9 +1074,6 @@ pub(crate) fn resume_batches_for_worker(
                 .or_default()
                 .insert(batch_id.clone(), candidate);
         }
-    }
-    for id in &resolved_jobs {
-        failed_by_job.remove(id);
     }
     #[cfg(test)]
     if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {

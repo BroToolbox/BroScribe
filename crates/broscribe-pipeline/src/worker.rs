@@ -1696,7 +1696,7 @@ fn manifest_jobs(
                             let fresh_failure = resumed.failed_by_job.get(&job.id);
                             let message = fresh_failure
                                 .map(|f| f.message.clone())
-                                .or(j.error.clone())
+                                .or_else(|| j.error.clone())
                                 .unwrap_or_else(|| "failed".into());
                             match fail_abandoned_manifest_job(
                                 env,

@@ -4322,3 +4322,154 @@ fn worker_rechecks_repaired_stale_sibling_before_charging_abandoned_failed_job()
         assert!(!runnable(&queue, &after, &fx.probe));
     }
 }
+
+#[test]
+fn worker_reports_last_batch_outcome_for_shared_job() {
+    use std::sync::Arc;
+
+    use broscribe_models::fakes::FakeModelProvider;
+
+    use crate::worker::{WorkerEventKind, WorkerOptions, work_job};
+
+    let worker_options = |fx: &Fixture| {
+        WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        )
+    };
+
+    let run_case = |start_corrupted: bool| {
+        let fx = Fixture::new();
+        let shared_wav = fx.wav("shared-order.wav", &[(Some(0), 4.0)]);
+
+        let mut man_a = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
+        man_a.id = "batch-order-a".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_a, &BatchOptions::default()).unwrap_err();
+
+        let mut man_b = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
+        man_b.id = "batch-order-b".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+        // Guarantee batch-order-a runs strictly before batch-order-b.
+        let batch_a = load_batch(&queue, &man_a.id).unwrap().unwrap();
+        let mut batch_b = load_batch(&queue, &man_b.id).unwrap().unwrap();
+        batch_b.created_at = batch_a.created_at + chrono::TimeDelta::seconds(1);
+        fsutil::write_json_atomic(&batch_path(&queue, &batch_b.id), &batch_b).unwrap();
+
+        let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
+        let valid_b64 = meeting_by_source(&fx.lib, "other-tool-0").speakers[0]
+            .centroid
+            .as_ref()
+            .unwrap()
+            .vector_b64
+            .clone();
+
+        if start_corrupted {
+            fx.lib
+                .write(|tx| {
+                    tx.update_meeting(&mid_j, |m| {
+                        m.speakers[0].centroid.as_mut().unwrap().vector_b64 = "invalid".into();
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        }
+
+        let lib_hook = fx.lib.clone();
+        let mid_hook = mid_j.clone();
+        let next_b64 = if start_corrupted {
+            valid_b64
+        } else {
+            "invalid".into()
+        };
+        BEFORE_CLEANUP.set(Some(Box::new(move || {
+            lib_hook
+                .write(|tx| {
+                    tx.update_meeting(&mid_hook, |m| {
+                        m.speakers[0].centroid.as_mut().unwrap().vector_b64 = next_b64.clone();
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        })));
+
+        let mut events = Vec::new();
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx),
+            &job_j,
+            &mut |ev| events.push(ev.clone()),
+        )
+        .unwrap();
+        assert!(
+            BEFORE_CLEANUP.take().is_none(),
+            "hook must fire between batch-order-a and batch-order-b"
+        );
+        assert!(
+            matches!(queue.get(&job_j), Err(Error::NotFound(_))),
+            "finished cleanup should remove shared job J"
+        );
+        assert_eq!(batch_files(&fx.lib), 0);
+        (fx, job_j, summary, events)
+    };
+
+    // (a) Resolve in batch A, then fail in batch B: the later failure must be
+    // preserved (not erased by A's earlier resolution).
+    {
+        let (_fx, job_j, summary, events) = run_case(false);
+        assert_eq!(
+            (summary.done, summary.failed, summary.requested_failed),
+            (0, 1, 1),
+            "resolve -> fail must report J as failed: {summary:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str()) && e.event == WorkerEventKind::JobFailed
+            }),
+            "expected JobFailed for J: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str()) && e.event == WorkerEventKind::JobDone
+            }),
+            "resolve -> fail must not emit JobDone for J: {events:?}"
+        );
+    }
+
+    // (b) Fail in batch A, then resolve in batch B: the later resolution must
+    // clear A's earlier failure and report J resolved.
+    {
+        let (fx, job_j, summary, events) = run_case(true);
+        assert_eq!(
+            (summary.done, summary.failed, summary.requested_failed),
+            (1, 0, 0),
+            "fail -> resolve must report J as resolved: {summary:?}"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str())
+                    && e.event == WorkerEventKind::JobDone
+                    && e.message.as_deref() == Some("resolved")
+            }),
+            "expected resolved JobDone for J: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str()) && e.event == WorkerEventKind::JobFailed
+            }),
+            "fail -> resolve must not emit JobFailed for J: {events:?}"
+        );
+        assert_eq!(
+            meeting_by_source(&fx.lib, "other-tool-0").processing.status,
+            ProcessingStatus::Done
+        );
+    }
+}
