@@ -387,6 +387,15 @@ impl RetentionGuard {
         self.status.as_ref()
     }
 
+    /// Whether a retention dry-run check, confirmation dialog or save is in progress.
+    pub(crate) fn is_in_progress(&self) -> bool {
+        self.confirming
+            || matches!(
+                self.status,
+                Some(RetentionStatus::Pending | RetentionStatus::Saving)
+            )
+    }
+
     pub(crate) fn changed_elsewhere(&self) -> bool {
         self.changed_elsewhere
     }

@@ -2312,6 +2312,23 @@ pub(crate) fn read_me_voice_state(
     read_me_profile_state(library).map(|opt| opt.map(|me| (me.id, me.voice_saved)))
 }
 
+fn is_helper_transport_failure(cause: &SetupCause) -> bool {
+    match cause {
+        SetupCause::Label(Key::AgentStatusStopped | Key::FeedbackAgentStartPrompt) => true,
+        SetupCause::Agent(error) => matches!(
+            error.code.as_str(),
+            crate::daemon::AGENT_UNREACHABLE
+                | crate::daemon::AGENT_UNCERTAIN
+                | crate::daemon::AGENT_NOT_OPERATIONAL
+                | broscribe_ipc::IpcError::SHUTTING_DOWN
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+type HelperRouteProbe = Arc<dyn Fn(&Path) -> Result<HelperRoute, SetupCause> + Send + Sync>;
+
 fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
     let socket = Endpoint::new(data_dir);
     let method = Call::Ping.method();
@@ -2896,6 +2913,8 @@ pub struct SetupAssistant {
     measurements_open: bool,
     echo_choice: Option<String>,
     helper: Option<std::result::Result<HelperRoute, SetupCause>>,
+    #[cfg(test)]
+    helper_route_probe: Option<HelperRouteProbe>,
     permissions: Option<Result<Value, SetupCause>>,
     /// Only the newest permission read is shown.
     permissions_generation: u64,
@@ -3119,6 +3138,10 @@ impl SetupAssistant {
                     }
                     if this.step == Step::MeetingApps {
                         this.load_meeting_apps(cx);
+                    } else if matches!(this.step, Step::AudioCheck | Step::Voice | Step::TryIt) {
+                        if this.capture.is_none() && !this.audio_checking {
+                            this.load_devices(cx);
+                        }
                     } else {
                         this.refresh_recording_access(cx);
                     }
@@ -3149,6 +3172,12 @@ impl SetupAssistant {
                     if !this.permission_request_pending {
                         this.refresh_permissions(None, cx);
                     }
+                    cx.notify();
+                } else if matches!(this.step, Step::AudioCheck | Step::Voice | Step::TryIt)
+                    && this.capture.is_none()
+                    && !this.audio_checking
+                {
+                    this.load_devices(cx);
                     cx.notify();
                 }
             }));
@@ -3253,6 +3282,8 @@ impl SetupAssistant {
             measurements_open: false,
             echo_choice: None,
             helper: None,
+            #[cfg(test)]
+            helper_route_probe: None,
             permissions: None,
             permissions_generation: 0,
             permission_request_pending: false,
@@ -3473,6 +3504,13 @@ impl SetupAssistant {
                 // Not enrolled: moving on is a skip.
                 self.skip(cx);
             }
+            Step::Storage
+                if self.retention.is_in_progress()
+                    || self.retention.days_to_save(cx).is_some()
+                    || matches!(
+                        self.legacy_outcome,
+                        Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                    ) => {}
             step => {
                 let task = mark_step(&self.state, step.id(), cx);
                 self.advance_after(task, false, cx);
@@ -3932,6 +3970,9 @@ impl SetupAssistant {
     /// Reads (or, with `permission`, requests) the helper's audio
     /// permissions; only the newest read is shown, an error included.
     fn refresh_permissions(&mut self, permission: Option<&'static str>, cx: &mut Context<Self>) {
+        if permission.is_none() && self.permission_request_pending {
+            return;
+        }
         if permission.is_some() {
             self.permission_request_pending = true;
             cx.notify();
@@ -3991,9 +4032,42 @@ impl SetupAssistant {
     /// helper capture or audio check; redraws only when what a meter shows
     /// changed (the helper sends at most 10 events a second).
     fn helper_event(&mut self, event: &DaemonEvent, cx: &mut Context<Self>) {
-        let DaemonEvent::Received(event) = event else {
-            return;
+        let event = match event {
+            DaemonEvent::Disconnected => {
+                if self.capture.is_none() && !self.audio_checking {
+                    self.helper = None;
+                    if matches!(
+                        self.step,
+                        Step::Permissions
+                            | Step::Ready
+                            | Step::AudioCheck
+                            | Step::Voice
+                            | Step::TryIt
+                    ) {
+                        self.load_devices(cx);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            DaemonEvent::Received(event) => event,
         };
+        if matches!(event, broscribe_ipc::Event::State(_)) {
+            if self.capture.is_none()
+                && !self.audio_checking
+                && self.helper != Some(Ok(HelperRoute::Running))
+            {
+                self.helper = None;
+                if matches!(
+                    self.step,
+                    Step::Permissions | Step::Ready | Step::AudioCheck | Step::Voice | Step::TryIt
+                ) {
+                    self.load_devices(cx);
+                }
+                cx.notify();
+            }
+            return;
+        }
         let changed = match self.capture.as_mut() {
             Some(capture) => {
                 let applied = match capture.helper_session.as_deref() {
@@ -4033,6 +4107,7 @@ impl SetupAssistant {
         }
         if self.helper != Some(Ok(HelperRoute::Running)) {
             self.audio_check = Some(Err(SetupCause::Label(Key::FeedbackAgentStartAudioCheck)));
+            self.helper = None;
             self.load_devices(cx);
             cx.notify();
             return;
@@ -4066,12 +4141,20 @@ impl SetupAssistant {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.audio_checking = false;
+                let transport_failed = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_helper_transport_failure);
                 this.echo_choice = result
                     .as_ref()
                     .ok()
                     .filter(|r| r.unsaved().is_none())
                     .map(|r| r.recommendation.clone());
                 this.audio_check = Some(result);
+                if transport_failed {
+                    this.helper = None;
+                    this.load_devices(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -4309,8 +4392,13 @@ impl SetupAssistant {
         self.devices_generation += 1;
         let generation = self.devices_generation;
         let recording_access = self.step == Step::Permissions;
-        let recheck_helper = matches!(self.step, Step::Permissions | Step::Ready);
+        let recheck_helper = matches!(
+            self.step,
+            Step::Permissions | Step::Ready | Step::AudioCheck | Step::Voice | Step::TryIt
+        );
         let known = (!recheck_helper).then(|| self.helper.clone()).flatten();
+        #[cfg(test)]
+        let probe = self.helper_route_probe.clone();
         let device_list = recording_access.then(|| {
             self.state
                 .read(cx)
@@ -4321,7 +4409,13 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                let route = known.unwrap_or_else(|| helper_route(&data_dir));
+                let route = known.unwrap_or_else(|| {
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        return probe(&data_dir);
+                    }
+                    helper_route(&data_dir)
+                });
                 let devices = match &route {
                     Ok(HelperRoute::Native) => mic.devices().map_err(SetupCause::core),
                     Ok(_) => Ok(Vec::new()),
@@ -4392,6 +4486,7 @@ impl SetupAssistant {
                 },
                 cx,
             );
+            self.helper = None;
             self.load_devices(cx);
             cx.notify();
             return;
@@ -4460,11 +4555,18 @@ impl SetupAssistant {
                             this.captured_device = device;
                             this.captured(purpose, clip, cx);
                         }
-                        Err(e) => this.capture_failed_for(
-                            purpose,
-                            Outcome::Failure(Key::FeedbackAgentCapture, e),
-                            cx,
-                        ),
+                        Err(e) => {
+                            let transport_failed = is_helper_transport_failure(&e);
+                            this.capture_failed_for(
+                                purpose,
+                                Outcome::Failure(Key::FeedbackAgentCapture, e),
+                                cx,
+                            );
+                            if transport_failed {
+                                this.helper = None;
+                                this.load_devices(cx);
+                            }
+                        }
                     }
                     cx.notify();
                 })
@@ -6403,6 +6505,7 @@ impl SetupAssistant {
             && !self.preferred_languages_saving
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
+            && !(self.step == Step::Storage && self.retention.is_in_progress())
     }
 
     fn activate_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6410,7 +6513,30 @@ impl SetupAssistant {
             return;
         }
         self.continue_focus.focus(window, cx);
-        if self.skip_primary(cx) || self.has_unsaved_capture() {
+        if self.step == Step::Permissions {
+            if self
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.purpose == CapturePurpose::MicCheck)
+            {
+                self.cancel_capture(cx);
+            }
+            self.continue_step(cx);
+        } else if self.step == Step::Storage {
+            if self.retention.days_to_save(cx).is_some() {
+                self.save_retention_days(window, cx);
+                return;
+            }
+            if self.retention.is_in_progress()
+                || matches!(
+                    self.legacy_outcome,
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                )
+            {
+                return;
+            }
+            self.continue_step(cx);
+        } else if self.skip_primary(cx) || self.has_unsaved_capture() {
             self.request_departure(Departure::Step(self.step.next()), window, cx);
         } else if self.step.completed(self.state.read(cx).config())
             && self.step == Step::AudioCheck
@@ -15710,5 +15836,417 @@ mod tests {
         assert_eq!(spec["emails"], serde_json::json!(["first@example.org"]));
         assert!(spec.get("expected_name").is_none());
         assert!(spec.get("expected_emails").is_none());
+    }
+
+    #[gpui::test]
+    fn load_devices_reprobes_helper_route_on_audio_check_voice_and_try_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let route = Arc::new(Mutex::new(Ok(HelperRoute::Stopped)));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe_fn: HelperRouteProbe = Arc::new({
+            let route = Arc::clone(&route);
+            let probes = Arc::clone(&probes);
+            move |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                route.lock().unwrap().clone()
+            }
+        });
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.helper_route_probe = Some(probe_fn);
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        // Welcome preserves its cached route (does not re-probe when already cached).
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Welcome;
+                this.helper = Some(Ok(HelperRoute::Native));
+                let before = probes.load(Ordering::SeqCst);
+                this.load_devices(cx);
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Native)));
+                assert_eq!(probes.load(Ordering::SeqCst), before);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        // On AudioCheck, Voice, and TryIt, load_devices re-probes even when self.helper is cached.
+        for step in [Step::AudioCheck, Step::Voice, Step::TryIt] {
+            *route.lock().unwrap() = Ok(HelperRoute::Running);
+            window
+                .update(visual, |this, _, cx| {
+                    this.step = step;
+                    this.helper = Some(Ok(HelperRoute::Stopped));
+                    this.load_devices(cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            window
+                .read_with(visual, |this, _| {
+                    assert_eq!(this.helper, Some(Ok(HelperRoute::Running)), "{step:?}");
+                })
+                .unwrap();
+        }
+
+        // Recovery in start_audio_check clears stale Stopped route and re-probes Running.
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::AudioCheck;
+                this.helper = Some(Ok(HelperRoute::Stopped));
+                this.start_audio_check(cx);
+                assert!(this.helper.is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // Recovery in start_capture clears stale Stopped route and re-probes Running.
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                installed_voice_models(this, cx);
+                this.helper = Some(Ok(HelperRoute::Stopped));
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(this.helper.is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // DaemonEvent::Disconnected invalidates cached Running route and re-probes Stopped,
+        // then DaemonEvent::Received(Event::State) re-probes Running, while SetupLevels never re-probes.
+        *route.lock().unwrap() = Ok(HelperRoute::Stopped);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.helper_event(&DaemonEvent::Disconnected, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Stopped)));
+            })
+            .unwrap();
+
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        let state_event = DaemonEvent::Received(broscribe_ipc::Event::State(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "pid": 1,
+                "version": "0.6.0",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": dir.path().join("lib"),
+                "recording": null,
+                "preview": { "state": "off" },
+                "stopped": [],
+                "saved": [],
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "index": { "state": "current" },
+                "install": null,
+                "journal_issues": [],
+                "pending_notifications": []
+            }))
+            .unwrap(),
+        )));
+        window
+            .update(visual, |this, _, cx| {
+                this.helper_event(&state_event, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // Meter events (SetupLevels) do NOT re-probe.
+        let before_meter = probes.load(Ordering::SeqCst);
+        let levels = DaemonEvent::Received(broscribe_ipc::Event::SetupLevels {
+            session: None,
+            me: broscribe_ipc::SetupLevel {
+                peak_dbfs: -20.0,
+                rms_dbfs: -26.0,
+            },
+            others: None,
+        });
+        window
+            .update(visual, |this, _, cx| {
+                this.helper_event(&levels, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), before_meter);
+
+        // Window activation re-probes on Voice/TryIt/AudioCheck when idle,
+        // but does NOT disrupt an in-progress native capture.
+        *route.lock().unwrap() = Ok(HelperRoute::Stopped);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Stopped)));
+            })
+            .unwrap();
+
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                installed_voice_models(this, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(this.capture.is_some());
+            })
+            .unwrap();
+        let before_active = probes.load(Ordering::SeqCst);
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), before_active);
+        window
+            .update(visual, |this, _, cx| {
+                assert!(this.capture.is_some());
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Native)));
+                this.cancel_capture(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn permissions_primary_action_during_mic_check_requests_next_permission_without_skipping(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let requested: Arc<Mutex<Vec<Option<&'static str>>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_bg = Arc::clone(&requested);
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |perm| {
+                req_bg.lock().unwrap().push(perm);
+                let reply = if perm == Some("system_audio") {
+                    serde_json::json!({ "microphone": "granted", "system_audio": "granted" })
+                } else {
+                    serde_json::json!({ "microphone": "granted", "system_audio": "not_determined" })
+                };
+                Box::pin(futures::future::ready(Ok(reply)))
+            }));
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Permissions;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.permissions = Some(Ok(serde_json::json!({
+                    "microphone": "granted",
+                    "system_audio": "not_determined"
+                })));
+                // Start a MicCheck capture while System Audio is still pending.
+                this.capture = Some(ActiveCapture::new(1, CapturePurpose::MicCheck, None, None));
+                assert!(this.primary_enabled(cx));
+                assert_eq!(
+                    this.next_permission(cx),
+                    Some(RecordingPermission::SystemAudio)
+                );
+            })
+            .unwrap();
+
+        // Activating the primary button / Enter cancels MicCheck and requests System Audio
+        // instead of opening a discard prompt or skipping to Step::Voice.
+        window
+            .update(visual, |this, window, cx| {
+                this.activate_footer_primary(window, cx);
+                assert!(
+                    this.discard.is_none(),
+                    "MicCheck must not trigger discard dialog"
+                );
+                assert!(this.capture.is_none(), "MicCheck should be cancelled");
+                assert_eq!(this.step, Step::Permissions);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            *requested.lock().unwrap(),
+            vec![Some("system_audio")],
+            "primary action must request the advertised next permission"
+        );
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.step, Step::Permissions);
+                assert_eq!(this.permission_state("system_audio"), Some("granted"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn passive_permission_refresh_is_skipped_while_permission_prompt_is_pending(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |perm| {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                if perm.is_some() {
+                    let rx = rx.lock().unwrap().take().expect("one prompt");
+                    Box::pin(async move { rx.await.unwrap() })
+                } else {
+                    Box::pin(futures::future::ready(Ok(serde_json::json!({
+                        "microphone": "not_determined",
+                        "system_audio": "not_determined"
+                    }))))
+                }
+            }));
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Permissions;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.refresh_permissions(Some("microphone"), cx);
+                assert!(this.permission_request_pending);
+                let gen_after_prompt = this.permissions_generation;
+                // A passive refresh (as fired when install_helper / start_helper finishes)
+                // must return early without bumping permissions_generation.
+                this.refresh_permissions(None, cx);
+                assert_eq!(this.permissions_generation, gen_after_prompt);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tx.send(Ok(serde_json::json!({
+            "microphone": "granted",
+            "system_audio": "granted"
+        })))
+        .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, cx| {
+                assert!(!this.permission_request_pending);
+                assert_eq!(this.permission_state("microphone"), Some("granted"));
+                assert!(this.recording_access_can_continue(cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn storage_continue_holds_for_pending_retention_check_and_invalid_days(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        let mut init =
+            crate::test_support::app_init_fake(paths, Config::default(), library, move |req, _| {
+                if req.joined().contains("retention apply --dry-run") {
+                    let policy = req
+                        .args
+                        .last()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "dry_run": true,
+                        "policy": policy,
+                        "recordings": 2,
+                        "bytes": 1024,
+                        "kept_for_live_jobs": 0,
+                        "kept_for_live_jobs_bytes": 0,
+                        "enrollment_files_removed": 0,
+                        "unreadable": 0,
+                        "unreadable_people": 0
+                    }))
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            });
+        let gate = Arc::clone(&rx);
+        init.cli = init.cli.with_test_gate(move |args| {
+            if args.iter().any(|a| a == "--dry-run") {
+                gate.lock().unwrap().take()
+            } else {
+                None
+            }
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SetupAssistant>>>> =
+            Default::default();
+        let slot = view_slot.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow().as_ref().unwrap().clone();
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| this.go_to(Step::Storage, cx));
+        });
+        visual.run_until_parked();
+
+        // 1. Typing invalid days and clicking Continue keeps Storage open with visible error.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.retention_days
+                    .update(cx, |input, cx| input.set_value("0", window, cx));
+                this.activate_primary(window, cx);
+                assert_eq!(this.step, Step::Storage);
+                assert_eq!(
+                    this.legacy_outcome,
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                );
+                assert!(!this.back_disabled(), "Back must never be trapped");
+            });
+        });
+
+        // 2. Typing valid stricter days and clicking Continue starts the dry run and disables Continue.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.retention_days
+                    .update(cx, |input, cx| input.set_value("14", window, cx));
+                this.activate_primary(window, cx);
+                assert_eq!(this.step, Step::Storage);
+                assert!(this.retention.is_in_progress());
+                assert!(!this.primary_enabled(cx));
+                assert!(!this.back_disabled(), "Back stays enabled during check");
+            });
+        });
+
+        // Complete the delayed dry run: confirmation dialog opens and Continue stays held.
+        tx.send(()).unwrap();
+        visual.run_until_parked();
+        view.read_with(visual, |this, cx| {
+            assert_eq!(this.step, Step::Storage);
+            assert!(this.retention.is_in_progress());
+            assert!(!this.primary_enabled(cx));
+        });
     }
 }
