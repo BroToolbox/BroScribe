@@ -203,9 +203,7 @@ pub fn write_journal_metadata_checked(
                 Some(0o600),
                 || crate::ledger::check_file_write(path, Some(&next)),
             );
-        } else if expected.is_none()
-            && let Some(id) = created_id
-        {
+        } else if let Some(id) = created_id {
             let _ = remove_owned_journal_file(path, id, &next);
         }
     };

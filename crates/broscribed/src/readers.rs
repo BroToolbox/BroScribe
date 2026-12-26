@@ -16,7 +16,6 @@ use broscribe_detect::DetectRules;
 use broscribe_ipc::{Event, IpcError, ReaderDegraded, ReaderStatus, RecordingStatus};
 use broscribe_readers::{IncompleteReason, ReaderBatch, ReaderEvent};
 use serde_json::{Value, json};
-use std::fs::OpenOptions;
 use std::time::{Duration, Instant};
 
 /// A reader sends a batch (its heartbeat at least) every two seconds; one
@@ -464,9 +463,7 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
         let path = dir.join("captions.jsonl");
         broscribe_core::cleanup::check_journal_metadata_proof(&path, active.captions_mark.as_ref())
             .map_err(IpcError::from)?;
-        let mut options = OpenOptions::new();
-        // `write(true)` (not `append(true)`) so `set_len` rollback works on Windows too.
-        options.read(true).write(true);
+        let mut options = broscribe_core::fsutil::open_options_append_rollback();
         let created = active.captions_mark.is_none();
         let mut file = if created {
             options.create_new(true).open(&path).map_err(|error| {
@@ -533,6 +530,13 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                     }
                     return Err(IpcError::from(broscribe_core::Error::io_at(&path, error)));
                 }
+                let actual_len = file
+                    .metadata()
+                    .map_err(|e| IpcError::from(broscribe_core::Error::io_at(&path, e)))?
+                    .len();
+                if actual_len != appended_captions.len() as u64 {
+                    return Err(IpcError::new("io", "reader journal changed"));
+                }
                 broscribe_core::ledger::full_bytes_mark(&appended_captions)
             }
             Some(prev) => broscribe_core::ledger::verify_and_append_full_mark(
@@ -578,8 +582,12 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                     if owned_partial {
                         match &active.captions_mark {
                             None => {
+                                let rollback_id =
+                                    broscribe_core::cleanup::FileIdentity::from_file(&file)
+                                        .ok()
+                                        .or(created_id);
                                 drop(file);
-                                if let Some(id) = created_id {
+                                if let Some(id) = rollback_id {
                                     let _ = broscribe_core::cleanup::remove_owned_journal_file(
                                         &path, id, &mark,
                                     );

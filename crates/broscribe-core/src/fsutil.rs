@@ -18,6 +18,25 @@ use crate::{Error, Result};
 const TEMP_MARK: &str = ".tmp-";
 const TEMP_HEX: usize = 8;
 
+/// Configures an [`OpenOptions`] for an append-and-rollback journal file.
+///
+/// On Unix (`#[cfg(not(windows))]`), `O_RDWR | O_APPEND` keeps every write atomic at the
+/// current EOF (never overwriting a concurrent writer's bytes) while still allowing
+/// `File::set_len` (`ftruncate`) rollback. On Windows (`#[cfg(windows)]`), `File::set_len`
+/// requires `FILE_WRITE_DATA` (`write(true)`), and `File::lock` is mandatory.
+pub fn open_options_append_rollback() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(not(windows))]
+    {
+        options.read(true).append(true);
+    }
+    #[cfg(windows)]
+    {
+        options.read(true).write(true);
+    }
+    options
+}
+
 /// The canonical path, so symlink aliases, `.`/`..` and trailing separators
 /// name one folder. A folder that does not exist yet (daemon first start, a
 /// client racing it) resolves its nearest existing ancestor and appends the

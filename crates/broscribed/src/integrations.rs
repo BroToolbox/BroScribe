@@ -1360,16 +1360,14 @@ fn cached_provider_calendars(
             // Between an early Google calendar-withdrawal save and the rewritten cache
             // (or after a failed cache rename / copy removal), still-selected calendars
             // have no current copy; mark incomplete so sibling Don't record choices stay guarded.
-            if state.last_sync.is_none()
+            let pending_rewrite = state.last_sync.is_none()
                 && matches!(
                     state.capabilities.calendar,
                     broscribe_integrations::Capability::Available
                         | broscribe_integrations::Capability::Error
-                )
-            {
-                read.incomplete = true;
-            } else if let Some(live_stamp) = live.google
-                && account.as_ref().is_some_and(|cache| {
+                );
+            let stale_copy = live.google.is_some_and(|live_stamp| {
+                account.as_ref().is_some_and(|cache| {
                     cache.events.iter().any(|event| {
                         event.integration == id
                             && event.google.is_some_and(|stamp| {
@@ -1378,7 +1376,8 @@ fn cached_provider_calendars(
                             })
                     })
                 })
-            {
+            });
+            if pending_rewrite || stale_copy {
                 read.incomplete = true;
             }
         }
@@ -1409,12 +1408,28 @@ fn read_provider_calendar(
     generation: u64,
     selection_generation: Option<u64>,
 ) -> broscribe_core::Result<ProviderCalendarRead> {
+    read_provider_calendar_with(dir, generation, selection_generation, || {})
+}
+
+fn read_provider_calendar_with(
+    dir: &std::path::Path,
+    generation: u64,
+    selection_generation: Option<u64>,
+    before_cache: impl FnOnce(),
+) -> broscribe_core::Result<ProviderCalendarRead> {
     use broscribe_core::{Error, fsutil::read_json};
 
     let authorized = |state: &AccountState| {
         state.status == AccountStatus::Active
             && state.generation == generation
             && selection_generation.is_none_or(|selection| state.selection_generation == selection)
+    };
+    let mismatch = |state: &AccountState| {
+        if state.status == AccountStatus::Active && !state.native_calendar_ids.is_empty() {
+            ProviderCalendarRead::ChangedMidRead
+        } else {
+            ProviderCalendarRead::Absent
+        }
     };
     let state_path = dir.join("state.json");
     let state = match read_json(&state_path) {
@@ -1423,25 +1438,23 @@ fn read_provider_calendar(
         Err(error) => return Err(error),
     };
     if !authorized(&state) {
-        return Ok(ProviderCalendarRead::Absent);
+        return Ok(mismatch(&state));
     }
+    before_cache();
     let cache = match read_json(&dir.join("calendar.json")) {
         Ok(cache) => Some(cache),
         Err(Error::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
-    // A sign-out or selection change may happen while the event file is read.
-    if cache.is_some() {
-        let after: AccountState = read_json(&state_path)?;
-        if !authorized(&after) {
-            return Ok(
-                if after.status == AccountStatus::Active && !after.native_calendar_ids.is_empty() {
-                    ProviderCalendarRead::ChangedMidRead
-                } else {
-                    ProviderCalendarRead::Absent
-                },
-            );
-        }
+    // A sign-out or selection change (including withdrawal + mixed-cache removal) may
+    // happen between the first state check and reading/missing `calendar.json`: always recheck.
+    let after: AccountState = match read_json(&state_path) {
+        Ok(after) => after,
+        Err(Error::NotFound(_)) => return Ok(ProviderCalendarRead::Absent),
+        Err(error) => return Err(error),
+    };
+    if !authorized(&after) {
+        return Ok(mismatch(&after));
     }
     Ok(ProviderCalendarRead::Ready(Box::new(state), cache))
 }
@@ -6477,7 +6490,105 @@ tenant = "bad tenant!"
             crate::calendar::detection_policy(&daemon.shared, &Default::default(), "teams", now).0,
             PolicyChoice::Override(Policy::Off)
         );
-        // Restore Google state.json to matching selection_generation for the mid-read test.
+        // Google early withdrawal window 1: stale live stamp `(1, 1)` against already-advanced
+        // active `state.json` `(1, 2)` at the FIRST state check must mark `incomplete = true`.
+        let stale_live = LiveCalendars {
+            native: BTreeMap::new(),
+            google: Some(GoogleCalendarStamp {
+                generation: 1,
+                selection_generation: 1,
+            }),
+            incomplete: false,
+        };
+        let (stale_read, _) = cached_provider_calendars(&data, &stale_live);
+        assert!(stale_read.incomplete);
+        assert!(stale_read.cache.events.is_empty());
+
+        // Google early withdrawal window 2: withdrawal + mixed-cache removal between the first
+        // state check and `calendar.json` open must still recheck state and return ChangedMidRead.
+        broscribe_core::fsutil::write_json_atomic(
+            &google_dir.join("state.json"),
+            &AccountState {
+                generation: 1,
+                selection_generation: 1,
+                status: AccountStatus::Active,
+                client_id: Some("google-client".into()),
+                native_calendar_ids: vec!["primary".into(), "lost".into()],
+                capabilities: broscribe_integrations::Capabilities {
+                    calendar: broscribe_integrations::Capability::Available,
+                    ..Default::default()
+                },
+                last_sync: Some(now),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved_google_cache = std::fs::read(google_dir.join("calendar.json")).unwrap();
+        let mid_read = read_provider_calendar_with(&google_dir, 1, Some(1), || {
+            broscribe_core::fsutil::write_json_atomic(
+                &google_dir.join("state.json"),
+                &AccountState {
+                    generation: 1,
+                    selection_generation: 2,
+                    status: AccountStatus::Active,
+                    client_id: Some("google-client".into()),
+                    native_calendar_ids: vec!["primary".into()],
+                    capabilities: broscribe_integrations::Capabilities {
+                        calendar: broscribe_integrations::Capability::Error,
+                        ..Default::default()
+                    },
+                    last_sync: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            std::fs::remove_file(google_dir.join("calendar.json")).unwrap();
+        })
+        .unwrap();
+        assert!(matches!(mid_read, ProviderCalendarRead::ChangedMidRead));
+
+        // Stable missing cache file, confirmed sign-out, and empty selection preserve
+        // Ready(_, None) / Absent without falsely setting ChangedMidRead.
+        let stable_missing = read_provider_calendar(&google_dir, 1, Some(2)).unwrap();
+        assert!(matches!(
+            stable_missing,
+            ProviderCalendarRead::Ready(_, None)
+        ));
+        broscribe_core::fsutil::write_json_atomic(
+            &google_dir.join("state.json"),
+            &AccountState {
+                generation: 1,
+                selection_generation: 2,
+                status: AccountStatus::SignedOut,
+                client_id: Some("google-client".into()),
+                native_calendar_ids: vec!["primary".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_provider_calendar(&google_dir, 1, Some(1)).unwrap(),
+            ProviderCalendarRead::Absent
+        ));
+        broscribe_core::fsutil::write_json_atomic(
+            &google_dir.join("state.json"),
+            &AccountState {
+                generation: 1,
+                selection_generation: 2,
+                status: AccountStatus::Active,
+                client_id: Some("google-client".into()),
+                native_calendar_ids: Vec::new(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_provider_calendar(&google_dir, 1, Some(1)).unwrap(),
+            ProviderCalendarRead::Absent
+        ));
+
+        // Restore Google state.json and calendar.json for the mid-read test.
+        std::fs::write(google_dir.join("calendar.json"), &saved_google_cache).unwrap();
         broscribe_core::fsutil::write_json_atomic(
             &google_dir.join("state.json"),
             &AccountState {

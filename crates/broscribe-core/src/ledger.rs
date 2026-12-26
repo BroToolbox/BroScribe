@@ -1765,10 +1765,48 @@ pub fn rollback_verified_append(
     file.set_len(old_len).is_ok() && fsutil::sync_file_data(file).is_ok()
 }
 
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
+thread_local! {
+    static BEFORE_APPEND_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test hook: run `hook` once on the current thread inside
+/// [`verify_and_append_full_mark`] right after positioning at EOF and before
+/// writing `appended` (only active in tests / `test-support` / debug `test-no-fsync`).
+#[doc(hidden)]
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
+pub fn on_next_append_after_seek(hook: Option<Box<dyn FnOnce()>>) {
+    BEFORE_APPEND_WRITE.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
+}
+
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
+fn run_before_append_write_hook() {
+    let hook = BEFORE_APPEND_WRITE.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Verifies `file` against `prev`, appends `appended`, flushes data with
 /// [`fsutil::sync_file_data`], and returns the updated full-content mark in a
 /// single read pass (avoiding re-reading the file a second time after append).
-/// Returns `Ok(None)` if `file` no longer matches `prev`.
+/// Returns `Ok(None)` if `file` no longer matches `prev` or if the post-write
+/// file length drifted due to a concurrent writer.
 pub fn verify_and_append_full_mark(
     path: &Path,
     file: &mut fs::File,
@@ -1791,15 +1829,33 @@ pub fn verify_and_append_full_mark(
         else {
             unreachable!("full_handle_mark always returns FullFile");
         };
+        let Some(expected_len) = old_len.checked_add(appended.len() as u64) else {
+            return Err(Error::io_at(
+                path,
+                std::io::Error::other("file length overflow"),
+            ));
+        };
         file.seek(SeekFrom::End(0))
             .map_err(|e| Error::io_at(path, e))?;
+        #[cfg(any(
+            test,
+            feature = "test-support",
+            all(debug_assertions, feature = "test-no-fsync")
+        ))]
+        run_before_append_write_hook();
         let (written, write_res) = write_all_counting(file, appended);
         let outcome = write_res
             .and_then(|()| fsutil::sync_file_data(file))
             .map_err(|e| Error::io_at(path, e))
-            .and_then(|()| full_handle_mark(path, file));
+            .and_then(|()| {
+                let actual_len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+                if actual_len != expected_len {
+                    return Ok(None);
+                }
+                full_handle_mark(path, file).map(Some)
+            });
         return match outcome {
-            Ok(mark) => Ok(Some(mark)),
+            Ok(mark) => Ok(mark),
             Err(err) => {
                 let _ = rollback_verified_append(file, old_len, &old_sha, appended, written);
                 Err(err)
@@ -1838,10 +1894,22 @@ pub fn verify_and_append_full_mark(
     }
     file.seek(SeekFrom::End(0))
         .map_err(|e| Error::io_at(path, e))?;
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        all(debug_assertions, feature = "test-no-fsync")
+    ))]
+    run_before_append_write_hook();
     let (written, write_res) = write_all_counting(file, appended);
     if let Err(e) = write_res.and_then(|()| fsutil::sync_file_data(file)) {
         let _ = rollback_verified_append(file, old_len, prev_sha, appended, written);
         return Err(Error::io_at(path, e));
+    }
+    let actual_len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+    if actual_len != new_len {
+        // Another writer modified the file concurrently; refuse publication and leave
+        // the file intact so foreign bytes are never discarded.
+        return Ok(None);
     }
     new_hasher.update(appended);
     Ok(Some(Mark::FullFile {

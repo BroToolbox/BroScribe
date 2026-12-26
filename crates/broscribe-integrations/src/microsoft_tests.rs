@@ -1924,6 +1924,35 @@ fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals()
                 .code(),
             "superseded"
         );
+
+        // Consecutive transient failure (503 on sibling `own()` while `shared` still 404s):
+        // the retry cannot carry `own()`'s older-generation event forward, so it writes an
+        // empty copy while keeping `copy_stale` set — `shared` stays hidden and `cached_account_calendar`
+        // MUST stay fail-closed (`superseded`) until `own()` actually recovers!
+        h.cloud
+            .transient
+            .lock()
+            .unwrap()
+            .push("/api/me/calendars/same-calendar/calendarView".into());
+        let retry_err = h.service.sync_account(&a.account, from, to).unwrap();
+        assert_eq!(retry_err.outcome, AccountSyncOutcome::Error);
+        assert_eq!(retry_err.event_count, 0);
+        assert_eq!(
+            h.service
+                .account_authority(&a.account)
+                .unwrap()
+                .unwrap()
+                .selected_calendars,
+            vec![own()]
+        );
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+        h.cloud.transient.lock().unwrap().clear();
     }
 
     let missing = h.sync(&a.account);

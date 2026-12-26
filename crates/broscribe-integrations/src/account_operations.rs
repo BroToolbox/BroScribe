@@ -688,6 +688,7 @@ impl Integrations {
                 })
                 .map(|result| &result.target)
                 .collect();
+            let mut missing_retained_copy = false;
             if !errored_targets.is_empty() {
                 let previous =
                     read_json_opt::<CalendarCache>(&cache_path).unwrap_or_else(|error| {
@@ -713,6 +714,8 @@ impl Integrations {
                                     && errored_targets.contains(&stamp.target)
                             })
                         }));
+                } else {
+                    missing_retained_copy = true;
                 }
             }
             cache.prune(now);
@@ -725,7 +728,13 @@ impl Integrations {
                 }
             }
             write_json_private_if_changed(&cache_path, &cache)?;
-            stored.copy_stale = false;
+            // Keep `copy_stale` set until every still-readable sibling route has been
+            // refreshed, safely carried forward from a matching generation, or withdrawn.
+            let stale_errored_readable = errored_targets
+                .iter()
+                .any(|target| stored.readable_targets.contains(target));
+            stored.copy_stale =
+                (initial.copy_stale || missing_retained_copy) && stale_errored_readable;
             stored.view.target_results = targets.clone();
             for result in &targets {
                 if matches!(result.outcome, CalendarTargetOutcome::Available { .. })

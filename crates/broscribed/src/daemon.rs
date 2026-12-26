@@ -16741,4 +16741,140 @@ policy = "ask"
         assert_eq!(std::fs::read(&captions_path).unwrap(), tampered);
         d.finish().await;
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unix_captions_append_preserves_concurrent_sentinel_on_normal_and_failed_proof() {
+        use broscribe_readers::{
+            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
+        };
+        use std::io::Write as _;
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((_, pid), gen1) = current_reader(&d);
+        let journal_dir = d.shared.cfg.journal_root().join(&session_id);
+        let captions_path = journal_dir.join("captions.jsonl");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        if !journal_dir.join("session.json").exists() {
+            std::fs::write(
+                journal_dir.join("session.json"),
+                format!(
+                    "{{\"version\":1,\"session_id\":\"{session_id}\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{{}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let make_batch = |seq: u64, text: &str| ReaderBatch {
+            session_id: session_id.clone(),
+            app: "zoom".into(),
+            pid,
+            reader_generation: gen1,
+            call_observation: CallObservation {
+                sequence: seq,
+                snapshot_started_at_ms: seq * 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            health: ReaderHealth::default(),
+            events: vec![ReaderEvent::Caption(CaptionEvent {
+                caption_id: format!("cap-{seq}"),
+                revision: 1,
+                speaker_name: "Pat Example".into(),
+                is_self: false,
+                text: text.into(),
+                observed_s: seq as f64,
+                start_s: seq as f64 - 0.5,
+                end_s: seq as f64,
+            })],
+        };
+
+        // Baseline caption creates `captions.jsonl` and its proof.
+        crate::readers::append(&d.shared, &session_id, make_batch(1, "baseline")).unwrap();
+        let baseline_mark =
+            broscribe_core::cleanup::verified_journal_metadata_mark(&captions_path).unwrap();
+
+        // Case 1: Normal completion — pause after seek, append a sentinel through another
+        // handle. O_APPEND writes the daemon's caption after the sentinel, length drift
+        // refuses publication, and the sentinel survives intact.
+        let sentinel_a = b"{\"sentinel\":\"after-seek-normal\"}\n";
+        let hook_path = captions_path.clone();
+        broscribe_core::ledger::on_next_append_after_seek(Some(Box::new(move || {
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            other.write_all(sentinel_a).unwrap();
+        })));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(2, "caption-longer-than-sentinel-normal")
+            )
+            .is_err()
+        );
+        let bytes_a = std::fs::read(&captions_path).unwrap();
+        assert!(
+            bytes_a.windows(sentinel_a.len()).any(|w| w == sentinel_a),
+            "concurrent sentinel must survive normal append attempt"
+        );
+        assert_eq!(
+            broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),
+            Some(&baseline_mark)
+        );
+
+        // Reset captions.jsonl to baseline mark so Case 2 starts from a clean verified file.
+        let baseline_end = match &baseline_mark {
+            broscribe_core::ledger::Mark::FullFile { len, .. } => *len as usize,
+            _ => unreachable!(),
+        };
+        std::fs::write(&captions_path, &bytes_a[..baseline_end]).unwrap();
+
+        // Case 2: Forced proof failure — same after-seek concurrent sentinel must survive
+        // without being overwritten or truncated by rollback.
+        let sentinel_b = b"{\"sentinel\":\"after-seek-forced-proof-fail\"}\n";
+        let hook_path = captions_path.clone();
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        broscribe_core::ledger::on_next_append_after_seek(Some(Box::new(move || {
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            other.write_all(sentinel_b).unwrap();
+        })));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(3, "caption-longer-than-sentinel-forced-proof")
+            )
+            .is_err()
+        );
+        // Clear any unconsumed rename fault before cleanup.
+        broscribe_core::fsutil::fail_next_rename_for(None);
+        let bytes_b = std::fs::read(&captions_path).unwrap();
+        assert!(
+            bytes_b.windows(sentinel_b.len()).any(|w| w == sentinel_b),
+            "concurrent sentinel must survive forced proof failure"
+        );
+        assert_eq!(
+            broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),
+            Some(&baseline_mark)
+        );
+        d.finish().await;
+    }
 }
