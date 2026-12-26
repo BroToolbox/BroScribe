@@ -125,11 +125,19 @@ pub(super) async fn termination() -> io::Result<()> {
     let mut close = windows::ctrl_close()?;
     let mut logoff = windows::ctrl_logoff()?;
     let mut shutdown = windows::ctrl_shutdown()?;
+    // GUI-subsystem binaries (`broscribed.exe`) do not receive console logoff
+    // or shutdown control events; watch `WM_ENDSESSION` on a hidden top-level
+    // window so user sign-out and OS shutdown still stop the agent cleanly.
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+    let _session_end = broscribe_platform_windows::SessionEndWatcher::start(move || {
+        let _ = end_tx.send(());
+    })?;
     tokio::select! {
         _ = interrupt.recv() => {}
         _ = close.recv() => {}
         _ = logoff.recv() => {}
         _ = shutdown.recv() => {}
+        _ = end_rx => {}
     }
     Ok(())
 }

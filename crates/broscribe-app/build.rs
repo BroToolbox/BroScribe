@@ -29,6 +29,9 @@ fn main() {
         // The GPUI recording panel's first draw needs more than the default
         // MSVC main-thread stack in unoptimized Windows builds.
         println!("cargo:rustc-link-arg-bin=broscribe-app=/STACK:8388608");
+        // GUI subsystem so direct and Start-menu launches never allocate a console window.
+        println!("cargo:rustc-link-arg-bin=broscribe-app=/SUBSYSTEM:WINDOWS");
+        println!("cargo:rustc-link-arg-bin=broscribe-app=/ENTRY:mainCRTStartup");
     }
 
     println!("cargo:rerun-if-changed=build.rs");

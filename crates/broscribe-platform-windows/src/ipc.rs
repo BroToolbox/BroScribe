@@ -392,3 +392,250 @@ pub fn set_pipe_nonblocking(handle: RawHandle) -> io::Result<()> {
 pub fn write_nonblocking(handle: RawHandle, bytes: &[u8]) -> io::Result<usize> {
     write_handle(HANDLE(handle), bytes)
 }
+
+struct SessionEndState {
+    on_end: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Hidden top-level Win32 window on a dedicated message-pump thread that
+/// translates `WM_ENDSESSION` into an orderly shutdown signal.
+///
+/// GUI-subsystem executables (`broscribed.exe`) do not receive
+/// `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` without an attached console;
+/// Windows notifies top-level windows via `WM_QUERYENDSESSION` / `WM_ENDSESSION`
+/// instead. Dropping the watcher posts `WM_CLOSE` and joins the thread cleanly.
+pub struct SessionEndWatcher {
+    hwnd: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SessionEndWatcher {
+    pub fn start(on_end: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<usize>>(1);
+        let thread = std::thread::Builder::new()
+            .name("broscribe-session-end".into())
+            .spawn(move || session_end_thread(Box::new(on_end), ready_tx))?;
+        match ready_rx.recv() {
+            Ok(Ok(hwnd)) => Ok(Self {
+                hwnd,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other(
+                    "session-end watcher stopped before startup",
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for SessionEndWatcher {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        if self.hwnd != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(self.hwnd as *mut c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn session_end_thread(
+    on_end: Box<dyn FnOnce() + Send>,
+    ready: std::sync::mpsc::SyncSender<io::Result<usize>>,
+) {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let class = crate::wide("BroScribe.Platform.SessionEnd");
+    let module = match unsafe { GetModuleHandleW(None) } {
+        Ok(module) => module,
+        Err(error) => {
+            let _ = ready.send(Err(io_error(error)));
+            return;
+        }
+    };
+    let window_class = WNDCLASSW {
+        hInstance: module.into(),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        lpfnWndProc: Some(session_end_wnd_proc),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0
+        && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+    {
+        let _ = ready.send(Err(io::Error::last_os_error()));
+        return;
+    }
+    let mut init: Option<Box<SessionEndState>> = Some(Box::new(SessionEndState {
+        on_end: Some(on_end),
+    }));
+    // Must be a hidden top-level window (not HWND_MESSAGE) so Windows delivers
+    // `WM_QUERYENDSESSION` and `WM_ENDSESSION` broadcasts on logoff/shutdown.
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(module.into()),
+            Some(std::ptr::from_mut(&mut init).cast()),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            let _ = ready.send(Err(io_error(error)));
+            return;
+        }
+    };
+    if ready.send(Ok(hwnd.0 as usize)).is_err() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    }
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+unsafe extern "system" fn session_end_wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CREATESTRUCTW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+        PostQuitMessage, SetWindowLongPtrW, WM_CLOSE, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY,
+        WM_QUERYENDSESSION,
+    };
+
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match message {
+        WM_NCCREATE => {
+            // SAFETY: CreateWindowExW synchronously passes our stack `Option<Box<_>>`.
+            let init = unsafe {
+                let create = &*(lparam.0 as *const CREATESTRUCTW);
+                &mut *create.lpCreateParams.cast::<Option<Box<SessionEndState>>>()
+            };
+            let Some(boxed) = init.take() else {
+                return Some(LRESULT(0));
+            };
+            let raw = Box::into_raw(boxed);
+            unsafe {
+                SetLastError(ERROR_SUCCESS);
+                if SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) == 0
+                    && GetLastError() != ERROR_SUCCESS
+                {
+                    drop(Box::from_raw(raw));
+                    return Some(LRESULT(0));
+                }
+            }
+            None
+        }
+        WM_QUERYENDSESSION => Some(LRESULT(1)),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SessionEndState;
+                if !raw.is_null() {
+                    // SAFETY: valid on this window's thread until `WM_NCDESTROY`.
+                    if let Some(on_end) = unsafe { (*raw).on_end.take() } {
+                        on_end();
+                    }
+                }
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+            Some(LRESULT(0))
+        }
+        WM_CLOSE => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            Some(LRESULT(0))
+        }
+        WM_NCDESTROY => {
+            let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SessionEndState;
+            if !raw.is_null() {
+                // SAFETY: USERDATA owned this single Box allocation.
+                unsafe { drop(Box::from_raw(raw)) };
+            }
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }));
+    match handled {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    #[test]
+    fn session_end_watcher_handles_query_cancelled_and_confirmed_end_session() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+
+        // Dropping an idle watcher destroys the hidden window and joins cleanly.
+        let idle = SessionEndWatcher::start(|| {}).unwrap();
+        drop(idle);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let flag = Arc::clone(&fired);
+        let watcher = SessionEndWatcher::start(move || {
+            flag.store(true, Ordering::Release);
+            let _ = tx.send(());
+        })
+        .unwrap();
+        let hwnd = HWND(watcher.hwnd as *mut c_void);
+
+        // WM_QUERYENDSESSION consents (returns 1) without triggering shutdown.
+        let consent =
+            unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(consent.0, 1);
+        assert!(!fired.load(Ordering::Acquire));
+
+        // WM_ENDSESSION with wParam == 0 (logoff cancelled) must not stop the agent.
+        let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!fired.load(Ordering::Acquire));
+
+        // WM_ENDSESSION with wParam != 0 fires the shutdown callback.
+        let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0))) };
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("WM_ENDSESSION should trigger shutdown callback");
+        assert!(fired.load(Ordering::Acquire));
+        drop(watcher);
+    }
+}

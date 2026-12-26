@@ -2267,6 +2267,7 @@ impl CliRunner {
 
     fn profile_command(&self) -> Command {
         let mut command = Command::new(&self.cli);
+        broscribe_platform::bounded::hide_console_window(&mut command);
         command.env_remove(broscribe_platform::paths::ENV_MAINTENANCE_CONFIG_BASE);
         if let Some(data_dir) = &self.data_dir_override {
             command.env(broscribe_platform::paths::ENV_DATA_DIR, data_dir);

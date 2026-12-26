@@ -72,9 +72,9 @@ mod windows_only {
     pub use crate::dictation::{WinDictationOutput, WinGlobalHotkeyMonitor, WinSystemAudioMuter};
     pub use crate::display::WinDisplayAccessibility;
     pub use crate::ipc::{
-        PipeSecurity, WinPipeStream, agent_instance_held, app_pipe_name, current_user_sid,
-        is_resource_exhaustion, pipe_name, set_pipe_nonblocking, verify_pipe_client,
-        write_nonblocking,
+        PipeSecurity, SessionEndWatcher, WinPipeStream, agent_instance_held, app_pipe_name,
+        current_user_sid, is_resource_exhaustion, pipe_name, set_pipe_nonblocking,
+        verify_pipe_client, write_nonblocking,
     };
     pub use crate::job::WinProcessTreeControl;
     pub use crate::jump_list::WinJumpList;

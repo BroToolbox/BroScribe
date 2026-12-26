@@ -51,6 +51,26 @@ pub fn output_within(
     Ok(BoundedOutput { status, stdout })
 }
 
+/// Prevents a console-subsystem helper child from allocating a visible console
+/// window when spawned by a Windows GUI-subsystem parent (`broscribe-app.exe`
+/// or `broscribed.exe`). No-op on non-Windows targets.
+///
+/// Note: on Windows, `CommandExt::creation_flags` replaces earlier flags, so
+/// callers that also use `ProcessTreeControl::prepare` must call `prepare`
+/// after this helper (which already combines `CREATE_SUSPENDED | CREATE_NO_WINDOW`).
+pub fn hide_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 pub(crate) fn capture(
     command: &mut Command,
     timeout: Duration,
@@ -60,6 +80,7 @@ pub(crate) fn capture(
     stdin: Stdio,
 ) -> Result<Output> {
     let deadline = Instant::now() + timeout;
+    hide_console_window(command);
     let mut child = command
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -184,6 +205,7 @@ mod tests {
     #[test]
     fn quick_tools_return_their_output() {
         let mut command = test_binary();
+        hide_console_window(&mut command);
         command.args([
             "--list",
             "--exact",
