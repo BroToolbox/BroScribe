@@ -1846,7 +1846,8 @@ fn emptied_sentence_is_not_reattributed_by_recheck_and_restores_live_promotion()
         );
 
         // Two successive rechecks must not recreate the deleted sentence's
-        // attribution or re-promote S1 from a single visible line.
+        // attribution, emit a false Unmapped review note, or re-promote S1
+        // from a single visible line.
         for pass in 1..=2 {
             crate::live_identity::recheck_meeting(&lib, &mut after).unwrap();
             reconcile_live_speakers(&lib, &mut after, &live_cfg).unwrap();
@@ -1864,7 +1865,53 @@ fn emptied_sentence_is_not_reattributed_by_recheck_and_restores_live_promotion()
                 Some(1),
                 "recheck #{pass} keeps 1-line suggestion (shared={shared_decision})"
             );
+            assert!(
+                after
+                    .live_attributions
+                    .iter()
+                    .all(|r| r.outcome == LiveOutcome::Applied),
+                "deleted-sentence decision must stay Applied, not Unmapped (pass={pass}, shared={shared_decision})"
+            );
+            if !shared_decision {
+                assert!(
+                    after.live_attributions[0].supported.is_empty(),
+                    "deleted-sentence decision has empty supported spans (pass={pass})"
+                );
+            }
+            assert!(
+                after
+                    .review_notes
+                    .iter()
+                    .all(|n| n.source != ReviewSource::LivePreview),
+                "no false LivePreview review note on deleted sentence (pass={pass}, shared={shared_decision})"
+            );
+            assert!(
+                live_review_items(&after).is_empty(),
+                "no false live review item on deleted sentence (pass={pass}, shared={shared_decision})"
+            );
         }
+
+        // Counter-check: a decision overlapping zero segments on the track
+        // still becomes Unmapped and emits a LivePreview review note.
+        let mut with_unmapped = after.clone();
+        with_unmapped.live_attributions.push(record(
+            99,
+            ANA,
+            (50.0, 52.0),
+            LiveOutcome::Unmapped,
+            Vec::new(),
+        ));
+        crate::live_identity::recheck_meeting(&lib, &mut with_unmapped).unwrap();
+        assert_eq!(
+            with_unmapped.live_attributions.last().unwrap().outcome,
+            LiveOutcome::Unmapped
+        );
+        assert!(
+            with_unmapped
+                .review_notes
+                .iter()
+                .any(|n| n.source == ReviewSource::LivePreview)
+        );
 
         // Even an older meeting that still carries an existing textless
         // UtterancePerson entry awaiting reconciliation must not count it.

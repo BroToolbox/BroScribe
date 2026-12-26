@@ -345,9 +345,22 @@ pub fn record_decision(
 /// Recomputed from the files on every call (another process may forget at
 /// any time); tombstones are hashed in name order, each streamed.
 pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
+    evidence_fingerprint_inner(lib, true)
+        .map(|fp| fp.expect("strict live evidence fingerprint always succeeds when Ok"))
+}
+
+/// Like [`evidence_fingerprint`], returning `Ok(None)` only when an individual
+/// optional `voiceprints.json` file cannot be opened or read so live tracking
+/// can bypass caching and run a fresh tolerant load. Forget-tombstone and
+/// directory discovery failures stay fail-closed.
+pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<Option<String>> {
+    evidence_fingerprint_inner(lib, false)
+}
+
+fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<Option<String>> {
     use sha2::{Digest, Sha256};
-    let mut all = Sha256::new();
-    all.update(crate::learning::evidence_fingerprint(lib)?.as_bytes());
+    // Always verify and hash `.forgotten/` tombstones fail-closed first so
+    // privacy fences never degrade silently alongside a bad voiceprints file.
     let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     match fs::read_dir(&dir) {
@@ -360,17 +373,31 @@ pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
         Err(e) => return Err(Error::io_at(&dir, e)),
     }
     names.sort();
+    let mut tombstones = Vec::with_capacity(names.len());
     for name in names {
         // A tombstone removed since the listing is simply absent.
         let Some(digest) = crate::learning::hash_file(&dir.join(&name))? else {
             continue;
         };
+        tombstones.push((name, digest));
+    }
+    let voice_fp = if strict {
+        Some(crate::learning::evidence_fingerprint(lib)?)
+    } else {
+        crate::learning::evidence_fingerprint_tolerant(lib)?
+    };
+    let Some(voice_fp) = voice_fp else {
+        return Ok(None);
+    };
+    let mut all = Sha256::new();
+    all.update(voice_fp.as_bytes());
+    for (name, digest) in tombstones {
         all.update([0]);
         all.update(name.as_encoded_bytes());
         all.update(b"=");
         all.update(digest);
     }
-    Ok(schema::hex(&all.finalize()))
+    Ok(Some(schema::hex(&all.finalize())))
 }
 
 /// [`forget_fence`] of a person never forgotten.

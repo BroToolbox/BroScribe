@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use broscribe_core::config::{Config, Thresholds};
 use broscribe_core::identity::{self, PersonSamples};
-use broscribe_core::live_identity::{NEVER_FORGOTTEN, evidence_fingerprint, forget_fences};
+use broscribe_core::live_identity::{
+    NEVER_FORGOTTEN, evidence_fingerprint_tolerant, forget_fences,
+};
 use broscribe_core::schema::Assignment;
 use broscribe_core::{Error, Library, PersonId, Result, SpeakerId, ops};
 use broscribe_ipc::live::{LiveIdentitySettings, SpeakerSpan, SuggestionSource, VoiceSuggestion};
@@ -65,18 +67,25 @@ pub trait EvidenceSource {
     fn current(&mut self) -> Result<Arc<Evidence>>;
 }
 
+struct CachedLibraryEvidence {
+    evidence: Arc<Evidence>,
+    tracked: ops::TrackedPeopleSamples,
+}
+
 /// [`EvidenceSource`] over a library: the fingerprint, the forget fences,
 /// the model's naming thresholds, the uncalibrated-Me policy and (while
 /// uncalibrated) the user's own person are read on every call; the samples
-/// are reloaded only when the fingerprint changed. A thresholds or policy
-/// change in the configuration (calibration, `config set`) therefore takes
-/// effect at the next window without any voice evidence changing, and a
-/// forget is never served from a cache.
+/// are reloaded whenever the fingerprint changed, reader-evidence source
+/// meetings moved, or the previous load was degraded/non-cacheable. A
+/// thresholds or policy change in the configuration (calibration, `config set`)
+/// therefore takes effect at the next window without any voice evidence
+/// changing, and a forget or rejected reader sample is never served from cache.
 pub struct LibraryEvidence {
     lib: Library,
     data_dir: Option<PathBuf>,
     model: String,
-    current: Option<Arc<Evidence>>,
+    current: Option<CachedLibraryEvidence>,
+    uncached_generation: u64,
 }
 
 impl LibraryEvidence {
@@ -87,13 +96,14 @@ impl LibraryEvidence {
             data_dir,
             model: model.into(),
             current: None,
+            uncached_generation: 0,
         }
     }
 }
 
 impl EvidenceSource for LibraryEvidence {
     fn current(&mut self) -> Result<Arc<Evidence>> {
-        let fingerprint = evidence_fingerprint(&self.lib)?;
+        let fingerprint = evidence_fingerprint_tolerant(&self.lib)?;
         let config = match &self.data_dir {
             Some(dir) => Some(Config::load_effective(dir)?.0),
             None => None,
@@ -108,28 +118,52 @@ impl EvidenceSource for LibraryEvidence {
             self.lib.self_person()?.map(|p| p.id)
         };
         let forget_fences = forget_fences(&self.lib)?;
-        let cached = self
-            .current
-            .as_ref()
-            .filter(|c| c.fingerprint == fingerprint);
-        if let Some(current) = cached
-            && current.thresholds == thresholds
-            && current.forget_fences == forget_fences
-            && current.me == me
-            && current.allow_uncalibrated_me == allow_uncalibrated_me
-        {
-            return Ok(Arc::clone(current));
-        }
-        let (people, person_ids) = match cached {
-            // Same samples and people; only thresholds, fences or the
+        let reusable = match (&fingerprint, &self.current) {
+            (Some(fp), Some(cached)) => {
+                cached.evidence.fingerprint == *fp
+                    && cached.tracked.reader_sources_current(&self.lib)
+            }
+            _ => false,
+        };
+        if reusable {
+            let cached = self.current.as_ref().expect("reusable cached evidence");
+            if cached.evidence.thresholds == thresholds
+                && cached.evidence.forget_fences == forget_fences
+                && cached.evidence.me == me
+                && cached.evidence.allow_uncalibrated_me == allow_uncalibrated_me
+            {
+                return Ok(Arc::clone(&cached.evidence));
+            }
+            // Same verified samples and people; only thresholds, fences or the
             // uncalibrated-Me policy moved.
-            Some(c) => (c.people.clone(), c.person_ids.clone()),
-            None => (
-                ops::load_person_samples(&self.lib, &self.model)?
-                    .all()
-                    .to_vec(),
-                self.lib.list_people()?.into_iter().map(|p| p.id).collect(),
-            ),
+            let evidence = Arc::new(Evidence {
+                fingerprint: cached.evidence.fingerprint.clone(),
+                people: cached.evidence.people.clone(),
+                thresholds,
+                person_ids: cached.evidence.person_ids.clone(),
+                forget_fences,
+                me,
+                allow_uncalibrated_me,
+            });
+            if let Some(slot) = &mut self.current {
+                slot.evidence = Arc::clone(&evidence);
+            }
+            return Ok(evidence);
+        }
+        self.current = None;
+        let tracked = ops::load_person_samples_tracked(&self.lib, &self.model)?;
+        let people = tracked.samples.all().to_vec();
+        let person_ids = self.lib.list_people()?.into_iter().map(|p| p.id).collect();
+        let retain = fingerprint.is_some() && tracked.cacheable && !tracked.degraded;
+        let fingerprint = match fingerprint {
+            Some(fp) => fp,
+            None => {
+                // Distinct per degraded load so `Driver::refresh` always prunes
+                // session samples when tombstones/people change while a voice
+                // file is unreadable.
+                self.uncached_generation = self.uncached_generation.wrapping_add(1);
+                format!("degraded-{}", self.uncached_generation)
+            }
         };
         let evidence = Arc::new(Evidence {
             fingerprint,
@@ -140,7 +174,12 @@ impl EvidenceSource for LibraryEvidence {
             me,
             allow_uncalibrated_me,
         });
-        self.current = Some(Arc::clone(&evidence));
+        if retain {
+            self.current = Some(CachedLibraryEvidence {
+                evidence: Arc::clone(&evidence),
+                tracked,
+            });
+        }
         Ok(evidence)
     }
 }

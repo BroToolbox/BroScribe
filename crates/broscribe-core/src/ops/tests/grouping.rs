@@ -1630,6 +1630,122 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
 }
 
 #[test]
+fn auto_group_batch_stops_before_overwriting_pending_receipt_and_reopen_restores_profiles() {
+    use std::time::Duration;
+
+    let make_repair_meeting = |id: &str, day: u32| {
+        let mut s1 = spk(1, Some(basis(0)));
+        s1.person_id = Some(pid(ANA));
+        s1.assignment = Assignment::Auto;
+        let mut s2 = spk(2, Some(basis(0)));
+        s2.rejected_person_ids.push(pid(ANA));
+        let mut m = meeting(id, day, vec![s1, s2]);
+        m.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: sid(1),
+            members: vec![sid(2)],
+            origin: GroupOrigin::Auto { score: 0.95 },
+            at: m.created_at,
+        });
+        m
+    };
+
+    let ma = make_repair_meeting(MA, 10);
+    let mb = make_repair_meeting(MB, 11);
+    let (_tmp, lib) = setup(people(), vec![ma, mb]);
+    lib.write(|tx| {
+        for mid_str in [MA, MB] {
+            let weak = crate::schema::Voiceprint {
+                id: format!("vp-weak-{mid_str}"),
+                model: MODEL.into(),
+                dim: basis(0).len(),
+                vector_b64: crate::schema::encode_vector(&basis(0)),
+                source: crate::schema::VoiceprintSource {
+                    kind: crate::schema::VoiceprintKind::Auto,
+                    meeting_id: Some(mid(mid_str)),
+                    sha256: None,
+                    start: 0.0,
+                    end: 5.0,
+                    ranges: Vec::new(),
+                    speaker_id: Some(sid(1)),
+                    speaker_track: Some("t0".into()),
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: crate::schema::Strength::Weak,
+                created_at: crate::schema::now(),
+            };
+            tx.upsert_voiceprints(&pid(ANA), vec![weak])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let prints_before = lib.load_voiceprints(&pid(ANA)).unwrap();
+    let entries = vec![
+        (Some(lib.meeting_dir(&mid(MA)).unwrap()), mid(MA)),
+        (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
+    ];
+
+    // Inject BOTH a pre-rename write failure on MA's voiceprints.json AND a
+    // rollback failure so `.pending-line-merge.json` remains on disk for MA.
+    // Even with `continue_on_error = true`, the batch turn MUST stop before MB
+    // so MB cannot overwrite MA's recovery receipt.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    Library::fail_next_merge_recovery();
+    let turn = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries,
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                4,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(turn.fatal.is_none());
+    assert_eq!(
+        turn.items.len(),
+        1,
+        "batch turn must stop before MB while MA's recovery receipt is pending"
+    );
+    assert!(matches!(
+        &turn.items[0],
+        AutoGroupBatchItem::SkippedError { meeting_id, .. } if meeting_id == &mid(MA)
+    ));
+    assert!(
+        Library::transcript_merge_pending(lib.root()).unwrap(),
+        "MA's recovery receipt must remain intact on disk"
+    );
+    assert_eq!(
+        lib.load_meeting(&mid(MB))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        Some(pid(ANA)),
+        "MB was not touched"
+    );
+    // MA's weak sample is still temporarily missing until recovery runs.
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 1);
+
+    // Reopening a fresh writer recovers MA's pending receipt and restores Ana's
+    // original voiceprints (and also verify non-nesting guard inside a writer).
+    lib.write(|tx| {
+        tx.begin_transcript_merge(&mid(MA))?;
+        let nested = tx.begin_transcript_merge(&mid(MB));
+        assert!(nested.is_err(), "nested merge receipts must be refused");
+        tx.finish_transcript_merge(Ok(()))
+    })
+    .unwrap();
+    assert!(!Library::transcript_merge_pending(lib.root()).unwrap());
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap(), prints_before);
+}
+
+#[test]
 fn auto_group_meetings_batch_tracks_publication_across_render_and_index_failures() {
     use std::time::Duration;
 

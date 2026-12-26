@@ -6199,11 +6199,8 @@ mod tests {
         assert!(queued_centroid_speakers(&lib2).contains(&sid(1)));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn split_line_edit_undo_promotion_and_single_meeting_replay_recover_profiles_on_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn split_and_single_meeting_replay_recovery_and_late_warnings_cross_platform() {
         let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
         let mut m = test_meeting();
         m.recording = Some(available_recording());
@@ -6243,7 +6240,6 @@ mod tests {
             Strength::Confirmed,
         );
         vp.source.set_speaker(&m, sid(1));
-        let vp_id = vp.id.clone();
         lib.write(|tx| {
             tx.upsert_voiceprints(&ana.id, vec![vp.clone()])?;
             let kept = std::collections::BTreeMap::from([identity_checks::saved_voice_entry(
@@ -6259,10 +6255,7 @@ mod tests {
         let prints_before = lib.load_voiceprints(&ana.id).unwrap();
         let kept_before = std::fs::read(&kept_path).unwrap();
         let meeting_before = lib.load_meeting(&m.id).unwrap();
-        let meeting_dir = lib.meeting_dir(&m.id).unwrap();
 
-        // 1) Ordinary write failure before meeting.json rename during split:
-        // voiceprints AND Keep decision are both rolled back cleanly.
         let spec = SplitSegmentSpec {
             split_segment: Some(SegmentSplitPoint {
                 fingerprint: segment_fingerprint(&m.segments[0]),
@@ -6273,31 +6266,34 @@ mod tests {
             target: SplitSpeakerTarget::NewSpeaker,
             fence: None,
         };
-        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // 1) Deterministic pre-rename failure during `split_transcript_line`
+        // AFTER `save_voiceprints` wrote reduced prints: merge recovery rolls
+        // back both `voiceprints.json` and the Keep decision.
+        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
         let err = super::super::with_index(&lib, |tx, idx| {
             split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
-        });
-        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(err.is_err());
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "io");
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
         assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
         assert_eq!(lib.load_meeting(&m.id).unwrap(), meeting_before);
 
-        // 2) Simulated crash after profile + Keep write and before meeting.json rename:
-        // the next library write recovers both voiceprints and Keep decision.
-        lib.write(|tx| {
-            tx.begin_transcript_merge(&m.id)?;
-            let mut empty = prints_before.clone();
-            empty.embeddings.clear();
-            tx.save_voiceprints(&empty)?;
-            identity_checks::clear_sample_kept_checks(tx, &ana.id, &BTreeSet::from([vp_id.clone()]))
-            // Intentionally return Ok without calling finish_transcript_merge
-            // to leave `.pending-line-merge.json` on disk as after a crash.
+        // 2) Real `split_transcript_line` interrupted with a failing rollback
+        // (leaving the real op's `.pending-line-merge.json` on disk as after a
+        // crash): reopening recovers both voiceprints and the Keep decision.
+        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+        crate::Library::fail_next_merge_recovery();
+        let err2 = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
         })
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(err2.code(), "io");
+        assert!(crate::Library::transcript_merge_pending(lib.root()).unwrap());
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
-        assert!(!kept_path.exists());
         lib.write(|_| Ok(())).unwrap();
+        assert!(!crate::Library::transcript_merge_pending(lib.root()).unwrap());
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
         assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
 
@@ -6311,15 +6307,15 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.followup_warnings, ["meeting_save_incomplete"]);
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+        assert!(!kept_path.exists());
         let mut edit = edit.expect("undo receipt retained on late failure");
 
         // 4) Single-meeting non-line-merge replay (Undo of split): pre-rename
-        // failure rolls back restored voiceprints + Keep decision; late failure
-        // retains the published Undo and returns a warning.
-        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let replay_err = edit.replay_checked(&lib, false, || Ok(()));
-        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(replay_err.is_err());
+        // failure rolls back restored voiceprints + Keep decision, and late
+        // failure retains the published Undo and returns a warning.
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
+        let replay_err = edit.replay_checked(&lib, false, || Ok(())).unwrap_err();
+        assert_eq!(replay_err.code(), "io");
         assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
         assert!(!kept_path.exists());
 
@@ -6331,10 +6327,256 @@ mod tests {
         assert_eq!(warning.0, "meeting_save_incomplete");
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
         assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
+    }
 
-        // 5) Clearing a named line (`set_utterance_people`) rolls back withdrawn
-        // line samples when meeting.json fails before rename.
-        let fp = segment_fingerprint(&lib.load_meeting(&m.id).unwrap().segments[0]);
+    #[test]
+    fn post_publish_late_failures_preserve_undo_for_line_edit_ungroup_and_live_undo() {
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m = test_meeting();
+        m.speakers[0].assignment = Assignment::Confirmed;
+        m.speakers[0].person_id = Some(ana.id.clone());
+        m.speakers[0].talk_s = 20.0;
+        m.speaker_groups.push(schema::SpeakerGroup::new(
+            sid(1),
+            [sid(2)],
+            schema::GroupOrigin::User,
+        ));
+        let promo = crate::live_identity::LivePromotion {
+            person_id: ana.id.clone(),
+            decision_ids: vec![1, 2],
+            line_count: 2,
+            required_lines: 2,
+            at: schema::now(),
+        };
+        m.speakers[0].live_promotion = Some(promo.clone());
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m.segments = vec![seg0];
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let fp = segment_fingerprint(&m.segments[0]);
+
+        // 1) `set_utterance_people` (creating a brand-new person) under
+        // FAIL_AFTER_MEETING_JSON keeps its Undo receipt and Undo reverts it.
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (_, line_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m.id,
+                    std::slice::from_ref(&fp),
+                    Some("Synthetic Newcomer"),
+                    "nemo-titanet-large",
+                )
+            })
+        })
+        .unwrap();
+        let mut line_edit = line_edit.expect("line attribution retains Undo on late failure");
+        assert_eq!(lib.load_meeting(&m.id).unwrap().utterance_people.len(), 1);
+        line_edit.replay(&lib, false).unwrap();
+        assert!(lib.load_meeting(&m.id).unwrap().utterance_people.is_empty());
+
+        // 2) `ungroup_speakers` under FAIL_AFTER_MEETING_JSON returns
+        // followup_warnings, retains Undo, and Undo restores the group.
+        let fence = SpeakerFence::of(&lib.load_meeting(&m.id).unwrap());
+        let group_id = lib.load_meeting(&m.id).unwrap().speaker_groups[0]
+            .id
+            .clone();
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (ungroup_out, ungroup_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::ungroup_speakers(tx, idx, &m.id, &group_id, &fence)
+            })
+        })
+        .unwrap();
+        assert_eq!(ungroup_out.followup_warnings, ["meeting_save_incomplete"]);
+        let mut ungroup_edit = ungroup_edit.expect("ungroup retains Undo on late failure");
+        assert!(lib.load_meeting(&m.id).unwrap().speaker_groups.is_empty());
+        ungroup_edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m.id).unwrap().speaker_groups.len(), 1);
+
+        // 3) `undo_live_promotion` under FAIL_AFTER_MEETING_JSON retains Undo
+        // and Undo restores the live promotion.
+        let naming = crate::live_identity::LiveSpeakerNaming {
+            speaker_id: sid(1),
+            promotion: promo,
+        };
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (_, promo_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::undo_live_promotion(tx, idx, &m.id, &naming)
+            })
+        })
+        .unwrap();
+        let mut promo_edit = promo_edit.expect("undo_live_promotion retains Undo on late failure");
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(sid(1))
+                .unwrap()
+                .live_promotion
+                .is_none()
+        );
+        promo_edit.replay(&lib, false).unwrap();
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(sid(1))
+                .unwrap()
+                .live_promotion
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_meeting_replay_preserves_retry_state_after_post_publish_profile_delete_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1) Post-publish `rerender_meetings` failure on Undo: edit m1 + rename
+        // `ana` (who is also referenced by m2) inside one review edit so
+        // `single_meeting_recovery_target()` is Some(m1) and `refresh` is [m2].
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m1 = test_meeting();
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m1.segments = vec![seg0];
+        let mut m2 = test_meeting();
+        m2.id = MeetingId::parse("m-222222").unwrap();
+        m2.speakers[0].assignment = Assignment::Confirmed;
+        m2.speakers[0].person_id = Some(ana.id.clone());
+        let (_tmp, lib) = merge_library(&m1, &[&ana]);
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let fp = segment_fingerprint(&m1.segments[0]);
+
+        let (_, rename_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                let mut renamed = tx.library().load_person(&ana.id)?;
+                renamed.name = "Ana Renamed".into();
+                tx.save_person(&renamed)?;
+                idx.upsert_person(tx, &renamed)?;
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m1.id,
+                    std::slice::from_ref(&fp),
+                    Some(ana.id.as_str()),
+                    "nemo-titanet-large",
+                )
+            })
+        })
+        .unwrap();
+        let mut rename_edit = rename_edit.expect("undo receipt created");
+        let m2_dir = lib.meeting_dir(&m2.id).unwrap();
+
+        // Fail `rerender_meetings(&[m2])` AFTER `m1` and `ana` are published.
+        std::fs::set_permissions(&m2_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = rename_edit.replay(&lib, false);
+        std::fs::set_permissions(&m2_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.is_err(), "post-publish rerender failure must error");
+        assert!(
+            lib.load_meeting(&m1.id)
+                .unwrap()
+                .utterance_people
+                .is_empty(),
+            "m1 was already published before rerender_meetings failed"
+        );
+        assert_eq!(lib.load_person(&ana.id).unwrap().name, "Ana Example");
+
+        // Retrying Undo succeeds (proving `retrying = true` survived) and Redo works.
+        rename_edit.replay(&lib, false).unwrap();
+        assert!(
+            std::fs::read_to_string(m2_dir.join(crate::paths::MEETING_MD))
+                .unwrap()
+                .contains("Ana Example")
+        );
+        rename_edit.replay(&lib, true).unwrap();
+        assert_eq!(lib.load_person(&ana.id).unwrap().name, "Ana Renamed");
+        assert_eq!(lib.load_meeting(&m1.id).unwrap().utterance_people.len(), 1);
+
+        // 2) Post-publish `delete_person_dir_listed` failure on single-meeting
+        // replay: clear `m1` and delete existing person `bia` in one review edit.
+        let bia = schema::Person::new(pid("p-b2b2b2"), "Bia Example");
+        lib.write(|tx| tx.save_person(&bia)).unwrap();
+        super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m1.id,
+                std::slice::from_ref(&fp),
+                Some(bia.id.as_str()),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+        let (_, delete_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m1.id,
+                    std::slice::from_ref(&fp),
+                    None,
+                    "nemo-titanet-large",
+                )?;
+                tx.delete_person_dir_listed(&bia.id, &[])?;
+                idx.remove_person(tx, &bia.id)?;
+                Ok(())
+            })
+        })
+        .unwrap();
+        let mut delete_edit = delete_edit.expect("delete receipt created");
+        // Undo restores `bia` and the line attribution cleanly.
+        delete_edit.replay(&lib, false).unwrap();
+        let bia_dir = lib.person_dir(&bia.id);
+        assert!(bia_dir.exists());
+
+        // Deny unlink inside `bia_dir` so `delete_person_dir_listed` fails AFTER
+        // `m1/meeting.json` is already published on Redo.
+        std::fs::set_permissions(&bia_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = delete_edit.replay(&lib, true);
+        std::fs::set_permissions(&bia_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            err.is_err(),
+            "post-publish profile deletion failure must error"
+        );
+        assert!(
+            lib.load_meeting(&m1.id)
+                .unwrap()
+                .utterance_people
+                .is_empty(),
+            "m1 was already published before delete_person_dir_listed failed"
+        );
+        assert!(bia_dir.exists(), "bia profile still awaits retry");
+
+        // Retrying Redo succeeds (proving `retrying = true` survived) and Undo restores both.
+        delete_edit.replay(&lib, true).unwrap();
+        assert!(!bia_dir.exists(), "retry finished deleting bia profile");
+        assert!(lib.load_person(&bia.id).is_err());
+
+        delete_edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m1.id).unwrap().utterance_people.len(), 1);
+        assert!(lib.load_person(&bia.id).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_rename_meeting_dir_errors_roll_back_line_edit_and_undo_promotion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m = test_meeting();
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m.segments = vec![seg0];
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let meeting_dir = lib.meeting_dir(&m.id).unwrap();
+        let fp = segment_fingerprint(&m.segments[0]);
+
+        // Clearing a named line rolls back withdrawn line samples on pre-rename failure.
         let mut m_line = lib.load_meeting(&m.id).unwrap();
         m_line.utterance_people.push(UtterancePerson {
             track: fp.track.clone(),
@@ -6359,7 +6601,7 @@ mod tests {
         line_vp.id = "vp-line-keep".into();
         lib.write(|tx| {
             tx.save_meeting(&m_line)?;
-            tx.upsert_voiceprints(&ana.id, vec![line_vp.clone()])
+            tx.upsert_voiceprints(&ana.id, vec![line_vp])
         })
         .unwrap();
         let prints_with_line = lib.load_voiceprints(&ana.id).unwrap();
@@ -6368,11 +6610,10 @@ mod tests {
             super::super::set_utterance_people(tx, idx, &m.id, &[fp], None, "nemo-titanet-large")
         });
         std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(clear_err.is_err());
+        assert_eq!(clear_err.unwrap_err().code(), "io");
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_with_line);
 
-        // 6) `undo_live_promotion` rolls back withdrawn LiveConfirmation samples
-        // when meeting.json fails before rename.
+        // `undo_live_promotion` rolls back withdrawn LiveConfirmation samples on pre-rename failure.
         let promo = crate::live_identity::LivePromotion {
             person_id: ana.id.clone(),
             decision_ids: vec![1, 2],
@@ -6409,7 +6650,7 @@ mod tests {
             super::super::undo_live_promotion(tx, idx, &m.id, &naming)
         });
         std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(undo_promo_err.is_err());
+        assert_eq!(undo_promo_err.unwrap_err().code(), "io");
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_with_live);
     }
 

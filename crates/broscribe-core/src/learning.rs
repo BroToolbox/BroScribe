@@ -603,6 +603,19 @@ pub fn request_all_with_search(
 /// hasher: deterministic, and never holds a whole library's evidence in
 /// memory.
 pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
+    evidence_fingerprint_inner(lib, true)
+        .map(|fp| fp.expect("strict evidence fingerprint always succeeds when Ok"))
+}
+
+/// Like [`evidence_fingerprint`], returning `Ok(None)` when an individual
+/// optional `voiceprints.json` file cannot be opened or read so tolerant
+/// callers can bypass caching and run a degraded load instead of aborting.
+/// Directory discovery failures still return `Err`.
+pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<Option<String>> {
+    evidence_fingerprint_inner(lib, false)
+}
+
+fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<Option<String>> {
     use sha2::{Digest, Sha256};
     let dir = lib.people_dir();
     let mut ids: Vec<String> = match fs::read_dir(&dir) {
@@ -619,13 +632,22 @@ pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
         let person = dir.join(&id);
         all.update(id.as_bytes());
         all.update([u8::from(person.join(paths::PERSON_MD).is_file())]);
-        match hash_file(&person.join(paths::VOICEPRINTS_JSON))? {
-            Some(digest) => all.update(digest),
-            None => all.update(b"-"),
+        match hash_file(&person.join(paths::VOICEPRINTS_JSON)) {
+            Ok(Some(digest)) => all.update(digest),
+            Ok(None) => all.update(b"-"),
+            Err(error) if !strict => {
+                tracing::warn!(
+                    person = %id,
+                    code = error.code(),
+                    "skipping unreadable voiceprints file while fingerprinting evidence"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
         all.update([0]);
     }
-    Ok(crate::schema::hex(&all.finalize()))
+    Ok(Some(crate::schema::hex(&all.finalize())))
 }
 
 /// SHA-256 of the file at `path`, streamed in fixed-size blocks; `None`

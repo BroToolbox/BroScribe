@@ -683,6 +683,10 @@ pub struct PeopleSamples {
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
     confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
     weak_meeting: Vec<Vec<Option<MeetingId>>>,
+    /// True when any profile or sample was skipped during loading due to a
+    /// read/parse/owner-mismatch/decode error; suppresses new automatic
+    /// promotions while still allowing saving and suggestions.
+    degraded: bool,
 }
 
 impl PeopleSamples {
@@ -691,11 +695,19 @@ impl PeopleSamples {
         &self.people
     }
 
+    /// Whether one or more profiles or samples were skipped during loading.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
     /// Evaluation pool excluding all evidence from the held-out meeting,
     /// including confirmed hints and enrollment derived from that meeting.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_benchmark(&self, meeting: &MeetingId) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            degraded: self.degraded,
+            ..Self::default()
+        };
         for (i, person) in self.people.iter().enumerate() {
             let mut samples = PersonSamples {
                 person_id: person.person_id.clone(),
@@ -982,6 +994,7 @@ pub struct TrackedPeopleSamples {
     pub samples: PeopleSamples,
     pub reader_sources: Vec<(MeetingId, ReaderSourceSnapshot)>,
     pub cacheable: bool,
+    pub degraded: bool,
 }
 
 impl TrackedPeopleSamples {
@@ -989,7 +1002,7 @@ impl TrackedPeopleSamples {
     /// the exact same candidate folders and `meeting.json` file versions,
     /// using at most one directory scan total and zero `meeting.json` parses.
     pub fn reader_sources_current(&self, lib: &Library) -> bool {
-        if !self.cacheable {
+        if !self.cacheable || self.degraded {
             return false;
         }
         if self.reader_sources.is_empty() {
@@ -1065,7 +1078,7 @@ fn load_person_samples_inner(
 
     let mut profiles: Vec<LoadedProfile> = Vec::new();
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut skipped_error = false;
+    let mut degraded = false;
     for person in lib.list_people()? {
         let mut vps = match lib.load_voiceprints(&person.id) {
             Ok(vps) => vps,
@@ -1075,13 +1088,15 @@ fn load_person_samples_inner(
                     code = error.code(),
                     "skipping unreadable voiceprints profile"
                 );
-                skipped_error = true;
+                degraded = true;
                 continue;
             }
             Err(error) => return Err(error),
         };
-        if !voiceprints_match(&person.id, &vps) {
-            skipped_error = true;
+        if strict {
+            validate_voiceprints_owner(&person.id, &vps)?;
+        } else if !voiceprints_match(&person.id, &vps) {
+            degraded = true;
             continue;
         }
         vps.embeddings.retain(|vp| vp.model == model);
@@ -1117,7 +1132,7 @@ fn load_person_samples_inner(
     } else {
         Vec::new()
     };
-    let mut cacheable = track_sources && !skipped_error;
+    let mut cacheable = track_sources && !degraded;
     if let Some(meeting) = current
         && let Some(refs) = reader_checks.remove(&meeting.id)
     {
@@ -1214,6 +1229,7 @@ fn load_person_samples_inner(
                         code = error.code(),
                         "skipping unreadable voice sample"
                     );
+                    degraded = true;
                     cacheable = false;
                     continue;
                 }
@@ -1255,10 +1271,12 @@ fn load_person_samples_inner(
             out.weak_meeting.push(weak_meeting);
         }
     }
+    out.degraded = degraded;
     Ok(TrackedPeopleSamples {
         samples: out,
         reader_sources,
-        cacheable,
+        cacheable: cacheable && !degraded,
+        degraded,
     })
 }
 
@@ -1341,6 +1359,20 @@ fn speaker_centroid(meeting: &Meeting, id: SpeakerId, model: &str) -> Result<Opt
     }
 }
 
+/// Suppresses new or replacement automatic promotions when the voice pool is
+/// degraded (downgrading to `Suggested` so a missing competitor cannot turn an
+/// uncertain match into a saved auto-name or weak sample).
+fn apply_degraded_policy(
+    mut res: Resolution,
+    degraded: bool,
+    current_auto: Option<&PersonId>,
+) -> Resolution {
+    if degraded && res.assignment == Assignment::Auto && res.person_id.as_ref() != current_auto {
+        res.assignment = Assignment::Suggested;
+    }
+    res
+}
+
 /// Decodes `speaker_id`'s `model` centroid, resolves it against `load` (or
 /// [`Resolution::none`] when it has no usable centroid), and applies the
 /// guarded resolution to `meeting`.
@@ -1355,12 +1387,16 @@ fn resolve_voice_of(
     let res = match speaker_centroid(meeting, speaker_id, model)? {
         Some(c) => {
             let (people, roster) = load(meeting)?;
-            identity::resolve_voice_entries(
-                &c,
-                people.for_meeting_entries(&meeting.id),
-                rejected,
-                thresholds,
-                Some(&roster),
+            apply_degraded_policy(
+                identity::resolve_voice_entries(
+                    &c,
+                    people.for_meeting_entries(&meeting.id),
+                    rejected,
+                    thresholds,
+                    Some(&roster),
+                    None,
+                ),
+                people.is_degraded(),
                 None,
             )
         }
@@ -1538,14 +1574,18 @@ fn resolve_meeting_with_filter(
         let Some(centroid) = identity::usable_vector(&c.vector_b64, c.dim)? else {
             continue;
         };
-        let res = identity::resolve_voice_entries(
-            &centroid,
-            pool.clone(),
-            group_rejections
-                .get(&s.id)
-                .unwrap_or(&s.rejected_person_ids),
-            thresholds,
-            roster,
+        let res = apply_degraded_policy(
+            identity::resolve_voice_entries(
+                &centroid,
+                pool.clone(),
+                group_rejections
+                    .get(&s.id)
+                    .unwrap_or(&s.rejected_person_ids),
+                thresholds,
+                roster,
+                auto_person(s),
+            ),
+            people.is_degraded(),
             auto_person(s),
         );
         let before = SpeakerState::of(s);
@@ -1600,12 +1640,16 @@ pub fn resolve_rejected_kept(
         }
         let res = match speaker_centroid(meeting, id, model)? {
             // Its current person is rejected: any name it gets is new.
-            Some(c) => identity::resolve_voice_entries(
-                &c,
-                pool.clone(),
-                &rejected,
-                thresholds,
-                roster,
+            Some(c) => apply_degraded_policy(
+                identity::resolve_voice_entries(
+                    &c,
+                    pool.clone(),
+                    &rejected,
+                    thresholds,
+                    roster,
+                    None,
+                ),
+                people.is_degraded(),
                 None,
             ),
             None => Resolution::none(),
@@ -1693,13 +1737,17 @@ pub fn voice_matches(
     };
     let pool = people.filtered_entries(filter);
     let ranked = identity::rank_entries(&centroid, pool.clone(), &rejected, roster, thresholds);
-    let likely = identity::resolve_voice_with_ranked(
-        &centroid,
-        &ranked,
-        pool,
-        &rejected,
-        thresholds,
-        roster,
+    let likely = apply_degraded_policy(
+        identity::resolve_voice_with_ranked(
+            &centroid,
+            &ranked,
+            pool,
+            &rejected,
+            thresholds,
+            roster,
+            auto_person(speaker),
+        ),
+        people.is_degraded(),
         auto_person(speaker),
     )
     .assignment
@@ -2628,18 +2676,9 @@ pub fn reject_suggestion(
     // Explicitly repeating an already-recorded rejection idempotently cleans up
     // any weak sample an earlier interrupted save left behind on `rejected`.
     let mut vps = lib.load_own_voiceprints(&rejected)?;
-    let auto_id = unique_weak_sample_id(&meeting, speaker_id, &rejected)?;
-    let before_len = vps.embeddings.len();
-    let mut dropped_models = BTreeSet::new();
-    vps.embeddings.retain(|e| {
-        let keep = e.strength != Strength::Weak
-            || !sample_of_speaker(e, &meeting, speaker_id, auto_id.as_ref());
-        if !keep {
-            dropped_models.insert(e.model.clone());
-        }
-        keep
-    });
-    if vps.embeddings.len() != before_len {
+    let (removed, dropped_models, _) =
+        filter_meeting_samples(&mut vps, &meeting, speaker_id, true)?;
+    if removed > 0 {
         let revision = TranscriptRevision::capture(&meeting)?;
         for m in dropped_models {
             learning::request_for_publication(tx, &m, &revision)?;
@@ -5199,7 +5238,7 @@ fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
     }
     for id in identity_checks::active_person_ids(lib)? {
         let own = read_mark(&tombstone_path(lib.root(), id.as_str()))?;
-        if own.is_some_and(|own| forget(&own).eq(forget(mark))) {
+        if own.is_some_and(|own| forget(&own).eq(forget(mark))) && lib.load_person(&id).is_ok() {
             return Ok(true);
         }
     }
@@ -5924,18 +5963,18 @@ fn unusable_sample(vp: &Voiceprint) -> Option<bool> {
 /// (readable). Changes nothing and creates nothing.
 pub fn identity_check(lib: &Library) -> Result<IdentityCheck> {
     let mut out = IdentityCheck::default();
-    for id in identity_checks::active_person_ids(lib)? {
-        let vps = match lib.load_voiceprints(&id) {
-            Ok(vps) if vps.person_id == id => vps,
+    for person in lib.list_people()? {
+        let vps = match lib.load_voiceprints(&person.id) {
+            Ok(vps) if vps.person_id == person.id => vps,
             _ => {
-                out.unreadable_voiceprints.push(id);
+                out.unreadable_voiceprints.push(person.id);
                 continue;
             }
         };
         out.people += 1;
         out.samples += vps.embeddings.len();
         let mut bad = UnusableSamples {
-            person_id: id,
+            person_id: person.id,
             undecodable: 0,
             non_finite: 0,
         };
@@ -5993,9 +6032,9 @@ pub fn repair_identity_with_search(
             .map(|target| (target.person.clone(), Some(target.revision.as_str())))
             .collect()
     } else {
-        identity_checks::active_person_ids(&lib)?
+        lib.list_people()?
             .into_iter()
-            .map(|id| (id, None))
+            .map(|person| (person.id, None))
             .collect()
     };
     for (person, expected) in candidates {
@@ -6653,15 +6692,13 @@ fn unique_weak_sample_id(
     Ok(Some(target.id))
 }
 
-fn drop_meeting_samples_detailed(
-    tx: &mut WriteTx<'_>,
-    person: &PersonId,
+fn filter_meeting_samples(
+    vps: &mut Voiceprints,
     meeting: &Meeting,
     speaker: SpeakerId,
     weak_only: bool,
 ) -> Result<(usize, BTreeSet<String>, BTreeSet<String>)> {
-    let mut vps = tx.library().load_own_voiceprints(person)?;
-    let auto_id = unique_weak_sample_id(meeting, speaker, person)?;
+    let auto_id = unique_weak_sample_id(meeting, speaker, &vps.person_id)?;
     let n = vps.embeddings.len();
     let mut models = BTreeSet::new();
     let mut removed_ids = BTreeSet::new();
@@ -6674,7 +6711,19 @@ fn drop_meeting_samples_detailed(
         }
         keep
     });
-    let removed = n.saturating_sub(vps.embeddings.len());
+    Ok((n.saturating_sub(vps.embeddings.len()), models, removed_ids))
+}
+
+fn drop_meeting_samples_detailed(
+    tx: &mut WriteTx<'_>,
+    person: &PersonId,
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    weak_only: bool,
+) -> Result<(usize, BTreeSet<String>, BTreeSet<String>)> {
+    let mut vps = tx.library().load_own_voiceprints(person)?;
+    let (removed, models, removed_ids) =
+        filter_meeting_samples(&mut vps, meeting, speaker, weak_only)?;
     if removed > 0 {
         tx.save_voiceprints(&vps)?;
     }
@@ -6729,9 +6778,9 @@ pub fn migrate_sample_speakers(
     };
     let meeting = &*meeting;
     let mut changed = 0;
-    for person_id in identity_checks::active_person_ids(tx.library())? {
-        let mut vps = tx.library().load_voiceprints(&person_id)?;
-        if !voiceprints_match(&person_id, &vps) {
+    for person in tx.library().list_people()? {
+        let mut vps = tx.library().load_voiceprints(&person.id)?;
+        if !voiceprints_match(&person.id, &vps) {
             continue;
         }
         let mut dirty = false;
@@ -6746,7 +6795,7 @@ pub fn migrate_sample_speakers(
             let speaker = e.source.speaker_id.and_then(&new_speaker);
             if e.source.kind == VoiceprintKind::LiveConfirmation
                 && !speaker.and_then(|id| meeting.speaker(id)).is_some_and(|s| {
-                    s.assignment == Assignment::Confirmed && s.named_person() == Some(&person_id)
+                    s.assignment == Assignment::Confirmed && s.named_person() == Some(&person.id)
                 })
             {
                 relearn.insert(e.model.clone());
@@ -6757,7 +6806,7 @@ pub fn migrate_sample_speakers(
                 changed += 1;
             }
             let auto_named = |s: &schema::Speaker| {
-                s.assignment == Assignment::Auto && s.person_id.as_ref() == Some(&person_id)
+                s.assignment == Assignment::Auto && s.person_id.as_ref() == Some(&person.id)
             };
             if e.source.kind == VoiceprintKind::Auto
                 && e.strength == Strength::Weak

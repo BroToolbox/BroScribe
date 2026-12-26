@@ -427,12 +427,15 @@ pub fn set_utterance_people(
         let revision = TranscriptRevision::capture(&meeting)?;
         let _ = withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
         mark_generated_stale(&mut meeting);
-        meeting.updated_at = schema::now();
-        tx.save_meeting(&meeting)?;
-        if let Some((p, true)) = &new_person {
-            index.upsert_person(tx, p)?;
+        let _ = super::publish_and_index(tx, index, &mut meeting)?;
+        if let Some((p, true)) = &new_person
+            && let Err(error) = index.upsert_person(tx, p)
+        {
+            tracing::warn!(
+                code = error.code(),
+                "line attribution saved; person index refresh failed"
+            );
         }
-        index.upsert_meeting(tx, &meeting)?;
         Ok(meeting)
     })();
     tx.finish_transcript_merge(result)

@@ -845,6 +845,9 @@ pub struct UngroupOutcome {
     /// automatically again.
     pub not_same_added: Vec<[SpeakerId; 2]>,
     pub grouping_revision: String,
+    /// The ungrouping is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Unmerge: removes group `group_id` (e.g. `G2`, case-insensitive) of a
@@ -883,12 +886,13 @@ pub fn ungroup_speakers(
     let result = (|| {
         let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
         mark_grouping_stale(&mut meeting);
-        save_and_index(tx, index, &mut meeting)?;
+        let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(UngroupOutcome {
             meeting_id: meeting_id.clone(),
             group,
             not_same_added,
             grouping_revision: meeting.grouping_revision(),
+            followup_warnings,
         })
     })();
     tx.finish_transcript_merge(result)
@@ -1103,6 +1107,20 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
                     items: results,
                     fatal: Some(error),
                     fatal_committed: committed.map(|(_, revision)| revision),
+                });
+            }
+        }
+        // Stop the batch turn if an un-rolled-back or uncleaned merge recovery
+        // receipt remains on disk (or its absence cannot be verified) so a
+        // later meeting cannot overwrite it; a fresh writer will recover first.
+        match crate::Library::transcript_merge_pending(tx.root()) {
+            Ok(false) => {}
+            Ok(true) => break,
+            Err(error) => {
+                return Ok(AutoGroupBatchTurn {
+                    items: results,
+                    fatal: Some(error),
+                    fatal_committed: None,
                 });
             }
         }

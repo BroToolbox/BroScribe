@@ -2357,7 +2357,7 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         &m,
         &basis(0),
         0.0,
-        2.0,
+        1.0,
         VoiceprintKind::Captions,
         Strength::Confirmed,
     );
@@ -2367,8 +2367,8 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         MODEL,
         &m,
         &basis(0),
+        1.0,
         2.0,
-        4.0,
         VoiceprintKind::UiActivity,
         Strength::Confirmed,
     );
@@ -2383,6 +2383,17 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         )
     })
     .unwrap();
+    // Positive control: before rejection, BOTH Confirmed reader samples load
+    // for another meeting.
+    assert_eq!(
+        load_person_samples(&lib, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))[0]
+            .confirmed
+            .len(),
+        2,
+        "both caption and activity samples must be eligible before rejection"
+    );
 
     with_index(&lib, |tx, idx| {
         reject_suggestion(tx, idx, &m.id, sid(1), Some(ANA), MODEL, None)
@@ -2435,7 +2446,7 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         &gm,
         &basis(0),
         0.0,
-        2.0,
+        1.0,
         VoiceprintKind::Captions,
         Strength::Confirmed,
     );
@@ -2445,8 +2456,8 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         MODEL,
         &gm,
         &basis(0),
+        1.0,
         2.0,
-        4.0,
         VoiceprintKind::UiActivity,
         Strength::Confirmed,
     );
@@ -2458,6 +2469,15 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
     );
     lib2.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![g_auto, g_caption, g_activity]))
         .unwrap();
+    assert_eq!(
+        load_person_samples(&lib2, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))[0]
+            .confirmed
+            .len(),
+        2,
+        "both grouped caption and activity samples must be eligible before rejection"
+    );
     with_index(&lib2, |tx, idx| {
         group_speakers(
             tx,
@@ -2676,6 +2696,44 @@ fn reject_and_group_remove_weak_samples_before_late_failures_and_repeat_cleans_o
     );
     assert!(
         load_person_samples(&lib4, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    let (_tmp4b, lib4b, m4b) = make_auto_lib(true);
+    {
+        let conn = rusqlite::Connection::open(Index::path(lib4b.root())).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+        )
+        .unwrap();
+    }
+    let gout4b = with_index(&lib4b, |tx, idx| {
+        group_speakers(
+            tx,
+            idx,
+            &m4b.id,
+            sid(1),
+            &[sid(2)],
+            GroupOrigin::User,
+            &SpeakerFence::of(&m4b),
+            MODEL,
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(gout4b.followup_warnings, ["index_refresh_failed"]);
+    assert!(
+        lib4b
+            .load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    assert!(
+        load_person_samples(&lib4b, MODEL)
             .unwrap()
             .for_meeting(&mid(MB))
             .is_empty()
@@ -6150,6 +6208,14 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
     .unwrap();
 
     let samples = load_person_samples(&lib, MODEL).unwrap();
+    assert!(
+        samples.is_degraded(),
+        "skipped mismatched-owner profile must mark pool degraded"
+    );
+    assert!(
+        load_person_samples_strict(&lib, MODEL).is_err(),
+        "strict loader must refuse mismatched-owner profile"
+    );
     let for_ma = samples.for_meeting(&mid(MA));
     let sample_people: BTreeSet<&PersonId> = for_ma.iter().map(|p| &p.person_id).collect();
     assert!(!sample_people.contains(&bia));
@@ -6173,8 +6239,20 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
         )
     })
     .unwrap();
-    assert_eq!(outcome.after.assignment, Assignment::Auto);
-    assert_eq!(outcome.after.person_id, Some(cai));
+    assert_eq!(
+        outcome.after.assignment,
+        Assignment::Suggested,
+        "degraded pool must downgrade new automatic promotion to Suggested"
+    );
+    assert_eq!(outcome.after.person_id, Some(cai.clone()));
+    assert!(
+        !lib.load_voiceprints(&cai)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|v| v.strength == Strength::Weak),
+        "downgraded suggestion must not teach a weak Auto sample"
+    );
 }
 
 #[test]
@@ -6250,8 +6328,10 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
     .unwrap();
 
     // Tolerant loader skips Bia's unreadable file and Cai's undecodable sample,
-    // still ranking Cai's valid sample, and marks tracked loads not cacheable.
+    // still ranking Cai's valid sample, and marks tracked loads degraded & not cacheable.
     let tracked = load_person_samples_tracked(&lib, MODEL).unwrap();
+    assert!(tracked.degraded);
+    assert!(tracked.samples.is_degraded());
     assert!(!tracked.cacheable, "skipped profile/sample must not cache");
     assert!(!tracked.reader_sources_current(&lib));
     let for_ma = tracked.samples.for_meeting(&mid(MA));
@@ -6263,13 +6343,15 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
     assert!(load_person_samples_strict(&lib, MODEL).is_err());
 
     // Removing Bia's corrupt file still leaves Cai's malformed sample: tolerant
-    // succeeds with cacheable=false, while strict still refuses.
+    // succeeds with degraded=true & cacheable=false, while strict still refuses.
     std::fs::remove_file(lib.person_dir(&bia).join(crate::paths::VOICEPRINTS_JSON)).unwrap();
     let tracked = load_person_samples_tracked(&lib, MODEL).unwrap();
+    assert!(tracked.degraded);
     assert!(!tracked.cacheable, "malformed sample must not cache");
     assert!(load_person_samples_strict(&lib, MODEL).is_err());
 
-    // Put Bia's corrupt file back and confirm unconfirm + reject succeed.
+    // Put Bia's corrupt file back and confirm unconfirm + reject succeed,
+    // downgrading Cai to Suggested without teaching a weak Auto sample.
     std::fs::write(
         lib.person_dir(&bia).join(crate::paths::VOICEPRINTS_JSON),
         "{not valid json",
@@ -6293,8 +6375,15 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
         )
     })
     .unwrap();
-    assert_eq!(outcome.after.assignment, Assignment::Auto);
+    assert_eq!(outcome.after.assignment, Assignment::Suggested);
     assert_eq!(outcome.after.person_id, Some(cai.clone()));
+    assert!(
+        !lib.load_voiceprints(&cai)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|v| v.strength == Strength::Weak)
+    );
 
     let rejected = with_index(&lib, |tx, index| {
         reject_suggestion(
@@ -6312,23 +6401,161 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
 }
 
 #[test]
-fn id_only_person_sweeps_do_not_parse_person_md_files() {
+fn degraded_voice_pool_suppresses_auto_promotion_for_close_pair_and_recovers_after_repair() {
+    let ana = pid(ANA);
+    let bia = pid(BIA);
+    // Unit vectors giving exact cosines against basis(0): Ana = 0.91, Bia = 0.89.
+    let unit_cos = |cos: f32| {
+        let mut v = vec![0.0_f32; DIM];
+        v[0] = cos;
+        v[1] = (1.0 - cos * cos).sqrt();
+        v
+    };
+    let v_ana = unit_cos(0.91);
+    let v_bia = unit_cos(0.89);
+    let thresholds = Thresholds {
+        suggest: Some(0.70),
+        auto_name: Some(0.80),
+        margin: Some(0.10),
+        ..Default::default()
+    };
+
+    let m = meeting(MA, 2, vec![spk(1, Some(basis(0)))]);
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(ana.clone(), "Ana Example"), vec![v_ana]),
+            (Person::new(bia.clone(), "Bia Example"), vec![v_bia]),
+        ],
+        vec![m.clone()],
+    );
+
+    // 1) Healthy close pair (0.91 vs 0.89, margin 0.02 < 0.10): Suggested, not Auto.
+    let healthy = load_person_samples(&lib, MODEL).unwrap();
+    assert!(!healthy.is_degraded());
+    let mut r1 = m.clone();
+    resolve_meeting(&mut r1, MODEL, &healthy, Some(&thresholds), None).unwrap();
+    assert_eq!(
+        r1.speaker(sid(1)).unwrap().assignment,
+        Assignment::Suggested
+    );
+    assert_eq!(
+        r1.speaker(sid(1))
+            .unwrap()
+            .suggestion
+            .as_ref()
+            .map(|s| &s.person_id),
+        Some(&ana)
+    );
+
+    // 2) Corrupt competitor Bia: Ana alone scores 0.91 >= 0.80 with infinite
+    // margin, yet degraded evidence suppresses Auto promotion and weak learning.
+    let bia_vp_path = lib.person_dir(&bia).join(crate::paths::VOICEPRINTS_JSON);
+    let bia_vp_saved = std::fs::read(&bia_vp_path).unwrap();
+    std::fs::write(&bia_vp_path, "{corrupt json").unwrap();
+
+    let degraded = load_person_samples(&lib, MODEL).unwrap();
+    assert!(degraded.is_degraded());
+    let mut r2 = m.clone();
+    let changes = resolve_meeting(&mut r2, MODEL, &degraded, Some(&thresholds), None).unwrap();
+    assert_eq!(
+        r2.speaker(sid(1)).unwrap().assignment,
+        Assignment::Suggested
+    );
+    assert_eq!(
+        r2.speaker(sid(1))
+            .unwrap()
+            .suggestion
+            .as_ref()
+            .map(|s| &s.person_id),
+        Some(&ana)
+    );
+    lib.write(|tx| sync_weak_samples(tx, &r2, &changes))
+        .unwrap();
+    assert!(
+        !lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|v| v.strength == Strength::Weak),
+        "degraded resolution must not teach weak Auto samples"
+    );
+
+    // 3) Repair Bia: healthy pool restores normal behavior (0.91 vs 0.89 stays
+    // Suggested, while an uncontested clear match on basis(2) promotes to Auto).
+    std::fs::write(&bia_vp_path, bia_vp_saved).unwrap();
+    let repaired = load_person_samples(&lib, MODEL).unwrap();
+    assert!(!repaired.is_degraded());
+    let mut r3 = m.clone();
+    resolve_meeting(&mut r3, MODEL, &repaired, Some(&thresholds), None).unwrap();
+    assert_eq!(
+        r3.speaker(sid(1)).unwrap().assignment,
+        Assignment::Suggested
+    );
+
+    let cai = pid(CAI);
+    let clear_vp = Voiceprint {
+        id: "vp-cai-clear".into(),
+        model: MODEL.into(),
+        dim: DIM,
+        vector_b64: schema::encode_vector(&basis(2)),
+        source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: schema::now(),
+    };
+    lib.write(|tx| {
+        tx.save_person(&Person::new(cai.clone(), "Cai Example"))?;
+        tx.upsert_voiceprints(&cai, vec![clear_vp])
+    })
+    .unwrap();
+    let repaired_full = load_person_samples(&lib, MODEL).unwrap();
+    assert!(!repaired_full.is_degraded());
+    let mut r4 = meeting(MB, 3, vec![spk(1, Some(basis(2)))]);
+    resolve_meeting(&mut r4, MODEL, &repaired_full, Some(&thresholds), None).unwrap();
+    assert_eq!(r4.speaker(sid(1)).unwrap().assignment, Assignment::Auto);
+    assert_eq!(r4.speaker(sid(1)).unwrap().person_id.as_ref(), Some(&cai));
+}
+
+#[test]
+fn forget_fences_and_legacy_voice_mark_respect_metadata_eligibility() {
     let ana = pid(ANA);
     let bia = pid(BIA);
     let cai = pid(CAI);
+    let bad_yaml = PersonId::parse("p-e5e5e5").unwrap();
+    let wrong_id = PersonId::parse("p-f6f6f6").unwrap();
     let mut m = meeting(MA, 2, vec![spk(1, Some(basis(0)))]);
     m.speakers[0].assignment = Assignment::Confirmed;
     m.speakers[0].person_id = Some(ana.clone());
     let (_tmp, lib) = setup(
         vec![
-            (Person::new(ana.clone(), "Ana Example"), vec![basis(0)]),
+            (Person::new(ana.clone(), "Ana Example"), vec![]),
             (Person::new(bia.clone(), "Bia Example"), vec![basis(1)]),
             (Person::new(cai.clone(), "Cai Example"), vec![]),
+            (Person::new(bad_yaml.clone(), "Bad Yaml"), vec![]),
+            (Person::new(wrong_id.clone(), "Wrong Id"), vec![]),
         ],
-        vec![m],
+        vec![m.clone()],
     );
-    let bad = Voiceprint {
-        id: "vp-bad-sweeps".into(),
+
+    // Seed real meeting-linked samples on valid Ana and on the two invalid folders,
+    // plus unusable samples on valid Bia and on the two invalid folders.
+    let make_meeting_vp = |owner: &PersonId, id: &str| {
+        let mut p = new_voiceprint(
+            owner,
+            MODEL,
+            &m,
+            &basis(0),
+            0.0,
+            2.0,
+            VoiceprintKind::Confirmation,
+            Strength::Confirmed,
+        );
+        p.id = id.into();
+        p.source.set_speaker(&m, sid(1));
+        p
+    };
+    let make_bad_vp = |id: &str| Voiceprint {
+        id: id.into(),
         model: MODEL.into(),
         dim: DIM,
         vector_b64: "!!!bad!!!".into(),
@@ -6337,32 +6564,103 @@ fn id_only_person_sweeps_do_not_parse_person_md_files() {
         strength: Strength::Confirmed,
         created_at: schema::now(),
     };
-    lib.write(|tx| tx.upsert_voiceprints(&bia, vec![bad]))
-        .unwrap();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(&ana, vec![make_meeting_vp(&ana, "vp-ana-meeting")])?;
+        tx.upsert_voiceprints(&bia, vec![make_bad_vp("vp-bia-bad")])?;
+        tx.upsert_voiceprints(
+            &bad_yaml,
+            vec![
+                make_meeting_vp(&bad_yaml, "vp-bad-yaml-meeting"),
+                make_bad_vp("vp-bad-yaml-bad"),
+            ],
+        )?;
+        tx.upsert_voiceprints(
+            &wrong_id,
+            vec![
+                make_meeting_vp(&wrong_id, "vp-wrong-id-meeting"),
+                make_bad_vp("vp-wrong-id-bad"),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let bad_yaml_vp_before = lib.load_voiceprints(&bad_yaml).unwrap();
+    let wrong_id_vp_before = lib.load_voiceprints(&wrong_id).unwrap();
 
-    // Seed a legacy voice-only tombstone matching Ana's ID tombstone.
-    let mark = "2026-01-01T00:00:00+00:00 deadbeef\n";
+    // Corrupt bad_yaml's person.md and rewrite wrong_id's person.md with Ana's internal ID.
+    std::fs::write(
+        lib.person_dir(&bad_yaml).join(crate::paths::PERSON_MD),
+        "---\nunterminated frontmatter",
+    )
+    .unwrap();
+    let ana_md =
+        std::fs::read_to_string(lib.person_dir(&ana).join(crate::paths::PERSON_MD)).unwrap();
+    std::fs::write(
+        lib.person_dir(&wrong_id).join(crate::paths::PERSON_MD),
+        ana_md,
+    )
+    .unwrap();
+
+    // Legacy tombstones: non-matching mark parses zero person.md files; marks
+    // matching malformed or wrong-ID folders are NOT classified as voice-only
+    // (preserving full-person name protection); a valid matching profile IS.
     let dir = lib.root().join(FORGOTTEN_DIR);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(tombstone_path(lib.root(), ana.as_str()), mark).unwrap();
+    let ana_mark = "2026-01-01T00:00:00+00:00 aaaa0001\n";
+    let bad_yaml_mark = "2026-01-01T00:00:00+00:00 bbbb0002\n";
+    let wrong_id_mark = "2026-01-01T00:00:00+00:00 cccc0003\n";
+    let unmatched_mark = "2026-01-01T00:00:00+00:00 dddd0004\n";
+    std::fs::write(tombstone_path(lib.root(), ana.as_str()), ana_mark).unwrap();
+    std::fs::write(tombstone_path(lib.root(), bad_yaml.as_str()), bad_yaml_mark).unwrap();
+    std::fs::write(tombstone_path(lib.root(), wrong_id.as_str()), wrong_id_mark).unwrap();
 
     let reads_before = crate::library::person_reads();
-    assert!(is_old_voice_mark(&lib, mark).unwrap());
-    let check = identity_check(&lib).unwrap();
-    assert_eq!(check.people, 3);
-    assert_eq!(check.unusable.len(), 1);
-    let repaired = lib
-        .write(|tx| repair_identity_with_search(tx, None, None))
-        .unwrap();
-    assert_eq!(repaired.samples_removed, 1);
-    let mut next = lib.load_meeting(&mid(MA)).unwrap();
-    lib.write(|tx| migrate_sample_speakers(tx, &mut next, &[sid(1)], |_| Some(sid(2))))
-        .unwrap();
+    assert!(!is_old_voice_mark(&lib, unmatched_mark).unwrap());
+    let _ = crate::live_identity::forget_fences(&lib).unwrap();
     assert_eq!(
         crate::library::person_reads() - reads_before,
         0,
-        "ID-only sweeps must not read or YAML-parse person.md files"
+        "forget_fences and non-matching is_old_voice_mark must not parse person.md"
     );
+    assert!(
+        !is_old_voice_mark(&lib, bad_yaml_mark).unwrap(),
+        "malformed person.md folder must not downgrade a legacy full-person forget mark"
+    );
+    assert!(
+        !is_old_voice_mark(&lib, wrong_id_mark).unwrap(),
+        "wrong-ID person.md folder must not downgrade a legacy full-person forget mark"
+    );
+    assert!(is_old_voice_mark(&lib, ana_mark).unwrap());
+
+    // identity_check & approved repair skip malformed/wrong-ID profiles cleanly
+    // instead of deadlocking approved repair with IdentityRepairPreviewChanged.
+    let check = identity_check(&lib).unwrap();
+    assert_eq!(check.people, 3);
+    assert_eq!(check.unusable.len(), 1);
+    assert_eq!(check.repair_targets.len(), 1);
+    assert_eq!(check.repair_targets[0].person, bia);
+    let repaired = lib
+        .write(|tx| repair_identity_with_search(tx, None, Some(&check.repair_targets)))
+        .unwrap();
+    assert_eq!(repaired.samples_removed, 1);
+    assert_eq!(lib.load_voiceprints(&bad_yaml).unwrap(), bad_yaml_vp_before);
+    assert_eq!(lib.load_voiceprints(&wrong_id).unwrap(), wrong_id_vp_before);
+
+    // migrate_sample_speakers migrates valid Ana's meeting-linked sample and
+    // leaves malformed/wrong-ID folders untouched (even with unreadable prints).
+    let mut next = lib.load_meeting(&mid(MA)).unwrap();
+    let migrated = lib
+        .write(|tx| migrate_sample_speakers(tx, &mut next, &[sid(1)], |_| Some(sid(2))))
+        .unwrap();
+    assert_eq!(migrated, 1);
+    assert_eq!(
+        lib.load_voiceprints(&ana).unwrap().embeddings[0]
+            .source
+            .speaker_id,
+        Some(sid(2))
+    );
+    assert_eq!(lib.load_voiceprints(&bad_yaml).unwrap(), bad_yaml_vp_before);
+    assert_eq!(lib.load_voiceprints(&wrong_id).unwrap(), wrong_id_vp_before);
 }
 
 #[test]

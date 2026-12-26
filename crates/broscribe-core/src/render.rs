@@ -905,7 +905,7 @@ pub struct Turn {
     /// The shown speaker (a grouped member shows as its group), if any.
     pub speaker: Option<SpeakerId>,
     /// The person a line correction attributes the turn to, else the shown
-    /// speaker's named person.
+    /// speaker's named person (`None` on uncorrected overlapping speech).
     pub person_id: Option<PersonId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub overlapping_speech: bool,

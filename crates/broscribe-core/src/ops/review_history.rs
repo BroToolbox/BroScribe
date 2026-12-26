@@ -2421,12 +2421,23 @@ impl ReviewEdit {
                 tx.begin_transcript_merge(&meeting)
                     .map_err(missing_as_changed)?;
                 let mut next = self.clone();
-                let result = next.replay_locked(tx, index, redo, true);
-                let warning = tx.finish_transcript_merge(result)?;
-                *self = next;
-                Ok(warning)
+                let mut published_meeting = false;
+                let result = next.replay_locked(tx, index, redo, true, &mut published_meeting);
+                match tx.finish_transcript_merge(result) {
+                    Ok(warning) => {
+                        *self = next;
+                        Ok(warning)
+                    }
+                    Err(error) => {
+                        if published_meeting {
+                            *self = next;
+                        }
+                        Err(error)
+                    }
+                }
             } else {
-                self.replay_locked(tx, index, redo, false)
+                let mut published_meeting = false;
+                self.replay_locked(tx, index, redo, false, &mut published_meeting)
             }
         })
     }
@@ -2512,6 +2523,7 @@ impl ReviewEdit {
         index: &mut Index,
         redo: bool,
         use_merge_publish: bool,
+        published_meeting: &mut bool,
     ) -> Result<Option<(&'static str, Error)>> {
         let lib = tx.library().clone();
         if person_merge::pending_person_merge(&lib)?.is_some() {
@@ -3488,7 +3500,9 @@ impl ReviewEdit {
             }
             if use_merge_publish {
                 meeting.updated_at = schema::now();
-                if let Some(error) = tx.publish_meeting_edit(&meeting)? {
+                let publish_err = tx.publish_meeting_edit(&meeting)?;
+                *published_meeting = true;
+                if let Some(error) = publish_err {
                     followup_error.get_or_insert(("meeting_save_incomplete", error));
                 }
                 if let Err(error) = index.upsert_meeting(tx, &meeting) {

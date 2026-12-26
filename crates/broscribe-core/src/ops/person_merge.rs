@@ -1,6 +1,6 @@
 //! Review and consolidate person records across the library.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     fs,
     io::{ErrorKind, Read as _, Seek as _},
     path::{Path, PathBuf},
@@ -732,7 +732,6 @@ pub fn merge_people(
                 meetings.push(meeting);
             }
         }
-        fsutil::write_json_atomic(&path, &pending)?;
 
         append_unique(
             &mut keep.aliases,
@@ -759,10 +758,13 @@ pub fn merge_people(
             .iter()
             .map(|p| p.model.clone())
             .collect::<BTreeSet<_>>();
-        strip_cleared_merge_samples(&meetings, &mut prints)?;
+        strip_cleared_merge_samples(&meetings, &mut prints);
         for model in &models {
             super::cap_confirmed_voiceprints(&mut prints, model)?;
         }
+        // Finish all fallible in-memory preparation before installing or
+        // updating `.merge-pending.json`.
+        fsutil::write_json_atomic(&path, &pending)?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_ENROLLMENT_COPY.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -929,46 +931,145 @@ fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
 }
 
 /// Drops weak auto/reader samples (and conflicting reader samples on genuine
-/// line conflicts) for affected speakers whose automatic assignment to `keep`
-/// did not survive remapping or `guard_automatic_names`, including on resumed
-/// merges. Confirmed samples from rejected-only cases and unrelated speakers
-/// stay intact.
-fn strip_cleared_merge_samples(meetings: &[Meeting], prints: &mut Voiceprints) -> Result<()> {
+/// line conflicts) for affected speakers (both displayed and hidden grouped raw
+/// members) whose automatic assignment to `keep` did not survive remapping or
+/// `guard_automatic_names`, including on resumed merges. Preserves valid frozen
+/// members, non-conflicting live-line reader samples, confirmed reader samples
+/// on rejection-only, unrelated speakers, ambiguous legacy audio, and avoids
+/// decoding centroids when no legacy ID-less Auto sample needs them.
+fn strip_cleared_merge_samples(meetings: &[Meeting], prints: &mut Voiceprints) {
+    if prints.embeddings.is_empty() || meetings.is_empty() {
+        return;
+    }
     let keep = prints.person_id.clone();
+    let candidate_meetings: HashSet<MeetingId> = prints
+        .embeddings
+        .iter()
+        .filter(|print| {
+            print.source.line.is_none()
+                && matches!(
+                    print.source.kind,
+                    VoiceprintKind::Auto | VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                )
+        })
+        .filter_map(|print| print.source.meeting_id.clone())
+        .collect();
+    if candidate_meetings.is_empty() {
+        return;
+    }
+
     for meeting in meetings {
+        if !candidate_meetings.contains(&meeting.id) {
+            continue;
+        }
         let evidence = super::UserSpeakerEvidence::of(meeting);
-        for speaker in super::effective_speakers(meeting) {
+        let mut policies: HashMap<crate::SpeakerId, (bool, bool)> = HashMap::new();
+        for speaker in &meeting.speakers {
             if speaker.assignment == crate::schema::Assignment::Confirmed
                 || super::auto_person(speaker) == Some(&keep)
             {
                 continue;
             }
-            let line_conflict = evidence.has_line_conflict(meeting, speaker.id, &keep);
-            let drop_weak = line_conflict
-                || evidence
+            let (line_conflict, drop_weak) = if super::is_grouped_member(meeting, speaker.id) {
+                let raw_line_conflict = evidence
+                    .raw_lines(speaker.id)
+                    .iter()
+                    .any(|line| line.person_id != keep);
+                let raw_drop_weak =
+                    raw_line_conflict || speaker.rejected_person_ids.contains(&keep);
+                (raw_line_conflict, raw_drop_weak)
+            } else {
+                let shown_line_conflict = evidence.has_line_conflict(meeting, speaker.id, &keep);
+                let shown_drop_weak = evidence
                     .conflict(meeting, speaker.id, Some(&keep))
-                    .is_some()
-                || evidence.has_live_line(speaker.id);
-            let auto_id = super::unique_weak_sample_id(meeting, speaker.id, &keep)?;
-            prints.embeddings.retain(|print| {
-                let is_reader_or_auto = matches!(
-                    print.source.kind,
-                    VoiceprintKind::Auto | VoiceprintKind::Captions | VoiceprintKind::UiActivity
-                );
-                if !is_reader_or_auto
-                    || !super::sample_of_speaker(print, meeting, speaker.id, auto_id.as_ref())
-                {
+                    .is_some();
+                (shown_line_conflict, shown_drop_weak)
+            };
+            policies.insert(speaker.id, (line_conflict, drop_weak));
+        }
+        if policies.is_empty() {
+            continue;
+        }
+
+        // Compute deterministic legacy weak-sample IDs at most once per meeting
+        // and only when an ID-less legacy Auto sample in this namespace exists,
+        // skipping malformed centroids and excluding colliding IDs.
+        let needs_legacy_ids = prints.embeddings.iter().any(|print| {
+            print.source.line.is_none()
+                && print.source.meeting_id.as_ref() == Some(&meeting.id)
+                && print.source.kind == VoiceprintKind::Auto
+                && print.source.speaker_id.is_none()
+                && print.source.speaker_namespace == meeting.speaker_namespace
+        });
+        let unique_auto_ids: HashMap<crate::SpeakerId, String> = if needs_legacy_ids {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut by_speaker: Vec<(crate::SpeakerId, String)> = Vec::new();
+            for sp in &meeting.speakers {
+                if let Ok(Some(sample)) = super::weak_sample(meeting, sp.id, &keep) {
+                    *counts.entry(sample.id.clone()).or_default() += 1;
+                    by_speaker.push((sp.id, sample.id));
+                }
+            }
+            by_speaker
+                .into_iter()
+                .filter(|(_, id)| counts.get(id).copied().unwrap_or(0) == 1)
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let should_drop =
+            |print: &crate::schema::Voiceprint, line_conflict: bool, drop_weak: bool| -> bool {
+                if line_conflict {
                     return true;
                 }
-                if line_conflict {
-                    return false;
+                print.strength == Strength::Weak
+                    && (print.source.kind == VoiceprintKind::Auto || drop_weak)
+            };
+
+        prints.embeddings.retain(|print| {
+            if print.source.line.is_some()
+                || print.source.meeting_id.as_ref() != Some(&meeting.id)
+                || !matches!(
+                    print.source.kind,
+                    VoiceprintKind::Auto | VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                )
+            {
+                return true;
+            }
+            if let Some(recorded) = print.source.speaker_id
+                && print.source.speaker_namespace == meeting.speaker_namespace
+            {
+                let Some(&(line_conflict, drop_weak)) = policies.get(&recorded) else {
+                    return true;
+                };
+                if print.source.speaker_track.as_ref().is_some_and(|track| {
+                    meeting.speaker(recorded).is_some_and(|s| &s.track != track)
+                }) {
+                    return true;
                 }
-                !(print.strength == Strength::Weak
-                    && (print.source.kind == VoiceprintKind::Auto || drop_weak))
-            });
-        }
+                return !should_drop(print, line_conflict, drop_weak);
+            }
+            // Legacy / cross-namespace fallback: match unambiguously to one speaker;
+            // leave genuinely ambiguous multi-speaker ranges untouched.
+            let mut matched: Option<crate::SpeakerId> = None;
+            for sp in &meeting.speakers {
+                if super::sample_of_speaker(print, meeting, sp.id, unique_auto_ids.get(&sp.id)) {
+                    if matched.is_some() {
+                        return true;
+                    }
+                    matched = Some(sp.id);
+                }
+            }
+            let Some(speaker_id) = matched else {
+                return true;
+            };
+            let Some(&(line_conflict, drop_weak)) = policies.get(&speaker_id) else {
+                return true;
+            };
+            !should_drop(print, line_conflict, drop_weak)
+        });
     }
-    Ok(())
 }
 
 pub(super) struct VerifiedEnrollment {

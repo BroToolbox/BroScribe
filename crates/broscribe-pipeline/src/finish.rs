@@ -9,7 +9,7 @@ use broscribe_core::cleanup::FileVersion;
 use broscribe_core::config::Thresholds;
 use broscribe_core::identity::{self, MergeInput};
 use broscribe_core::index::Index;
-use broscribe_core::learning::evidence_fingerprint;
+use broscribe_core::learning::evidence_fingerprint_tolerant;
 use broscribe_core::library::is_meeting_home;
 use broscribe_core::ops;
 use broscribe_core::schema::{
@@ -195,7 +195,7 @@ impl KnownMeetings {
 /// samples across consecutive [`finish_meeting_with_cache`] calls in a batch.
 pub(crate) struct CachedPeopleSamples {
     model: String,
-    cached: Option<(String, ops::TrackedPeopleSamples)>,
+    cached: Option<(Option<String>, ops::TrackedPeopleSamples)>,
 }
 
 impl CachedPeopleSamples {
@@ -207,12 +207,18 @@ impl CachedPeopleSamples {
     }
 
     fn get_or_reload(&mut self, lib: &Library) -> Result<&ops::PeopleSamples> {
-        let fp = evidence_fingerprint(lib)?;
-        let stale = self.cached.as_ref().is_none_or(|(expected, tracked)| {
-            expected != &fp || !tracked.reader_sources_current(lib)
-        });
+        let fp = evidence_fingerprint_tolerant(lib)?;
+        let stale = match (&fp, &self.cached) {
+            (Some(fp), Some((Some(expected), tracked))) => {
+                expected != fp || !tracked.reader_sources_current(lib)
+            }
+            _ => true,
+        };
         if stale {
-            let loaded = ops::load_person_samples_tracked(lib, &self.model)?;
+            let mut loaded = ops::load_person_samples_tracked(lib, &self.model)?;
+            if fp.is_none() {
+                loaded.cacheable = false;
+            }
             self.cached = Some((fp, loaded));
         }
         Ok(&self.cached.as_ref().expect("populated above").1.samples)

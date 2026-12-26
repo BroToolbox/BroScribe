@@ -3148,22 +3148,49 @@ mod tests {
     #[test]
     fn corrupt_unrelated_voiceprints_allows_finish_while_strict_reresolve_refuses() {
         let fx = sweep(1, true);
+        let ana = fx.lib.list_people().unwrap().remove(0);
         let bia = Person::new(fx.lib.new_person_id(), "Bia Example");
-        fx.lib.write(|tx| tx.save_person(&bia)).unwrap();
-        std::fs::write(
-            fx.lib
-                .person_dir(&bia.id)
-                .join(broscribe_core::paths::VOICEPRINTS_JSON),
-            "{not valid json",
-        )
-        .unwrap();
+        let v_ana = vec![0.91_f32, (1.0 - 0.91_f32 * 0.91_f32).sqrt()];
+        let v_bia = vec![0.89_f32, (1.0 - 0.89_f32 * 0.89_f32).sqrt()];
+        let make_enroll = |id: &str, v: &[f32]| broscribe_core::schema::Voiceprint {
+            id: id.into(),
+            model: "fake".into(),
+            dim: v.len(),
+            vector_b64: broscribe_core::schema::encode_vector(v),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&bia)?;
+                tx.upsert_voiceprints(&ana.id, vec![make_enroll("vp-ana", &v_ana)])?;
+                tx.upsert_voiceprints(&bia.id, vec![make_enroll("vp-bia", &v_bia)])
+            })
+            .unwrap();
 
         let existing_id = fx.lib.list_meeting_ids().unwrap().remove(0);
         let before_speaker = fx.lib.load_meeting(&existing_id).unwrap().speakers[0].clone();
         assert_eq!(before_speaker.assignment, Assignment::Auto);
 
-        // Background re-resolution stays strict so a damaged profile cannot
-        // withdraw existing automatic names.
+        // File-level I/O failure on unrelated Bia's voiceprints.json (directory
+        // at file path fails open/read on every OS, exercising both tolerant
+        // `evidence_fingerprint_tolerant` and `CachedPeopleSamples`).
+        let bia_vp_path = fx
+            .lib
+            .person_dir(&bia.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let bia_vp_bytes = std::fs::read(&bia_vp_path).unwrap();
+        std::fs::remove_file(&bia_vp_path).unwrap();
+        std::fs::create_dir(&bia_vp_path).unwrap();
+
+        // Background re-resolution stays strictly fail-closed so a damaged
+        // profile cannot withdraw existing automatic names.
         assert!(super::Evidence::load(&fx.lib, "fake").is_err());
         assert!(plan(&fx.lib, "fake", Some(&strict())).is_err());
         assert!(re_resolve(&fx.lib, "fake", Some(&strict())).is_err());
@@ -3172,28 +3199,105 @@ mod tests {
             before_speaker
         );
 
-        // Finishing a new recording/import isolates the corrupt unrelated
-        // profile and still completes cleanly.
-        let mut new_meeting = broscribe_core::schema::Meeting::new(
-            fx.lib.new_meeting_id().unwrap(),
-            broscribe_core::schema::Source::Recording,
-            broscribe_core::schema::now(),
-        );
-        new_meeting.processing.status = broscribe_core::schema::ProcessingStatus::Analyzed;
+        // Cached batch import finish succeeds past the file-level I/O failure,
+        // carries `degraded = true`, and downgrades the close-pair winner (Ana
+        // 0.91 vs damaged Bia 0.89) to Suggested without teaching weak Auto.
+        let mut cache = crate::finish::CachedPeopleSamples::new("fake");
+        let thresholds = Thresholds {
+            suggest: Some(0.70),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+        let make_analyzed_meeting = |lib: &broscribe_core::Library, v: &[f32]| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                broscribe_core::schema::Source::Recording,
+                broscribe_core::schema::now(),
+            );
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Analyzed;
+            let mut s1 = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s1.centroid = Some(broscribe_core::schema::Centroid {
+                model: "fake".into(),
+                dim: v.len(),
+                vector_b64: broscribe_core::schema::encode_vector(v),
+                n_turns: 1,
+                ranges: vec![[0.0, 2.0]],
+            });
+            m.speakers.push(s1);
+            m
+        };
+        let mut m1 = make_analyzed_meeting(&fx.lib, &[1.0, 0.0]);
         fx.lib
             .write(|tx| {
-                crate::finish::finish_meeting_in_memory(
+                tx.create_meeting_dir(&m1)?;
+                tx.save_meeting(&m1)?;
+                let mut index = Index::open(tx.root())?;
+                crate::finish::finish_meeting_with_cache(
                     tx,
-                    &mut new_meeting,
+                    &mut index,
+                    &m1.id,
                     "fake",
-                    Some(&strict()),
-                    None,
+                    Some(&thresholds),
+                    Some(&mut cache),
                 )
             })
             .unwrap();
+        m1 = fx.lib.load_meeting(&m1.id).unwrap();
         assert_eq!(
-            new_meeting.processing.status,
+            m1.processing.status,
             broscribe_core::schema::ProcessingStatus::Done
         );
+        assert_eq!(m1.speakers[0].assignment, Assignment::Suggested);
+        assert_eq!(
+            m1.speakers[0].suggestion.as_ref().map(|s| &s.person_id),
+            Some(&ana.id)
+        );
+        assert!(
+            !fx.lib
+                .load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|v| v.strength == broscribe_core::schema::Strength::Weak)
+        );
+
+        // Repair Bia's file and verify cached finish recovers cleanly (and
+        // strict reresolve also rejects an owner-mismatched voiceprints.json).
+        std::fs::remove_dir(&bia_vp_path).unwrap();
+        std::fs::write(&bia_vp_path, &bia_vp_bytes).unwrap();
+        let cai = Person::new(fx.lib.new_person_id(), "Cai Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&cai)?;
+                tx.upsert_voiceprints(&cai.id, vec![make_enroll("vp-cai", &[0.0, 1.0])])
+            })
+            .unwrap();
+        let mut m2 = make_analyzed_meeting(&fx.lib, &[0.0, 1.0]);
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m2)?;
+                tx.save_meeting(&m2)?;
+                let mut index = Index::open(tx.root())?;
+                crate::finish::finish_meeting_with_cache(
+                    tx,
+                    &mut index,
+                    &m2.id,
+                    "fake",
+                    Some(&thresholds),
+                    Some(&mut cache),
+                )
+            })
+            .unwrap();
+        m2 = fx.lib.load_meeting(&m2.id).unwrap();
+        assert_eq!(m2.speakers[0].assignment, Assignment::Auto);
+        assert_eq!(m2.speakers[0].person_id.as_ref(), Some(&cai.id));
+
+        // Strict reresolve also refuses an owner-mismatched voiceprints.json.
+        let mut mismatched = fx.lib.load_voiceprints(&bia.id).unwrap();
+        mismatched.person_id = ana.id.clone();
+        broscribe_core::fsutil::write_json_atomic(&bia_vp_path, &mismatched).unwrap();
+        assert!(super::Evidence::load(&fx.lib, "fake").is_err());
     }
 }
