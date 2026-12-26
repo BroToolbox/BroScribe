@@ -294,14 +294,7 @@ pub(super) fn refresh_import_search(
     config: &Config,
     publications: &[broscribe_core::publication::TranscriptRevision],
 ) {
-    if let Err(error) = super::refresh_vectors(
-        lib,
-        config,
-        ctx.data_dir(),
-        ctx.deps.secrets.as_ref(),
-        &ctx.deps.execution,
-        publications,
-    ) {
+    if let Err(error) = super::refresh_vectors(ctx, lib, config, publications) {
         ctx.note(format!("note: search vectors not updated: {error}"));
     }
 }
@@ -312,14 +305,13 @@ fn refresh_recovered_search(
     config: &Config,
     publication: &broscribe_pipeline::vectors::SearchPublication,
 ) {
-    if let Err(error) = broscribe_pipeline::vectors::refresh_publication(
+    if let Err(error) = broscribe_pipeline::vectors::refresh_publication_with(
         lib,
         publication,
         config,
         "",
         ctx.data_dir(),
-        ctx.deps.secrets.as_ref(),
-        &ctx.deps.execution,
+        || ctx.text_model(config),
     ) {
         ctx.note(format!("note: search vectors not updated: {error}"));
     }

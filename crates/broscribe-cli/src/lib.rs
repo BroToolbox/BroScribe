@@ -652,6 +652,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) request_progress: Option<tokio::sync::watch::Sender<Option<(f64, f64)>>>,
     pub(crate) request_edit_history:
         Option<std::sync::Arc<std::sync::Mutex<cmd::identity_review::EditHistory>>>,
+    /// Shared MCP local text-model cache; `None` for one-shot CLI invocations.
+    pub(crate) request_text_models: Option<std::sync::Arc<mcp::TextModelCache>>,
     /// When `true`, [`Self::emit_json`] captures the JSON value directly
     /// instead of serialising it to `out` (MCP command adapters).
     pub(crate) capture_json: bool,
@@ -705,6 +707,7 @@ impl Ctx<'_> {
                 request_token: None,
                 request_progress: None,
                 request_edit_history: None,
+                request_text_models: None,
                 capture_json: false,
                 captured_json: None,
                 notes: Notes {
@@ -730,6 +733,30 @@ impl Ctx<'_> {
         self.request_token
             .as_ref()
             .map_or(Ok(()), mcp::Cancel::check)
+    }
+
+    /// Loads the configured text embedding model, reusing the MCP server's
+    /// local cache when running inside an MCP command job.
+    pub(crate) fn text_model(
+        &self,
+        config: &Config,
+    ) -> Result<std::sync::Arc<broscribe_pipeline::vectors::TextModel>> {
+        match &self.request_text_models {
+            Some(cache) => cache.get_or_load(
+                config,
+                self.data_dir(),
+                self.deps.secrets.as_ref(),
+                &self.deps.execution,
+            ),
+            None => Ok(std::sync::Arc::new(
+                broscribe_pipeline::vectors::text_model(
+                    config,
+                    self.data_dir(),
+                    self.deps.secrets.as_ref(),
+                    &self.deps.execution,
+                )?,
+            )),
+        }
     }
 
     /// Whether `flag` was raised or this request cancelled, for work that

@@ -32,6 +32,7 @@ pub(super) struct CommandJob {
     cancel_flag: Arc<AtomicBool>,
     progress: tokio::sync::watch::Sender<Option<(f64, f64)>>,
     edit_history: Arc<Mutex<crate::cmd::identity_review::EditHistory>>,
+    text_models: Arc<TextModelCache>,
     pub(super) reply: Option<oneshot::Sender<Result<Value>>>,
     _permit: OwnedSemaphorePermit,
 }
@@ -52,6 +53,7 @@ impl CommandJob {
             cancel_flag,
             progress,
             edit_history,
+            text_models,
             reply: _inline_reply,
             _permit,
         } = self;
@@ -68,6 +70,7 @@ impl CommandJob {
                     ctx.request_cancel = Some(cancel_flag);
                     ctx.request_progress = Some(progress);
                     ctx.request_edit_history = Some(edit_history);
+                    ctx.request_text_models = Some(text_models);
                     ctx.request_token = Some(cancel);
                     ctx.capture_json = true;
                     ctx.check_request_cancelled()?;
@@ -420,7 +423,7 @@ impl Server {
             let cancel_flag = CancelCommand(Arc::new(AtomicBool::new(false)));
             let mut progress = Progress::of(ctx, 1);
             progress.phase("starting command").await;
-            self.jobs.send(WorkerJob::Command(Box::new(CommandJob {
+            self.commands.send(Box::new(CommandJob {
                 library: self.lib.root().to_owned(),
                 command,
                 input,
@@ -428,9 +431,10 @@ impl Server {
                 cancel_flag: cancel_flag.0.clone(),
                 progress: updates,
                 edit_history: self.edit_history.clone(),
+                text_models: Arc::clone(&self.text_models),
                 reply: Some(tx),
                 _permit: permit,
-            }))).await.map_err(|_| Error::Internal("command worker closed".into()))?;
+            })).await.map_err(|_| Error::Internal("command worker closed".into()))?;
             let mut last_progress = 0.0;
             loop {
                 tokio::select! {
@@ -611,6 +615,7 @@ mod tests {
             cancel_flag: Arc::default(),
             progress: tokio::sync::watch::channel(None).0,
             edit_history: Arc::default(),
+            text_models: Arc::default(),
             reply: None,
             _permit: slots.try_acquire_owned().unwrap(),
         };
