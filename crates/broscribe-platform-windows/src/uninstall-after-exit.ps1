@@ -392,8 +392,12 @@ function Matches-CleanupRule($name, $shape, $type) {
 }
 
 function Read-ModelRecord($path, $id) {
-  if (!(Has-Type $path $false) -or ([IO.FileInfo]::new($path)).Length -gt 4194304) { return }
-  try { $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+  if (!(Has-Type $path $false)) { return }
+  try {
+    if (([IO.FileInfo]::new($path)).Length -gt 4194304) { return }
+    $text = [IO.File]::ReadAllText($path)
+  } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+  try { $record = $text | ConvertFrom-Json }
   catch { return }
   if ($record.id -ceq $id -and $null -ne $record.files) { return $record }
 }

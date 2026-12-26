@@ -90,11 +90,14 @@ pub(super) fn watch_interrupts(
                 Poll::Ready(result) => result,
                 Poll::Pending => first.await,
             };
-            if signalled.is_err() {
+            let Ok(guard) = signalled else {
                 return;
-            }
+            };
             cancelled.store(true, Ordering::SeqCst);
             notes.push(notice.to_owned());
+            // Release any Windows session-end handshake before waiting for a
+            // second signal so sign-out does not stall for the full grace window.
+            guard.release();
             if termination().await.is_ok() {
                 std::process::exit(130);
             }

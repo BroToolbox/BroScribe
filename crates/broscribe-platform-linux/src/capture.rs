@@ -1152,6 +1152,10 @@ impl Monitor {
                     return;
                 }
                 let Some(parameter) = parameter else {
+                    // PipeWire clears Format on stream suspension; keep the
+                    // passive monitor registered and require renegotiation if
+                    // its target later resumes Running (or for the clock).
+                    data.negotiated.store(false, Ordering::Release);
                     return;
                 };
                 if data.format.parse(parameter).is_err()
@@ -1159,6 +1163,7 @@ impl Monitor {
                     || data.format.channels() != 1
                     || data.format.format() != spa::param::audio::AudioFormat::F32LE
                 {
+                    data.negotiated.store(false, Ordering::Release);
                     data.invalid_audio.store(true, Ordering::Release);
                 } else {
                     data.negotiated.store(true, Ordering::Release);

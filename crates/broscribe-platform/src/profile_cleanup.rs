@@ -429,18 +429,31 @@ impl ModelPartialEntries {
     }
 }
 
-fn read_marker<T: serde::de::DeserializeOwned>(marker: &Path) -> Option<T> {
+fn read_marker<T: serde::de::DeserializeOwned>(marker: &Path) -> Result<Option<T>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let meta = std::fs::symlink_metadata(marker).ok()?;
+    let meta = match std::fs::symlink_metadata(marker) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io_at(marker, error)),
+    };
     if !meta.is_file() || is_reparse(&meta) || meta.len() > LIMIT {
-        return None;
+        return Ok(None);
     }
-    let file = std::fs::File::open(marker).ok()?;
-    let bytes = std::io::read_to_string(std::io::Read::take(file, LIMIT + 1)).ok()?;
+    let file = match std::fs::File::open(marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io_at(marker, error)),
+    };
+    let bytes = match std::io::read_to_string(std::io::Read::take(file, LIMIT + 1)) {
+        Ok(bytes) => bytes,
+        // Non-UTF-8 content is an invalid/foreign file, not a temporary I/O lock.
+        Err(error) if error.kind() == ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(Error::io_at(marker, error)),
+    };
     if bytes.len() as u64 > LIMIT {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_str(&bytes).ok()
+    Ok(serde_json::from_str(&bytes).ok())
 }
 
 fn safe(path: &str) -> bool {
@@ -451,17 +464,24 @@ fn safe(path: &str) -> bool {
 
 /// The staging record of the model folder `model`, if cleanup accepts it as
 /// that model's own.
-fn staging_record(model: &Path) -> Option<ModelPartialEntries> {
-    let id = model.file_name()?.to_str()?;
+fn staging_record(model: &Path) -> Result<Option<ModelPartialEntries>> {
+    let Some(id) = model.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
     let partial = model.join(".partial");
-    if !std::fs::symlink_metadata(&partial).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta)) {
-        return None;
+    let meta = match std::fs::symlink_metadata(&partial) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io_at(&partial, error)),
+    };
+    if !meta.is_dir() || is_reparse(&meta) {
+        return Ok(None);
     }
     model_entries(&partial.join(MODEL_PARTIAL_RECORD), id)
 }
 
-fn model_entries(path: &Path, id: &str) -> Option<ModelPartialEntries> {
-    read_marker::<ModelPartialEntries>(path).filter(|record| {
+fn model_entries(path: &Path, id: &str) -> Result<Option<ModelPartialEntries>> {
+    Ok(read_marker::<ModelPartialEntries>(path)?.filter(|record| {
         record.id == id
             && record
                 .files
@@ -470,7 +490,7 @@ fn model_entries(path: &Path, id: &str) -> Option<ModelPartialEntries> {
                 .chain(&record.sources)
                 .chain(&record.moved)
                 .all(|path| safe(path))
-    })
+    }))
 }
 
 #[derive(Deserialize)]
@@ -489,12 +509,14 @@ struct VerifiedSourceRecord {
     file: String,
 }
 
-fn verified_marker(root: &Path, id: &str) -> Option<VerifiedMarkerRecord> {
-    read_marker::<VerifiedMarkerRecord>(&root.join(".verified")).filter(|record| {
-        record.id == id
-            && record.files.iter().all(|file| safe(&file.path))
-            && record.sources.iter().all(|source| safe(&source.file))
-    })
+fn verified_marker(root: &Path, id: &str) -> Result<Option<VerifiedMarkerRecord>> {
+    Ok(
+        read_marker::<VerifiedMarkerRecord>(&root.join(".verified"))?.filter(|record| {
+            record.id == id
+                && record.files.iter().all(|file| safe(&file.path))
+                && record.sources.iter().all(|source| safe(&source.file))
+        }),
+    )
 }
 
 /// Whether `root` is a non-symlink directory carrying a valid `.verified`
@@ -510,11 +532,14 @@ pub fn has_recognised_model_record(root: &Path) -> bool {
     let Some(id) = root.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    verified_marker(root, id).is_some_and(|record| !record.files.is_empty())
-        || staging_record(root).is_some()
+    verified_marker(root, id)
+        .ok()
+        .flatten()
+        .is_some_and(|record| !record.files.is_empty())
+        || staging_record(root).ok().flatten().is_some()
 }
 
-fn model_shape(root: &Path) -> Option<Shape> {
+fn model_shape(root: &Path) -> Result<Option<Shape>> {
     fn add(shape: &mut Shape, relative: String, is_dir: bool) {
         shape.dirs.extend(
             relative
@@ -528,7 +553,9 @@ fn model_shape(root: &Path) -> Option<Shape> {
         }
     }
 
-    let id = root.file_name()?.to_str()?;
+    let Some(id) = root.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
     let mut shape = Shape {
         files: Vec::new(),
         dirs: vec![".partial".into()],
@@ -544,11 +571,11 @@ fn model_shape(root: &Path) -> Option<Shape> {
         library_root: false,
         profile_storage: None,
     };
-    if let Some(marker) = verified_marker(root, id) {
+    if let Some(marker) = verified_marker(root, id)? {
         // The marker lists installed files only. Staging belongs to the
         // download's own record.
         shape.files.push(".verified".into());
-        if model_entries(&root.join(MODEL_PARTIAL_RECORD), id)
+        if model_entries(&root.join(MODEL_PARTIAL_RECORD), id)?
             .is_some_and(|record| record.files.iter().any(|file| file == ".verified"))
         {
             shape.files.push(MODEL_PARTIAL_RECORD.into());
@@ -558,7 +585,7 @@ fn model_shape(root: &Path) -> Option<Shape> {
         }
     }
     let partial = root.join(".partial");
-    if let Some(entries) = staging_record(root) {
+    if let Some(entries) = staging_record(root)? {
         shape.files.push(format!(".partial/{MODEL_PARTIAL_RECORD}"));
         // Install records each top-level entry before renaming it out of
         // staging. A root name is BroScribe's only once that entry has moved;
@@ -585,7 +612,7 @@ fn model_shape(root: &Path) -> Option<Shape> {
             add(&mut shape, format!(".partial/{path}"), false);
         }
     }
-    Some(shape)
+    Ok(Some(shape))
 }
 
 #[derive(Clone, Copy)]
@@ -736,7 +763,7 @@ pub enum ModelCleanup {
 /// A download refuses unknown entries before changing anything. Removing a
 /// download leaves unknown entries alone. Callers serialize writes per model.
 pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
-    let Some(mut shape) = model_shape(root) else {
+    let Some(mut shape) = model_shape(root)? else {
         return Ok((false, Cleanup::default()));
     };
     // Only a readable marker for this model lists its files.
@@ -860,7 +887,7 @@ fn forget_moves(root: &Path, tasks: &[(PathBuf, Task)]) -> Result<()> {
         let Some(model) = partial.parent().filter(|model| model.starts_with(root)) else {
             continue;
         };
-        let Some(mut entries) = staging_record(model) else {
+        let Some(mut entries) = staging_record(model)? else {
             continue;
         };
         let before = entries.moved.len();
@@ -1018,7 +1045,7 @@ fn plan(
                 }
                 if meta.is_dir()
                     && has(&shape.models, &key)
-                    && let Some(model) = model_shape(&path)
+                    && let Some(model) = model_shape(&path)?
                 {
                     plan(&path, false, &model, &[], ignore_case, cleanup, tasks)?;
                     continue;
@@ -2207,5 +2234,75 @@ mod parity {
             );
             assert!(!model_dir.exists(), "stop_at={stop_at} left model dir");
         }
+    }
+
+    #[test]
+    fn unreadable_published_entries_stops_cleanup_before_deleting_verified_and_retries_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("models/locked-model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let weights = model_dir.join("weights.bin");
+        let verified = model_dir.join(".verified");
+        let entries = model_dir.join(MODEL_PARTIAL_RECORD);
+        std::fs::write(&weights, b"published weights").unwrap();
+        std::fs::write(
+            &verified,
+            serde_json::to_vec(&json!({
+                "id": "locked-model",
+                "files": [{ "path": "weights.bin" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &entries,
+            serde_json::to_vec(&json!({
+                "id": "locked-model",
+                "files": ["weights.bin", ".verified"],
+                "dirs": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Root ignores 0o000 permissions on Unix; skip only if euid == 0.
+            if unsafe { libc::geteuid() } != 0 {
+                std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let res = clean(dir.path(), "data", true, &[], false);
+                std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert!(res.is_err(), "unreadable .entries.json must fail cleanup");
+                assert!(
+                    verified.is_file(),
+                    ".verified must stay intact when .entries.json cannot be read"
+                );
+                assert!(entries.is_file());
+                assert!(weights.is_file());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&entries)
+                .unwrap();
+            let res = clean(dir.path(), "data", true, &[], true);
+            drop(lock);
+            assert!(res.is_err(), "locked .entries.json must fail cleanup");
+            assert!(
+                verified.is_file(),
+                ".verified must stay intact when .entries.json cannot be read"
+            );
+            assert!(entries.is_file());
+        }
+
+        // Once readable again, a fresh cleanup recognizes and removes everything.
+        let retried = clean(dir.path(), "data", true, &[], cfg!(windows)).unwrap();
+        assert!(retried.kept.is_empty(), "kept={:?}", retried.kept);
+        assert!(!model_dir.exists());
     }
 }

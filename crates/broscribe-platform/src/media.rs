@@ -99,9 +99,12 @@ pub const MAX_PLAUSIBLE_DURATION_S: f64 = 7.0 * 24.0 * 3600.0;
 /// - Internal gaps larger than 1 ms (absorbing container timestamp rounding
 ///   without missing real packets) are filled with silence + [`PcmSink::lost`].
 /// - Overlaps are never padded.
-/// - Jumps past the track's declared duration (+ 1 s) relative to the first
-///   observed timestamp, or cumulative injected silence exceeding
-///   [`MAX_INJECTED_SILENCE_S`], are rejected as corrupt timestamps.
+/// - When a plausible declared duration exists, jumps past `duration_s + 1 s`
+///   relative to the first observed timestamp are rejected as corrupt (real
+///   gaps within that duration, such as a long muted participant track, stay
+///   allowed).
+/// - When declared duration is absent or implausible, cumulative injected
+///   silence is capped at [`MAX_INJECTED_SILENCE_S`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodeTimeline {
     next: Option<i128>,
@@ -145,7 +148,9 @@ impl DecodeTimeline {
         }
         let gap = u64::try_from(delta)
             .map_err(|_| Error::Decode("decoded audio jumps too far".into()))?;
-        if self.injected_frames.saturating_add(gap) > self.max_injected_frames {
+        if self.duration_frames.is_none()
+            && self.injected_frames.saturating_add(gap) > self.max_injected_frames
+        {
             return Err(Error::Decode(format!(
                 "decoded audio discontinuity ({gap} frames) exceeds silence budget"
             )));
@@ -559,6 +564,21 @@ mod tests {
         }
         assert_eq!(padded, 60, "3x20-frame drift should pad once it exceeds 48");
         assert_eq!(emitted, 4 * 1024 + 60);
+
+        // A real 6-minute muted gap inside a 1-hour declared recording must be
+        // allowed (the 300 s silence budget applies only when duration is absent
+        // or implausible).
+        let mut long_call = DecodeTimeline::new(Some(3600.0), RATE);
+        long_call.advance(Some(0), 0, RATE as usize);
+        let six_min_gap_pts = Some(i128::from(RATE) * (1 + 360));
+        let six_min_gap = long_call.gap_before(six_min_gap_pts).unwrap();
+        assert_eq!(six_min_gap, u64::from(RATE) * 360);
+        long_call.advance(six_min_gap_pts, six_min_gap, RATE as usize);
+        let past_hour = Some(i128::from(RATE) * 3700);
+        assert_eq!(
+            long_call.gap_before(past_hour).unwrap_err().code(),
+            "decode"
+        );
 
         // Missing duration_s and huge finite duration_s (1e40, no i128 overflow)
         // must still enforce the finite silence budget on a huge timestamp jump,

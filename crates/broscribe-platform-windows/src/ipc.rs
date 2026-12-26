@@ -502,27 +502,41 @@ impl Drop for SessionEndWatcher {
             state.done = true;
             self.shared.done_cv.notify_all();
         }
-        {
+        let mut posted = false;
+        for attempt in 0..5 {
             // Hold `live_hwnd` across the asynchronous `PostMessageW` so
             // `WM_NCDESTROY` cannot finish destroying and recycling this `HWND`
             // underneath us.
-            let hwnd = self
-                .shared
-                .live_hwnd
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(raw_hwnd) = *hwnd {
-                let _ = unsafe {
+            let post_result = {
+                let hwnd = self
+                    .shared
+                    .live_hwnd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                hwnd.map(|raw_hwnd| unsafe {
                     PostMessageW(
                         Some(HWND(raw_hwnd as *mut c_void)),
                         WM_CLOSE,
                         WPARAM(0),
                         LPARAM(0),
                     )
-                };
+                })
+            };
+            match post_result {
+                None | Some(Ok(())) => {
+                    posted = true;
+                    break;
+                }
+                Some(Err(_)) if attempt + 1 < 5 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Some(Err(_)) => {}
             }
         }
-        if let Some(thread) = self.thread.take() {
+        // Only join if the window was already gone or accepted `WM_CLOSE`;
+        // avoiding an indefinite join if Windows rejected posting due to a
+        // full message queue.
+        if posted && let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }

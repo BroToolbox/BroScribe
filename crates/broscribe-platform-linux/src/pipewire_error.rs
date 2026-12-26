@@ -139,14 +139,16 @@ pub(crate) fn startup_ready<'a>(
     clock_ready
 }
 
-/// Tracks per-app monitors whose matching target is active (`Running`) after
-/// initial startup announcement without having negotiated a format yet.
+/// Tracks monitors whose format is unnegotiated after initial startup
+/// announcement: per-app monitors whose matching target is active (`Running`),
+/// plus the clock monitor if PipeWire clears its format mid-recording.
 /// Dormant/paused targets stay passive; entries clear on negotiation, pause,
-/// removal, or target replacement, and persistent failure of an active target
-/// returns its node ID once `timeout` elapses.
+/// removal, or target replacement, and persistent failure returns the expired
+/// monitor ID once `timeout` elapses.
 #[derive(Default)]
 pub(crate) struct ActiveNegotiations {
     pending: HashMap<u32, (TargetIdentity, Instant)>,
+    clock_deadline: Option<Instant>,
 }
 
 impl ActiveNegotiations {
@@ -158,9 +160,20 @@ impl ActiveNegotiations {
         timeout: Duration,
     ) -> Option<u32> {
         let mut active = HashSet::new();
+        let mut clock_unnegotiated = false;
         let mut expired: Option<u32> = None;
         for (id, target, negotiated) in monitors {
-            if id == CLOCK_MONITOR || negotiated {
+            if id == CLOCK_MONITOR {
+                if !negotiated {
+                    clock_unnegotiated = true;
+                    let deadline = *self.clock_deadline.get_or_insert(now + timeout);
+                    if now >= deadline {
+                        expired = Some(expired.map_or(id, |prev| prev.min(id)));
+                    }
+                }
+                continue;
+            }
+            if negotiated {
                 continue;
             }
             let Some(target) = target else {
@@ -181,6 +194,9 @@ impl ActiveNegotiations {
             if now >= deadline {
                 expired = Some(expired.map_or(id, |prev| prev.min(id)));
             }
+        }
+        if !clock_unnegotiated {
+            self.clock_deadline = None;
         }
         self.pending.retain(|id, _| active.contains(id));
         expired
@@ -696,6 +712,122 @@ mod tests {
                 timeout,
             ),
             Some(20)
+        );
+    }
+
+    #[test]
+    fn format_removal_on_suspension_rearms_deadline_on_resume_and_bounds_clock_loss() {
+        let mut tracker = ActiveNegotiations::default();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let stream = TargetIdentity::Serial("301".into());
+        let running = |id: u32, target: &TargetIdentity| {
+            (id == 30 && target == &stream).then_some(Some(true))
+        };
+        let paused = |id: u32, target: &TargetIdentity| {
+            (id == 30 && target == &stream).then_some(Some(false))
+        };
+
+        // 1. Negotiated active stream -> suspended (Format cleared to false while
+        //    paused stays passive) -> resumed with a replacement format -> clears.
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), true)],
+                running,
+                t0,
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), false)],
+                paused,
+                t0 + Duration::from_secs(30),
+                timeout,
+            ),
+            None
+        );
+        let t_resume = t0 + Duration::from_secs(40);
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), false)],
+                running,
+                t_resume,
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), true)],
+                running,
+                t_resume + Duration::from_secs(2),
+                timeout,
+            ),
+            None
+        );
+
+        // 2. Format cleared again while paused -> resumed WITHOUT replacement
+        //    format -> expires after `timeout`.
+        let t_resume2 = t0 + Duration::from_secs(60);
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), false)],
+                paused,
+                t_resume2 - Duration::from_secs(10),
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), false)],
+                running,
+                t_resume2,
+                timeout,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true), (30, Some(&stream), false)],
+                running,
+                t_resume2 + timeout,
+                timeout,
+            ),
+            Some(30)
+        );
+
+        // 3. Clock monitor losing its format after startup arms a bounded deadline,
+        //    clears on renegotiation, and expires if format never returns.
+        let t_clock = t0 + Duration::from_secs(100);
+        assert_eq!(
+            tracker.check([(CLOCK_MONITOR, None, false)], paused, t_clock, timeout),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, true)],
+                paused,
+                t_clock + Duration::from_secs(3),
+                timeout,
+            ),
+            None
+        );
+        let t_clock2 = t0 + Duration::from_secs(120);
+        assert_eq!(
+            tracker.check([(CLOCK_MONITOR, None, false)], paused, t_clock2, timeout),
+            None
+        );
+        assert_eq!(
+            tracker.check(
+                [(CLOCK_MONITOR, None, false)],
+                paused,
+                t_clock2 + timeout,
+                timeout,
+            ),
+            Some(CLOCK_MONITOR)
         );
     }
 }

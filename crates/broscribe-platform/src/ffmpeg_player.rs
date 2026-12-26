@@ -269,6 +269,11 @@ fn parse_probe(stdout: &[u8]) -> Result<ProbedPlayback> {
     })
 }
 
+/// Finite upper bound (24 hours) for open-ended multi-track playback when
+/// neither a clip end nor a plausible container duration is known, preventing
+/// corrupt trailing timestamp jumps from expanding unboundedly inside `aresample`.
+const MAX_OPEN_MIX_PLAYBACK_S: f64 = 24.0 * 3600.0;
+
 /// Arguments for playing the absolute audio stream indices `tracks` of `path` from `from_s`,
 /// stopping at `end_s`.
 #[allow(clippy::too_many_arguments)]
@@ -314,28 +319,26 @@ fn ffplay_args(
         let file = escape_filter_value(&path.to_string_lossy());
         // `amovie`'s `sp` seeks relative to container `start_time` (coarse to the
         // preceding cluster/keyframe), while decoded frames retain container PTS.
-        // Trim each branch to the requested media timestamp (and bound unbounded
-        // mixes by `duration_s + 1 s` when known so trailing corrupt jumps cannot
-        // expand unboundedly), rebase every branch to the shared seek origin, and
-        // fill gaps >= 100 ms / late starts with silence so `amix` keeps alignment
-        // without hard-trimming small container jitter.
+        // Always cap each branch with a finite `atrim:end` before `aresample`
+        // (clip end, plausible `duration_s + 1 s`, or `MAX_OPEN_MIX_PLAYBACK_S`
+        // when both are absent/implausible) so corrupt trailing timestamp jumps
+        // cannot expand unboundedly, rebase every branch to the shared seek
+        // origin, and fill gaps > 100 ms / late starts with silence so `amix`
+        // keeps alignment without hard-trimming small container jitter.
         let base_s = start_time_s.filter(|t| t.is_finite()).unwrap_or(0.0);
         let origin_s = base_s + from_s;
-        let origin_end_s = duration.map(|d| origin_s + d).or_else(|| {
-            duration_s
-                .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
-                .map(|d| (base_s + d + 1.0).max(origin_s))
-        });
+        let origin_end_s = duration
+            .map(|d| origin_s + d)
+            .or_else(|| {
+                duration_s
+                    .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
+                    .map(|d| (base_s + d + 1.0).max(origin_s))
+            })
+            .unwrap_or(origin_s + MAX_OPEN_MIX_PLAYBACK_S);
         let mut graph = String::new();
         for (i, stream_index) in tracks.iter().enumerate() {
             graph.push_str(&format!(
-                "amovie={file}:si={stream_index}:sp={from_s:.3},atrim=start={origin_s:.3}"
-            ));
-            if let Some(end) = origin_end_s {
-                graph.push_str(&format!(":end={end:.3}"));
-            }
-            graph.push_str(&format!(
-                ",asetpts=PTS-({origin_s:.3})/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a{i}];"
+                "amovie={file}:si={stream_index}:sp={from_s:.3},atrim=start={origin_s:.3}:end={origin_end_s:.3},asetpts=PTS-({origin_s:.3})/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a{i}];"
             ));
         }
         for i in 0..tracks.len() {
@@ -872,12 +875,26 @@ mod tests {
         let graph = args.last().unwrap();
         assert!(args.contains(&"lavfi".to_string()));
         assert!(graph.contains(
-            ":si=1:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
+            ":si=1:sp=1.000,atrim=start=1.000:end=86401.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
         ));
         assert!(graph.contains(
-            ":si=2:sp=1.000,atrim=start=1.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a1];"
+            ":si=2:sp=1.000,atrim=start=1.000:end=86401.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a1];"
         ));
         assert!(graph.ends_with("[a0][a1]amix=inputs=2:normalize=0[out0]"));
+        // Implausible container duration also falls back to the finite open-ended bound.
+        let implausible = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(1e40),
+            None,
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(implausible.contains(":si=1:sp=1.000,atrim=start=1.000:end=86401.000,"));
         // Unbounded playback with known container duration caps `atrim:end` before
         // `aresample` so trailing corrupt jumps cannot expand unboundedly.
         let unbounded_known = strings(ffplay_args(

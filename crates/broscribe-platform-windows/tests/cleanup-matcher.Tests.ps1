@@ -317,9 +317,18 @@ try {
     try {
       try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
     } finally { $lock.Dispose() }
-    if (!$failed) { throw 'Locked root .entries.json did not fail removal' }
-    if (!(Test-Path -LiteralPath $verifiedFile)) {
-      throw 'Root .verified was deleted before locked sibling .entries.json'
+    if (!$failed) { throw 'Exclusively locked root .entries.json did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile) -or !(Test-Path -LiteralPath $rootEntriesFile)) {
+      throw 'Root .verified was deleted when sibling .entries.json could not be read'
+    }
+    $lock = [IO.File]::Open($rootEntriesFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $failed = $false
+    try {
+      try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
+    } finally { $lock.Dispose() }
+    if (!$failed) { throw 'Delete-locked (FileShare.Read) root .entries.json did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile) -or !(Test-Path -LiteralPath $rootEntriesFile)) {
+      throw 'Root .verified was deleted before delete-locked sibling .entries.json'
     }
   }
   Remove-Owned $modelProfile 'data' @()
