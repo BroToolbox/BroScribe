@@ -1,0 +1,68 @@
+# Only GitHub metadata is read here. Never check out a PR, restore its caches
+# or download its artifacts in this privileged workflow.
+name: Retry unallocated CI runner
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'BroToolbox/BroScribe' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Retry only a confirmed allocation failure and its dependent gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: python
+        run: |
+          import json, os, subprocess
+
+          def api(path, *args):
+              return subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}", *args])
+
+          def require(condition, reason):
+              if not condition:
+                  print(f"No retry. {reason}")
+                  raise SystemExit(0)
+
+          rid = int(os.environ["RUN_ID"])
+          run = json.loads(api(f"actions/runs/{rid}"))
+          require(run["run_attempt"] == 1 and run["conclusion"] == "failure", "Run already retried or superseded.")
+          jobs = json.loads(api(f"actions/runs/{rid}/jobs?per_page=100"))
+          require(jobs["total_count"] == len(jobs["jobs"]), "Incomplete job list.")
+          failed = [j for j in jobs["jobs"] if j["conclusion"] not in ("success", "skipped")
+                    and j["name"] != "BroScribe CI"]
+          require(len(failed) == 1, "Expected a single unsuccessful platform job.")
+          job = failed[0]
+          require(job["conclusion"] == "cancelled" and job["runner_id"] in (0, None) and job["steps"] == []
+                  and job["labels"] in (["macos-15"], ["windows-2025"]), "Not an unallocated native job.")
+          jid = int(job["id"])
+          annotations = json.loads(api(f"check-runs/{jid}/annotations"))
+          require(any(a["annotation_level"] == "failure" and
+                      "The job was not acquired by Runner of type hosted" in a["message"]
+                      for a in annotations), "No GitHub runner allocation error.")
+          if run["event"] == "pull_request":
+              require(len(run["pull_requests"]) == 1, "No unique current PR.")
+              number = int(run["pull_requests"][0]["number"])
+              pr = json.loads(api(f"pulls/{number}"))
+              require(pr["state"] == "open" and pr["head"]["sha"] == run["head_sha"]
+                      and pr["base"]["ref"] == "main", "PR closed, retargeted or updated.")
+          print(f"Retrying job {jid} once.")
+          api(f"actions/jobs/{jid}/rerun", "--method", "POST")

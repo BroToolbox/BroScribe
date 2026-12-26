@@ -553,7 +553,7 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("scripts/release-auth.py revoke", wf)
         self.assertIn("workflow_run:", wf)
         self.assertIn('workflows: ["ci"]', wf)
-        self.assertIn("actions/workflows/ci.yml/runs?head_sha=", wf)
+        self.assertIn('--require-full-ci "$GH_REPO"', wf)
         self.assertIn("--require-bump-from-parent", wf)
         self.assertIn("--fail-on-invalid-bump", wf)
         self.assertIn("group: tag-release-write", wf)
