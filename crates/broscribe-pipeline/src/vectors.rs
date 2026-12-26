@@ -633,30 +633,6 @@ pub fn refresh_publication_with<M: std::borrow::Borrow<TextModel>>(
     )
 }
 
-/// Refresh a set of exact revisions under the initiating configuration.
-pub fn refresh_publications(
-    lib: &Library,
-    publications: &[SearchPublication],
-    config: &Config,
-    data_dir: &Path,
-    secrets: &dyn SecretStore,
-    execution: &ExecutionContext,
-) -> Result<()> {
-    if publications.is_empty() {
-        return Ok(());
-    }
-    let confirmation = search_confirmation(config, data_dir)?;
-    refresh_publications_bound(
-        lib,
-        publications,
-        config,
-        &confirmation,
-        data_dir,
-        secrets,
-        execution,
-    )
-}
-
 /// Refresh a set of exact revisions under the initiating configuration,
 /// loading the text model through `load_model` at most once (so long-lived
 /// servers like MCP can reuse their warm [`TextModel`] cache).

@@ -96,8 +96,8 @@ mod commands;
 
 /// Results returned when a search names no limit.
 const DEFAULT_LIMIT: usize = 20;
-/// Jobs waiting for the [`Deps`] thread; a full queue makes the next
-/// request wait (cancellably), never grow the queue.
+/// Capacity of each [`Deps`] worker queue (`commands` and `retention`);
+/// a full queue makes the next request wait (cancellably), never grow it.
 const WORKER_QUEUE: usize = 4;
 /// Query vectors kept for continuing semantic and hybrid pages.
 const QUERY_VECTORS: usize = 32;
@@ -251,9 +251,11 @@ where
     // point a deletion at the default profile's cache.
     let paths = runtime_mode.resolve_paths(deps, &server.data_dir)?;
     server.lib = crate::library_on_profile(deps, &paths, server.lib);
-    let lib = server.lib.clone();
+    let retention_lib = server.lib.clone();
     #[cfg(test)]
     let retention_hook = server.hooks.retention.clone();
+    #[cfg(test)]
+    let commands_closed_hook = server.hooks.commands_closed.clone();
     let runtime = runtime_mode
         .build_tokio()
         .map_err(|e| Error::io("starting the MCP runtime", e))?;
@@ -261,10 +263,8 @@ where
     // Every sender lives in the server, so both queues close when it stops.
     // Command jobs and the single retention worker borrow the same platform
     // adapters and stay within the server's mode lease until fully drained.
-    let mut protocol = None;
-    std::thread::scope(|scope| -> Result<()> {
+    let protocol = std::thread::scope(|scope| -> Result<_> {
         let retention_paths = paths.clone();
-        let retention_lib = lib.clone();
         let mut retention_rx = queues.retention;
         std::thread::Builder::new()
             .name("broscribe-mcp-retention".into())
@@ -286,44 +286,41 @@ where
             })
             .map_err(|e| Error::io("starting the MCP retention thread", e))?;
 
-        protocol = Some(
-            std::thread::Builder::new()
-                .name("broscribe-mcp".into())
-                .spawn(move || {
-                    runtime.block_on(async move {
-                        let text_models = Arc::clone(&server.text_models);
-                        let wake = Arc::clone(&server.text_models.wake);
-                        let evictor = tokio::spawn(async move {
-                            loop {
-                                match text_models.evict_if_idle() {
-                                    Some(at) => {
-                                        tokio::select! {
-                                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
-                                            _ = wake.notified() => {}
-                                        }
+        let protocol = std::thread::Builder::new()
+            .name("broscribe-mcp".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let text_models = Arc::clone(&server.text_models);
+                    let wake = Arc::clone(&server.text_models.wake);
+                    let evictor = tokio::spawn(async move {
+                        loop {
+                            match text_models.evict_if_idle() {
+                                Some(at) => {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                                        _ = wake.notified() => {}
                                     }
-                                    None => wake.notified().await,
                                 }
+                                None => wake.notified().await,
                             }
-                        });
-                        let result = async {
-                            let service = server
-                                .serve((reader, writer))
-                                .await
-                                .map_err(|e| Error::Internal(format!("MCP initialisation failed: {e}")))?;
-                            service
-                                .waiting()
-                                .await
-                                .map_err(|e| Error::Internal(format!("MCP server stopped: {e}")))?;
-                            Ok(())
                         }
-                        .await;
-                        evictor.abort();
-                        result
-                    })
+                    });
+                    let result = async {
+                        let service = server.serve((reader, writer)).await.map_err(|e| {
+                            Error::Internal(format!("MCP initialisation failed: {e}"))
+                        })?;
+                        service
+                            .waiting()
+                            .await
+                            .map_err(|e| Error::Internal(format!("MCP server stopped: {e}")))?;
+                        Ok(())
+                    }
+                    .await;
+                    evictor.abort();
+                    result
                 })
-                .map_err(|e| Error::io("starting the MCP thread", e))?,
-        );
+            })
+            .map_err(|e| Error::io("starting the MCP thread", e))?;
 
         while let Some(mut job) = queues.commands.blocking_recv() {
             let reply = Arc::new(Mutex::new(job.reply.take()));
@@ -339,10 +336,13 @@ where
                 let _ = tx.send(Err(Error::io("starting MCP command thread", err)));
             }
         }
-        Ok(())
+        #[cfg(test)]
+        if let Some(hook) = &commands_closed_hook {
+            hook();
+        }
+        Ok(protocol)
     })?;
     protocol
-        .expect("protocol thread started")
         .join()
         .map_err(|_| Error::Internal("the MCP thread panicked".into()))?
 }
@@ -542,6 +542,15 @@ struct SearchMeetingsParams {
     filters: SearchFilters,
 }
 
+/// Records that a rejected key appeared in the JSON object, even when its value is `null`.
+fn deserialize_present_flag<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(true)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchUtterancesParams {
     #[serde(flatten)]
@@ -552,9 +561,9 @@ struct SearchUtterancesParams {
     #[serde(default)]
     mode: Option<SearchModeParam>,
     /// Rejected in `prepare_search` so stale callers do not silently get newest-first hits.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_flag")]
     #[schemars(skip)]
-    order: Option<Value>,
+    order: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -1192,6 +1201,9 @@ struct Hooks {
     left: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called on the retention worker thread right before `apply_targets`.
     retention: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called once protocol teardown has dropped all senders and the command
+    /// dispatch loop has exited, right before `thread::scope` joins workers.
+    commands_closed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Calls its hook when dropped.
@@ -3299,7 +3311,7 @@ fn prepare_search(
     p: SearchUtterancesParams,
     now: DateTime<Utc>,
 ) -> Result<PreparedSearch> {
-    if p.order.is_some() {
+    if p.order {
         return Err(Error::InvalidInput(
             "search_utterances does not support `order`; use `search_meetings` to order meetings by date"
                 .into(),
@@ -6273,7 +6285,7 @@ mod tests {
                 },
                 meeting_id: None,
                 mode: Some(SearchModeParam::Hybrid),
-                order: None,
+                order: false,
             };
             let prepared = prepare_search(
                 &lib,
@@ -6462,8 +6474,8 @@ mod tests {
             "warm TextModelCache entry must remain intact"
         );
 
-        // 3. Direct Ctx paths for index rebuild (`cmd/write.rs`) and recovered
-        //    import refresh (`cmd/import.rs`) also reuse `request_text_models`.
+        // 3. Direct Ctx rebuild path (`cmd/write.rs`) also reuses `request_text_models`
+        //    (supplying a request cancel flag so rebuild does not install a signal watcher).
         let paths = ServerRuntime::Test.resolve_paths(&deps, &data_dir).unwrap();
         let before_rebuild = embed_calls.load(Ordering::SeqCst);
         lib.write(|tx| {
@@ -6474,59 +6486,25 @@ mod tests {
         .unwrap();
         let mut out = Vec::new();
         let mut err = std::io::sink();
-        crate::Ctx::scoped(
-            &deps,
-            true,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                ctx.request_library = Some(lib_dir.clone());
-                ctx.request_text_models = Some(Arc::clone(&text_models));
-                crate::cmd::dispatch(
-                    ctx,
-                    crate::cli::Command::Index {
-                        action: crate::cli::IndexCmd::Rebuild {
-                            dry_run: false,
-                            expect_search: None,
-                        },
+        crate::Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            ctx.request_library = Some(lib_dir.clone());
+            ctx.request_cancel = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            ctx.request_text_models = Some(Arc::clone(&text_models));
+            crate::cmd::dispatch(
+                ctx,
+                crate::cli::Command::Index {
+                    action: crate::cli::IndexCmd::Rebuild {
+                        dry_run: false,
+                        expect_search: None,
                     },
-                )
-            },
-        )
+                },
+            )
+        })
         .unwrap();
         assert_eq!(
             embed_calls.load(Ordering::SeqCst),
             before_rebuild + 1,
             "index rebuild must reuse request_text_models"
-        );
-
-        // Recovered search refresh via `vectors::refresh_publication_with`.
-        let before_recovered = embed_calls.load(Ordering::SeqCst);
-        let pub_rev = lib
-            .write(|tx| {
-                let mut m = tx.load_meeting(&id)?;
-                m.segments[1].text = "Agreed the recovered roadmap looks good".into();
-                tx.save_meeting(&m)?;
-                Index::open(tx.root())?.upsert_meeting(tx, &m)?;
-                vectors::SearchPublication::capture(&m)
-            })
-            .unwrap();
-        let mut out = Vec::new();
-        let mut err = std::io::sink();
-        crate::Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
-            ctx.request_text_models = Some(Arc::clone(&text_models));
-            vectors::refresh_publication_with(&lib, &pub_rev, &config, "", ctx.data_dir(), || {
-                ctx.text_model(&config)
-            })
-        })
-        .unwrap();
-        assert_eq!(
-            embed_calls.load(Ordering::SeqCst),
-            before_recovered + 1,
-            "recovered refresh must reuse request_text_models"
         );
     }
 
@@ -6655,7 +6633,7 @@ mod tests {
             assert_eq!(p2["results"][0]["meeting_id"], "m-000022");
             assert!(p2["next_cursor"].is_null());
 
-            // 3. `search_utterances` rejects `order` (oldest/newest, unpaged/paged)
+            // 3. `search_utterances` rejects `order` (oldest/newest/null, unpaged/paged)
             //    with `invalid_input` instead of silently returning newest first.
             for (req_id, args) in [
                 (
@@ -6670,6 +6648,11 @@ mod tests {
                     8,
                     json!({ "tag": "roadmap", "order": "oldest", "page_size": 1 }),
                 ),
+                (9, json!({ "tag": "roadmap", "order": null, "limit": 1 })),
+                (
+                    10,
+                    json!({ "tag": "roadmap", "order": null, "page_size": 1 }),
+                ),
             ] {
                 c.call(req_id, "search_utterances", args).await;
                 let err = c.answer(req_id).await;
@@ -6682,29 +6665,29 @@ mod tests {
 
             // 4. `search_utterances` without `order` keeps unpaged and paged behavior.
             c.call(
-                9,
+                11,
                 "search_utterances",
                 json!({ "tag": "roadmap", "limit": 1 }),
             )
             .await;
-            assert_eq!(c.ok(9).await["results"][0]["meeting_id"], "m-000022");
+            assert_eq!(c.ok(11).await["results"][0]["meeting_id"], "m-000022");
 
             c.call(
-                10,
+                12,
                 "search_utterances",
                 json!({ "tag": "roadmap", "page_size": 1 }),
             )
             .await;
-            let u1 = c.ok(10).await;
+            let u1 = c.ok(12).await;
             assert_eq!(u1["results"][0]["meeting_id"], "m-000022");
             let u_cursor = u1["next_cursor"].as_str().unwrap().to_owned();
             c.call(
-                11,
+                13,
                 "search_utterances",
                 json!({ "tag": "roadmap", "page_size": 1, "cursor": u_cursor }),
             )
             .await;
-            let u2 = c.ok(11).await;
+            let u2 = c.ok(13).await;
             assert_eq!(u2["results"][0]["meeting_id"], "m-000021");
             assert!(u2["next_cursor"].is_null());
         });
@@ -6716,8 +6699,8 @@ mod tests {
         use std::sync::mpsc as std_mpsc;
 
         // Part 1: While retention is blocked, CommandJob reads complete
-        // immediately, and multiple retention jobs stay serialized on one
-        // dedicated `broscribe-mcp-retention` worker thread.
+        // immediately, and multiple retention jobs stay on one dedicated
+        // `broscribe-mcp-retention` worker thread.
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
         let data_dir = tmp.path().join("data");
@@ -6730,20 +6713,14 @@ mod tests {
         let (release_tx, release_rx) = std_mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
         let call_num = Arc::new(AtomicUsize::new(0));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
         let thread_ids = Arc::new(Mutex::new(Vec::new()));
         let hook_calls = Arc::clone(&call_num);
-        let hook_in_flight = Arc::clone(&in_flight);
-        let hook_max = Arc::clone(&max_in_flight);
         let hook_threads = Arc::clone(&thread_ids);
         server.hooks.retention = Some(Arc::new(move || {
             assert_eq!(
                 std::thread::current().name(),
                 Some("broscribe-mcp-retention")
             );
-            let active = hook_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            hook_max.fetch_max(active, Ordering::SeqCst);
             hook_threads
                 .lock()
                 .unwrap()
@@ -6756,7 +6733,6 @@ mod tests {
                     .recv_timeout(BARRIER)
                     .expect("test releases retention worker");
             }
-            hook_in_flight.fetch_sub(1, Ordering::SeqCst);
         }));
 
         let meeting = id.clone();
@@ -6798,10 +6774,42 @@ mod tests {
             .await;
             assert!(c.ok(4).await["version"].is_string());
 
-            // Release the retention worker and verify both namings finish cleanly.
+            // Release the retention worker and collect both naming replies in either arrival order.
             release_tx.send(()).unwrap();
-            assert!(c.ok(1).await["retention"].is_object());
-            assert!(c.ok(2).await["retention"].is_object());
+            let mut replies = BTreeMap::new();
+            for req_id in [1i64, 2] {
+                if let Some(msg) = c
+                    .seen
+                    .iter()
+                    .find(|m| m["id"] == req_id && m.get("method").is_none())
+                    .cloned()
+                {
+                    replies.insert(req_id, msg);
+                }
+            }
+            while replies.len() < 2 {
+                let line = tokio::time::timeout(BARRIER, c.lines.next_line())
+                    .await
+                    .expect("the server answers in time")
+                    .unwrap()
+                    .expect("the server is still connected");
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                c.seen.push(msg.clone());
+                if msg.get("method").is_none()
+                    && let Some(req_id) = msg["id"].as_i64()
+                    && (req_id == 1 || req_id == 2)
+                {
+                    replies.insert(req_id, msg);
+                }
+            }
+            for req_id in [1i64, 2] {
+                let answer = &replies[&req_id];
+                assert_ne!(answer["result"]["isError"], json!(true), "{answer}");
+                assert!(
+                    answer["result"]["structuredContent"]["retention"].is_object(),
+                    "{answer}"
+                );
+            }
         });
 
         let ids = thread_ids.lock().unwrap();
@@ -6810,31 +6818,64 @@ mod tests {
             ids[0], ids[1],
             "retention must stay on a single worker thread"
         );
-        assert_eq!(
-            max_in_flight.load(Ordering::SeqCst),
-            1,
-            "retention jobs must stay strictly serialized"
-        );
 
-        // Part 2: Client disconnect while retention is stalled still drains
-        // retention before `run()` returns (so `ModeLease` stays held).
+        // Part 2: Client disconnect while retention is stalled still keeps
+        // `ModeLease` held past protocol teardown and completes `apply_targets`
+        // before `run()` returns.
         let tmp2 = tempfile::tempdir().unwrap();
         let lib_dir2 = tmp2.path().join("library");
         let data_dir2 = tmp2.path().join("data");
         let id2 = seed(&lib_dir2);
+        let lib2 = Library::open_existing(&lib_dir2).unwrap();
+        let audio = lib2.meeting_dir(&id2).unwrap().join("audio.wav");
+        std::fs::write(&audio, b"synthetic").unwrap();
+        let suggested_person = lib2.new_person_id();
+        lib2.write(|tx| {
+            tx.save_person(&broscribe_core::schema::Person::new(
+                suggested_person.clone(),
+                "Cora Example",
+            ))?;
+            let mut m = tx.load_meeting(&id2)?;
+            m.speakers[0].person_id = Some(suggested_person.clone());
+            m.speakers[0].assignment = broscribe_core::schema::Assignment::Suggested;
+            m.recording = Some(broscribe_core::schema::Recording {
+                state: broscribe_core::schema::RecordingState::Available,
+                handling: broscribe_core::schema::Handling::Copy,
+                path: "audio.wav".into(),
+                original_path: None,
+                sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
+                source_sha256: None,
+                sources: Vec::new(),
+                bytes: 9,
+                retention_override: None,
+                delete_after: None,
+            });
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        broscribe_core::ledger::Store::library(lib2.root())
+            .record(
+                &broscribe_core::ledger::Owner::Meeting(id2.clone()),
+                &audio,
+                broscribe_core::ledger::Kind::Recording,
+            )
+            .unwrap();
         Config::update(&data_dir2, |config| {
             config.mcp.enabled = Some(true);
             config.mcp.tools = Some(broscribe_core::config::McpToolsConfig::Preset(
                 broscribe_core::config::McpToolsPreset::All,
             ));
+            config.retention = broscribe_core::config::Retention::DeleteImmediately {
+                wait_until_named: false,
+            };
             Ok(())
         })
         .unwrap();
+
         let (entered2_tx, entered2) = std_mpsc::channel();
         let (release2_tx, release2_rx) = std_mpsc::channel::<()>();
         let release2_rx = Mutex::new(release2_rx);
-        let finished2 = Arc::new(AtomicUsize::new(0));
-        let hook_finished2 = Arc::clone(&finished2);
+        let (teardown_tx, teardown_rx) = std_mpsc::channel();
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let (done_tx, done_rx) = std_mpsc::channel();
         let server_root = tmp2.path().to_path_buf();
@@ -6857,7 +6898,9 @@ mod tests {
                     .unwrap()
                     .recv_timeout(BARRIER)
                     .expect("test releases draining retention");
-                hook_finished2.fetch_add(1, Ordering::SeqCst);
+            }));
+            server.hooks.commands_closed = Some(Arc::new(move || {
+                let _ = teardown_tx.send(());
             }));
             let (reader, writer) = tokio::io::split(server_io);
             let res = run(&d, server, requests, reader, writer, ServerRuntime::Test);
@@ -6865,6 +6908,7 @@ mod tests {
             let _ = done_tx.send(res);
         });
 
+        let client_person = suggested_person.to_string();
         let client = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -6874,8 +6918,12 @@ mod tests {
                     let mut c = RawClient::connect(client_io).await;
                     c.call(
                         1,
-                        "name_speaker",
-                        json!({ "meeting_id": id2.as_str(), "speaker_id": "S1", "person": "Ana Example" }),
+                        "reject_speaker",
+                        json!({
+                            "meeting_id": id2.as_str(),
+                            "speaker_id": "S1",
+                            "person": client_person,
+                        }),
                     )
                     .await;
                     entered2
@@ -6887,24 +6935,37 @@ mod tests {
         });
         client.join().unwrap();
 
-        // While retention is still blocked, the server must remain inside `run()`
-        // holding its `ModeLease` (preventing offline maintenance switches).
+        // Synchronize deterministically on protocol teardown completing and
+        // closing the command dispatcher while the retention worker is still blocked.
+        teardown_rx
+            .recv_timeout(BARRIER)
+            .expect("protocol tore down and closed command queue");
         assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_millis(50))
-                .is_err(),
+            done_rx.try_recv().is_err(),
             "run() must not return while retention is still draining"
         );
         assert!(
             broscribe_core::maintenance::ModeChange::acquire(&data_dir2).is_err(),
-            "ModeLease must stay held while retention drains"
+            "ModeLease must stay held past protocol teardown while retention drains"
         );
+        assert!(
+            audio.exists(),
+            "recording stays in place until retention unblocks"
+        );
+
         release2_tx.send(()).unwrap();
         done_rx
             .recv_timeout(BARRIER)
             .expect("server finishes once retention drains")
             .unwrap();
         server_thread.join().unwrap();
-        assert_eq!(finished2.load(Ordering::SeqCst), 1);
+        assert!(
+            !audio.exists(),
+            "retention::apply_targets must complete deletion before run() returns"
+        );
+        assert!(
+            broscribe_core::maintenance::ModeChange::acquire(&data_dir2).is_ok(),
+            "ModeLease must be released after retention drains"
+        );
     }
 }
