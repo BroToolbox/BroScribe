@@ -47,6 +47,109 @@ pub trait PcmSink {
     fn samples(&mut self, mono: &[f32]) -> Result<()>;
 }
 
+/// Converts a timestamp (`value / timescale` seconds) to the nearest frame
+/// index at `rate` using symmetric integer rounding, preventing 1-frame
+/// truncation drift on non-integer packet durations (such as 1024-sample AAC
+/// packets expressed in 100 ns Media Foundation units).
+pub fn frame_position_rounded(value: i64, timescale: u32, rate: u32) -> Option<i128> {
+    if timescale == 0 || rate == 0 {
+        return None;
+    }
+    let scaled = i128::from(value) * i128::from(rate);
+    let denom = i128::from(timescale);
+    let half = denom / 2;
+    Some(if scaled >= 0 {
+        (scaled + half) / denom
+    } else {
+        -((-scaled + half) / denom)
+    })
+}
+
+/// Emits `frames` zero samples to `sink` in bounded chunks, reusing `scratch`,
+/// and records them via [`PcmSink::lost`].
+pub fn emit_silence(sink: &mut dyn PcmSink, frames: u64, scratch: &mut Vec<f32>) -> Result<u64> {
+    const CHUNK: u64 = 8_192;
+    if frames == 0 {
+        return Ok(0);
+    }
+    sink.lost(frames);
+    let mut left = frames;
+    while left > 0 {
+        let n = left.min(CHUNK) as usize;
+        scratch.clear();
+        scratch.resize(n, 0.0);
+        sink.samples(scratch)?;
+        left -= n as u64;
+    }
+    Ok(frames)
+}
+
+/// Tracks decoded sample positions in output frames so native decoders share
+/// one gap-filling policy:
+/// - Leading offsets before the first audio sample are never padded.
+/// - Internal gaps larger than 1 ms (absorbing container timestamp rounding
+///   without missing real packets) are filled with silence + [`PcmSink::lost`].
+/// - Overlaps are never padded.
+/// - Jumps past the track's declared duration (+ 1 s) relative to the first
+///   observed timestamp are rejected as corrupt timestamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeTimeline {
+    next: Option<i128>,
+    end: Option<i128>,
+    duration_frames: Option<i128>,
+    min_gap_frames: i128,
+}
+
+impl DecodeTimeline {
+    pub fn new(duration_s: Option<f64>, rate: u32) -> Self {
+        let duration_frames = duration_s
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| (d * f64::from(rate)).ceil() as i128 + i128::from(rate));
+        Self {
+            next: None,
+            end: None,
+            duration_frames,
+            min_gap_frames: i128::from(rate / 1000),
+        }
+    }
+
+    /// Frames of silence for a confirmed internal hole before `pts`; `0` before
+    /// the first audio sample, for overlaps, for sub-millisecond container
+    /// rounding jitter, or when `pts` is unknown.
+    pub fn gap_before(&self, pts: Option<i128>) -> Result<u64> {
+        let (Some(next), Some(pts)) = (self.next, pts) else {
+            return Ok(0);
+        };
+        let delta = pts - next;
+        if delta <= self.min_gap_frames {
+            return Ok(0);
+        }
+        if self.end.is_some_and(|end| pts > end) {
+            return Err(Error::Decode(format!(
+                "decoded audio jumps {delta} frames, past the end of the track"
+            )));
+        }
+        u64::try_from(delta).map_err(|_| Error::Decode("decoded audio jumps too far".into()))
+    }
+
+    /// Advances past `frames` decoded at `pts` (or right after the previous
+    /// sample when `pts` is unknown). Anchors the plausible end bound to the
+    /// first observed timestamp so tracks with a leading offset stay valid.
+    pub fn advance(&mut self, pts: Option<i128>, frames: usize) {
+        if self.next.is_none()
+            && let (Some(pts), Some(duration)) = (pts, self.duration_frames)
+        {
+            self.end = pts.checked_add(duration);
+        }
+        let frames = frames as i128;
+        self.next = match (pts, self.next) {
+            (Some(pts), Some(next)) => Some(next.max(pts + frames)),
+            (Some(pts), None) => Some(pts + frames),
+            (None, next) => next.map(|next| next + frames),
+        };
+    }
+}
+
 pub trait MediaDecoder: Send + Sync {
     fn name(&self) -> &str;
     /// Whether this decoder's backing runtime/binaries are available.
@@ -350,5 +453,54 @@ mod tests {
             .unwrap();
         assert_eq!(track_sink.hints, vec![96_000]);
         assert_eq!(track_sink.samples, 16);
+    }
+
+    #[test]
+    fn decode_timeline_handles_hns_timestamps_gaps_leading_offsets_and_malformed_jumps() {
+        const HNS: u32 = 10_000_000;
+        const RATE: u32 = 48_000;
+
+        // Normal 48 kHz AAC frames expressed in truncated 100 ns MF ticks must
+        // never trigger spurious 1-frame gaps.
+        let mut normal = DecodeTimeline::new(Some(4.0), RATE);
+        for packet in 0..10i64 {
+            let hns = (packet * 1024 * i64::from(HNS)) / i64::from(RATE);
+            let pts = frame_position_rounded(hns, HNS, RATE);
+            assert_eq!(normal.gap_before(pts).unwrap(), 0, "packet {packet}");
+            normal.advance(pts, 1024);
+        }
+
+        // Leading offset (5 s) is NOT padded; internal 1 s hole IS padded;
+        // overlaps are ignored; corrupt jump past track end is rejected.
+        let mut gapped = DecodeTimeline::new(Some(4.0), RATE);
+        let t0 = frame_position_rounded(50_000_000, HNS, RATE); // 5.0 s
+        assert_eq!(gapped.gap_before(t0).unwrap(), 0);
+        gapped.advance(t0, RATE as usize); // covers 5.0..6.0 s
+
+        let overlap = frame_position_rounded(55_000_000, HNS, RATE); // 5.5 s
+        assert_eq!(gapped.gap_before(overlap).unwrap(), 0);
+
+        let after_hole = frame_position_rounded(70_000_000, HNS, RATE); // 7.0 s (1 s gap)
+        assert_eq!(gapped.gap_before(after_hole).unwrap(), u64::from(RATE));
+        gapped.advance(after_hole, RATE as usize); // covers 7.0..8.0 s
+
+        // Jump to 20.0 s (> 5.0 + 4.0 + 1.0 = 10.0 s) is rejected.
+        let corrupt = frame_position_rounded(200_000_000, HNS, RATE);
+        assert_eq!(gapped.gap_before(corrupt).unwrap_err().code(), "decode");
+
+        // Silence emission reports lost frames and chunks large fills.
+        let mut sink = crate::fakes::CollectSink::default();
+        sink.format(RATE).unwrap();
+        let mut scratch = Vec::new();
+        assert_eq!(emit_silence(&mut sink, 0, &mut scratch).unwrap(), 0);
+        assert_eq!(sink.lost, 0);
+        assert_eq!(
+            emit_silence(&mut sink, u64::from(RATE), &mut scratch).unwrap(),
+            u64::from(RATE)
+        );
+        assert_eq!(sink.lost, u64::from(RATE));
+        assert_eq!(sink.samples.len(), RATE as usize);
+        assert!(sink.samples.iter().all(|s| *s == 0.0));
+        assert!(scratch.len() <= 8_192);
     }
 }

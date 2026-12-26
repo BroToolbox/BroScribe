@@ -1,3 +1,4 @@
+use broscribe_platform::media::{DecodeTimeline, emit_silence, frame_position_rounded};
 use broscribe_platform::{Error, MediaDecoder, MediaInfo, PcmSink, Result, TrackInfo};
 use std::path::Path;
 use windows::{
@@ -156,27 +157,13 @@ impl MediaDecoder for WinMediaDecoder {
             if channels == 0 || source.info.sample_rate == 0 {
                 return Err(Error::Decode("empty Media Foundation audio format".into()));
             }
+            const HNS_PER_SECOND: u32 = 10_000_000;
             // Read once before committing the sink, allowing the chain to fall back on codec errors.
             let mut formatted = false;
             let mut mono = Vec::new();
-            loop {
-                let mut flags = 0;
-                let mut sample = None;
-                source
-                    .reader
-                    .ReadSample(
-                        source.stream,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        None,
-                        Some(&mut sample),
-                    )
-                    .map_err(|e| crate::error("decoding Media Foundation audio", e))?;
-                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                    return Err(Error::Decode("audio format changed within source".into()));
-                }
-                if !formatted {
+            let mut timeline = DecodeTimeline::new(source.info.duration_s, source.info.sample_rate);
+            let ensure_format = |sink: &mut dyn PcmSink, formatted: &mut bool| -> Result<()> {
+                if !*formatted {
                     sink.format(source.info.sample_rate)?;
                     if let Some(dur) = source.info.duration_s.filter(|d| d.is_finite() && *d > 0.0)
                     {
@@ -186,9 +173,46 @@ impl MediaDecoder for WinMediaDecoder {
                                 .min(usize::MAX as f64) as usize,
                         );
                     }
-                    formatted = true;
+                    *formatted = true;
+                }
+                Ok(())
+            };
+            loop {
+                let mut flags = 0;
+                let mut timestamp = 0i64;
+                let mut sample = None;
+                source
+                    .reader
+                    .ReadSample(
+                        source.stream,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut timestamp),
+                        Some(&mut sample),
+                    )
+                    .map_err(|e| crate::error("decoding Media Foundation audio", e))?;
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    return Err(Error::Decode("audio format changed within source".into()));
+                }
+                if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 && formatted {
+                    let pts =
+                        frame_position_rounded(timestamp, HNS_PER_SECOND, source.info.sample_rate);
+                    let gap = timeline.gap_before(pts)?;
+                    emit_silence(sink, gap, &mut mono)?;
+                    timeline.advance(pts, 0);
                 }
                 if let Some(sample) = sample {
+                    ensure_format(sink, &mut formatted)?;
+                    let pts = sample
+                        .GetSampleTime()
+                        .ok()
+                        .or_else(|| (timestamp > 0).then_some(timestamp))
+                        .and_then(|hns| {
+                            frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
+                        });
+                    let gap = timeline.gap_before(pts)?;
+                    emit_silence(sink, gap, &mut mono)?;
                     let buffer = sample
                         .ConvertToContiguousBuffer()
                         .map_err(|e| crate::error("decoded audio buffer", e))?;
@@ -223,11 +247,13 @@ impl MediaDecoder for WinMediaDecoder {
                         .map_err(|e| crate::error("unlocking decoded audio", e));
                     result?;
                     unlock?;
+                    timeline.advance(pts, mono.len());
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     break;
                 }
             }
+            ensure_format(sink, &mut formatted)?;
         }
         Ok(source.info)
     }

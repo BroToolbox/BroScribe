@@ -342,6 +342,7 @@ mod tests {
                     Ok(broscribe_platform::player::ProbedPlayback {
                         tracks: vec![0],
                         duration_s: None,
+                        ..Default::default()
                     })
                 }),
             ))
@@ -520,6 +521,7 @@ mod tests {
                         Ok(broscribe_platform::player::ProbedPlayback {
                             tracks: vec![0],
                             duration_s: None,
+                            ..Default::default()
                         })
                     }),
                 ))

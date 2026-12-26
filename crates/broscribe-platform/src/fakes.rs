@@ -521,6 +521,7 @@ impl AudioPlayer for FakeAudioPlayer {
                 Ok(ProbedPlayback {
                     tracks: vec![0],
                     duration_s: Some(duration_s),
+                    ..Default::default()
                 })
             }),
         ))

@@ -11,7 +11,8 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -39,29 +40,77 @@ const PROBE_MAX_OUTPUT: usize = 1 << 20;
 /// Drains `reader` through EOF and returns at most the last `cap` bytes,
 /// bounding intermediate buffering to at most `2 * cap + 8 KiB` so noisy
 /// subprocesses cannot grow memory without bound.
-pub(crate) fn drain_tail(mut reader: impl Read, cap: usize) -> Vec<u8> {
+pub(crate) fn drain_tail(reader: impl Read, cap: usize) -> Vec<u8> {
+    drain_stderr_and_count_silence(reader, cap, None)
+}
+
+/// Drains `reader` through EOF, returning at most the last `cap` bytes while
+/// optionally counting frames of silence inserted by `aresample=async=1`
+/// (`libswresample`) into `silence_frames`.
+fn drain_stderr_and_count_silence(
+    mut reader: impl Read,
+    cap: usize,
+    silence_frames: Option<&AtomicU64>,
+) -> Vec<u8> {
     let mut buf = Vec::new();
+    let mut line = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) if cap > 0 => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > cap.saturating_mul(2) {
-                    let drop = buf.len() - cap;
-                    buf.drain(..drop);
+            Ok(n) => {
+                if let Some(counter) = silence_frames {
+                    for &b in &chunk[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if let Ok(text) = std::str::from_utf8(&line)
+                                && let Some(added) = parse_swr_silence_line(text)
+                            {
+                                counter.fetch_add(added, Ordering::Release);
+                            }
+                            line.clear();
+                        } else if line.len() < 512 {
+                            line.push(b);
+                        }
+                    }
+                }
+                if cap > 0 {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > cap.saturating_mul(2) {
+                        let drop = buf.len() - cap;
+                        buf.drain(..drop);
+                    }
                 }
             }
-            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
+    }
+    if let Some(counter) = silence_frames
+        && let Ok(text) = std::str::from_utf8(&line)
+        && let Some(added) = parse_swr_silence_line(text)
+    {
+        counter.fetch_add(added, Ordering::Release);
     }
     if buf.len() > cap {
         let drop = buf.len() - cap;
         buf.drain(..drop);
     }
     buf
+}
+
+fn parse_swr_silence_line(line: &str) -> Option<u64> {
+    let (_, after_swr) = line.split_once("[SWR @")?;
+    let (_, after_adding) = after_swr.split_once("] adding ")?;
+    let count = after_adding.strip_suffix(" audio samples of silence")?;
+    count.parse::<u64>().ok()
+}
+
+/// Upper bound on decoded frames when `aresample` inserts silence for gaps:
+/// declared track duration plus 1 s, matching `MacDecoder`'s timeline bound.
+fn decode_max_frames(duration_s: Option<f64>, rate: u32) -> Option<u64> {
+    let dur = duration_s.filter(|d| d.is_finite() && *d >= 0.0)?;
+    let max = (dur * f64::from(rate)).ceil() + f64::from(rate);
+    (max.is_finite() && max <= u64::MAX as f64).then_some(max as u64)
 }
 
 type BinaryPair = (Option<PathBuf>, Option<PathBuf>);
@@ -196,11 +245,23 @@ impl MediaDecoder for FfmpegDecoder {
         let rate = info.sample_rate;
         let channels = info.channels.max(1);
 
-        let mut child = Command::new(ffmpeg)
-            .args(["-nostdin", "-v", "error", "-i"])
+        let mut command = Command::new(ffmpeg);
+        crate::bounded::hide_console_window(&mut command);
+        let mut child = command
+            .args([
+                "-nostdin",
+                "-nostats",
+                "-hide_banner",
+                "-v",
+                "repeat+verbose",
+                "-i",
+            ])
             .arg(file_url(path))
             .arg("-map")
             .arg(format!("0:a:{index}"))
+            // Preserve internal timestamp gaps without `first_pts=0`, keeping
+            // the native decoders' rule of never padding leading track offsets.
+            .args(["-af", "aresample=async=1:min_hard_comp=0.002"])
             .arg("-ac")
             .arg(channels.to_string())
             .arg("-ar")
@@ -221,19 +282,27 @@ impl MediaDecoder for FfmpegDecoder {
             .take()
             .ok_or_else(|| Error::Internal("ffmpeg stderr not captured".into()))?;
         // Drained on its own thread so a chatty ffmpeg never blocks on a full pipe,
-        // keeping only the bounded tail needed for error diagnostics.
-        let stderr_reader = std::thread::spawn(move || drain_tail(stderr, STDERR_TAIL * 4));
+        // keeping only the bounded tail needed for error diagnostics while counting
+        // silence frames injected by `aresample`.
+        let silence_frames = Arc::new(AtomicU64::new(0));
+        let silence_for_stderr = Arc::clone(&silence_frames);
+        let stderr_reader = std::thread::spawn(move || {
+            drain_stderr_and_count_silence(stderr, STDERR_TAIL * 4, Some(&silence_for_stderr))
+        });
 
         let hint_frames = info
             .duration_s
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|dur| (dur * f64::from(rate)).ceil().min(usize::MAX as f64) as usize);
+        let max_frames = decode_max_frames(info.duration_s, rate);
         let mut formatted = false;
         let pumped = pump(
             &mut stdout,
             channels,
             rate,
             hint_frames,
+            max_frames,
+            &silence_frames,
             sink,
             &mut formatted,
         );
@@ -253,10 +322,24 @@ impl MediaDecoder for FfmpegDecoder {
                 tail(&stderr)
             )));
         }
+        let lost = silence_frames.load(Ordering::Acquire);
+        if lost > 0 && max_frames.is_some_and(|limit| frames > limit) {
+            return Err(Error::Decode(format!(
+                "{}: decoded audio jumps past the declared track duration",
+                path.display()
+            )));
+        }
         if !formatted {
             sink.format(rate)?;
         }
-        info.duration_s = Some(frames as f64 / f64::from(rate));
+        if lost > 0 {
+            sink.lost(lost);
+        }
+        // Keep the container's own duration so callers can detect short or
+        // mismatched decodes; only fill it when the container had none.
+        if info.duration_s.is_none() {
+            info.duration_s = Some(frames as f64 / f64::from(rate));
+        }
         Ok(info)
     }
 }
@@ -264,11 +347,14 @@ impl MediaDecoder for FfmpegDecoder {
 /// Reads interleaved f32le frames of `channels` channels from `reader` until
 /// EOF, emitting them as mono (channel average) chunks. Calls `sink.format`
 /// before the first samples and sets `formatted`. Returns the frame count.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     reader: &mut dyn Read,
     channels: u16,
     rate: u32,
     hint_frames: Option<usize>,
+    max_frames: Option<u64>,
+    silence_frames: &AtomicU64,
     sink: &mut dyn PcmSink,
     formatted: &mut bool,
 ) -> Result<u64> {
@@ -306,8 +392,15 @@ fn pump(
                 }
                 *formatted = true;
             }
+            frames = frames.saturating_add(mono.len() as u64);
+            if max_frames.is_some_and(|limit| frames > limit)
+                && silence_frames.load(Ordering::Acquire) > 0
+            {
+                return Err(Error::Decode(
+                    "decoded audio jumps past the declared track duration".into(),
+                ));
+            }
             sink.samples(&mono)?;
-            frames += mono.len() as u64;
         }
         buf.copy_within(whole..total, 0);
         pending = total - whole;
@@ -522,12 +615,44 @@ mod tests {
             data: &bytes,
             step: 3,
         };
-        let n = pump(&mut reader, 2, 48_000, Some(4), &mut sink, &mut formatted).unwrap();
+        let silence = AtomicU64::new(0);
+        let n = pump(
+            &mut reader,
+            2,
+            48_000,
+            Some(4),
+            None,
+            &silence,
+            &mut sink,
+            &mut formatted,
+        )
+        .unwrap();
         assert_eq!(n, 4);
         assert!(formatted);
         assert_eq!(sink.format_calls, 1);
         assert_eq!(sink.sample_rate, Some(48_000));
         assert_eq!(sink.samples, vec![0.5, 0.5, -0.5, 0.5]);
+
+        // A jump past the declared track duration when silence was injected fails.
+        let mut reader = Trickle {
+            data: &bytes,
+            step: 8,
+        };
+        let mut jump_sink = CollectSink::default();
+        let mut jump_formatted = false;
+        let injected = AtomicU64::new(16_384);
+        let err = pump(
+            &mut reader,
+            2,
+            48_000,
+            None,
+            Some(2),
+            &injected,
+            &mut jump_sink,
+            &mut jump_formatted,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "decode");
     }
 
     #[test]
@@ -666,5 +791,120 @@ mod tests {
                 assert_eq!(got.as_slice(), expected, "cap={cap}, chunk={chunk}");
             }
         }
+        let log = b"[Parsed_aresample_0 @ 0x1] [SWR @ 0x2] adding 16384 audio samples of silence\n\
+                    [Parsed_aresample_0 @ 0x1] [SWR @ 0x2] adding 15360 audio samples of silence\n";
+        let silence = AtomicU64::new(0);
+        let _ = drain_stderr_and_count_silence(
+            ChunkReader {
+                data: log,
+                chunk: 13,
+            },
+            1024,
+            Some(&silence),
+        );
+        assert_eq!(silence.load(Ordering::Acquire), 31_744);
+    }
+
+    /// Internal packet gaps in both M4A (AAC) and two-track MKV (FLAC) must be
+    /// filled with silence + `PcmSink::lost` so later speech stays aligned,
+    /// while a track's leading offset is never padded (matching native decoders).
+    #[test]
+    fn preserves_internal_gaps_reports_lost_and_keeps_leading_offset_unpadded() {
+        let ff = FfmpegDecoder::locate();
+        let Some(ffmpeg) = ff.ffmpeg_path().filter(|_| ff.is_available()) else {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            return;
+        };
+        let first_tone_s = |samples: &[f32], rate: u32| -> Option<f64> {
+            samples
+                .iter()
+                .position(|s| s.abs() > 0.05)
+                .map(|i| i as f64 / f64::from(rate))
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 4 s AAC M4A missing packets from 1.0..2.0 s, tone at 2.5..3.0 s.
+        let gap_m4a = dir.path().join("gap.m4a");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='if(between(t,2.5,3.0),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=4",
+            ])
+            .args([
+                "-af",
+                "aselect='lt(t,1.0)+gte(t,2.0)'",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+            ])
+            .arg(&gap_m4a)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut m4a_sink = CollectSink::default();
+        let m4a_info = ff.decode(&gap_m4a, &mut m4a_sink).unwrap();
+        let m4a_onset = first_tone_s(&m4a_sink.samples, 48_000).expect("tone in gapped M4A");
+        assert!(
+            (m4a_onset - 2.50).abs() < 0.05,
+            "gapped M4A tone shifted to {m4a_onset:.4} s"
+        );
+        assert!(
+            m4a_sink.lost >= 44_000 && m4a_sink.lost <= 52_000,
+            "expected ~1 s of lost frames reported, got {}",
+            m4a_sink.lost
+        );
+        assert!(
+            m4a_info.duration_s.is_some_and(|d| (d - 4.0).abs() < 0.2),
+            "expected probed duration ~4 s, got {:?}",
+            m4a_info.duration_s
+        );
+
+        // 2. Two-track FLAC MKV: track 0 starts at 0 s (5 s); track 1 starts at
+        //    2.0 s (leading offset) with an internal gap 3.0..4.0 s and tone at 4.5 s.
+        let staggered = dir.path().join("staggered.mkv");
+        let made = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=5"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='if(between(t,4.5,4.8),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=5",
+            ])
+            .args([
+                "-filter_complex",
+                "[1:a]aselect='between(t,2.0,3.0)+gte(t,4.0)'[a1]",
+                "-map",
+                "0:a",
+                "-map",
+                "[a1]",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&staggered)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut track1_sink = CollectSink::default();
+        ff.decode_track(&staggered, 1, &mut track1_sink).unwrap();
+        let track1_onset =
+            first_tone_s(&track1_sink.samples, 48_000).expect("tone in staggered track 1");
+        // Leading 2.0 s offset is NOT padded, internal 1.0 s gap IS padded:
+        // tone at 4.5 s lands at ~2.5 s (not ~1.5 s and not ~4.5 s).
+        assert!(
+            (track1_onset - 2.50).abs() < 0.05,
+            "expected tone near 2.50 s (unpadded leading offset + filled gap), got {track1_onset:.4} s"
+        );
+        assert!(
+            track1_sink.lost >= 44_000 && track1_sink.lost <= 52_000,
+            "expected ~1 s of lost frames on staggered track 1, got {}",
+            track1_sink.lost
+        );
     }
 }
