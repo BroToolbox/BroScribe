@@ -258,7 +258,7 @@ impl Run<'_> {
                         self.changed.push(flight.meeting_id.clone());
                         self.publications.extend(retained);
                         if let Some(evidence) = &mut self.evidence {
-                            evidence.own_write(&lib)?;
+                            evidence.own_write(&lib, &flight.meeting_id)?;
                         }
                     }
                     commit(
@@ -504,7 +504,7 @@ impl Run<'_> {
                                     *plan,
                                     Some(&search_confirmation),
                                 )?;
-                                evidence.own_write(&lib)?;
+                                evidence.own_write(&lib, &meeting)?;
                                 input.in_flight = None;
                                 commit(&mut input, generation, &meeting, source, &changes);
                                 line = Some(report(&mut input).summary());

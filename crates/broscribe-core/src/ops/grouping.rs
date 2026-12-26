@@ -670,6 +670,9 @@ pub struct GroupOutcome {
     /// `false` when the speakers were already one group.
     pub changed: bool,
     pub grouping_revision: String,
+    /// The grouping is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Groups `kept` and `members` of a `done` meeting (design §6.4): their
@@ -733,6 +736,7 @@ pub fn group_speakers(
             kept_swapped: only.kept != kept,
             changed: false,
             grouping_revision: meeting.grouping_revision(),
+            followup_warnings: Vec::new(),
         });
     }
     let ids: Vec<SpeakerId> = set.iter().copied().collect();
@@ -801,20 +805,34 @@ pub fn group_speakers(
     meeting.speaker_groups.sort_by_key(|g| g.kept);
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
-    let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
-    let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
-    mark_grouping_stale(&mut meeting);
-    crate::learning::request_for_publication(tx, model, &TranscriptRevision::capture(&meeting)?)?;
-    save_and_index(tx, index, &mut meeting)?;
-    super::sync_weak_samples(tx, &meeting, &renamed)?;
-    Ok(GroupOutcome {
-        meeting_id: meeting_id.clone(),
-        kept_swapped: group.kept != kept,
-        group,
-        requested_kept: kept,
-        changed: true,
-        grouping_revision: meeting.grouping_revision(),
-    })
+    let mut renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = (|| -> Result<GroupOutcome> {
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        for ch in &mut renamed {
+            if let Some(sp) = meeting.speaker(ch.speaker_id) {
+                ch.after = super::SpeakerState::of(sp);
+            }
+        }
+        mark_grouping_stale(&mut meeting);
+        crate::learning::request_for_publication(
+            tx,
+            model,
+            &TranscriptRevision::capture(&meeting)?,
+        )?;
+        super::sync_weak_samples(tx, &meeting, &renamed)?;
+        let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
+        Ok(GroupOutcome {
+            meeting_id: meeting_id.clone(),
+            kept_swapped: group.kept != kept,
+            group,
+            requested_kept: kept,
+            changed: true,
+            grouping_revision: meeting.grouping_revision(),
+            followup_warnings,
+        })
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 /// Result of [`ungroup_speakers`].
@@ -827,6 +845,9 @@ pub struct UngroupOutcome {
     /// automatically again.
     pub not_same_added: Vec<[SpeakerId; 2]>,
     pub grouping_revision: String,
+    /// The ungrouping is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Unmerge: removes group `group_id` (e.g. `G2`, case-insensitive) of a
@@ -861,15 +882,20 @@ pub fn ungroup_speakers(
             not_same_added.extend(add_not_same(&mut meeting, *a, *b));
         }
     }
-    let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
-    mark_grouping_stale(&mut meeting);
-    save_and_index(tx, index, &mut meeting)?;
-    Ok(UngroupOutcome {
-        meeting_id: meeting_id.clone(),
-        group,
-        not_same_added,
-        grouping_revision: meeting.grouping_revision(),
-    })
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = (|| {
+        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        mark_grouping_stale(&mut meeting);
+        let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
+        Ok(UngroupOutcome {
+            meeting_id: meeting_id.clone(),
+            group,
+            not_same_added,
+            grouping_revision: meeting.grouping_revision(),
+            followup_warnings,
+        })
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 /// Result of [`mark_not_same`].
@@ -1084,6 +1110,20 @@ pub(crate) fn auto_group_meetings_batch_with_budget(
                 });
             }
         }
+        // Stop the batch turn if an un-rolled-back or uncleaned merge recovery
+        // receipt remains on disk (or its absence cannot be verified) so a
+        // later meeting cannot overwrite it; a fresh writer will recover first.
+        match crate::Library::transcript_merge_pending(tx.root()) {
+            Ok(false) => {}
+            Ok(true) => break,
+            Err(error) => {
+                return Ok(AutoGroupBatchTurn {
+                    items: results,
+                    fatal: Some(error),
+                    fatal_committed: None,
+                });
+            }
+        }
     }
     Ok(AutoGroupBatchTurn {
         items: results,
@@ -1214,34 +1254,40 @@ fn auto_group_meeting_inner(
         // the persisted file keeps all word timestamps intact.
         let mut full = lib.load_meeting_at(&dir)?;
         let _ = apply_auto_groups(&mut full, model, thresholds, &proven)?;
-        let renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
-        let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
-        mark_grouping_stale(&mut full);
-        full.updated_at = crate::schema::now();
-        // Capture the canonical transcript revision before `publish_meeting_edit`
-        // so even an unreachable capture error cannot occur after rename;
-        // `publish_meeting_edit` treats the atomic `meeting.json` rename as the
-        // canonical publication boundary, so any subsequent render, SQLite
-        // index, or weak-sample sync failure still leaves a durably committed
-        // meeting that receives follow-up and counts toward the write budget.
-        let revision = TranscriptRevision::capture(&full)?;
-        let mut follow_up_err = tx.publish_meeting_edit(&full)?;
-        *committed_out = Some((out.clone(), revision.clone()));
-        let index_res = match index {
-            Some(idx) => idx.upsert_meeting(tx, &full),
-            None => Index::open(tx.root())
-                .and_then(|opened| index.insert(opened).upsert_meeting(tx, &full)),
-        };
-        if let Err(err) = index_res {
-            follow_up_err.get_or_insert(err);
-        }
-        if let Err(err) = super::sync_weak_samples(tx, &full, &renamed) {
-            follow_up_err.get_or_insert(err);
-        }
-        if let Some(err) = follow_up_err {
-            return Err(err);
-        }
-        Ok((out, Some(revision)))
+        let mut renamed = resolve_kept_against_members(&lib, &mut full, model, thresholds)?;
+        tx.begin_transcript_merge(&full.id)?;
+        let result = (|| {
+            let _ = super::live_speaker::line_evidence_changed(tx, &mut full)?;
+            for ch in &mut renamed {
+                if let Some(sp) = full.speaker(ch.speaker_id) {
+                    ch.after = super::SpeakerState::of(sp);
+                }
+            }
+            mark_grouping_stale(&mut full);
+            full.updated_at = crate::schema::now();
+            // Capture the canonical transcript revision and sync weak samples
+            // under this meeting's merge receipt before `publish_meeting_edit`:
+            // pre-rename errors roll profiles back cleanly, while any late
+            // render or SQLite index failure still leaves the committed meeting
+            // and cleaned weak samples aligned and receives follow-up.
+            let revision = TranscriptRevision::capture(&full)?;
+            super::sync_weak_samples(tx, &full, &renamed)?;
+            let mut follow_up_err = tx.publish_meeting_edit(&full)?;
+            *committed_out = Some((out.clone(), revision.clone()));
+            let index_res = match index {
+                Some(idx) => idx.upsert_meeting(tx, &full),
+                None => Index::open(tx.root())
+                    .and_then(|opened| index.insert(opened).upsert_meeting(tx, &full)),
+            };
+            if let Err(err) = index_res {
+                follow_up_err.get_or_insert(err);
+            }
+            if let Some(err) = follow_up_err {
+                return Err(err);
+            }
+            Ok((out, Some(revision)))
+        })();
+        tx.finish_transcript_merge(result)
     })
 }
 

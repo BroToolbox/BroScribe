@@ -314,6 +314,649 @@ fn batch_skips_the_occurrence_with_a_different_saved_line_name() {
 }
 
 #[test]
+fn batch_with_new_name_rebinds_skipped_conflict_candidate_to_created_person_id() {
+    let a = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    let mut b = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
+    let line = segment_fingerprint(&b.segments[0]);
+    b.utterance_people.push(schema::UtterancePerson {
+        track: line.track,
+        start: line.start,
+        end: line.end,
+        text_sha256: line.text_sha256,
+        person_id: pid(BIA),
+        at: schema::now(),
+        live_decision: None,
+    });
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(BIA), "Bia Example"), Vec::new())],
+        vec![a, b],
+    );
+    let batch = IdentifyBatch {
+        person: "Cara Example".into(),
+        occurrences: groups(&lib)[0].occurrences.clone(),
+    };
+    assert_eq!(batch.occurrences.len(), 2);
+    let out = with_index(&lib, |tx, index| {
+        identify_batch(tx, index, &batch, MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(out.meeting_count, 1);
+    assert_eq!(out.skipped_conflicts.len(), 1);
+    let b = lib.load_meeting(&mid(MB)).unwrap();
+    let conflict = b.speakers[0]
+        .identity_conflict
+        .as_ref()
+        .expect("conflict noted on skipped speaker");
+    assert_eq!(conflict.candidate.as_ref(), Some(&out.person_id));
+    let people = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    let notes: Vec<String> = visible_review_notes(&b, &people)
+        .map(|(_, note)| note.text.clone())
+        .collect();
+    assert!(
+        notes.iter().any(|text| text.contains("Cara Example")
+            && text.contains("Bia Example")
+            && !text.contains("someone")),
+        "expected both created and existing names without 'someone': {notes:?}"
+    );
+}
+
+#[test]
+fn merge_people_strips_stranded_weak_auto_samples_on_conflicts_and_resumed_merges() {
+    // MA: S1 Auto(source) with keep in rejected_person_ids (weak Auto + confirmed Captions).
+    let mut ma = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    ma.speakers[0].assignment = Assignment::Auto;
+    ma.speakers[0].person_id = Some(pid(ANA));
+    ma.speakers[0].rejected_person_ids.push(pid(BIA));
+
+    // MB: S1 Auto(source) grouped with S2 having keep in rejected_person_ids (cleared by guard).
+    let mut mb = meeting(MB, 2, vec![spk(1, Some(basis(1))), spk(2, Some(basis(2)))]);
+    mb.speakers[0].assignment = Assignment::Auto;
+    mb.speakers[0].person_id = Some(pid(ANA));
+    mb.speakers[0].talk_s = 20.0;
+    mb.speakers[1].rejected_person_ids.push(pid(BIA));
+    mb.speaker_groups.push(schema::SpeakerGroup::new(
+        sid(1),
+        [sid(2)],
+        schema::GroupOrigin::User,
+    ));
+
+    // MC: S1 Auto(source) with contradictory line correction for CAI (cleared by guard).
+    let mut mc = meeting(MC, 3, vec![spk(1, Some(basis(3)))]);
+    mc.speakers[0].assignment = Assignment::Auto;
+    mc.speakers[0].person_id = Some(pid(ANA));
+    let mc_line = segment_fingerprint(&mc.segments[0]);
+    mc.utterance_people.push(schema::UtterancePerson {
+        track: mc_line.track,
+        start: mc_line.start,
+        end: mc_line.end,
+        text_sha256: mc_line.text_sha256,
+        person_id: pid(CAI),
+        at: schema::now(),
+        live_decision: None,
+    });
+
+    // MD: S1 Auto(source) with NO conflicts -> valid Auto sample stays on keep.
+    let mut md = meeting(MD, 4, vec![spk(1, Some(basis(4)))]);
+    md.speakers[0].assignment = Assignment::Auto;
+    md.speakers[0].person_id = Some(pid(ANA));
+
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+            (Person::new(pid(CAI), "Cai Example"), Vec::new()),
+        ],
+        vec![ma.clone(), mb.clone(), mc.clone(), md.clone()],
+    );
+
+    let ma_auto = weak_sample(&ma, sid(1), &pid(ANA)).unwrap().unwrap();
+    let mut ma_cap = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &ma,
+        &basis(0),
+        0.0,
+        2.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    ma_cap.source.set_speaker(&ma, sid(1));
+    let mb_auto = weak_sample(&mb, sid(1), &pid(ANA)).unwrap().unwrap();
+    let mc_auto = weak_sample(&mc, sid(1), &pid(ANA)).unwrap().unwrap();
+    let mut mc_cap = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &mc,
+        &basis(3),
+        0.0,
+        2.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    mc_cap.source.set_speaker(&mc, sid(1));
+    let md_auto = weak_sample(&md, sid(1), &pid(ANA)).unwrap().unwrap();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &pid(ANA),
+            vec![ma_auto, ma_cap, mb_auto, mc_auto, mc_cap, md_auto],
+        )
+    })
+    .unwrap();
+
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    let (_, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap();
+
+    let keep_prints = lib.load_voiceprints(&pid(BIA)).unwrap().embeddings;
+    let has_meeting_kind = |id: &str, kind: VoiceprintKind| {
+        keep_prints
+            .iter()
+            .any(|p| p.source.meeting_id.as_ref() == Some(&mid(id)) && p.source.kind == kind)
+    };
+    assert!(
+        !has_meeting_kind(MA, VoiceprintKind::Auto),
+        "MA rejected weak Auto stripped"
+    );
+    assert!(
+        has_meeting_kind(MA, VoiceprintKind::Captions),
+        "MA rejected-only Confirmed Captions preserved"
+    );
+    assert!(
+        !has_meeting_kind(MB, VoiceprintKind::Auto),
+        "MB group-rejected weak Auto stripped"
+    );
+    assert!(
+        !has_meeting_kind(MC, VoiceprintKind::Auto),
+        "MC line-conflict weak Auto stripped"
+    );
+    assert!(
+        !has_meeting_kind(MC, VoiceprintKind::Captions),
+        "MC line-conflict Confirmed Captions stripped"
+    );
+    assert!(
+        has_meeting_kind(MD, VoiceprintKind::Auto),
+        "MD valid weak Auto kept"
+    );
+
+    // Load samples for another meeting: MA's preserved Confirmed Captions is
+    // excluded while rejected, so only MD's valid Auto sample loads.
+    let pool = load_person_samples(&lib, MODEL).unwrap();
+    let bia_samples = pool
+        .for_meeting(&mid(ME))
+        .iter()
+        .find(|p| p.person_id == pid(BIA))
+        .expect("MD weak Auto sample still present")
+        .clone();
+    assert!(bia_samples.confirmed.is_empty());
+    assert_eq!(bia_samples.weak.len(), 1);
+
+    // Undo and Redo fidelity.
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 6);
+    assert!(
+        lib.load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    edit.replay(&lib, true).unwrap();
+    let keep_after_redo = lib.load_voiceprints(&pid(BIA)).unwrap().embeddings;
+    assert_eq!(keep_after_redo.len(), 2);
+
+    // Resumed merge: simulate interruption after MA was already written on disk
+    // with S1 cleared to Assignment::None, before `pending.cleanup = true`.
+    let mut r_ma = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    r_ma.speakers[0].assignment = Assignment::Auto;
+    r_ma.speakers[0].person_id = Some(pid(ANA));
+    r_ma.speakers[0].rejected_person_ids.push(pid(BIA));
+    let (_tmp_r, lib_r) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![r_ma.clone()],
+    );
+    let r_auto = weak_sample(&r_ma, sid(1), &pid(ANA)).unwrap().unwrap();
+    lib_r
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![r_auto]))
+        .unwrap();
+    let pair_r = PersonPair::new(pid(ANA), pid(BIA));
+    let req_r = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_r, &pair_r, MODEL)
+            .unwrap()
+            .revision,
+    };
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    assert!(
+        with_index(&lib_r, |tx, index| {
+            merge_people(tx, index, &req_r, MODEL, None)
+        })
+        .is_err()
+    );
+    // MA is now already saved on disk as Assignment::None, while `.merge-pending.json`
+    // still has `cleanup: false` and source still holds MA's weak Auto sample.
+    assert_eq!(
+        lib_r.load_meeting(&mid(MA)).unwrap().speakers[0].assignment,
+        Assignment::None
+    );
+    with_index(&lib_r, |tx, index| {
+        merge_people(tx, index, &req_r, MODEL, None)
+    })
+    .unwrap();
+    assert!(
+        lib_r
+            .load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "resumed merge must not re-introduce stranded weak Auto sample"
+    );
+}
+
+#[test]
+fn merge_people_preserves_agreeing_live_reader_strips_hidden_member_and_tolerates_malformed_centroid()
+ {
+    // (a) Speaker with a live line agreeing with `keep` (Suggested with 1 live
+    // line, no rejection/conflict) retains its Weak Captions & UiActivity samples.
+    let mut m_live = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+    m_live.speakers[0].assignment = Assignment::Suggested;
+    m_live.speakers[0].suggestion = Some(schema::Suggestion {
+        person_id: pid(ANA),
+        score: 0.0,
+    });
+    m_live.speakers[0].live_suggestion_lines = Some(1);
+    let live_fp = segment_fingerprint(&m_live.segments[0]);
+    m_live.utterance_people.push(schema::UtterancePerson {
+        track: live_fp.track,
+        start: live_fp.start,
+        end: live_fp.end,
+        text_sha256: live_fp.text_sha256,
+        person_id: pid(ANA),
+        at: schema::now(),
+        live_decision: Some(7),
+    });
+
+    // (b) Hidden grouped members under longer unnamed S1:
+    // - S2 is Auto(source) and rejected keep (weak Auto stripped, confirmed Captions kept)
+    // - S3 is Auto(source) with NO rejection (valid frozen member: weak Auto preserved)
+    let mut m_hidden = meeting(
+        MB,
+        2,
+        vec![
+            spk(1, Some(basis(1))),
+            spk(2, Some(basis(2))),
+            spk(3, Some(basis(3))),
+        ],
+    );
+    m_hidden.speakers[0].talk_s = 30.0;
+    m_hidden.speakers[1].assignment = Assignment::Auto;
+    m_hidden.speakers[1].person_id = Some(pid(ANA));
+    m_hidden.speakers[1].rejected_person_ids.push(pid(BIA));
+    m_hidden.speakers[2].assignment = Assignment::Auto;
+    m_hidden.speakers[2].person_id = Some(pid(ANA));
+    m_hidden.speaker_groups.push(schema::SpeakerGroup::new(
+        sid(1),
+        [sid(2), sid(3)],
+        schema::GroupOrigin::User,
+    ));
+
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_live.clone(), m_hidden.clone()],
+    );
+    let mut live_cap = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &m_live,
+        &basis(0),
+        0.0,
+        1.0,
+        VoiceprintKind::Captions,
+        Strength::Weak,
+    );
+    live_cap.source.set_speaker(&m_live, sid(1));
+    let mut live_act = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &m_live,
+        &basis(0),
+        1.0,
+        2.0,
+        VoiceprintKind::UiActivity,
+        Strength::Weak,
+    );
+    live_act.source.set_speaker(&m_live, sid(1));
+    let s2_auto = weak_sample(&m_hidden, sid(2), &pid(ANA)).unwrap().unwrap();
+    let mut s2_cap = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &m_hidden,
+        &basis(2),
+        5.0,
+        7.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    s2_cap.source.set_speaker(&m_hidden, sid(2));
+    let s3_auto = weak_sample(&m_hidden, sid(3), &pid(ANA)).unwrap().unwrap();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &pid(ANA),
+            vec![live_cap, live_act, s2_auto, s2_cap, s3_auto],
+        )
+    })
+    .unwrap();
+
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    let (_, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap();
+
+    let keep_prints = lib.load_voiceprints(&pid(BIA)).unwrap().embeddings;
+    assert!(
+        keep_prints.iter().any(|p| {
+            p.source.meeting_id.as_ref() == Some(&mid(MA))
+                && p.source.kind == VoiceprintKind::Captions
+        }),
+        "agreeing live line must retain Weak Captions sample"
+    );
+    assert!(
+        keep_prints.iter().any(|p| {
+            p.source.meeting_id.as_ref() == Some(&mid(MA))
+                && p.source.kind == VoiceprintKind::UiActivity
+        }),
+        "agreeing live line must retain Weak UiActivity sample"
+    );
+    assert!(
+        !keep_prints.iter().any(|p| {
+            p.source.meeting_id.as_ref() == Some(&mid(MB))
+                && p.source.speaker_id == Some(sid(2))
+                && p.source.kind == VoiceprintKind::Auto
+        }),
+        "cleared hidden grouped member S2's weak Auto sample must be stripped"
+    );
+    assert!(
+        keep_prints.iter().any(|p| {
+            p.source.meeting_id.as_ref() == Some(&mid(MB))
+                && p.source.speaker_id == Some(sid(2))
+                && p.source.kind == VoiceprintKind::Captions
+                && p.strength == Strength::Confirmed
+        }),
+        "rejected-only hidden member S2's Confirmed Captions sample stays stored"
+    );
+    assert!(
+        keep_prints.iter().any(|p| {
+            p.source.meeting_id.as_ref() == Some(&mid(MB))
+                && p.source.speaker_id == Some(sid(3))
+                && p.source.kind == VoiceprintKind::Auto
+        }),
+        "valid frozen grouped member S3's weak Auto sample must be preserved"
+    );
+
+    // Undo and Redo fidelity.
+    let mut edit = edit.unwrap();
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 5);
+    assert!(
+        lib.load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    edit.replay(&lib, true).unwrap();
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(), 4);
+
+    // Resumed merge for hidden grouped member S2 after MB was already saved on disk.
+    let (_tmp_r, lib_r) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_hidden.clone()],
+    );
+    let r_s2_auto = weak_sample(&m_hidden, sid(2), &pid(ANA)).unwrap().unwrap();
+    lib_r
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![r_s2_auto]))
+        .unwrap();
+    let req_r = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_r, &pair, MODEL).unwrap().revision,
+    };
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    assert!(
+        with_index(&lib_r, |tx, index| {
+            merge_people(tx, index, &req_r, MODEL, None)
+        })
+        .is_err()
+    );
+    assert_eq!(
+        lib_r
+            .load_meeting(&mid(MB))
+            .unwrap()
+            .speaker(sid(2))
+            .unwrap()
+            .assignment,
+        Assignment::None
+    );
+    with_index(&lib_r, |tx, index| {
+        merge_people(tx, index, &req_r, MODEL, None)
+    })
+    .unwrap();
+    assert!(
+        lib_r
+            .load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "resumed merge must strip hidden member S2's weak Auto sample"
+    );
+
+    // (c) Participant-only merge with empty prints and an unrelated malformed
+    // centroid succeeds cleanly with no stranded pending marker.
+    let mut m_part = meeting(MC, 3, vec![spk(1, Some(basis(0)))]);
+    m_part.speakers[0].centroid.as_mut().unwrap().vector_b64 = "!!!malformed-base64!!!".into();
+    m_part.participants.push(schema::Participant {
+        name: Some("Ana Example".into()),
+        person_id: Some(pid(ANA)),
+        evidence: vec!["calendar".into()],
+        ..Default::default()
+    });
+    let (_tmp_p, lib_p) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_part],
+    );
+    let req_p = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_p, &pair, MODEL).unwrap().revision,
+    };
+    let out_p = with_index(&lib_p, |tx, index| {
+        merge_people(tx, index, &req_p, MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(out_p.meetings_changed, 1);
+    assert!(pending_person_merge(&lib_p).unwrap().is_none());
+}
+
+#[test]
+fn merge_people_preserves_ambiguous_legacy_auto_when_colliding_centroid_is_malformed() {
+    // Two speakers on different tracks share the exact same model and [0, 4]
+    // window. S1 loses Auto(source) on remap (rejected keep); S2 keeps
+    // Auto(keep) but has damaged centroid base64. Metadata-based candidate ID
+    // counting still detects the collision so the ambiguous ID-less legacy Auto
+    // print survives on both initial merge and resumed merge.
+    let build_collision_meeting = |s2_span: (f64, f64)| {
+        let mut s1 = Speaker::new(sid(1), "t0");
+        s1.assignment = Assignment::Auto;
+        s1.person_id = Some(pid(ANA));
+        s1.rejected_person_ids.push(pid(BIA));
+        s1.centroid = Some(Centroid {
+            model: MODEL.into(),
+            dim: DIM,
+            vector_b64: schema::encode_vector(&basis(0)),
+            n_turns: 1,
+            ranges: vec![[0.0, 4.0]],
+        });
+        let mut s2 = Speaker::new(sid(2), "t1");
+        s2.assignment = Assignment::Auto;
+        s2.person_id = Some(pid(BIA));
+        s2.centroid = Some(Centroid {
+            model: MODEL.into(),
+            dim: DIM,
+            vector_b64: "!!!malformed-base64!!!".into(),
+            n_turns: 1,
+            ranges: vec![[s2_span.0 as f32, s2_span.1 as f32]],
+        });
+        let mut m = meeting(MA, 1, vec![s1, s2]);
+        m.segments = vec![
+            schema::Segment::new(0, "t0", Some(sid(1)), 0.0, 4.0, "Track zero speech."),
+            schema::Segment::new(
+                1,
+                "t1",
+                Some(sid(2)),
+                s2_span.0,
+                s2_span.1,
+                "Track one speech.",
+            ),
+        ];
+        m
+    };
+
+    let make_legacy_auto = |m: &Meeting| {
+        let mut vp = weak_sample(m, sid(1), &pid(ANA)).unwrap().unwrap();
+        vp.source.speaker_id = None;
+        vp.source.speaker_track = None;
+        vp
+    };
+
+    // 1) Initial merge with colliding [0, 4] damaged S2 centroid: legacy Auto
+    // print is ambiguous across tracks and MUST be preserved.
+    let m_collide = build_collision_meeting((0.0, 4.0));
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_collide.clone()],
+    );
+    let legacy = make_legacy_auto(&m_collide);
+    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy]))
+        .unwrap();
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let req = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib, |tx, index| merge_people(tx, index, &req, MODEL, None)).unwrap();
+    assert_eq!(
+        lib.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(),
+        1,
+        "ambiguous legacy Auto sample must survive when colliding speaker centroid is damaged"
+    );
+
+    // 2) Resumed merge (real `.merge-pending.json` left by an interrupted merge)
+    // with the same colliding damaged S2 centroid also preserves the ambiguous
+    // legacy Auto print.
+    let (_tmp_r, lib_r) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_collide.clone()],
+    );
+    let legacy_r = make_legacy_auto(&m_collide);
+    lib_r
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy_r]))
+        .unwrap();
+    let req_r = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_r, &pair, MODEL).unwrap().revision,
+    };
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    assert!(
+        with_index(&lib_r, |tx, index| {
+            merge_people(tx, index, &req_r, MODEL, None)
+        })
+        .is_err()
+    );
+    assert!(
+        pending_person_merge(&lib_r).unwrap().is_some(),
+        "interrupted merge leaves real `.merge-pending.json` on disk"
+    );
+    with_index(&lib_r, |tx, index| {
+        merge_people(tx, index, &req_r, MODEL, None)
+    })
+    .unwrap();
+    assert!(pending_person_merge(&lib_r).unwrap().is_none());
+    assert_eq!(
+        lib_r.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(),
+        1,
+        "resumed merge must also preserve ambiguous legacy Auto sample on damaged collision"
+    );
+
+    // 3) Counter-check: when damaged S2 has a non-colliding [5, 9] window,
+    // S1's legacy Auto ID is genuinely unique and IS stripped cleanly.
+    let m_unique = build_collision_meeting((5.0, 9.0));
+    let (_tmp_u, lib_u) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_unique.clone()],
+    );
+    let legacy_u = make_legacy_auto(&m_unique);
+    lib_u
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy_u]))
+        .unwrap();
+    let req_u = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_u, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib_u, |tx, index| {
+        merge_people(tx, index, &req_u, MODEL, None)
+    })
+    .unwrap();
+    assert!(
+        lib_u
+            .load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "non-colliding legacy Auto sample must still be stripped when unrelated centroid is damaged"
+    );
+}
+
+#[test]
 fn duplicates_rank_by_score_then_distinct_meetings_and_exclusions_survive_rebuild() {
     let voice = |x: f32| vec![x, (1.0 - x * x).sqrt()];
     let a = meeting(MA, 1, vec![named(1, ANA), named(2, BIA)]);

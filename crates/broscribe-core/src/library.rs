@@ -1760,6 +1760,12 @@ impl TolerantMeetingLookup<'_> {
         self.skipped_error.is_some()
     }
 
+    /// Returns a copy of the first year/month scan error recorded while building
+    /// this lookup, for callers that require complete meeting discovery.
+    pub(crate) fn skipped_error(&self) -> Option<Error> {
+        self.skipped_error.as_ref().map(|e| e.copy_for_lookup())
+    }
+
     /// Returns the verified folder path for `id`.
     pub fn dir(&self, id: &MeetingId) -> Result<PathBuf> {
         self.or_skipped(self.lookup.find_without_segments(id))

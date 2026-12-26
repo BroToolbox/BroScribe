@@ -29,7 +29,7 @@
 //! crash cut short is repaired by the next run even though the meeting then
 //! looks unchanged ([`repair_publication`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -285,9 +285,14 @@ thread_local! {
 /// The voice evidence of one model, held in memory between short writes.
 pub(crate) struct Evidence {
     model: String,
-    people: ops::PeopleSamples,
+    tracked: ops::TrackedPeopleSamples,
     /// The fingerprint the library has unless someone else wrote since.
     expected: String,
+    /// Merge-invariant keys of weak `Auto` samples written by this sweep's own
+    /// publications so a later reload still keeps them out of scoring
+    /// (automatic names never teach the rest of the run, even after a profile
+    /// merge re-keys the sample onto a surviving person).
+    own_weak_added: BTreeSet<ops::WeakAutoKey>,
 }
 
 impl Evidence {
@@ -296,30 +301,62 @@ impl Evidence {
         let expected = evidence_fingerprint(lib)?;
         Ok(Self {
             model: model.to_owned(),
-            people: ops::load_person_samples(lib, model)?,
+            tracked: ops::load_person_samples_strict_tracked(lib, model)?,
             expected,
+            own_weak_added: BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn people(&self) -> &ops::PeopleSamples {
+        &self.tracked.samples
     }
 
     /// Under the library lock: reloads the snapshot when someone else
     /// changed any voice evidence (a confirmation, enrollment, caption
-    /// promotion, forget…) since it was read or this run last wrote.
-    /// Returns whether it was reloaded.
+    /// promotion, forget, profile merge, or reader-source meeting edit) since
+    /// it was read or this run last wrote. Returns whether it was reloaded.
     pub(crate) fn check(&mut self, lib: &Library) -> Result<bool> {
         #[cfg(test)]
         ON_EVIDENCE_CHECK.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
-        if evidence_fingerprint(lib)? == self.expected {
+        if evidence_fingerprint(lib)? == self.expected && self.tracked.reader_sources_current(lib) {
             return Ok(false);
         }
-        *self = Self::load(lib, &self.model)?;
+        let mut next = Self::load(lib, &self.model)?;
+        next.own_weak_added = std::mem::take(&mut self.own_weak_added);
+        next.tracked
+            .samples
+            .exclude_weak_auto_samples(&next.own_weak_added);
+        *self = next;
         Ok(true)
     }
 
-    /// Under the library lock, after this run published: its own weak
-    /// samples become the expected state, while the snapshot in memory
-    /// stays as read (automatic names never teach the rest of the run).
-    pub(crate) fn own_write(&mut self, lib: &Library) -> Result<()> {
+    /// Under the library lock, after this run published `written`: its own
+    /// weak samples (and `written`'s reader-source stamp, if tracked) become
+    /// the expected state, while the snapshot in memory stays as read
+    /// (automatic names never teach the rest of the run, including after a
+    /// later reload or profile merge).
+    pub(crate) fn own_write(&mut self, lib: &Library, written: &MeetingId) -> Result<()> {
+        match lib.load_meeting_without_words(written) {
+            Ok(meeting) => {
+                for speaker in ops::effective_speakers(&meeting) {
+                    if speaker.assignment == Assignment::Auto
+                        && let Some(person) = &speaker.person_id
+                        && speaker
+                            .centroid
+                            .as_ref()
+                            .is_some_and(|c| c.model == self.model)
+                        && let Some(key) = ops::weak_auto_key(&meeting, speaker.id)
+                        && !self.tracked.samples.has_weak_auto(person, &key)
+                    {
+                        self.own_weak_added.insert(key);
+                    }
+                }
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
         self.expected = evidence_fingerprint(lib)?;
+        self.tracked.refresh_reader_source(lib, written);
         Ok(())
     }
 }
@@ -518,7 +555,7 @@ pub(crate) fn visit(
     match plan_meeting(
         lib,
         &dir,
-        &evidence.people,
+        evidence.people(),
         &meeting,
         &evidence.model,
         thresholds,
@@ -547,7 +584,7 @@ pub(crate) fn visit(
             match plan_meeting(
                 lib,
                 &dir,
-                &evidence.people,
+                evidence.people(),
                 &full,
                 &evidence.model,
                 thresholds,
@@ -802,7 +839,7 @@ fn plan_meetings(
     activity_mode: UiSpeakerNaming,
     kept_unchanged: &mut Vec<PathBuf>,
 ) -> Result<Vec<MeetingPlan>> {
-    let people = ops::load_person_samples(lib, model)?;
+    let people = ops::load_person_samples_strict(lib, model)?;
     let mut caption_people = lib.list_people()?;
     let active_jobs = Queue::active_jobs_readonly(lib.root())?;
     let invitees = lib.invitees_for_suggestions();
@@ -1150,7 +1187,7 @@ fn re_resolve_remaining(
                                     None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
                                 });
                             remove_in_flight(&checkpoint)?;
-                            evidence.own_write(&lib)?;
+                            evidence.own_write(&lib, &id)?;
                             Ok(summary)
                         })?;
                         out.push(done);
@@ -3142,6 +3179,835 @@ mod tests {
             re_resolve(&fx.lib, "fake", Some(&strict()))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_unrelated_voiceprints_allows_finish_while_strict_reresolve_refuses() {
+        let fx = sweep(1, true);
+        let ana = fx.lib.list_people().unwrap().remove(0);
+        let bia = Person::new(fx.lib.new_person_id(), "Bia Example");
+        let v_ana = vec![0.91_f32, (1.0 - 0.91_f32 * 0.91_f32).sqrt()];
+        let v_bia = vec![0.89_f32, (1.0 - 0.89_f32 * 0.89_f32).sqrt()];
+        let make_enroll = |id: &str, v: &[f32]| broscribe_core::schema::Voiceprint {
+            id: id.into(),
+            model: "fake".into(),
+            dim: v.len(),
+            vector_b64: broscribe_core::schema::encode_vector(v),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&bia)?;
+                tx.upsert_voiceprints(&ana.id, vec![make_enroll("vp-ana", &v_ana)])?;
+                tx.upsert_voiceprints(&bia.id, vec![make_enroll("vp-bia", &v_bia)])
+            })
+            .unwrap();
+
+        let existing_id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let before_speaker = fx.lib.load_meeting(&existing_id).unwrap().speakers[0].clone();
+        assert_eq!(before_speaker.assignment, Assignment::Auto);
+
+        // File-level I/O failure on unrelated Bia's voiceprints.json (directory
+        // at file path fails open/read on every OS, exercising both tolerant
+        // `evidence_fingerprint_tolerant` and `CachedPeopleSamples`).
+        let bia_vp_path = fx
+            .lib
+            .person_dir(&bia.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let bia_vp_bytes = std::fs::read(&bia_vp_path).unwrap();
+        std::fs::remove_file(&bia_vp_path).unwrap();
+        std::fs::create_dir(&bia_vp_path).unwrap();
+
+        // Background re-resolution stays strictly fail-closed so a damaged
+        // profile cannot withdraw existing automatic names.
+        assert!(super::Evidence::load(&fx.lib, "fake").is_err());
+        assert!(plan(&fx.lib, "fake", Some(&strict())).is_err());
+        assert!(re_resolve(&fx.lib, "fake", Some(&strict())).is_err());
+        assert_eq!(
+            fx.lib.load_meeting(&existing_id).unwrap().speakers[0],
+            before_speaker
+        );
+
+        // Cached batch import finish succeeds past the file-level I/O failure,
+        // carries `degraded = true`, and downgrades the close-pair winner (Ana
+        // 0.91 vs damaged Bia 0.89) to Suggested without teaching weak Auto.
+        let mut cache = crate::finish::CachedPeopleSamples::new("fake");
+        let thresholds = Thresholds {
+            suggest: Some(0.70),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+        let make_analyzed_meeting = |lib: &broscribe_core::Library, v: &[f32]| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                broscribe_core::schema::Source::Recording,
+                broscribe_core::schema::now(),
+            );
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Analyzed;
+            let mut s1 = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s1.centroid = Some(broscribe_core::schema::Centroid {
+                model: "fake".into(),
+                dim: v.len(),
+                vector_b64: broscribe_core::schema::encode_vector(v),
+                n_turns: 1,
+                ranges: vec![[0.0, 2.0]],
+            });
+            m.speakers.push(s1);
+            m
+        };
+        let mut m1 = make_analyzed_meeting(&fx.lib, &[1.0, 0.0]);
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m1)?;
+                tx.save_meeting(&m1)?;
+                let mut index = Index::open(tx.root())?;
+                crate::finish::finish_meeting_with_cache(
+                    tx,
+                    &mut index,
+                    &m1.id,
+                    "fake",
+                    Some(&thresholds),
+                    Some(&mut cache),
+                )
+            })
+            .unwrap();
+        m1 = fx.lib.load_meeting(&m1.id).unwrap();
+        assert_eq!(
+            m1.processing.status,
+            broscribe_core::schema::ProcessingStatus::Done
+        );
+        assert_eq!(m1.speakers[0].assignment, Assignment::Suggested);
+        assert_eq!(
+            m1.speakers[0].suggestion.as_ref().map(|s| &s.person_id),
+            Some(&ana.id)
+        );
+        assert!(
+            !fx.lib
+                .load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|v| v.strength == broscribe_core::schema::Strength::Weak)
+        );
+
+        // Repair Bia's file and verify cached finish recovers cleanly (and
+        // strict reresolve also rejects an owner-mismatched voiceprints.json).
+        std::fs::remove_dir(&bia_vp_path).unwrap();
+        std::fs::write(&bia_vp_path, &bia_vp_bytes).unwrap();
+        let cai = Person::new(fx.lib.new_person_id(), "Cai Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&cai)?;
+                tx.upsert_voiceprints(&cai.id, vec![make_enroll("vp-cai", &[0.0, 1.0])])
+            })
+            .unwrap();
+        let mut m2 = make_analyzed_meeting(&fx.lib, &[0.0, 1.0]);
+        fx.lib
+            .write(|tx| {
+                tx.create_meeting_dir(&m2)?;
+                tx.save_meeting(&m2)?;
+                let mut index = Index::open(tx.root())?;
+                crate::finish::finish_meeting_with_cache(
+                    tx,
+                    &mut index,
+                    &m2.id,
+                    "fake",
+                    Some(&thresholds),
+                    Some(&mut cache),
+                )
+            })
+            .unwrap();
+        m2 = fx.lib.load_meeting(&m2.id).unwrap();
+        assert_eq!(m2.speakers[0].assignment, Assignment::Auto);
+        assert_eq!(m2.speakers[0].person_id.as_ref(), Some(&cai.id));
+
+        // Strict reresolve also refuses an owner-mismatched voiceprints.json.
+        let mut mismatched = fx.lib.load_voiceprints(&bia.id).unwrap();
+        mismatched.person_id = ana.id.clone();
+        broscribe_core::fsutil::write_json_atomic(&bia_vp_path, &mismatched).unwrap();
+        assert!(super::Evidence::load(&fx.lib, "fake").is_err());
+    }
+
+    #[test]
+    fn reresolve_invalidates_strict_evidence_when_reader_source_rejected_between_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+        let ana = Person::new(lib.new_person_id(), "Ana Example");
+
+        // M1 holds Ana's ONLY evidence: a Confirmed Captions sample.
+        let mut m1 = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        m1.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+        let mut s1 = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        s1.assignment = Assignment::Auto;
+        s1.person_id = Some(ana.id.clone());
+        s1.clean_speech = vec![[0.0, 2.0]];
+        m1.speakers.push(s1);
+        m1.segments.push(broscribe_core::schema::Segment::new(
+            0,
+            "system",
+            Some(SpeakerId::new(1).unwrap()),
+            0.0,
+            2.0,
+            "Synthetic line.",
+        ));
+
+        // M2 is an unnamed target meeting whose centroid matches Ana closely.
+        let mut m2 = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        m2.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+        let mut s2 = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        s2.centroid = Some(broscribe_core::schema::Centroid {
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            n_turns: 1,
+            ranges: vec![[0.0, 2.0]],
+        });
+        m2.speakers.push(s2);
+
+        let mut cap_vp = broscribe_core::schema::Voiceprint {
+            id: "vp-ana-cap".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource {
+                meeting_id: Some(m1.id.clone()),
+                ..broscribe_core::schema::VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+            },
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        cap_vp.source.set_speaker(&m1, SpeakerId::new(1).unwrap());
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&ana)?;
+            index.upsert_person(tx, &ana)?;
+            tx.create_meeting_dir(&m1)?;
+            tx.save_meeting(&m1)?;
+            index.upsert_meeting(tx, &m1)?;
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            index.upsert_meeting(tx, &m2)?;
+            tx.upsert_voiceprints(&ana.id, vec![cap_vp])
+        })
+        .unwrap();
+
+        let thresholds = Thresholds {
+            suggest: Some(0.5),
+            auto_name: Some(0.8),
+            margin: Some(0.1),
+            merge: None,
+            auto_merge: None,
+        };
+
+        // Prime strict Evidence while Ana's Confirmed Captions sample is eligible.
+        let mut evidence = super::Evidence::load(&lib, "fake").unwrap();
+        assert_eq!(
+            evidence.people().for_meeting(&m2.id).len(),
+            1,
+            "confirmed caption sample is initially eligible"
+        );
+        // Counter-check: sweep's own write on an unrelated meeting keeps the
+        // loaded snapshot intact (own weak writes never teach later targets).
+        evidence.own_write(&lib, &m2.id).unwrap();
+        assert!(
+            !evidence.check(&lib).unwrap(),
+            "unchanged reader sources must not trigger a reload"
+        );
+
+        // Reject Ana in M1 in a separate write: voiceprints.json stays
+        // byte-identical, yet M1's meeting.json changes.
+        let ana_vp_path = lib
+            .person_dir(&ana.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let ana_vp_before = std::fs::read(&ana_vp_path).unwrap();
+        ops::with_index(&lib, |tx, index| {
+            ops::reject_suggestion(
+                tx,
+                index,
+                &m1.id,
+                SpeakerId::new(1).unwrap(),
+                Some(ana.id.as_str()),
+                "fake",
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&ana_vp_path).unwrap(),
+            ana_vp_before,
+            "voiceprints.json bytes stay identical on confirmed caption rejection"
+        );
+
+        // Under the write lock, `Evidence::check` MUST detect the edited reader
+        // source and reload so visiting M2 produces no automatic name or weak
+        // sample (matching a fresh strict load).
+        let live = broscribe_core::config::LiveConfig::default();
+        let meetings = super::Meetings::list(&lib).unwrap();
+        let visited = lib
+            .write(|tx| {
+                let active = broscribe_core::queue::Queue::open(tx.root())?.active_jobs()?;
+                assert!(
+                    evidence.check(tx.library())?,
+                    "reader-source rejection must reload strict Evidence"
+                );
+                let mut kept = None;
+                super::visit(
+                    tx,
+                    &meetings,
+                    &m2.id,
+                    &evidence,
+                    Some(&thresholds),
+                    &live,
+                    broscribe_core::config::UiSpeakerNaming::Auto,
+                    &mut kept,
+                    &active,
+                )
+            })
+            .unwrap();
+        assert!(
+            matches!(visited, super::Visit::Unchanged),
+            "target M2 must not be named from rejected caption audio"
+        );
+        let m2_after = lib.load_meeting(&m2.id).unwrap();
+        assert_eq!(m2_after.speakers[0].assignment, Assignment::None);
+        assert!(
+            !lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|p| p.strength == broscribe_core::schema::Strength::Weak),
+            "no weak Auto sample may be written from rejected caption audio"
+        );
+    }
+
+    #[test]
+    fn reresolve_keeps_own_weak_samples_excluded_after_reader_reload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+
+        let ana = Person::new(lib.new_person_id(), "Ana Example");
+        let bia = Person::new(lib.new_person_id(), "Bia Example");
+
+        // Geometry: Ana has 1 confirmed enrollment `(1, 0)`. Targets 1 and 2
+        // have unit centroids `(0.85, ±sqrt(1 - 0.85²))`: each scores 0.85
+        // against Ana alone (`Auto`), while Target 1's weak Auto sample has
+        // cosine 0.445 with Target 2, dragging the ordinary score down to
+        // `(0.85 + 0.5 * 0.445) / 1.5 = 0.715` (`Suggested`) if leaked across
+        // a reload.
+        let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
+        let make_target = |id: &str, started: &str, vec: &[f32]| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                MeetingId::parse(id).unwrap(),
+                broscribe_core::schema::Source::Recording,
+                at(started),
+            );
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s.centroid = Some(broscribe_core::schema::Centroid {
+                model: "fake".into(),
+                dim: 2,
+                vector_b64: broscribe_core::schema::encode_vector(vec),
+                n_turns: 1,
+                ranges: vec![[0.0, 2.0]],
+            });
+            m.speakers.push(s);
+            m
+        };
+        // Explicit ordered MeetingIds guarantee `re_resolve` visits t1 -> t2 -> t3 -> m_reader.
+        let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
+        let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
+        // Target 3 matches Bia's confirmed Captions sample `(0, 1)`, so once
+        // Bia's caption source is rejected between Turn 1 and Turn 2, Target 3
+        // must NOT be named Bia.
+        let t3 = make_target("m-000003", "2026-01-03T10:00:00Z", &[0.0, 1.0]);
+
+        // Unrelated reader-source meeting holding Bia's sole evidence.
+        let mut m_reader = broscribe_core::schema::Meeting::new(
+            MeetingId::parse("m-000004").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            at("2026-01-04T10:00:00Z"),
+        );
+        m_reader.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+        let mut rs = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        rs.assignment = Assignment::Auto;
+        rs.person_id = Some(bia.id.clone());
+        rs.clean_speech = vec![[0.0, 2.0]];
+        m_reader.speakers.push(rs);
+        m_reader.segments.push(broscribe_core::schema::Segment::new(
+            0,
+            "system",
+            Some(SpeakerId::new(1).unwrap()),
+            0.0,
+            2.0,
+            "Reader source line.",
+        ));
+
+        let ana_enroll = broscribe_core::schema::Voiceprint {
+            id: "vp-ana-enroll".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        let mut bia_cap = broscribe_core::schema::Voiceprint {
+            id: "vp-bia-cap".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[0.0, 1.0]),
+            source: broscribe_core::schema::VoiceprintSource {
+                meeting_id: Some(m_reader.id.clone()),
+                ..broscribe_core::schema::VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+            },
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        bia_cap
+            .source
+            .set_speaker(&m_reader, SpeakerId::new(1).unwrap());
+
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&ana)?;
+            index.upsert_person(tx, &ana)?;
+            tx.save_person(&bia)?;
+            index.upsert_person(tx, &bia)?;
+            for m in [&t1, &t2, &t3, &m_reader] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            tx.upsert_voiceprints(&ana.id, vec![ana_enroll])?;
+            tx.upsert_voiceprints(&bia.id, vec![bia_cap])
+        })
+        .unwrap();
+
+        let thresholds = Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+
+        let bia_vp_path = lib
+            .person_dir(&bia.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let bia_vp_before = std::fs::read(&bia_vp_path).unwrap();
+
+        // Queue an external writer during Turn 1 (while Target 1 publishes and
+        // writes its weak Auto sample for Ana). Between Turn 1 and Turn 2, the
+        // queued writer rejects Bia in M_reader (leaving voiceprints.json
+        // byte-identical), forcing `Evidence::check` on Turn 2 to reload.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (tx_join, rx_join) = mpsc::channel();
+        let lib_bg = lib.clone();
+        let t1_id = t1.id.clone();
+        let ana_id = ana.id.clone();
+        let reader_id = m_reader.id.clone();
+        let bia_id = bia.id.clone();
+        let checks_hook = Arc::clone(&checks);
+        let _hook = OnWrite::set(move || {
+            if checks_hook.fetch_add(1, SeqCst) == 0 {
+                let lib_bg = lib_bg.clone();
+                let t1_id = t1_id.clone();
+                let ana_id = ana_id.clone();
+                let reader_id = reader_id.clone();
+                let bia_id = bia_id.clone();
+                let root = lib_bg.root().to_owned();
+                let handle = std::thread::spawn(move || {
+                    ops::with_index(&lib_bg, |tx, index| {
+                        let ana_vps = tx.library().load_voiceprints(&ana_id)?;
+                        assert!(
+                            ana_vps.embeddings.iter().any(|p| {
+                                p.strength == broscribe_core::schema::Strength::Weak
+                                    && p.source.kind == VoiceprintKind::Auto
+                                    && p.source.meeting_id.as_ref() == Some(&t1_id)
+                            }),
+                            "Target 1 must publish its weak Auto sample before the queued reader rejection runs"
+                        );
+                        ops::reject_suggestion(
+                            tx,
+                            index,
+                            &reader_id,
+                            SpeakerId::new(1).unwrap(),
+                            Some(bia_id.as_str()),
+                            "fake",
+                            None,
+                        )
+                    })
+                    .unwrap();
+                });
+                broscribe_platform::fakes::wait_for_queued_writer(&root);
+                tx_join.send(handle).unwrap();
+            }
+        });
+
+        let plans = re_resolve(&lib, "fake", Some(&thresholds)).unwrap();
+        rx_join.recv().unwrap().join().unwrap();
+        assert!(
+            checks.load(SeqCst) >= 2,
+            "sweep must span at least two write turns"
+        );
+        assert_eq!(
+            std::fs::read(&bia_vp_path).unwrap(),
+            bia_vp_before,
+            "voiceprints.json bytes stay identical on confirmed caption rejection"
+        );
+
+        let t1_after = lib.load_meeting(&t1.id).unwrap();
+        let t2_after = lib.load_meeting(&t2.id).unwrap();
+        let t3_after = lib.load_meeting(&t3.id).unwrap();
+        assert_eq!(t1_after.speakers[0].assignment, Assignment::Auto);
+        assert_eq!(t1_after.speakers[0].person_id.as_ref(), Some(&ana.id));
+        assert_eq!(
+            t2_after.speakers[0].assignment,
+            Assignment::Auto,
+            "Target 2 must stay Auto across reader-source reload and never be dragged down by Target 1's own weak Auto sample"
+        );
+        assert_eq!(t2_after.speakers[0].person_id.as_ref(), Some(&ana.id));
+        assert_eq!(
+            t3_after.speakers[0].assignment,
+            Assignment::None,
+            "reload must still honor Bia's revoked reader evidence on Target 3"
+        );
+        assert!(
+            plans.iter().any(|p| p.meeting_id == t1.id)
+                && plans.iter().any(|p| p.meeting_id == t2.id)
+        );
+        // Positive counter-check: a fresh strict load INCLUDING Target 1's weak
+        // sample (without sweep exclusion) genuinely drags a fresh copy of
+        // Target 2 down to Suggested (`0.715 < 0.80`), proving our geometry
+        // catches the leak.
+        let mut t2_fresh = t2.clone();
+        let mut pool_with_t1 = ops::load_person_samples_strict(&lib, "fake").unwrap();
+        let t2_weak_key =
+            ops::weak_auto_key(&t2_after, SpeakerId::new(1).unwrap()).expect("t2 weak auto key");
+        let mut only_drop_t2 = std::collections::BTreeSet::new();
+        only_drop_t2.insert(t2_weak_key);
+        pool_with_t1.exclude_weak_auto_samples(&only_drop_t2);
+        ops::resolve_meeting(
+            &mut t2_fresh,
+            "fake",
+            &pool_with_t1,
+            Some(&thresholds),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            t2_fresh.speakers[0].assignment,
+            Assignment::Suggested,
+            "counter-check: leaking Target 1's weak Auto sample drags Target 2 down to Suggested"
+        );
+    }
+
+    #[test]
+    fn reresolve_keeps_own_weak_samples_excluded_after_profile_merge() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+
+        // Profile A holds the sole confirmed enrollment `(1, 0)`; profile B is
+        // name-only. Merging A into B (keeping B) between Turn 1 and Turn 2
+        // re-keys both the confirmation and Target 1's newly written weak Auto
+        // sample onto B.
+        let person_a = Person::new(lib.new_person_id(), "Ana Merge Source");
+        let person_b = Person::new(lib.new_person_id(), "Bia Merge Keep");
+        let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
+        let make_target = |id: &str, started: &str, vec: &[f32]| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                MeetingId::parse(id).unwrap(),
+                broscribe_core::schema::Source::Recording,
+                at(started),
+            );
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s.centroid = Some(broscribe_core::schema::Centroid {
+                model: "fake".into(),
+                dim: 2,
+                vector_b64: broscribe_core::schema::encode_vector(vec),
+                n_turns: 1,
+                ranges: vec![[0.0, 2.0]],
+            });
+            m.speakers.push(s);
+            m
+        };
+        let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
+        let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
+
+        let a_enroll = broscribe_core::schema::Voiceprint {
+            id: "vp-a-enroll".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&person_a)?;
+            index.upsert_person(tx, &person_a)?;
+            tx.save_person(&person_b)?;
+            index.upsert_person(tx, &person_b)?;
+            for m in [&t1, &t2] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            tx.upsert_voiceprints(&person_a.id, vec![a_enroll])
+        })
+        .unwrap();
+
+        let thresholds = Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (tx_join, rx_join) = mpsc::channel();
+        let lib_bg = lib.clone();
+        let t1_id = t1.id.clone();
+        let a_id = person_a.id.clone();
+        let b_id = person_b.id.clone();
+        let checks_hook = Arc::clone(&checks);
+        let _hook = OnWrite::set(move || {
+            if checks_hook.fetch_add(1, SeqCst) == 0 {
+                let lib_bg = lib_bg.clone();
+                let t1_id = t1_id.clone();
+                let a_id = a_id.clone();
+                let b_id = b_id.clone();
+                let root = lib_bg.root().to_owned();
+                let handle = std::thread::spawn(move || {
+                    // Wait until Turn 1 releases the library write lock so
+                    // `preview_person_merge` sees Target 1's committed weak sample.
+                    ops::with_index(&lib_bg, |tx, index| {
+                        let a_vps = tx.library().load_voiceprints(&a_id)?;
+                        assert!(
+                            a_vps.embeddings.iter().any(|p| {
+                                p.strength == broscribe_core::schema::Strength::Weak
+                                    && p.source.kind == VoiceprintKind::Auto
+                                    && p.source.meeting_id.as_ref() == Some(&t1_id)
+                            }),
+                            "Target 1 must publish its weak Auto sample onto A before merge"
+                        );
+                        let pair = ops::PersonPair::new(a_id.clone(), b_id.clone());
+                        let preview = ops::preview_person_merge(tx.library(), &pair, "fake")?;
+                        let request = ops::MergePeople {
+                            keep: b_id.clone(),
+                            source: a_id.clone(),
+                            revision: preview.revision,
+                        };
+                        ops::merge_people(tx, index, &request, "fake", Some(&thresholds))?;
+                        let b_vps = tx.library().load_voiceprints(&b_id)?;
+                        assert!(
+                            b_vps.embeddings.iter().any(|p| {
+                                p.strength == broscribe_core::schema::Strength::Weak
+                                    && p.source.kind == VoiceprintKind::Auto
+                                    && p.source.meeting_id.as_ref() == Some(&t1_id)
+                            }),
+                            "merge_people must transfer Target 1's weak Auto sample onto B on disk"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                broscribe_platform::fakes::wait_for_queued_writer(&root);
+                tx_join.send(handle).unwrap();
+            }
+        });
+
+        let plans = re_resolve(&lib, "fake", Some(&thresholds)).unwrap();
+        rx_join.recv().unwrap().join().unwrap();
+        assert!(
+            checks.load(SeqCst) >= 2,
+            "sweep must span at least two write turns"
+        );
+
+        let t1_after = lib.load_meeting(&t1.id).unwrap();
+        let t2_after = lib.load_meeting(&t2.id).unwrap();
+        assert_eq!(t1_after.speakers[0].assignment, Assignment::Auto);
+        assert_eq!(t1_after.speakers[0].person_id.as_ref(), Some(&person_b.id));
+        assert_eq!(
+            t2_after.speakers[0].assignment,
+            Assignment::Auto,
+            "Target 2 must stay Auto for B after A->B merge and never be dragged down by Target 1's transferred weak sample"
+        );
+        assert_eq!(t2_after.speakers[0].person_id.as_ref(), Some(&person_b.id));
+        assert!(
+            plans.iter().any(|p| p.meeting_id == t1.id)
+                && plans.iter().any(|p| p.meeting_id == t2.id)
+        );
+
+        // Positive counter-check: scoring a fresh copy of Target 2 against B's
+        // disk pool WITH Target 1's transferred weak sample included (dropping
+        // only Target 2's own weak sample) drags Target 2 down to Suggested.
+        let mut t2_fresh = t2.clone();
+        let mut pool_with_t1 = ops::load_person_samples_strict(&lib, "fake").unwrap();
+        let t2_weak_key =
+            ops::weak_auto_key(&t2_after, SpeakerId::new(1).unwrap()).expect("t2 weak auto key");
+        let mut only_drop_t2 = std::collections::BTreeSet::new();
+        only_drop_t2.insert(t2_weak_key);
+        pool_with_t1.exclude_weak_auto_samples(&only_drop_t2);
+        ops::resolve_meeting(
+            &mut t2_fresh,
+            "fake",
+            &pool_with_t1,
+            Some(&thresholds),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            t2_fresh.speakers[0].assignment,
+            Assignment::Suggested,
+            "counter-check: leaking Target 1's transferred weak Auto sample onto B drags Target 2 down to Suggested"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reresolve_keeps_own_weak_samples_excluded_with_uncacheable_reader_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+
+        let ana = Person::new(lib.new_person_id(), "Ana Example");
+        let cai = Person::new(lib.new_person_id(), "Cai Symlink");
+        let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
+        let make_target = |id: &str, started: &str, vec: &[f32]| {
+            let mut m = broscribe_core::schema::Meeting::new(
+                MeetingId::parse(id).unwrap(),
+                broscribe_core::schema::Source::Recording,
+                at(started),
+            );
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s.centroid = Some(broscribe_core::schema::Centroid {
+                model: "fake".into(),
+                dim: 2,
+                vector_b64: broscribe_core::schema::encode_vector(vec),
+                n_turns: 1,
+                ranges: vec![[0.0, 2.0]],
+            });
+            m.speakers.push(s);
+            m
+        };
+        let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
+        let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
+
+        // Unrelated meeting whose canonical meeting.json is a dangling symlink
+        // referenced by Cai's Captions voiceprint, making strict tracked loads
+        // uncacheable so every `Evidence::check` reloads even with no external writer.
+        let m_dangling = broscribe_core::schema::Meeting::new(
+            MeetingId::parse("m-000003").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            at("2026-01-03T10:00:00Z"),
+        );
+        let ana_enroll = broscribe_core::schema::Voiceprint {
+            id: "vp-ana-enroll".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        let cai_cap = broscribe_core::schema::Voiceprint {
+            id: "vp-cai-cap".into(),
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[0.0, 1.0]),
+            source: broscribe_core::schema::VoiceprintSource {
+                meeting_id: Some(m_dangling.id.clone()),
+                ..broscribe_core::schema::VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+            },
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&ana)?;
+            index.upsert_person(tx, &ana)?;
+            tx.save_person(&cai)?;
+            index.upsert_person(tx, &cai)?;
+            for m in [&t1, &t2, &m_dangling] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+                index.upsert_meeting(tx, m)?;
+            }
+            tx.upsert_voiceprints(&ana.id, vec![ana_enroll])?;
+            tx.upsert_voiceprints(&cai.id, vec![cai_cap])
+        })
+        .unwrap();
+
+        let dangling_dir = lib.meeting_dir(&m_dangling.id).unwrap();
+        let canonical = dangling_dir.join(broscribe_core::paths::MEETING_JSON);
+        std::fs::remove_file(&canonical).unwrap();
+        symlink(tmp.path().join("missing-target.json"), &canonical).unwrap();
+
+        let thresholds = Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+        re_resolve(&lib, "fake", Some(&thresholds)).unwrap();
+        assert_eq!(
+            lib.load_meeting(&t1.id).unwrap().speakers[0].assignment,
+            Assignment::Auto
+        );
+        assert_eq!(
+            lib.load_meeting(&t2.id).unwrap().speakers[0].assignment,
+            Assignment::Auto,
+            "uncacheable reload on Turn 2 must still exclude Target 1's own weak Auto sample"
         );
     }
 }

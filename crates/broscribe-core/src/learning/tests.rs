@@ -372,10 +372,13 @@ fn evidence_fingerprint_is_order_independent_and_streams_files() {
     // The same evidence written in two orders hashes the same.
     let (_a_tmp, a) = setup();
     let (_b_tmp, b) = setup();
-    for (lib, order) in [(&a, [ANA, BIA]), (&b, [BIA, ANA])] {
+    let mut ana = Person::new(pid(ANA), "Synthetic Voice");
+    ana.hue = Some(1);
+    let mut bia = Person::new(pid(BIA), "Synthetic Voice");
+    bia.hue = Some(2);
+    for (lib, order) in [(&a, [&ana, &bia]), (&b, [&bia, &ana])] {
         for p in order {
-            lib.write(|tx| tx.save_person(&Person::new(pid(p), "Synthetic Voice")))
-                .unwrap();
+            lib.write(|tx| tx.save_person(p)).unwrap();
         }
     }
     assert_eq!(

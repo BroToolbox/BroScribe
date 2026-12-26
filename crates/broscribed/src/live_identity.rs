@@ -48,8 +48,8 @@ use broscribe_capture::journal::{self, Track as CaptureTrack};
 use broscribe_core::config::Config;
 use broscribe_core::config::ConfigCache;
 use broscribe_core::live_identity::{
-    LiveAction, LiveRange, NewDecision, evidence_fingerprint, forget_fence as live_forget_fence,
-    record_decision,
+    LiveAction, LiveRange, NewDecision, evidence_fingerprint_tolerant,
+    forget_fence as live_forget_fence, record_decision,
 };
 use broscribe_core::{Error, Library, PersonId, lifecycle, ops, paths};
 use broscribe_ipc::live::{
@@ -290,7 +290,9 @@ impl LivePreview {
     /// The library person names and the evidence fingerprint come from;
     /// stamps the board with the current evidence.
     fn attach_library(&self, lib: Option<Library>) {
-        let fingerprint = lib.as_ref().and_then(|l| evidence_fingerprint(l).ok());
+        let fingerprint = lib
+            .as_ref()
+            .and_then(|l| evidence_fingerprint_tolerant(l).ok());
         *lock(&self.library) = lib.clone();
         if let Some(fingerprint) = fingerprint {
             let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
@@ -814,7 +816,7 @@ pub fn attribute<G>(
         }
         let names_lib = tx.library().clone();
         let names = |id: &str| name_of(Some(&names_lib), id);
-        let fingerprint = evidence_fingerprint(tx.library())?;
+        let fingerprint = evidence_fingerprint_tolerant(tx.library())?;
         let mut board = lock(&preview.board);
         published.extend(board.refresh_evidence(&fingerprint, &names));
         let turn = board.check(&params)?;
@@ -869,7 +871,7 @@ pub fn attribute<G>(
         if created {
             // The new person changes the evidence: stamp the result with it
             // (other open pickers reload).
-            let after = evidence_fingerprint(tx.library()).map_err(fail)?;
+            let after = evidence_fingerprint_tolerant(tx.library()).map_err(fail)?;
             published.extend(board.refresh_evidence(&after, &names));
         }
         let manifest = journal::load_manifest(&preview.journal_dir).map_err(fail)?;

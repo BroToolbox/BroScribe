@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    UserSpeakerEvidence, caption_proven, check_voiceprint_owners, group_of, review, save_and_index,
-};
+use super::{UserSpeakerEvidence, caption_proven, check_voiceprint_owners, group_of, review};
 use crate::config::LiveConfig;
 use crate::index::Index;
 use crate::live_identity::{self, LiveOutcome, LivePromotion, LiveSpeakerNaming, NEVER_FORGOTTEN};
@@ -454,11 +452,20 @@ pub fn undo_live_promotion(
     speaker.live_speaker_override = true;
     clear_name(speaker);
     mark_group_override(&mut meeting, naming.speaker_id);
-    let _ = remove_samples(tx, &meeting, &meeting, naming)?;
-    super::mark_generated_stale(&mut meeting);
-    save_and_index(tx, index, &mut meeting)?;
-    crate::queue::request_vectors(tx, id, None)?;
-    Ok(())
+    tx.begin_transcript_merge(id)?;
+    let result = (|| {
+        let _ = remove_samples(tx, &meeting, &meeting, naming)?;
+        super::mark_generated_stale(&mut meeting);
+        let _ = super::publish_and_index(tx, index, &mut meeting)?;
+        if let Err(error) = crate::queue::request_vectors(tx, id, None) {
+            tracing::warn!(
+                code = error.code(),
+                "live promotion undo saved; search refresh could not be queued"
+            );
+        }
+        Ok(())
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 pub(super) fn mark_group_override(meeting: &mut Meeting, id: crate::SpeakerId) {

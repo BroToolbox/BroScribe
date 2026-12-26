@@ -1651,17 +1651,26 @@ pub fn split_transcript_line(
         }
     }
 
-    // If the split segment came from a grouped member whose kept speaker also
-    // had a contaminated centroid or voice auto-name, handle the kept speaker too.
+    // If the split moved any spans from a grouped line (including mixed kept +
+    // member runs or member-only runs), apply the full removed union to the
+    // shown speaker's clean speech and centroid, transferring only actual added
+    // ranges so intra-segment gaps stay out and raw talk time is charged once.
+    let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
+    let all_added: Vec<(f64, f64)> = added_by_speaker.values().flatten().copied().collect();
     if let Some(shown) = orig_shown
-        && !removed_by_speaker.contains_key(&shown)
+        && !all_removed.is_empty()
     {
-        let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
-        if let Some(sp) = meeting.speaker_mut(shown)
-            && centroid_is_contaminated(sp.centroid.as_ref(), &all_removed)
+        if !all_added.is_empty()
+            && let Some(orig_before) = before_meeting.speaker(shown)
         {
-            drop_contaminated_identity(sp);
-            speakers_to_reembed.insert(shown);
+            carved_clean.extend(intersect_ranges(&orig_before.clean_speech, &all_added));
+        }
+        if let Some(sp) = meeting.speaker_mut(shown) {
+            sp.clean_speech = subtract_ranges(&sp.clean_speech, &all_removed);
+            if centroid_is_contaminated(sp.centroid.as_ref(), &all_removed) {
+                drop_contaminated_identity(sp);
+                speakers_to_reembed.insert(shown);
+            }
         }
     }
 
@@ -1735,108 +1744,111 @@ pub fn split_transcript_line(
         }
     }
 
-    // Revalidate live promotions and speaker identity conflicts against the new lines.
-    let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = (|| -> Result<SplitOutcome> {
+        // Revalidate live promotions and speaker identity conflicts against the new lines.
+        let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
 
-    // Capture publication revision after meeting state changes (used by learning/confirm jobs).
-    let revision = TranscriptRevision::capture(&meeting)?;
+        // Capture publication revision after meeting state changes (used by learning/confirm jobs).
+        let revision = TranscriptRevision::capture(&meeting)?;
 
-    // Withdraw any line samples whose audio/attribution changed.
-    let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+        // Withdraw any line samples whose audio/attribution changed.
+        let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
 
-    // Withdraw contaminated speaker voiceprints from original speaker(s)'s person(s).
-    let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
-    let mut voiceprints_withdrawn = 0usize;
-    let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
+        // Withdraw contaminated speaker voiceprints from original speaker(s)'s person(s).
+        let mut voiceprints_withdrawn = 0usize;
+        let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
 
-    for owner in &owners {
-        let sp_id = owner.speaker;
-        let person_id = &owner.person;
-        let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
-        let mut prints = lib.load_voiceprints(person_id)?;
-        let mut removed_ids = BTreeSet::new();
-        let mut affected_models = BTreeSet::new();
-        prints.embeddings.retain(|vp| {
-            let contaminated = sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref())
-                && (vp.source.ranges.is_empty()
-                    || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
-            if contaminated {
-                removed_ids.insert(vp.id.clone());
-                affected_models.insert(vp.model.clone());
+        for owner in &owners {
+            let sp_id = owner.speaker;
+            let person_id = &owner.person;
+            let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
+            let mut prints = lib.load_voiceprints(person_id)?;
+            let mut removed_ids = BTreeSet::new();
+            let mut affected_models = BTreeSet::new();
+            prints.embeddings.retain(|vp| {
+                let contaminated = sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref())
+                    && (vp.source.ranges.is_empty()
+                        || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
+                if contaminated {
+                    removed_ids.insert(vp.id.clone());
+                    affected_models.insert(vp.model.clone());
+                }
+                !contaminated
+            });
+            if !removed_ids.is_empty() {
+                voiceprints_withdrawn += removed_ids.len();
+                for m in affected_models {
+                    learning::request_for_publication(tx, &m, &revision)?;
+                }
+                tx.save_voiceprints(&prints)?;
+                identity_checks::clear_sample_kept_checks(tx, person_id, &removed_ids)?;
             }
-            !contaminated
-        });
-        if !removed_ids.is_empty() {
-            voiceprints_withdrawn += removed_ids.len();
-            for m in affected_models {
-                learning::request_for_publication(tx, &m, &revision)?;
-            }
-            tx.save_voiceprints(&prints)?;
-            identity_checks::clear_sample_kept_checks(tx, person_id, &removed_ids)?;
         }
-    }
 
-    // A previous edit can still be waiting for either stage of learning.
-    // Replace the stale request even when this split withdrew no sample itself.
-    for id in candidate_speakers
-        .iter()
-        .copied()
-        .chain([target_speaker_id])
-    {
-        if let Some(sp) = meeting.speaker(id)
-            && has_eligible_turn(&meeting, id)
+        // A previous edit can still be waiting for either stage of learning.
+        // Replace the stale request even when this split withdrew no sample itself.
+        for id in candidate_speakers
+            .iter()
+            .copied()
+            .chain([target_speaker_id])
         {
-            if sp.centroid.is_none() {
-                speakers_to_reembed.insert(id);
-            }
-            if sp.assignment == Assignment::Confirmed
-                && let Some(pid) = sp.named_person()
+            if let Some(sp) = meeting.speaker(id)
+                && has_eligible_turn(&meeting, id)
             {
-                reconfirm_speakers.insert((id, pid.clone()));
+                if sp.centroid.is_none() {
+                    speakers_to_reembed.insert(id);
+                }
+                if sp.assignment == Assignment::Confirmed
+                    && let Some(pid) = sp.named_person()
+                {
+                    reconfirm_speakers.insert((id, pid.clone()));
+                }
             }
         }
-    }
 
-    speakers_to_reembed.retain(|id| !forgotten.contains(id));
-    reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
+        speakers_to_reembed.retain(|id| !forgotten.contains(id));
+        reconfirm_speakers.retain(|(id, _)| !forgotten.contains(id));
 
-    meeting.set_generated_stale();
-    let mut requests = Vec::new();
-    if meeting
-        .recording
-        .as_ref()
-        .is_some_and(|r| r.state == RecordingState::Available)
-    {
-        requests = speaker_refresh_requests(
-            tx,
-            &meeting,
-            model,
-            &revision,
-            speakers_to_reembed,
-            reconfirm_speakers,
-        )?;
-        requests.extend(line_confirmation_requests(
-            tx,
-            &meeting,
-            model,
-            left_attributed.iter(),
-            true,
-        )?);
-    }
-    let (reembed_queued, followup_warnings) =
-        publish_with_confirmations(tx, index, &mut meeting, requests)?;
-    Ok(SplitOutcome {
-        meeting_id: meeting.id,
-        left_segment_id,
-        right_segment_ids,
-        original_speaker: orig_shown,
-        new_speaker: target_speaker_id,
-        speaker_created,
-        split_at_s,
-        voiceprints_withdrawn,
-        reembed_queued,
-        followup_warnings,
-    })
+        meeting.set_generated_stale();
+        let mut requests = Vec::new();
+        if meeting
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.state == RecordingState::Available)
+        {
+            requests = speaker_refresh_requests(
+                tx,
+                &meeting,
+                model,
+                &revision,
+                speakers_to_reembed,
+                reconfirm_speakers,
+            )?;
+            requests.extend(line_confirmation_requests(
+                tx,
+                &meeting,
+                model,
+                left_attributed.iter(),
+                true,
+            )?);
+        }
+        let (reembed_queued, followup_warnings) =
+            publish_with_confirmations(tx, index, &mut meeting, requests)?;
+        Ok(SplitOutcome {
+            meeting_id: meeting.id,
+            left_segment_id,
+            right_segment_ids,
+            original_speaker: orig_shown,
+            new_speaker: target_speaker_id,
+            speaker_created,
+            split_at_s,
+            voiceprints_withdrawn,
+            reembed_queued,
+            followup_warnings,
+        })
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 // The meeting rename commits the edit and its follow-ups together. Failures
@@ -6076,6 +6088,605 @@ mod tests {
         assert!(s1.person_id.is_none());
         assert_eq!(s1.clean_speech, vec![[15.0, 18.0]]);
         assert!(queued_centroid_speakers(&lib).contains(&sid(1)));
+    }
+
+    #[test]
+    fn split_mixed_and_member_only_grouped_runs_clear_shown_centroid_and_clean_speech() {
+        let build_fixture = |member_clean_speech: Vec<[f64; 2]>| {
+            let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+            let mut m = test_meeting();
+            m.recording = Some(available_recording());
+            m.speakers[0].assignment = Assignment::Auto;
+            m.speakers[0].person_id = Some(ana.id.clone());
+            m.speakers[0].auto_source = Some(AutoNameSource::Voice);
+            m.speakers[0].score = Some(0.92);
+            m.speakers[0].talk_s = 5.0;
+            // S1 holds merged clean speech [5..7] (raw S1), [8..11] (grouped S3), [15..18] (kept S1).
+            // Its centroid was built from [8..11] and [15..18], NOT [5..7].
+            m.speakers[0].clean_speech = vec![[5.0, 7.0], [8.0, 11.0], [15.0, 18.0]];
+            m.speakers[0].centroid = Some(Centroid {
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[0.6, 0.8]),
+                n_turns: 2,
+                ranges: vec![[8.0, 11.0], [15.0, 18.0]],
+            });
+            m.speakers[1].clean_speech = vec![[1.0, 4.0]];
+            m.speakers[1].talk_s = 3.0;
+            let mut s3 = Speaker::new(sid(3), "t0");
+            s3.talk_s = 3.0;
+            s3.clean_speech = member_clean_speech;
+            m.speakers.push(s3);
+            m.speaker_groups.push(schema::SpeakerGroup::new(
+                sid(1),
+                [sid(3)],
+                schema::GroupOrigin::Auto { score: 0.9 },
+            ));
+            let seg0 = Segment::new(0, "t0", Some(sid(2)), 1.0, 4.0, "S2 opening.");
+            let mut seg1 = Segment::new(1, "t0", Some(sid(1)), 5.0, 7.0, "Keep move");
+            // Intra-segment gap [6.0..6.2] must be subtracted from S1 and excluded from S2.
+            seg1.words = vec![
+                schema::Word {
+                    start: 5.0,
+                    end: 6.0,
+                    text: "Keep".into(),
+                },
+                schema::Word {
+                    start: 6.2,
+                    end: 7.0,
+                    text: "move".into(),
+                },
+            ];
+            let seg2 = Segment::new(2, "t0", Some(sid(3)), 8.0, 11.0, "Grouped S3 turn.");
+            let seg3 = Segment::new(3, "t0", Some(sid(1)), 15.0, 18.0, "Remaining S1 turn.");
+            m.segments = vec![seg0, seg1, seg2, seg3];
+            (ana, m)
+        };
+
+        // 1) Mixed kept+member split (split S1 at word 1 + trailing S3 -> S2).
+        let (ana, m) = build_fixture(vec![[8.0, 11.0]]);
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m.segments[1]),
+                word_index: 1,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: vec![segment_fingerprint(&m.segments[2])],
+            target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+            fence: None,
+        };
+        super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap();
+        let after = lib.load_meeting(&m.id).unwrap();
+        let s1 = after.speaker(sid(1)).unwrap();
+        assert!(s1.centroid.is_none());
+        assert_eq!(s1.assignment, Assignment::None);
+        assert!(s1.person_id.is_none());
+        assert_eq!(s1.clean_speech, vec![[5.0, 6.0], [15.0, 18.0]]);
+        assert!((s1.talk_s - 4.0).abs() < 1e-6, "S1 raw talk_s charged once");
+        let s3 = after.speaker(sid(3)).unwrap();
+        assert!(s3.clean_speech.is_empty());
+        assert!(s3.talk_s.abs() < 1e-6);
+        let s2 = after.speaker(sid(2)).unwrap();
+        assert_eq!(s2.clean_speech, vec![[1.0, 4.0], [6.2, 7.0], [8.0, 11.0]]);
+        assert!(queued_centroid_speakers(&lib).contains(&sid(1)));
+
+        // 2) Member-only split (move only S3 [8..11] when S1 holds merged clean_speech).
+        let (ana2, m2) = build_fixture(Vec::new());
+        let (_tmp2, lib2) = merge_library(&m2, &[&ana2]);
+        let spec2 = SplitSegmentSpec {
+            split_segment: None,
+            trailing_fingerprints: vec![segment_fingerprint(&m2.segments[2])],
+            target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+            fence: None,
+        };
+        super::super::with_index(&lib2, |tx, idx| {
+            split_transcript_line(tx, idx, &m2.id, &spec2, "nemo-titanet-large")
+        })
+        .unwrap();
+        let after2 = lib2.load_meeting(&m2.id).unwrap();
+        let s1_2 = after2.speaker(sid(1)).unwrap();
+        assert!(s1_2.centroid.is_none());
+        assert_eq!(s1_2.assignment, Assignment::None);
+        assert!(s1_2.person_id.is_none());
+        assert_eq!(s1_2.clean_speech, vec![[5.0, 7.0], [15.0, 18.0]]);
+        assert!((s1_2.talk_s - 5.0).abs() < 1e-6, "S1 raw talk_s untouched");
+        let s2_2 = after2.speaker(sid(2)).unwrap();
+        assert_eq!(s2_2.clean_speech, vec![[1.0, 4.0], [8.0, 11.0]]);
+        assert!(queued_centroid_speakers(&lib2).contains(&sid(1)));
+    }
+
+    #[test]
+    fn split_and_single_meeting_replay_recovery_and_late_warnings_cross_platform() {
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m = test_meeting();
+        m.recording = Some(available_recording());
+        m.speakers[0].assignment = Assignment::Confirmed;
+        m.speakers[0].person_id = Some(ana.id.clone());
+        m.speakers[0].clean_speech = vec![[1.0, 5.0]];
+        m.speakers[0].centroid = Some(Centroid {
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.6, 0.8]),
+            n_turns: 1,
+            ranges: vec![[1.0, 5.0]],
+        });
+        let mut seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        seg0.words = vec![
+            schema::Word {
+                start: 1.0,
+                end: 2.5,
+                text: "Hello".into(),
+            },
+            schema::Word {
+                start: 2.6,
+                end: 5.0,
+                text: "world".into(),
+            },
+        ];
+        m.segments = vec![seg0];
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let mut vp = super::super::new_voiceprint(
+            &ana.id,
+            "nemo-titanet-large",
+            &m,
+            &[0.6, 0.8],
+            1.0,
+            5.0,
+            VoiceprintKind::Confirmation,
+            Strength::Confirmed,
+        );
+        vp.source.set_speaker(&m, sid(1));
+        let other_vp = Voiceprint {
+            id: "vp-ana-keep-other".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.0, 1.0]),
+            source: schema::VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        };
+        lib.write(|tx| {
+            tx.upsert_voiceprints(&ana.id, vec![vp.clone(), other_vp.clone()])?;
+            let kept = std::collections::BTreeMap::from([
+                identity_checks::saved_voice_entry(&vp, "rev-1"),
+                identity_checks::saved_voice_entry(&other_vp, "rev-2"),
+            ]);
+            identity_checks::write_kept(tx, &ana.id, &kept)
+        })
+        .unwrap();
+
+        let kept_path = lib
+            .person_dir(&ana.id)
+            .join(super::super::IDENTITY_CHECKS_FILE);
+        let prints_before = lib.load_voiceprints(&ana.id).unwrap();
+        let kept_before = std::fs::read(&kept_path).unwrap();
+        let meeting_before = lib.load_meeting(&m.id).unwrap();
+
+        let spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m.segments[0]),
+                word_index: 1,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: Vec::new(),
+            target: SplitSpeakerTarget::NewSpeaker,
+            fence: None,
+        };
+
+        // 1) Deterministic pre-rename failure during `split_transcript_line`
+        // AFTER BOTH `save_voiceprints` and `clear_sample_kept_checks` mutated
+        // profile files: merge recovery rolls back both `voiceprints.json` and
+        // the Keep decision.
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
+        let err = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "io");
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
+        assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
+        assert_eq!(lib.load_meeting(&m.id).unwrap(), meeting_before);
+
+        // 2) Real `split_transcript_line` interrupted AFTER BOTH `voiceprints.json`
+        // AND `identity-checks.json` were mutated, with a failing rollback
+        // (leaving the real op's `.pending-line-merge.json` on disk as after a
+        // crash): reopening recovers both voiceprints and the Keep decision.
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
+        crate::Library::fail_next_merge_recovery();
+        let err2 = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap_err();
+        assert_eq!(err2.code(), "io");
+        assert!(crate::Library::transcript_merge_pending(lib.root()).unwrap());
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp.clone()]
+        );
+        let kept_mid = std::fs::read_to_string(&kept_path).unwrap();
+        assert!(
+            !kept_mid.contains(&vp.id),
+            "Keep decision for split sample was removed before pre-rename interruption"
+        );
+        lib.write(|_| Ok(())).unwrap();
+        assert!(!crate::Library::transcript_merge_pending(lib.root()).unwrap());
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
+        assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
+
+        // 3) Late failure AFTER meeting.json rename retains published split & Undo.
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+        assert_eq!(outcome.followup_warnings, ["meeting_save_incomplete"]);
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp.clone()]
+        );
+        assert!(
+            !std::fs::read_to_string(&kept_path)
+                .unwrap()
+                .contains(&vp.id)
+        );
+        let mut edit = edit.expect("undo receipt retained on late failure");
+
+        // 4) Single-meeting non-line-merge replay (Undo of split): pre-rename
+        // failure rolls back restored voiceprints + Keep decision, and late
+        // failure retains the published Undo and returns a warning.
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
+        let replay_err = edit.replay_checked(&lib, false, || Ok(())).unwrap_err();
+        assert_eq!(replay_err.code(), "io");
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp]
+        );
+        assert!(
+            !std::fs::read_to_string(&kept_path)
+                .unwrap()
+                .contains(&vp.id)
+        );
+
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let warning = edit
+            .replay_checked(&lib, false, || Ok(()))
+            .unwrap()
+            .expect("late failure warning");
+        assert_eq!(warning.0, "meeting_save_incomplete");
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
+        assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
+    }
+
+    #[test]
+    fn post_publish_late_failures_preserve_undo_for_line_edit_ungroup_and_live_undo() {
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m = test_meeting();
+        m.speakers[0].assignment = Assignment::Confirmed;
+        m.speakers[0].person_id = Some(ana.id.clone());
+        m.speakers[0].talk_s = 20.0;
+        m.speaker_groups.push(schema::SpeakerGroup::new(
+            sid(1),
+            [sid(2)],
+            schema::GroupOrigin::User,
+        ));
+        let promo = crate::live_identity::LivePromotion {
+            person_id: ana.id.clone(),
+            decision_ids: vec![1, 2],
+            line_count: 2,
+            required_lines: 2,
+            at: schema::now(),
+        };
+        m.speakers[0].live_promotion = Some(promo.clone());
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m.segments = vec![seg0];
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let fp = segment_fingerprint(&m.segments[0]);
+
+        // 1) `set_utterance_people` (creating a brand-new person) under
+        // FAIL_AFTER_MEETING_JSON keeps its Undo receipt and Undo reverts it.
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (_, line_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m.id,
+                    std::slice::from_ref(&fp),
+                    Some("Synthetic Newcomer"),
+                    "nemo-titanet-large",
+                )
+            })
+        })
+        .unwrap();
+        let mut line_edit = line_edit.expect("line attribution retains Undo on late failure");
+        assert_eq!(lib.load_meeting(&m.id).unwrap().utterance_people.len(), 1);
+        line_edit.replay(&lib, false).unwrap();
+        assert!(lib.load_meeting(&m.id).unwrap().utterance_people.is_empty());
+
+        // 2) `ungroup_speakers` under FAIL_AFTER_MEETING_JSON returns
+        // followup_warnings, retains Undo, and Undo restores the group.
+        let fence = SpeakerFence::of(&lib.load_meeting(&m.id).unwrap());
+        let group_id = lib.load_meeting(&m.id).unwrap().speaker_groups[0]
+            .id
+            .clone();
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (ungroup_out, ungroup_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::ungroup_speakers(tx, idx, &m.id, &group_id, &fence)
+            })
+        })
+        .unwrap();
+        assert_eq!(ungroup_out.followup_warnings, ["meeting_save_incomplete"]);
+        let mut ungroup_edit = ungroup_edit.expect("ungroup retains Undo on late failure");
+        assert!(lib.load_meeting(&m.id).unwrap().speaker_groups.is_empty());
+        ungroup_edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m.id).unwrap().speaker_groups.len(), 1);
+
+        // 3) `undo_live_promotion` under FAIL_AFTER_MEETING_JSON retains Undo
+        // and Undo restores the live promotion.
+        let naming = crate::live_identity::LiveSpeakerNaming {
+            speaker_id: sid(1),
+            promotion: promo,
+        };
+        crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+        let (_, promo_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::undo_live_promotion(tx, idx, &m.id, &naming)
+            })
+        })
+        .unwrap();
+        let mut promo_edit = promo_edit.expect("undo_live_promotion retains Undo on late failure");
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(sid(1))
+                .unwrap()
+                .live_promotion
+                .is_none()
+        );
+        promo_edit.replay(&lib, false).unwrap();
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(sid(1))
+                .unwrap()
+                .live_promotion
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_meeting_replay_preserves_retry_state_after_post_publish_profile_delete_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1) Post-publish `rerender_meetings` failure on Undo: edit m1 + rename
+        // `ana` (who is also referenced by m2) inside one review edit so
+        // `single_meeting_recovery_target()` is Some(m1) and `refresh` is [m2].
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m1 = test_meeting();
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m1.segments = vec![seg0];
+        let mut m2 = test_meeting();
+        m2.id = MeetingId::parse("m-222222").unwrap();
+        m2.speakers[0].assignment = Assignment::Confirmed;
+        m2.speakers[0].person_id = Some(ana.id.clone());
+        let (_tmp, lib) = merge_library(&m1, &[&ana]);
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let fp = segment_fingerprint(&m1.segments[0]);
+
+        let (_, rename_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                let mut renamed = tx.library().load_person(&ana.id)?;
+                renamed.name = "Ana Renamed".into();
+                tx.save_person(&renamed)?;
+                idx.upsert_person(tx, &renamed)?;
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m1.id,
+                    std::slice::from_ref(&fp),
+                    Some(ana.id.as_str()),
+                    "nemo-titanet-large",
+                )
+            })
+        })
+        .unwrap();
+        let mut rename_edit = rename_edit.expect("undo receipt created");
+        let m2_dir = lib.meeting_dir(&m2.id).unwrap();
+
+        // Fail `rerender_meetings(&[m2])` AFTER `m1` and `ana` are published.
+        std::fs::set_permissions(&m2_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = rename_edit.replay(&lib, false);
+        std::fs::set_permissions(&m2_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.is_err(), "post-publish rerender failure must error");
+        assert!(
+            lib.load_meeting(&m1.id)
+                .unwrap()
+                .utterance_people
+                .is_empty(),
+            "m1 was already published before rerender_meetings failed"
+        );
+        assert_eq!(lib.load_person(&ana.id).unwrap().name, "Ana Example");
+
+        // Retrying Undo succeeds (proving `retrying = true` survived) and Redo works.
+        rename_edit.replay(&lib, false).unwrap();
+        assert!(
+            std::fs::read_to_string(m2_dir.join(crate::paths::MEETING_MD))
+                .unwrap()
+                .contains("Ana Example")
+        );
+        rename_edit.replay(&lib, true).unwrap();
+        assert_eq!(lib.load_person(&ana.id).unwrap().name, "Ana Renamed");
+        assert_eq!(lib.load_meeting(&m1.id).unwrap().utterance_people.len(), 1);
+
+        // 2) Post-publish `delete_person_dir_listed` failure on single-meeting
+        // replay: clear `m1` and delete existing person `bia` in one review edit.
+        let bia = schema::Person::new(pid("p-b2b2b2"), "Bia Example");
+        lib.write(|tx| tx.save_person(&bia)).unwrap();
+        super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m1.id,
+                std::slice::from_ref(&fp),
+                Some(bia.id.as_str()),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+        let (_, delete_edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::set_utterance_people(
+                    tx,
+                    idx,
+                    &m1.id,
+                    std::slice::from_ref(&fp),
+                    None,
+                    "nemo-titanet-large",
+                )?;
+                tx.delete_person_dir_listed(&bia.id, &[])?;
+                idx.remove_person(tx, &bia.id)?;
+                Ok(())
+            })
+        })
+        .unwrap();
+        let mut delete_edit = delete_edit.expect("delete receipt created");
+        // Undo restores `bia` and the line attribution cleanly.
+        delete_edit.replay(&lib, false).unwrap();
+        let bia_dir = lib.person_dir(&bia.id);
+        assert!(bia_dir.exists());
+
+        // Deny unlink inside `bia_dir` so `delete_person_dir_listed` fails AFTER
+        // `m1/meeting.json` is already published on Redo.
+        std::fs::set_permissions(&bia_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = delete_edit.replay(&lib, true);
+        std::fs::set_permissions(&bia_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            err.is_err(),
+            "post-publish profile deletion failure must error"
+        );
+        assert!(
+            lib.load_meeting(&m1.id)
+                .unwrap()
+                .utterance_people
+                .is_empty(),
+            "m1 was already published before delete_person_dir_listed failed"
+        );
+        assert!(bia_dir.exists(), "bia profile still awaits retry");
+
+        // Retrying Redo succeeds (proving `retrying = true` survived) and Undo restores both.
+        delete_edit.replay(&lib, true).unwrap();
+        assert!(!bia_dir.exists(), "retry finished deleting bia profile");
+        assert!(lib.load_person(&bia.id).is_err());
+
+        delete_edit.replay(&lib, false).unwrap();
+        assert_eq!(lib.load_meeting(&m1.id).unwrap().utterance_people.len(), 1);
+        assert!(lib.load_person(&bia.id).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_rename_meeting_dir_errors_roll_back_line_edit_and_undo_promotion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let mut m = test_meeting();
+        let seg0 = Segment::new(0, "t0", Some(sid(1)), 1.0, 5.0, "Hello world");
+        m.segments = vec![seg0];
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let meeting_dir = lib.meeting_dir(&m.id).unwrap();
+        let fp = segment_fingerprint(&m.segments[0]);
+
+        // Clearing a named line rolls back withdrawn line samples on pre-rename failure.
+        let mut m_line = lib.load_meeting(&m.id).unwrap();
+        m_line.utterance_people.push(UtterancePerson {
+            track: fp.track.clone(),
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256.clone(),
+            person_id: ana.id.clone(),
+            at: schema::now(),
+            live_decision: None,
+        });
+        let mut line_vp = super::super::new_voiceprint(
+            &ana.id,
+            "nemo-titanet-large",
+            &m_line,
+            &[0.6, 0.8],
+            1.0,
+            5.0,
+            VoiceprintKind::Confirmation,
+            Strength::Confirmed,
+        );
+        line_vp.source.line = Some(fp.clone());
+        line_vp.id = "vp-line-keep".into();
+        lib.write(|tx| {
+            tx.save_meeting(&m_line)?;
+            tx.upsert_voiceprints(&ana.id, vec![line_vp])
+        })
+        .unwrap();
+        let prints_with_line = lib.load_voiceprints(&ana.id).unwrap();
+        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let clear_err = super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(tx, idx, &m.id, &[fp], None, "nemo-titanet-large")
+        });
+        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(clear_err.unwrap_err().code(), "io");
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_with_line);
+
+        // `undo_live_promotion` rolls back withdrawn LiveConfirmation samples on pre-rename failure.
+        let promo = crate::live_identity::LivePromotion {
+            person_id: ana.id.clone(),
+            decision_ids: vec![1, 2],
+            line_count: 2,
+            required_lines: 2,
+            at: schema::now(),
+        };
+        let mut m_live = lib.load_meeting(&m.id).unwrap();
+        m_live.speaker_mut(sid(1)).unwrap().live_promotion = Some(promo.clone());
+        let mut live_vp = super::super::new_voiceprint(
+            &ana.id,
+            "nemo-titanet-large",
+            &m_live,
+            &[0.6, 0.8],
+            1.0,
+            5.0,
+            VoiceprintKind::LiveConfirmation,
+            Strength::Confirmed,
+        );
+        live_vp.source.set_speaker(&m_live, sid(1));
+        live_vp.id = "vp-live-promo".into();
+        lib.write(|tx| {
+            tx.save_meeting(&m_live)?;
+            tx.upsert_voiceprints(&ana.id, vec![live_vp])
+        })
+        .unwrap();
+        let prints_with_live = lib.load_voiceprints(&ana.id).unwrap();
+        let naming = crate::live_identity::LiveSpeakerNaming {
+            speaker_id: sid(1),
+            promotion: promo,
+        };
+        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let undo_promo_err = super::super::with_index(&lib, |tx, idx| {
+            super::super::undo_live_promotion(tx, idx, &m.id, &naming)
+        });
+        std::fs::set_permissions(&meeting_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(undo_promo_err.unwrap_err().code(), "io");
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_with_live);
     }
 
     #[test]

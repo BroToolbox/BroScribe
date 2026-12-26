@@ -7,7 +7,18 @@ use serde::{Deserialize, Serialize};
 
 const PENDING: &str = ".pending-line-merge.json";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_RECOVER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl Library {
+    #[cfg(test)]
+    pub(crate) fn fail_next_merge_recovery() {
+        FAIL_NEXT_RECOVER.set(true);
+    }
+
     pub(crate) fn transcript_merge_pending(root: &Path) -> Result<bool> {
         let path = root.join(PENDING);
         path.try_exists().map_err(|e| Error::io_at(&path, e))
@@ -71,6 +82,14 @@ fn read_profile(path: &Path) -> Result<Option<String>> {
 
 impl WriteTx<'_> {
     pub(crate) fn begin_transcript_merge(&self, meeting: &MeetingId) -> Result<()> {
+        if self.state().merge.is_some() {
+            return Err(Error::Internal(
+                "nested transcript merge recovery receipt is not allowed".into(),
+            ));
+        }
+        if Library::transcript_merge_pending(self.root())? {
+            recover(self, None)?;
+        }
         let original = meeting_hash(self, meeting)?;
         self.state().merge = Some(Pending {
             meeting: meeting.clone(),
@@ -159,6 +178,10 @@ pub(super) fn recover(tx: &WriteTx<'_>, cleanup: Option<&MeetingId>) -> Result<(
         Err(Error::NotFound(_)) => return Ok(()),
         result => result?,
     };
+    #[cfg(test)]
+    if FAIL_NEXT_RECOVER.replace(false) {
+        return Err(Error::Internal("injected merge recovery failure".into()));
+    }
     let current = match meeting_hash(tx, &pending.meeting) {
         // A missing meeting.json alone can mean a restore is in progress.
         // Never restore samples from a meeting that really was deleted.

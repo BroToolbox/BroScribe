@@ -689,7 +689,7 @@ fn record_live_forget_person_unnames_live_turns() {
     let sidecar = read_sidecar(f.lib.root(), "s1").unwrap().unwrap();
     assert!(sidecar.current(&turn.turn_id).unwrap().forgotten);
     // The next evidence check (a window, a picker) drops the name.
-    let fingerprint = evidence_fingerprint(&f.lib).unwrap();
+    let fingerprint = evidence_fingerprint_tolerant(&f.lib).unwrap();
     let lib = f.lib.clone();
     let changed =
         lock(&f.preview.board).refresh_evidence(&fingerprint, &|i: &str| name_of(Some(&lib), i));
@@ -1631,4 +1631,554 @@ fn wire_turns_and_snapshots_omit_words_while_board_retains_them_for_alignment() 
         panic!("expected LiveTurn, got {event:?}");
     };
     assert!(turn.words.is_empty());
+}
+
+#[test]
+fn record_live_reader_rejection_withdraws_across_tracks_and_expires_old_picker() {
+    use broscribe_core::SpeakerId;
+    use broscribe_core::schema::{
+        Assignment, Meeting, Person, Segment, Source, Speaker, Strength, Voiceprint,
+        VoiceprintKind, VoiceprintSource,
+    };
+
+    let f = fixture();
+    let ana = Person::new(f.lib.new_person_id(), "Ana Example");
+    let mut source_meeting = Meeting::new(
+        f.lib.new_meeting_id().unwrap(),
+        Source::Recording,
+        broscribe_core::schema::now(),
+    );
+    let mut s1 = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+    s1.assignment = Assignment::Auto;
+    s1.person_id = Some(ana.id.clone());
+    s1.clean_speech = vec![[0.0, 2.0]];
+    source_meeting.speakers.push(s1);
+    source_meeting.segments.push(Segment::new(
+        0,
+        "system",
+        Some(SpeakerId::new(1).unwrap()),
+        0.0,
+        2.0,
+        "Synthetic line.",
+    ));
+    let mut cap_vp = Voiceprint {
+        id: "vp-ana-cap".into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+        source: VoiceprintSource {
+            meeting_id: Some(source_meeting.id.clone()),
+            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+        },
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    cap_vp
+        .source
+        .set_speaker(&source_meeting, SpeakerId::new(1).unwrap());
+    ops::with_index(&f.lib, |tx, index| {
+        tx.save_person(&ana)?;
+        index.upsert_person(tx, &ana)?;
+        tx.create_meeting_dir(&source_meeting)?;
+        tx.save_meeting(&source_meeting)?;
+        index.upsert_meeting(tx, &source_meeting)?;
+        tx.upsert_voiceprints(&ana.id, vec![cap_vp])
+    })
+    .unwrap();
+
+    // Show a System-track suggestion backed solely by Ana's Confirmed Captions sample.
+    let fp_before = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    f.preview.on_segment(&seg_on(Track::Mic, 2.0, 4.0));
+    f.preview.on_window(&window(
+        1,
+        0.0,
+        10.0,
+        &[Span(1.0, 4.0, 0, false)],
+        &[(0, Some(ana.id.as_str()))],
+        &fp_before,
+    ));
+    let sys_turn = f
+        .preview
+        .snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.track == Track::System && t.from_sample == sample(1.0))
+        .expect("system turn shown");
+    assert_eq!(
+        sys_turn
+            .suggestion
+            .as_ref()
+            .map(|s| s.person.person_id.as_str()),
+        Some(ana.id.as_str())
+    );
+    let old_confirm = params(&sys_turn, LiveAction::Confirm, Some(ana.id.as_str()));
+
+    // Clone the board state into a second preview to also test cross-track
+    // withdrawal on the next Microphone window independently of daemon Confirm.
+    let mut cross_board = PreviewBoard::new("s1", LiveIdentitySettings::default());
+    let names_lib = f.lib.clone();
+    let names = |id: &str| name_of(Some(&names_lib), id);
+    cross_board.ingest_segment(&seg(1.0, 4.0, &[]), &names);
+    cross_board.ingest_segment(&seg_on(Track::Mic, 2.0, 4.0), &names);
+    cross_board.ingest_window(
+        &window(
+            1,
+            0.0,
+            10.0,
+            &[Span(1.0, 4.0, 0, false)],
+            &[(0, Some(ana.id.as_str()))],
+            &fp_before,
+        ),
+        &names,
+    );
+    assert!(
+        cross_board
+            .snapshot()
+            .turns
+            .iter()
+            .find(|t| t.track == Track::System)
+            .unwrap()
+            .suggestion
+            .is_some()
+    );
+
+    // Reject Ana in `source_meeting` without touching `voiceprints.json` bytes.
+    let ana_vp_path = f.lib.person_dir(&ana.id).join(paths::VOICEPRINTS_JSON);
+    let ana_vp_before = std::fs::read(&ana_vp_path).unwrap();
+    ops::with_index(&f.lib, |tx, index| {
+        ops::reject_suggestion(
+            tx,
+            index,
+            &source_meeting.id,
+            SpeakerId::new(1).unwrap(),
+            Some(ana.id.as_str()),
+            "tone",
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&ana_vp_path).unwrap(), ana_vp_before);
+    let fp_after = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert_ne!(
+        fp_after, fp_before,
+        "reader-source rejection must change shared live fingerprint"
+    );
+
+    // (a) Before any next window arrives, Confirm with the old picker MUST fail
+    // (`stale_revision` after `refresh_evidence` drops the suggestion and bumps
+    // turn revision) and withdraw the old suggestion on the board.
+    let err = attribute(&f.lib, &f.journal_root, &f.preview, old_confirm, || Ok(())).unwrap_err();
+    assert_eq!(err.code, STALE_REVISION);
+    assert_eq!(f.preview.snapshot().evidence, fp_after);
+    let refreshed_sys = f
+        .preview
+        .snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.track == Track::System && t.from_sample == sample(1.0))
+        .unwrap();
+    assert!(refreshed_sys.suggestion.is_none());
+
+    // (b) On the other board, a Microphone-track window carrying `fp_after`
+    // withdraws the System-track suggestion across tracks.
+    let mut mic_window = window(1, 0.0, 10.0, &[Span(2.0, 4.0, 1, false)], &[], &fp_after);
+    mic_window.track = Track::Mic;
+    let changed = cross_board.ingest_window(&mic_window, &names);
+    assert!(
+        changed
+            .iter()
+            .any(|t| t.track == Track::System && t.suggestion.is_none()),
+        "microphone window with new evidence must withdraw system suggestion"
+    );
+    assert!(
+        cross_board
+            .snapshot()
+            .turns
+            .iter()
+            .find(|t| t.track == Track::System)
+            .unwrap()
+            .suggestion
+            .is_none()
+    );
+}
+
+#[test]
+fn record_live_actions_succeed_with_unrelated_unreadable_voiceprints_and_expire_on_repair() {
+    use broscribe_core::schema::{Person, Strength, Voiceprint, VoiceprintKind, VoiceprintSource};
+
+    let f = fixture();
+    let ana = Person::new(f.lib.new_person_id(), "Ana Example");
+    let bia = Person::new(f.lib.new_person_id(), "Bia Example");
+    let make_vp = |id: &str, v: &[f32]| Voiceprint {
+        id: id.into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: broscribe_core::schema::encode_vector(v),
+        source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    ops::with_index(&f.lib, |tx, index| {
+        tx.save_person(&ana)?;
+        index.upsert_person(tx, &ana)?;
+        tx.save_person(&bia)?;
+        index.upsert_person(tx, &bia)?;
+        tx.upsert_voiceprints(&ana.id, vec![make_vp("vp-ana", &[1.0, 0.0])])?;
+        tx.upsert_voiceprints(&bia.id, vec![make_vp("vp-bia", &[0.0, 1.0])])
+    })
+    .unwrap();
+
+    // Replace unrelated Ana's voiceprints.json with a directory (file-level I/O error).
+    let ana_vp_path = f.lib.person_dir(&ana.id).join(paths::VOICEPRINTS_JSON);
+    let ana_vp_bytes = std::fs::read(&ana_vp_path).unwrap();
+    std::fs::remove_file(&ana_vp_path).unwrap();
+    std::fs::create_dir(&ana_vp_path).unwrap();
+
+    // Unchanged unreadable profile produces a stable deterministic fingerprint
+    // so alternating System/Mic windows keep Bia's healthy suggestion intact.
+    let fp_deg_1 = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    let fp_deg_2 = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert_eq!(fp_deg_1, fp_deg_2);
+
+    f.preview.on_segment(&seg_on(Track::Mic, 2.0, 4.0));
+    f.preview.on_window(&window(
+        1,
+        0.0,
+        10.0,
+        &[Span(1.0, 4.0, 0, false), Span(6.0, 8.0, 0, false)],
+        &[(0, Some(bia.id.as_str()))],
+        &fp_deg_1,
+    ));
+    let mut mic_window = window(1, 0.0, 10.0, &[Span(2.0, 4.0, 1, false)], &[], &fp_deg_2);
+    mic_window.track = Track::Mic;
+    f.preview.on_window(&mic_window);
+
+    let turn0 = f
+        .preview
+        .snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.track == Track::System && t.from_sample == sample(1.0))
+        .unwrap();
+    assert_eq!(
+        turn0
+            .suggestion
+            .as_ref()
+            .map(|s| s.person.person_id.as_str()),
+        Some(bia.id.as_str()),
+        "alternating mic window must not drop healthy Bia suggestion while Ana is unreadable"
+    );
+
+    // 1) Healthy Confirm (Bia) succeeds while unrelated Ana is unreadable.
+    let confirmed = attribute_ok(
+        &f,
+        params(&turn0, LiveAction::Confirm, Some(bia.id.as_str())),
+    );
+    assert_eq!(
+        confirmed.turn.named.as_ref().map(|p| p.person_id.as_str()),
+        Some(bia.id.as_str())
+    );
+
+    // 2) Clear succeeds while unrelated Ana is unreadable.
+    let cleared = attribute_ok(&f, params(&confirmed.turn, LiveAction::Clear, None));
+    assert!(cleared.turn.named.is_none());
+
+    // 3) Name (creating a brand-new person, exercising post-creation refresh)
+    // succeeds while unrelated Ana is unreadable.
+    let mic_turn = f
+        .preview
+        .snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.track == Track::Mic)
+        .unwrap();
+    let named = attribute_ok(
+        &f,
+        params(&mic_turn, LiveAction::Name, Some("Synthetic Newcomer")),
+    );
+    assert!(named.created_person_id.is_some());
+
+    // Re-publish a healthy Bia suggestion on turn1 under the current degraded
+    // fingerprint, then repair Ana's voiceprints.json: old picker MUST expire.
+    let fp_deg_after = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert_ne!(fp_deg_after, fp_deg_1);
+    f.preview.on_window(&window(
+        1,
+        0.0,
+        10.0,
+        &[Span(6.0, 8.0, 2, false)],
+        &[(2, Some(bia.id.as_str()))],
+        &fp_deg_after,
+    ));
+    let turn1 = f
+        .preview
+        .snapshot()
+        .turns
+        .into_iter()
+        .find(|t| t.track == Track::System && t.from_sample == sample(6.0))
+        .unwrap();
+    let stale_picker = params(&turn1, LiveAction::Confirm, Some(bia.id.as_str()));
+
+    std::fs::remove_dir(&ana_vp_path).unwrap();
+    std::fs::write(&ana_vp_path, &ana_vp_bytes).unwrap();
+    let fp_repaired = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert_ne!(fp_repaired, fp_deg_after);
+    let err = attribute(&f.lib, &f.journal_root, &f.preview, stale_picker, || Ok(())).unwrap_err();
+    assert_eq!(err.code, STALE_REVISION);
+    assert_eq!(f.preview.snapshot().evidence, fp_repaired);
+
+    // Counter-check: unreadable `.forgotten/` entry remains strictly fail-closed.
+    let forgotten = f.lib.root().join(ops::FORGOTTEN_DIR);
+    std::fs::create_dir_all(&forgotten).unwrap();
+    std::fs::create_dir(forgotten.join("0000000000000000")).unwrap();
+    assert!(evidence_fingerprint_tolerant(&f.lib).is_err());
+    let turn_now = shown(&f, 0);
+    assert!(
+        attribute(
+            &f.lib,
+            &f.journal_root,
+            &f.preview,
+            params(&turn_now, LiveAction::Name, Some("Blocked By Tombstone")),
+            || Ok(())
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn record_live_incomplete_meeting_branch_refuses_worker_and_daemon_attribution() {
+    use broscribe_core::schema::{
+        Assignment, Meeting, Person, ProcessingStatus, Segment, Source, Speaker, Strength,
+        Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector,
+    };
+    use broscribe_core::{SpeakerId, paths};
+    use broscribe_pipeline::live_identity::{EvidenceSource, LibraryEvidence};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(std::path::PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let f = fixture();
+    let ana = Person::new(f.lib.new_person_id(), "Ana Branch");
+    let started = chrono::DateTime::parse_from_rfc3339("2026-05-15T10:00:00Z").unwrap();
+    let mut source = Meeting::new(f.lib.new_meeting_id().unwrap(), Source::Recording, started);
+    source.processing.status = ProcessingStatus::Done;
+    let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+    sp.assignment = Assignment::Auto;
+    sp.person_id = Some(ana.id.clone());
+    sp.clean_speech = vec![[0.0, 2.0]];
+    source.speakers.push(sp);
+    source.segments.push(Segment::new(
+        0,
+        "system",
+        Some(SpeakerId::new(1).unwrap()),
+        0.0,
+        2.0,
+        "Caption source line.",
+    ));
+    let mut cap_vp = Voiceprint {
+        id: "vp-ana-cap-branch".into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: encode_vector(&[1.0, 0.0]),
+        source: VoiceprintSource {
+            meeting_id: Some(source.id.clone()),
+            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+        },
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    cap_vp
+        .source
+        .set_speaker(&source, SpeakerId::new(1).unwrap());
+
+    ops::with_index(&f.lib, |tx, index| {
+        tx.save_person(&ana)?;
+        index.upsert_person(tx, &ana)?;
+        tx.create_meeting_dir(&source)?;
+        tx.save_meeting(&source)?;
+        index.upsert_meeting(tx, &source)?;
+        tx.upsert_voiceprints(&ana.id, vec![cap_vp])
+    })
+    .unwrap();
+
+    // Save the un-rejected bytes, then reject Ana in the canonical 2026/05
+    // copy, then place the stale un-rejected duplicate in accessible 2026/06.
+    let canonical_dir = f.lib.meeting_dir(&source.id).unwrap();
+    let unrejected_bytes = std::fs::read(canonical_dir.join(paths::MEETING_JSON)).unwrap();
+    ops::with_index(&f.lib, |tx, index| {
+        ops::reject_suggestion(
+            tx,
+            index,
+            &source.id,
+            SpeakerId::new(1).unwrap(),
+            Some(ana.id.as_str()),
+            "tone",
+            None,
+        )
+    })
+    .unwrap();
+    let dup_dir = f
+        .lib
+        .root()
+        .join("2026")
+        .join("06")
+        .join(format!("2026-06-15-older-copy-{}", source.id.short_hex()));
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    std::fs::write(dup_dir.join(paths::MEETING_JSON), &unrejected_bytes).unwrap();
+
+    // Make month branch 2026/05 (holding the canonical rejection) inaccessible
+    // while 2026/06's older un-rejected duplicate remains readable.
+    let month_05 = f.lib.root().join("2026").join("05");
+    let orig_mode = std::fs::metadata(&month_05).unwrap().permissions().mode();
+    let _guard = RestoreMode(month_05.clone(), orig_mode);
+    std::fs::set_permissions(&month_05, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&month_05).is_ok() {
+        // Privileged user (e.g. root) bypasses 0o000 directory permissions.
+        return;
+    }
+
+    // Both the shared live fingerprint, the live worker (`LibraryEvidence`),
+    // and daemon attribution MUST fail closed instead of accepting the
+    // incomplete scan.
+    assert!(
+        evidence_fingerprint_tolerant(&f.lib).is_err(),
+        "incomplete meeting discovery must not produce a verifiable live fingerprint"
+    );
+    let mut worker = LibraryEvidence::new(f.lib.clone(), None, "tone");
+    assert!(
+        worker.current().is_err(),
+        "live worker must refuse incomplete meeting discovery"
+    );
+    let turn0 = shown(&f, 0);
+    let err = attribute(
+        &f.lib,
+        &f.journal_root,
+        &f.preview,
+        params(&turn0, LiveAction::Name, Some("Blocked By Branch")),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_ne!(
+        err.code, STALE_REVISION,
+        "daemon attribution must fail closed on incomplete meeting discovery, not stale_revision"
+    );
+
+    // Restoring branch permissions recovers cleanly and sees the rejection in 2026/05.
+    drop(_guard);
+    let fp = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert!(!fp.is_empty());
+    let ev = worker.current().unwrap();
+    assert_eq!(ev.fingerprint, fp);
+    assert!(
+        !ev.people.iter().any(|p| p.person_id == ana.id),
+        "restored scan sees the rejection in 2026/05"
+    );
+    f.preview
+        .on_window(&window(1, 0.0, 10.0, &[Span(1.0, 4.0, 0, false)], &[], &fp));
+    let turn_recovered = shown(&f, 0);
+    let named = attribute_ok(
+        &f,
+        params(&turn_recovered, LiveAction::Name, Some("Recovered Name")),
+    );
+    assert!(named.created_person_id.is_some());
+}
+
+#[test]
+fn record_live_person_md_corruption_and_repair_invalidates_degraded_picker() {
+    use broscribe_core::paths;
+    use broscribe_core::schema::{
+        Person, Strength, Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector,
+    };
+    use broscribe_pipeline::live_identity::{EvidenceSource, LibraryEvidence};
+
+    let f = fixture();
+    let ana = Person::new(f.lib.new_person_id(), "Ana Live Meta");
+    let bia = Person::new(f.lib.new_person_id(), "Bia Live Meta");
+    let make_vp = |id: &str, vec: &[f32]| Voiceprint {
+        id: id.into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: encode_vector(vec),
+        source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    ops::with_index(&f.lib, |tx, index| {
+        tx.save_person(&ana)?;
+        index.upsert_person(tx, &ana)?;
+        tx.save_person(&bia)?;
+        index.upsert_person(tx, &bia)?;
+        tx.upsert_voiceprints(&ana.id, vec![make_vp("vp-ana", &[1.0, 0.0])])?;
+        tx.upsert_voiceprints(&bia.id, vec![make_vp("vp-bia", &[0.0, 1.0])])
+    })
+    .unwrap();
+
+    let mut worker = LibraryEvidence::new(f.lib.clone(), None, "tone");
+    let healthy = worker.current().unwrap();
+    assert_eq!(healthy.people.len(), 2);
+
+    // Corrupt competitor Bia's `person.md` in place (still a regular file,
+    // voiceprints untouched). Both worker and live fingerprint must rotate.
+    let bia_md = f.lib.person_dir(&bia.id).join(paths::PERSON_MD);
+    let valid_bia_md = std::fs::read(&bia_md).unwrap();
+    std::fs::write(&bia_md, "---\nid: [\n---\n").unwrap();
+
+    let degraded = worker.current().unwrap();
+    assert_ne!(
+        degraded.fingerprint, healthy.fingerprint,
+        "corrupting person.md in place must rotate the live evidence fingerprint"
+    );
+    assert_eq!(degraded.people.len(), 1);
+    assert_eq!(degraded.people[0].person_id, ana.id);
+
+    // Open a Confirm picker for Ana during degradation.
+    f.preview.on_window(&window(
+        1,
+        0.0,
+        10.0,
+        &[Span(1.0, 4.0, 0, false)],
+        &[(0, Some(ana.id.as_str()))],
+        &degraded.fingerprint,
+    ));
+    let turn0 = shown(&f, 0);
+    assert_eq!(
+        turn0
+            .suggestion
+            .as_ref()
+            .map(|s| s.person.person_id.as_str()),
+        Some(ana.id.as_str())
+    );
+    let stale_picker = params(&turn0, LiveAction::Confirm, Some(ana.id.as_str()));
+
+    // Directory-replaced `person.md` keeps a stable deterministic marker and
+    // stays usable until repaired.
+    std::fs::remove_file(&bia_md).unwrap();
+    std::fs::create_dir(&bia_md).unwrap();
+    let fp_dir_1 = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    let fp_dir_2 = evidence_fingerprint_tolerant(&f.lib).unwrap();
+    assert_eq!(fp_dir_1, fp_dir_2);
+    assert_ne!(fp_dir_1, degraded.fingerprint);
+    std::fs::remove_dir(&bia_md).unwrap();
+
+    // Repair Bia's `person.md` in place: the live fingerprint rotates back and
+    // the daemon MUST reject the old Confirm picker opened while degraded.
+    std::fs::write(&bia_md, &valid_bia_md).unwrap();
+    let repaired = worker.current().unwrap();
+    assert_eq!(repaired.fingerprint, healthy.fingerprint);
+    assert_ne!(repaired.fingerprint, degraded.fingerprint);
+    assert_eq!(repaired.people.len(), 2);
+
+    let err = attribute(&f.lib, &f.journal_root, &f.preview, stale_picker, || Ok(())).unwrap_err();
+    assert_eq!(err.code, STALE_REVISION);
+    assert_eq!(f.preview.snapshot().evidence, repaired.fingerprint);
 }

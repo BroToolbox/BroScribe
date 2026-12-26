@@ -70,24 +70,30 @@ pub(crate) fn reconcile(
     let span = |r: &LiveAttribution| (r.from_s.unwrap_or(0.0), r.to_s.unwrap_or(0.0));
     // Final segments each claiming record overlaps by more than rounding.
     let index = IntervalIndex::of_segments(&meeting.segments);
-    let overlapping: Vec<Vec<usize>> = records
-        .iter()
-        .map(|r| {
-            if !claims(r) {
-                return Vec::new();
+    let mut overlapping: Vec<Vec<usize>> = Vec::with_capacity(records.len());
+    let mut overlaps_deleted: Vec<bool> = Vec::with_capacity(records.len());
+    for r in &records {
+        if !claims(r) {
+            overlapping.push(Vec::new());
+            overlaps_deleted.push(false);
+            continue;
+        }
+        let mut hits = Vec::new();
+        let mut deleted = false;
+        for &(_, _, i) in index.touching(span(r).0, span(r).1) {
+            let s = &meeting.segments[i];
+            if s.track == r.range.track && overlap((s.start, s.end), span(r)) > ROUNDING_S {
+                if crate::transcript::has_text(&s.text) {
+                    hits.push(i);
+                } else {
+                    deleted = true;
+                }
             }
-            let mut hits: Vec<usize> = index
-                .touching(span(r).0, span(r).1)
-                .map(|&(_, _, i)| i)
-                .filter(|&i| {
-                    let s = &meeting.segments[i];
-                    s.track == r.range.track && overlap((s.start, s.end), span(r)) > ROUNDING_S
-                })
-                .collect();
-            hits.sort_unstable();
-            hits
-        })
-        .collect();
+        }
+        hits.sort_unstable();
+        overlapping.push(hits);
+        overlaps_deleted.push(deleted);
+    }
     // Compute segment fingerprints lazily only for segments actually referenced
     // by a record, avoiding hashing untouched segments and reusing the digest
     // when publishing applied lines.
@@ -167,7 +173,15 @@ pub(crate) fn reconcile(
         }
         let segs = &overlapping[idx];
         if segs.is_empty() {
-            outcomes.push((LiveOutcome::Unmapped, Vec::new()));
+            // A decision whose span only touches emptied (deleted) segments
+            // stays Applied with no supported lines so it neither emits a
+            // false "matches no final line" review item nor blocks Restore.
+            let outcome = if overlaps_deleted[idx] {
+                LiveOutcome::Applied
+            } else {
+                LiveOutcome::Unmapped
+            };
+            outcomes.push((outcome, Vec::new()));
             continue;
         }
         let person = r.person_id.as_ref();

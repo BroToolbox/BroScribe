@@ -261,6 +261,9 @@ impl UserSpeakerEvidence {
         let mut shown = BTreeMap::<_, Vec<_>>::new();
         if !meeting.utterance_people.is_empty() {
             for (segment, attribution) in meeting.segments.iter().zip(attribution) {
+                if !crate::transcript::has_text(&segment.text) {
+                    continue;
+                }
                 let (Some(speaker), Some(person)) = (segment.speaker, attribution.line_person())
                 else {
                     continue;
@@ -306,6 +309,22 @@ impl UserSpeakerEvidence {
         let shown = effective_speaker(meeting, speaker);
         let rejected = candidate.is_some_and(|p| effective_rejections(meeting, shown).contains(p));
         Self::conflict_for(self.lines(shown), candidate, rejected)
+    }
+
+    /// Whether user or live line evidence on `speaker`'s shown group
+    /// contradicts `person` (excluding rejection-only conflicts, which
+    /// withdraw weak samples only while [`Self::allows_voiceprint`] excludes
+    /// rejected confirmed reader samples from matching).
+    pub fn has_line_conflict(
+        &self,
+        meeting: &Meeting,
+        speaker: SpeakerId,
+        person: &PersonId,
+    ) -> bool {
+        let shown = effective_speaker(meeting, speaker);
+        self.lines(shown)
+            .iter()
+            .any(|line| &line.person_id != person)
     }
 
     pub(super) fn raw_conflict(

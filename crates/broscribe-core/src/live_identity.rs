@@ -338,16 +338,53 @@ pub fn record_decision(
 }
 
 /// The voice evidence live suggestions rest on: every person's stored
-/// samples and existence ([`crate::learning::evidence_fingerprint`]) plus
-/// the forget tombstones, so forgetting a voice changes it even for a person
-/// whose only samples were transient session ones (no `voiceprints.json`).
+/// samples and existence, reader-source meeting files referenced by
+/// `Captions`/`UiActivity` samples, and forget tombstones, so forgetting a
+/// voice or rejecting a promoted reader sample changes it even when
+/// `voiceprints.json` bytes stay identical.
 /// The worker reloads, and the daemon refences pickers, whenever it changes.
-/// Recomputed from the files on every call (another process may forget at
-/// any time); tombstones are hashed in name order, each streamed.
+/// Recomputed from the files on every call (another process may forget or
+/// edit a meeting at any time); entries are hashed in deterministic sorted
+/// order.
 pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
+    evidence_fingerprint_inner(lib, true)
+}
+
+/// Like [`evidence_fingerprint`], substituting deterministic unreadable-file
+/// markers when an individual optional `voiceprints.json`, `person.md` or
+/// reader-source `meeting.json` cannot be opened or read so live preview,
+/// Name, Clear and healthy Confirm stay usable while an unrelated profile is
+/// damaged, and old pickers immediately expire once repaired. Directory
+/// discovery (including meeting branches) and `.forgotten/` tombstone errors
+/// remain strictly fail-closed.
+pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<String> {
+    evidence_fingerprint_inner(lib, false)
+}
+
+#[derive(Deserialize)]
+struct ReaderRefsFile {
+    #[serde(default)]
+    person_id: Option<PersonId>,
+    #[serde(default)]
+    embeddings: Vec<ReaderRefEntry>,
+}
+
+#[derive(Deserialize)]
+struct ReaderRefEntry {
+    source: ReaderRefSource,
+}
+
+#[derive(Deserialize)]
+struct ReaderRefSource {
+    kind: schema::VoiceprintKind,
+    #[serde(default)]
+    meeting_id: Option<crate::MeetingId>,
+}
+
+fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
     use sha2::{Digest, Sha256};
-    let mut all = Sha256::new();
-    all.update(crate::learning::evidence_fingerprint(lib)?.as_bytes());
+    // Always verify and hash `.forgotten/` tombstones fail-closed first so
+    // privacy fences never degrade silently alongside a bad voiceprints file.
     let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     match fs::read_dir(&dir) {
@@ -360,11 +397,141 @@ pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
         Err(e) => return Err(Error::io_at(&dir, e)),
     }
     names.sort();
+    let mut tombstones = Vec::with_capacity(names.len());
     for name in names {
         // A tombstone removed since the listing is simply absent.
         let Some(digest) = crate::learning::hash_file(&dir.join(&name))? else {
             continue;
         };
+        tombstones.push((name, digest));
+    }
+
+    // `people/` directory discovery stays strictly fail-closed.
+    let people_dir = lib.people_dir();
+    let mut ids: Vec<String> = match fs::read_dir(&people_dir) {
+        Ok(entries) => {
+            let mut out = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| Error::io_at(&people_dir, e))?;
+                if let Some(name) = entry.file_name().to_str()
+                    && PersonId::parse(name).is_ok()
+                {
+                    out.push(name.to_owned());
+                }
+            }
+            out
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(Error::io_at(&people_dir, e)),
+    };
+    ids.sort();
+
+    let mut all = Sha256::new();
+    let mut reader_meetings: std::collections::BTreeSet<crate::MeetingId> =
+        std::collections::BTreeSet::new();
+    for id in ids {
+        let person = people_dir.join(&id);
+        all.update(id.as_bytes());
+        let person_md = person.join(crate::paths::PERSON_MD);
+        match crate::learning::hash_file(&person_md) {
+            Ok(Some(digest)) => {
+                all.update(b"p");
+                all.update(digest);
+            }
+            Ok(None) => all.update(b"-"),
+            Err(error) if !strict => {
+                tracing::warn!(
+                    person = %id,
+                    code = error.code(),
+                    "marking unreadable person metadata in live evidence fingerprint"
+                );
+                all.update(b"!");
+                all.update(error.code().as_bytes());
+            }
+            Err(error) => return Err(error),
+        }
+        all.update([0]);
+        let vp_path = person.join(crate::paths::VOICEPRINTS_JSON);
+        match fs::read(&vp_path) {
+            Ok(bytes) => {
+                let digest = Sha256::digest(&bytes);
+                all.update(b"f");
+                all.update(digest);
+                if let Ok(refs) = serde_json::from_slice::<ReaderRefsFile>(&bytes)
+                    && refs.person_id.as_ref().map(PersonId::as_str) == Some(id.as_str())
+                {
+                    for entry in refs.embeddings {
+                        if matches!(
+                            entry.source.kind,
+                            schema::VoiceprintKind::Captions | schema::VoiceprintKind::UiActivity
+                        ) && let Some(mid) = entry.source.meeting_id
+                        {
+                            reader_meetings.insert(mid);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => all.update(b"-"),
+            Err(e) if !strict => {
+                let error = Error::io_at(&vp_path, e);
+                tracing::warn!(
+                    person = %id,
+                    code = error.code(),
+                    "marking unreadable voiceprints file in live evidence fingerprint"
+                );
+                all.update(b"!");
+                all.update(error.code().as_bytes());
+            }
+            Err(e) => return Err(Error::io_at(&vp_path, e)),
+        }
+        all.update([0]);
+    }
+
+    // Include reader-source meeting files whenever any valid profile references
+    // a Captions/UiActivity sample so rejecting a promoted reader sample
+    // immediately changes the shared live fingerprint. Meeting-branch
+    // discovery stays strictly fail-closed so an inaccessible month cannot
+    // hide a rejection behind an accessible duplicate.
+    if !reader_meetings.is_empty() {
+        all.update(b"\x01readers\x01");
+        let lookup = lib.meeting_lookup_tolerant()?;
+        if let Some(error) = lookup.skipped_error() {
+            return Err(error);
+        }
+        for meeting_id in reader_meetings {
+            all.update(meeting_id.as_str().as_bytes());
+            all.update([0]);
+            let mut candidates: Vec<&Path> = lookup.candidate_dirs(&meeting_id).collect();
+            candidates.sort();
+            for cand in candidates {
+                let rel = cand.strip_prefix(lib.root()).unwrap_or(cand);
+                all.update(rel.as_os_str().as_encoded_bytes());
+                all.update(b"=");
+                let mpath = cand.join(crate::paths::MEETING_JSON);
+                match crate::learning::hash_file(&mpath) {
+                    Ok(Some(digest)) => {
+                        all.update(b"m");
+                        all.update(digest);
+                    }
+                    Ok(None) => all.update(b"-"),
+                    Err(error) if !strict => {
+                        tracing::warn!(
+                            meeting = %meeting_id,
+                            code = error.code(),
+                            "marking unreadable reader-source meeting in live evidence fingerprint"
+                        );
+                        all.update(b"!");
+                        all.update(error.code().as_bytes());
+                    }
+                    Err(error) => return Err(error),
+                }
+                all.update([0]);
+            }
+            all.update([1]);
+        }
+    }
+
+    for (name, digest) in tombstones {
         all.update([0]);
         all.update(name.as_encoded_bytes());
         all.update(b"=");
@@ -408,16 +575,32 @@ pub fn forget_fences(lib: &Library) -> Result<std::collections::BTreeMap<PersonI
     let mut out = std::collections::BTreeMap::new();
     // Nobody was ever forgotten: no profile to read.
     let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
-    match fs::read_dir(&dir).map(|mut entries| entries.next().is_none()) {
-        Ok(false) => {}
-        Ok(true) => return Ok(out),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(Error::io_at(&dir, e)),
+    let tombstones: std::collections::HashSet<std::ffi::OsString> = cleanup::entries(&dir)?
+        .into_iter()
+        .map(|entry| entry.file_name())
+        .collect();
+    if tombstones.is_empty() {
+        return Ok(out);
     }
-    for person in lib.list_people()? {
-        let fence = forget_fence(lib, person.id.as_str())?;
+    for id in crate::lifecycle::person_ids(lib)? {
+        let digest = crate::ops::key_digest(id.as_str());
+        if !tombstones.contains(std::ffi::OsStr::new(&digest)) {
+            continue;
+        }
+        let person_dir = lib.person_dir(&id);
+        let dir_meta = match fs::symlink_metadata(&person_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io_at(&person_dir, e)),
+        };
+        if !dir_meta.is_dir()
+            || !crate::library::canonical_file_present(&person_dir.join(crate::paths::PERSON_MD))?
+        {
+            continue;
+        }
+        let fence = forget_fence(lib, id.as_str())?;
         if fence != NEVER_FORGOTTEN {
-            out.insert(person.id, fence);
+            out.insert(id, fence);
         }
     }
     Ok(out)
@@ -1339,6 +1522,50 @@ mod tests {
             forget_fences(&lib).unwrap().get(&ana.id),
             Some(&same_instant)
         );
+    }
+
+    #[test]
+    fn forget_fences_avoids_person_md_reads_and_ignores_non_forgotten_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let ana = schema::Person::new(lib.new_person_id(), "Ana Example");
+        let bia = schema::Person::new(lib.new_person_id(), "Bia Example");
+        let cai = schema::Person::new(lib.new_person_id(), "Cai Example");
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_person(&bia)?;
+            tx.save_person(&cai)
+        })
+        .unwrap();
+        crate::ops::with_index(&lib, |tx, index| {
+            crate::ops::forget_voice(tx, index, ana.id.as_str())
+        })
+        .unwrap();
+        // A leftover person folder without person.md must not produce a fence
+        // even if its tombstone exists (person was forgotten, not voice-only).
+        let gone_id = lib.new_person_id();
+        fs::create_dir_all(lib.person_dir(&gone_id)).unwrap();
+        fs::write(
+            crate::ops::tombstone_path(lib.root(), gone_id.as_str()),
+            "2026-01-01T00:00:00+00:00 0001\n",
+        )
+        .unwrap();
+
+        let reads_before = crate::library::person_reads();
+        let fences = forget_fences(&lib).unwrap();
+        assert_eq!(
+            crate::library::person_reads() - reads_before,
+            0,
+            "forget_fences must not read or YAML-parse person.md files"
+        );
+        assert_eq!(fences.len(), 1);
+        assert_eq!(
+            fences.get(&ana.id),
+            Some(&forget_fence(&lib, ana.id.as_str()).unwrap())
+        );
+        assert!(!fences.contains_key(&bia.id));
+        assert!(!fences.contains_key(&cai.id));
+        assert!(!fences.contains_key(&gone_id));
     }
 
     #[test]

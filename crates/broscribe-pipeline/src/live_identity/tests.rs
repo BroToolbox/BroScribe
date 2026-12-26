@@ -1773,3 +1773,166 @@ fn record_live_evidence_reads_the_uncalibrated_me_policy() {
     assert!(super::tracker::calibrated(calibrated.thresholds.as_ref()));
     assert_eq!(calibrated.me, None, "not needed once calibrated");
 }
+
+#[test]
+fn record_live_evidence_tolerates_voiceprints_io_error_and_invalidates_rejected_readers() {
+    use broscribe_core::schema::{
+        Assignment, Meeting, Person, Segment, Source, Speaker, Strength, Voiceprint,
+        VoiceprintKind, VoiceprintSource,
+    };
+    use broscribe_core::{SpeakerId, ops};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path().join("library")).unwrap();
+    let ana = Person::new(lib.new_person_id(), "Ana Example");
+    let bia = Person::new(lib.new_person_id(), "Bia Example");
+    let mut source_meeting = Meeting::new(
+        lib.new_meeting_id().unwrap(),
+        Source::Recording,
+        broscribe_core::schema::now(),
+    );
+    let mut s1 = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+    s1.assignment = Assignment::Auto;
+    s1.person_id = Some(ana.id.clone());
+    s1.clean_speech = vec![[0.0, 2.0]];
+    source_meeting.speakers.push(s1);
+    source_meeting.segments.push(Segment::new(
+        0,
+        "system",
+        Some(SpeakerId::new(1).unwrap()),
+        0.0,
+        2.0,
+        "Synthetic line.",
+    ));
+    let mut cap_vp = Voiceprint {
+        id: "vp-ana-cap".into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+        source: VoiceprintSource {
+            meeting_id: Some(source_meeting.id.clone()),
+            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
+        },
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    cap_vp
+        .source
+        .set_speaker(&source_meeting, SpeakerId::new(1).unwrap());
+    let bia_vp = Voiceprint {
+        id: "vp-bia-enroll".into(),
+        model: "tone".into(),
+        dim: 2,
+        vector_b64: broscribe_core::schema::encode_vector(&[0.0, 1.0]),
+        source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: broscribe_core::schema::now(),
+    };
+    ops::with_index(&lib, |tx, index| {
+        tx.save_person(&ana)?;
+        tx.save_person(&bia)?;
+        tx.create_meeting_dir(&source_meeting)?;
+        tx.save_meeting(&source_meeting)?;
+        index.upsert_meeting(tx, &source_meeting)?;
+        tx.upsert_voiceprints(&ana.id, vec![cap_vp])?;
+        tx.upsert_voiceprints(&bia.id, vec![bia_vp])
+    })
+    .unwrap();
+
+    // 1) Prime LibraryEvidence while Ana's Confirmed Captions sample is eligible.
+    let mut source = LibraryEvidence::new(lib.clone(), None, "tone");
+    let session = SessionPool::new(4, 16);
+    let primed = source.current().unwrap();
+    assert_eq!(
+        SuggestionPool::new(&primed, &session)
+            .suggest(&[1.0, 0.0])
+            .map(|s| s.person),
+        Some(ana.id.clone())
+    );
+
+    // Reject Ana in `source_meeting`: Confirmed Captions stays on disk with
+    // byte-identical `voiceprints.json`, yet `meeting.json` changed so
+    // LibraryEvidence MUST invalidate its cache and exclude Ana.
+    let ana_vp_path = lib
+        .person_dir(&ana.id)
+        .join(broscribe_core::paths::VOICEPRINTS_JSON);
+    let ana_vp_before = std::fs::read(&ana_vp_path).unwrap();
+    ops::with_index(&lib, |tx, index| {
+        ops::reject_suggestion(
+            tx,
+            index,
+            &source_meeting.id,
+            SpeakerId::new(1).unwrap(),
+            Some(ana.id.as_str()),
+            "tone",
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&ana_vp_path).unwrap(),
+        ana_vp_before,
+        "confirmed caption voiceprints.json bytes stayed identical"
+    );
+    let after_reject = source.current().unwrap();
+    assert_ne!(
+        after_reject.fingerprint, primed.fingerprint,
+        "rejecting a promoted reader sample must rotate the shared live fingerprint"
+    );
+    assert!(
+        !after_reject.people.iter().any(|p| p.person_id == ana.id),
+        "primed live cache must invalidate and drop rejected reader sample"
+    );
+    assert_ne!(
+        SuggestionPool::new(&after_reject, &session)
+            .suggest(&[1.0, 0.0])
+            .map(|s| s.person),
+        Some(ana.id.clone())
+    );
+
+    // 2) Replace unrelated Ana's voiceprints.json with a directory (file-level
+    // open/read I/O error): LibraryEvidence keeps a deterministic stable
+    // fingerprint while unchanged (so alternating windows don't drop Bia's
+    // healthy suggestion), never caches degraded data, rotates on forget or
+    // repair, and recovers cleanly once repaired.
+    std::fs::remove_file(&ana_vp_path).unwrap();
+    std::fs::create_dir(&ana_vp_path).unwrap();
+    let degraded = source.current().unwrap();
+    let degraded_again = source.current().unwrap();
+    assert_ne!(
+        degraded.fingerprint, after_reject.fingerprint,
+        "unreadable voiceprints.json must rotate live fingerprint"
+    );
+    assert_eq!(
+        degraded.fingerprint, degraded_again.fingerprint,
+        "unchanged unreadable profile keeps stable deterministic fingerprint"
+    );
+    assert_eq!(
+        SuggestionPool::new(&degraded, &session)
+            .suggest(&[0.0, 1.0])
+            .map(|s| s.person),
+        Some(bia.id.clone())
+    );
+    std::fs::remove_dir(&ana_vp_path).unwrap();
+    std::fs::write(&ana_vp_path, &ana_vp_before).unwrap();
+    let recovered = source.current().unwrap();
+    assert!(!recovered.fingerprint.is_empty());
+    assert_ne!(recovered.fingerprint, degraded_again.fingerprint);
+    assert_eq!(
+        SuggestionPool::new(&recovered, &session)
+            .suggest(&[0.0, 1.0])
+            .map(|s| s.person),
+        Some(bia.id.clone())
+    );
+
+    // 3) Counter-check: unreadable `.forgotten/` entry stays strictly fail-closed.
+    let forgotten_dir = lib.root().join(ops::FORGOTTEN_DIR);
+    std::fs::create_dir_all(&forgotten_dir).unwrap();
+    std::fs::create_dir(forgotten_dir.join("0000000000000000")).unwrap();
+    assert!(
+        source.current().is_err(),
+        "forget-tombstone I/O failure must remain fail-closed"
+    );
+}

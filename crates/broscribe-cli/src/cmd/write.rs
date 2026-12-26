@@ -2781,11 +2781,12 @@ mod tests {
             "committed meeting before targeted fatal error must still receive after_identity follow-up"
         );
 
-        // 3) Under `--all`, a post-save follow-up failure (e.g. voiceprints
-        // dir sync error) after auto-grouping adds a group (`groups_added == 1`)
-        // and repairs a rejected assignment must report the committed outcome
-        // with `follow_up_error` (never `skipped`), preserve `groups_added` in
-        // both the row and aggregate total, and still trigger `after_identity`.
+        // 3) Under `--all`, a post-save follow-up failure (e.g. rendered
+        // `meeting.md` dir sync error after canonical `meeting.json` rename)
+        // once auto-grouping adds a group (`groups_added == 1`) and repairs a
+        // rejected assignment must report the committed outcome with
+        // `follow_up_error` (never `skipped`), preserve `groups_added` in both
+        // the row and aggregate total, and still trigger `after_identity`.
         let late_id = MeetingId::parse("m-00a103").unwrap();
         let mut m_late = Meeting::new(
             late_id.clone(),
@@ -2852,9 +2853,7 @@ mod tests {
         let late_audio = late_dir.join("audio.wav");
         assert!(late_audio.exists());
 
-        broscribe_core::fsutil::fail_next_dir_sync_for(Some(
-            broscribe_core::paths::VOICEPRINTS_JSON,
-        ));
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::paths::MEETING_MD));
         let (code, value) = run(tmp.path(), &["speakers", "merge", "--auto", "--all"]);
         assert_eq!(code, 0, "{value}");
         assert_eq!(
