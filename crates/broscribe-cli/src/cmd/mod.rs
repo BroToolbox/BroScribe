@@ -724,14 +724,7 @@ pub(crate) fn after_identity(
     config: &Config,
     publications: &[vectors::SearchPublication],
 ) -> bool {
-    let refresh = refresh_vectors(
-        lib,
-        config,
-        ctx.data_dir(),
-        ctx.deps.secrets.as_ref(),
-        &ctx.deps.execution,
-        publications,
-    );
+    let refresh = refresh_vectors(ctx, lib, config, publications);
     if let Err(e) = &refresh {
         ctx.note(format!("note: search vectors not updated: {e}"));
     }
@@ -792,14 +785,14 @@ fn preview_value(
 
 /// Refreshes the exact Search revisions captured by a committed write.
 pub(crate) fn refresh_vectors(
+    ctx: &Ctx<'_>,
     lib: &Library,
     config: &Config,
-    data_dir: &std::path::Path,
-    secrets: &dyn broscribe_platform::SecretStore,
-    execution: &broscribe_models::ExecutionContext,
     publications: &[vectors::SearchPublication],
 ) -> Result<()> {
-    vectors::refresh_publications(lib, publications, config, data_dir, secrets, execution)
+    vectors::refresh_publications_with(lib, publications, config, ctx.data_dir(), || {
+        ctx.text_model(config)
+    })
 }
 
 /// Apply retention to the precise transcripts completed by this operation.

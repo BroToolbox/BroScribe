@@ -613,13 +613,13 @@ fn refresh_publication_using<M: std::borrow::Borrow<TextModel>>(
     }
 }
 
-fn refresh_publication_with(
+pub fn refresh_publication_with<M: std::borrow::Borrow<TextModel>>(
     lib: &Library,
     publication: &SearchPublication,
     config: &Config,
     confirmation: &str,
     data_dir: &Path,
-    load_model: impl FnOnce() -> Result<TextModel>,
+    load_model: impl FnOnce() -> Result<M>,
 ) -> Result<()> {
     let mut model = None;
     refresh_publication_using(
@@ -630,30 +630,6 @@ fn refresh_publication_with(
         data_dir,
         &mut model,
         load_model,
-    )
-}
-
-/// Refresh a set of exact revisions under the initiating configuration.
-pub fn refresh_publications(
-    lib: &Library,
-    publications: &[SearchPublication],
-    config: &Config,
-    data_dir: &Path,
-    secrets: &dyn SecretStore,
-    execution: &ExecutionContext,
-) -> Result<()> {
-    if publications.is_empty() {
-        return Ok(());
-    }
-    let confirmation = search_confirmation(config, data_dir)?;
-    refresh_publications_bound(
-        lib,
-        publications,
-        config,
-        &confirmation,
-        data_dir,
-        secrets,
-        execution,
     )
 }
 
@@ -806,22 +782,22 @@ fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<R
 
 /// Resolve the choice in the same writer that rebuilds the index. The
 /// captured approval follows the snapshot to every outbound batch.
-pub fn rebuild_index_checked(
+pub fn rebuild_index_checked<M: std::borrow::Borrow<TextModel>>(
     lib: &Library,
     cancelled: Option<&AtomicBool>,
     free_disk_bytes: impl Fn(&Path) -> Result<u64>,
-    admit: impl FnOnce() -> Result<(Option<TextModel>, String)>,
+    admit: impl FnOnce() -> Result<(Option<M>, String)>,
 ) -> Result<RebuildOutcome> {
     let (index, snapshot, model, approval) =
         lib.write_admitted(admit, |tx, (model, approval)| {
             let (index, snapshot) =
-                rebuild_snapshot(tx, model.as_ref().and_then(TextModel::embedder))?;
+                rebuild_snapshot(tx, model.as_ref().and_then(|m| m.borrow().embedder()))?;
             Ok((index, snapshot, model, approval))
         })?;
     complete_rebuild(
         lib,
         index,
-        model.as_ref().and_then(TextModel::embedder),
+        model.as_ref().and_then(|m| m.borrow().embedder()),
         snapshot,
         SearchApproval::RebuildBound(&approval),
         cancelled,

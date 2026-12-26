@@ -105,14 +105,7 @@ pub(super) fn commit_forget(
     let mut value = broscribe_integrations::forget_result(&outcome, voice_only)?;
     // Removed names and line corrections can merge windows: embed the new ones.
     if !outcome.meetings_changed.is_empty()
-        && let Err(e) = super::refresh_vectors(
-            lib,
-            config,
-            ctx.data_dir(),
-            ctx.deps.secrets.as_ref(),
-            &ctx.deps.execution,
-            &publications,
-        )
+        && let Err(e) = super::refresh_vectors(ctx, lib, config, &publications)
     {
         ctx.note(format!("note: search vectors not updated: {e}"));
         value["vectors_error"] = json!(e.code());
@@ -1126,14 +1119,10 @@ pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&s
             let config = ctx.config()?;
             let bound =
                 broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
-            let model = broscribe_pipeline::vectors::text_model(
-                &config,
-                ctx.data_dir(),
-                ctx.deps.secrets.as_ref(),
-                &ctx.deps.execution,
-            )
-            .map_err(|error| model_error = Some(error))
-            .ok();
+            let model = ctx
+                .text_model(&config)
+                .map_err(|error| model_error = Some(error))
+                .ok();
             Ok((model, bound))
         },
     )?;

@@ -167,12 +167,7 @@ fn prepare_utterance_query(
     });
     // Ranking by meaning needs words; filters alone list by keyword rules.
     let note = if q.text.is_some() && requested != Some(SearchMode::Keyword) {
-        let model = vectors::text_model(
-            config,
-            ctx.data_dir(),
-            ctx.deps.secrets.as_ref(),
-            &ctx.deps.execution,
-        )?;
+        let model = ctx.text_model(config)?;
         vectors::prepare_search(lib, &model, q, requested)?
     } else {
         q.mode = SearchMode::Keyword;

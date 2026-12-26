@@ -769,6 +769,24 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                         .unwrap()
                         .contains("pricing memo")
                 );
+                assert!(
+                    ok(
+                        &client,
+                        "get_app_setting",
+                        json!({"setting":"visual_fallback"})
+                    )
+                    .await["visual_fallback"]
+                        .is_boolean()
+                );
+                assert!(
+                    ok(
+                        &client,
+                        "get_app_setting",
+                        json!({"setting":"browser_calls"})
+                    )
+                    .await["browser_calls"]
+                        .is_boolean()
+                );
                 for (tool, arguments) in [
                     ("search_meetings", json!({})),
                     (
@@ -813,6 +831,16 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                     ),
                     ("get_diagnostics", json!({})),
                     ("tag_meeting", json!({"meeting_id":id,"add":["changed"]})),
+                    (
+                        "set_app_setting",
+                        json!({"setting":"visual_fallback","enabled":false}),
+                    ),
+                    (
+                        "set_app_setting",
+                        json!({"setting":"browser_calls","enabled":false}),
+                    ),
+                    ("get_app_setting", json!({"setting":"status_item"})),
+                    ("get_theme", json!({})),
                 ] {
                     let result = call(&client, tool, arguments).await;
                     assert_eq!(result.is_error, Some(true), "{tool}");
@@ -824,6 +852,29 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                 }
                 let text = resource_text(&client, &format!("meeting://{id}/transcript.md")).await;
                 assert!(text.contains("pricing memo"));
+
+                // Tool gating still applies in maintenance mode: Basic omits get_app_setting.
+                Config::update(&client_data, |config| {
+                    config.mcp.tools = Some(broscribe_core::config::McpToolsConfig::Preset(
+                        broscribe_core::config::McpToolsPreset::Basic,
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+                for setting in ["visual_fallback", "browser_calls"] {
+                    let err = client
+                        .call_tool(
+                            CallToolRequestParams::new("get_app_setting").with_arguments(
+                                json!({"setting": setting}).as_object().cloned().unwrap(),
+                            ),
+                        )
+                        .await
+                        .expect_err("disabled tool must be refused in maintenance mode");
+                    assert!(
+                        err.to_string().contains("tool_not_enabled"),
+                        "setting={setting}: {err}"
+                    );
+                }
                 client.cancel().await.unwrap();
             });
     });
