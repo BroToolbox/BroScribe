@@ -1537,15 +1537,25 @@ async fn recording_snapshot_revokes_only_the_target_account_and_keeps_native_goo
     d.finish().await;
 }
 
-/// The platform fake, except that the next permission request waits for the test: an open
-/// macOS prompt the user has not answered yet. No real calendar or permission is touched.
+type CalendarPause =
+    std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>;
+
+/// Hold a prompt or a permission read while the test changes calendar access.
+#[derive(Default)]
 struct SlowPrompt {
     fake: broscribe_platform::FakeSystemCalendar,
-    prompt: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    prompt: CalendarPause,
+    permission_read: CalendarPause,
 }
 impl broscribe_platform::SystemCalendar for SlowPrompt {
     fn authorization(&self) -> Result<broscribe_platform::CalendarAuthorization> {
-        self.fake.authorization()
+        let observed = self.fake.authorization()?;
+        let pause = self.permission_read.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        Ok(observed)
     }
     fn request_access(&self) -> Result<broscribe_platform::CalendarAuthorization> {
         let prompt = self.prompt.lock().unwrap().take();
@@ -1566,6 +1576,53 @@ impl broscribe_platform::SystemCalendar for SlowPrompt {
     ) -> Result<Vec<broscribe_platform::SystemCalendarEvent>> {
         self.fake.events(from_s, to_s, calendar_ids)
     }
+}
+
+#[test]
+fn a_late_denial_cannot_delay_the_first_calendar_sync_after_reload() {
+    use broscribe_integrations::{AccountState, AccountStatus, Capability, IntegrationId};
+    use broscribe_platform::CalendarAuthorization;
+    use broscribed::integrations::{AccountMaintenance, IntegrationMaintenance};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = broscribe_integrations::account_dir(tmp.path(), IntegrationId::SystemCalendar);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Permission was revoked and the old copy was already fenced. Re-granting
+    // access keeps this generation, so a stale cooldown would suppress the read.
+    let mut state = AccountState {
+        status: AccountStatus::Active,
+        generation: 2,
+        native_calendar_ids: vec!["synthetic-work".into()],
+        ..Default::default()
+    };
+    state.capabilities.calendar = Capability::Denied;
+    broscribe_core::fsutil::write_json_atomic(&dir.join("state.json"), &state).unwrap();
+    let calendar = Arc::new(SlowPrompt::default());
+    *calendar.fake.authorization.lock().unwrap() = CalendarAuthorization::Denied;
+    let accounts = AccountMaintenance::new(
+        tmp.path().to_owned(),
+        Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+        Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+    )
+    .with_system_calendar(calendar.clone());
+    accounts.reload().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    *calendar.permission_read.lock().unwrap() = Some((started_tx, resume_rx));
+    std::thread::scope(|scope| {
+        let old = scope.spawn(|| accounts.sync(None, false).unwrap());
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        *calendar.fake.authorization.lock().unwrap() = CalendarAuthorization::Granted;
+        accounts.reload().unwrap();
+        resume_tx.send(()).unwrap();
+        old.join().unwrap();
+    });
+    assert!(!dir.join("calendar.json").exists());
+    accounts.sync(None, false).unwrap();
+    assert!(
+        dir.join("calendar.json").is_file(),
+        "the reload must trigger a fresh read"
+    );
 }
 
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -1589,8 +1646,8 @@ async fn record_system_calendar_prompt_never_blocks_capture_and_revocation_fence
     let (shown_tx, shown) = std::sync::mpsc::channel();
     let (answer, answered_rx) = std::sync::mpsc::channel();
     let calendar = Arc::new(SlowPrompt {
-        fake: Default::default(),
         prompt: std::sync::Mutex::new(Some((shown_tx, answered_rx))),
+        ..Default::default()
     });
     *calendar.fake.request_result.lock().unwrap() = CalendarAuthorization::Granted;
     *calendar.fake.calendars.lock().unwrap() = vec![SystemCalendarInfo {

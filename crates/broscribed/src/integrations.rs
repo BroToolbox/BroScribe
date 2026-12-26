@@ -197,18 +197,24 @@ impl AccountService for Integrations {
         Integrations::cached_account_calendar(self, account)
     }
 }
+
+/// A sync keeps the retry state of the configuration it started with. An
+/// in-flight denial that finishes after reload cannot delay the new service.
+struct LoadedService {
+    service: Arc<dyn AccountService>,
+    sync_failures: Mutex<std::collections::HashMap<SyncContext, SyncFailure>>,
+}
+
 pub struct AccountMaintenance {
     data_dir: PathBuf,
     secrets: Arc<dyn SecretStore>,
     browser: Arc<dyn BrowserLauncher>,
-    service: Mutex<Option<Arc<dyn AccountService>>>,
+    loaded: Mutex<Option<Arc<LoadedService>>>,
     /// Cached configuration-free service used for native calendars when
     /// `config.toml` failed to load, avoiding rebuilding it every 30 s.
     fallback_service: Mutex<Option<Arc<dyn AccountService>>>,
     notifications: Arc<Mutex<Vec<NotificationRequest>>>,
     now: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
-    /// Failed automatic calendar syncs per account, for exponential backoff.
-    sync_failures: Mutex<std::collections::HashMap<SyncContext, SyncFailure>>,
     /// The helper's system-calendar authority; `None` reports `helper_required`.
     system_calendar: Option<Arc<dyn SystemCalendar>>,
     /// The platform TLS strategy; `None` retains the constructor's public-root
@@ -329,11 +335,10 @@ impl AccountMaintenance {
             data_dir,
             secrets,
             browser,
-            service: Mutex::new(None),
+            loaded: Mutex::new(None),
             fallback_service: Mutex::new(None),
             notifications: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(chrono::Utc::now),
-            sync_failures: Mutex::new(std::collections::HashMap::new()),
             system_calendar: None,
             trust_store: None,
         }
@@ -377,11 +382,24 @@ impl AccountMaintenance {
         Ok(service)
     }
 
+    fn install(&self, service: Arc<dyn AccountService>) {
+        *lock(&self.loaded) = Some(Arc::new(LoadedService {
+            service,
+            sync_failures: Mutex::default(),
+        }));
+    }
+
+    fn service(&self) -> Option<Arc<dyn AccountService>> {
+        lock(&self.loaded)
+            .as_ref()
+            .map(|loaded| loaded.service.clone())
+    }
+
     /// Native calendars need no `config.toml` settings: when no configuration is loaded (for
     /// example a broken file), a configuration-free service still serves them, so disconnect
     /// always works.
     fn native_service(&self) -> Result<Arc<dyn AccountService>, IpcError> {
-        if let Some(service) = lock(&self.service).clone() {
+        if let Some(service) = self.service() {
             return Ok(service);
         }
         if let Some(service) = lock(&self.fallback_service).clone() {
@@ -409,12 +427,11 @@ impl IntegrationMaintenance for AccountMaintenance {
             );
         }
         let service = self.integrations(config)?;
-        *lock(&self.service) = Some(Arc::new(service));
-        lock(&self.sync_failures).clear();
+        self.install(Arc::new(service));
         Ok(())
     }
     fn keep_alive(&self) -> Result<Vec<NotificationRequest>, IpcError> {
-        let service = lock(&self.service).clone().ok_or_else(|| {
+        let service = self.service().ok_or_else(|| {
             IpcError::new(
                 "not_configured",
                 "integration maintenance has not been loaded",
@@ -445,12 +462,13 @@ impl IntegrationMaintenance for AccountMaintenance {
     }
 
     fn sync(&self, integration: Option<&str>, force: bool) -> Result<Vec<SyncRow>, IpcError> {
-        let service = lock(&self.service).clone().ok_or_else(|| {
+        let loaded = lock(&self.loaded).clone().ok_or_else(|| {
             IpcError::new(
                 "not_configured",
                 "integration maintenance has not been loaded",
             )
         })?;
+        let service = &loaded.service;
         let selected = integration
             .map(IntegrationId::parse)
             .transpose()
@@ -520,7 +538,7 @@ impl IntegrationMaintenance for AccountMaintenance {
         if selected.is_none() && listed_accounts {
             let live_accounts: std::collections::HashSet<&AccountRef> =
                 accounts.iter().map(|a| &a.account).collect();
-            lock(&self.sync_failures).retain(|ctx, _| match ctx {
+            lock(&loaded.sync_failures).retain(|ctx, _| match ctx {
                 SyncContext::Provider(_) => true,
                 SyncContext::Account(account) => live_accounts.contains(account),
             });
@@ -582,7 +600,7 @@ impl IntegrationMaintenance for AccountMaintenance {
                     .last_sync
                     .is_none_or(|at| now - at >= REMOTE_SYNC_EVERY);
             let (needs_retry, backing_off) = {
-                let mut failures = lock(&self.sync_failures);
+                let mut failures = lock(&loaded.sync_failures);
                 if failures.get(&context).is_some_and(|failure| {
                     failure.generation != state.generation
                         || failure.selection_generation != selection_generation
@@ -706,13 +724,13 @@ impl IntegrationMaintenance for AccountMaintenance {
                 };
                 match disposition {
                     SyncDisposition::Clear => {
-                        lock(&self.sync_failures).remove(&context);
+                        lock(&loaded.sync_failures).remove(&context);
                     }
                     SyncDisposition::Exponential {
                         generation,
                         selection_generation,
                     } => {
-                        let mut failures = lock(&self.sync_failures);
+                        let mut failures = lock(&loaded.sync_failures);
                         match failures.get_mut(&context) {
                             Some(failure)
                                 if !failure.daily_only
@@ -740,7 +758,7 @@ impl IntegrationMaintenance for AccountMaintenance {
                         generation,
                         selection_generation,
                     } => {
-                        lock(&self.sync_failures).insert(
+                        lock(&loaded.sync_failures).insert(
                             context,
                             SyncFailure {
                                 generation,
@@ -783,13 +801,13 @@ impl IntegrationMaintenance for AccountMaintenance {
     fn google_authority(&self) -> Result<Option<GoogleCalendarStamp>, IpcError> {
         // Without a loaded configuration the configured client is unknown: nothing remote
         // is published.
-        let Some(service) = lock(&self.service).clone() else {
+        let Some(service) = self.service() else {
             return Ok(None);
         };
         service.google_authority().map_err(public_error)
     }
     fn remote_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>, IpcError> {
-        let Some(service) = lock(&self.service).clone() else {
+        let Some(service) = self.service() else {
             return Ok(None);
         };
         let authority = service.account_authority(account).map_err(public_error)?;
@@ -805,7 +823,7 @@ impl IntegrationMaintenance for AccountMaintenance {
         Ok(authority)
     }
     fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
-        let Some(service) = lock(&self.service).clone() else {
+        let Some(service) = self.service() else {
             return Ok(Vec::new());
         };
         service.list_accounts().map_err(public_error)
@@ -816,7 +834,7 @@ impl IntegrationMaintenance for AccountMaintenance {
     /// the file read, so one pass reads each account's authority exactly where it is
     /// checked. Generation, selection and route are rechecked again before publication.
     fn remote_calendar_events(&self) -> Result<CalendarRead, IpcError> {
-        let Some(service) = lock(&self.service).clone() else {
+        let Some(service) = self.service() else {
             return Ok(CalendarRead {
                 incomplete: true,
                 ..Default::default()
@@ -1363,7 +1381,7 @@ mod tests {
         )
         .unwrap();
         service.reload().unwrap();
-        assert!(lock(&service.service).is_some());
+        assert!(service.service().is_some());
         assert!(service.keep_alive().unwrap().is_empty());
         assert!(browser.opened.lock().unwrap().is_empty());
         // A document that is not TOML at all still fails the reload.
@@ -1487,7 +1505,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -1573,7 +1591,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         let syncs = |force| {
             maintenance.sync(None, force).unwrap();
             accounts.syncs.load(std::sync::atomic::Ordering::SeqCst)
@@ -1613,7 +1631,7 @@ mod tests {
         );
         assert_eq!(maintenance.google_authority().unwrap(), None);
         assert_eq!(live_calendars(&maintenance).google, None);
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         assert_eq!(live_calendars(&maintenance), LiveCalendars::default());
         let live = GoogleCalendarStamp {
             generation: 4,
@@ -1644,7 +1662,7 @@ mod tests {
             }
         );
         // A configuration-free service never answers Google with a scalar generation.
-        *lock(&maintenance.service) = None;
+        *lock(&maintenance.loaded) = None;
         assert_eq!(
             maintenance
                 .calendar_generation(IntegrationId::Google)
@@ -1715,7 +1733,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -1761,7 +1779,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -1784,7 +1802,8 @@ mod tests {
         assert_eq!(at(3), 3, "the new selection's own failure backs off");
         // Reloading the configuration forgets every backoff.
         maintenance.reload().unwrap();
-        assert!(lock(&maintenance.sync_failures).is_empty());
+        let reloaded = lock(&maintenance.loaded).clone().unwrap();
+        assert!(lock(&reloaded.sync_failures).is_empty());
     }
 
     #[test]
@@ -1928,7 +1947,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.sync(None, false).unwrap();
         assert!(!lock(&accounts.synced).contains(&IntegrationId::Google));
         assert_eq!(*lock(&accounts.synced), vec![IntegrationId::SystemCalendar]);
@@ -2228,7 +2247,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -2326,7 +2345,7 @@ mod tests {
         )
         .with_trust_store(store);
         maintenance.reload().unwrap();
-        assert!(lock(&maintenance.service).is_some());
+        assert!(maintenance.service().is_some());
         maintenance.keep_alive().unwrap();
         let account =
             broscribe_integrations::account_dir(tmp.path(), IntegrationId::SystemCalendar);
@@ -2655,7 +2674,7 @@ mod tests {
             let clock = clock.clone();
             move || *lock(&clock)
         });
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         maintenance.keep_alive().unwrap();
         assert_eq!(
             *lock(&accounts.kept),
@@ -3034,7 +3053,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         ));
-        *lock(&maintenance.service) = Some(accounts);
+        maintenance.install(accounts);
         broscribe_core::config::Config::update(&data, |config| {
             config
                 .detect
@@ -3110,7 +3129,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         ));
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         let daemon = crate::daemon::tests::fake_recording_daemon(tmp.path());
         daemon.set_integrations(maintenance);
         Config::update(&data, |config| {
@@ -4360,7 +4379,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         ));
-        *lock(&maintenance.service) = Some(accounts.clone());
+        maintenance.install(accounts.clone());
         let daemon = Daemon::new(
             crate::DaemonConfig::new(
                 tmp.path().join("library"),
@@ -4650,7 +4669,7 @@ mod tests {
                 Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
                 Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
             );
-            *lock(&maintenance.service) = Some(Arc::new(ErringAccounts(error)));
+            maintenance.install(Arc::new(ErringAccounts(error)));
             maintenance
         };
         let reauth = maintenance(|| {
@@ -4998,7 +5017,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.install(svc.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -5138,7 +5157,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.install(svc.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -5254,7 +5273,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.install(svc.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
@@ -5508,7 +5527,7 @@ mod tests {
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
             Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
         );
-        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.install(svc.clone());
         maintenance.now = Arc::new({
             let clock = clock.clone();
             move || *lock(&clock)
