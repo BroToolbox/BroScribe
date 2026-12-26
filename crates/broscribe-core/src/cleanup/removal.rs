@@ -2546,7 +2546,7 @@ impl PreparedFile {
         ) -> std::result::Result<fs::File, tempfile::PersistError>,
     ) -> Result<Option<FileIdentity>> {
         let io = |e| Error::io_at(label, e);
-        let current = Dir::open(&self.folder).map_err(io)?;
+        let current = self.dir.reopen(&self.folder).map_err(io)?;
         if current.stamp().map_err(io)?.identity() != self.dir.stamp().map_err(io)?.identity()
             || current.entry(&self.name).map_err(io)? != self.stamp
         {
@@ -2599,7 +2599,10 @@ impl PreparedFile {
         dir_identity: FileIdentity,
     ) -> Result<()> {
         let io = |e| Error::io_at(dest, e);
-        let current = Dir::open(&self.folder).map_err(|_| destination_changed())?;
+        let current = self
+            .dir
+            .reopen(&self.folder)
+            .map_err(|_| destination_changed())?;
         if current.stamp().map_err(io)?.identity() != dir_identity {
             return Err(destination_changed());
         }
@@ -2615,13 +2618,14 @@ impl PreparedFile {
         let scratch = self.scratch.take().expect("checked above");
         if let Err(error) = self
             .dir
-            .replace_file(&self.name, target_name, scratch.path(), dest)
+            .replace_file(scratch.as_file(), &self.name, target_name)
         {
             self.scratch = Some(scratch);
             return Err(io(error));
         }
+        let published = self.dir.entry(target_name).map_err(io)?.identity();
         drop(scratch);
-        if self.dir.entry(target_name).map_err(io)?.identity() != self.stamp.identity() {
+        if published != self.stamp.identity() {
             return Err(super::unproven(dest, "changed while publishing"));
         }
         self.dir.sync().map_err(io)?;
@@ -2659,7 +2663,7 @@ fn prepare_verified_file(
         // Read identity after the first write: macOS exFAT/FAT32 assigns a new
         // inode upon initial cluster allocation.
         let identity = FileIdentity::from_file(scratch.as_file()).map_err(io)?;
-        let current = Dir::open(folder).map_err(io)?;
+        let current = dir.reopen(folder).map_err(io)?;
         let stamp = current.entry(&name).map_err(io)?;
         if current.stamp().map_err(io)?.identity() != dir.stamp().map_err(io)?.identity()
             || stamp.identity() != identity
@@ -2715,7 +2719,7 @@ pub struct CheckedExportDir {
 impl CheckedExportDir {
     pub fn open(canonical_parent: PathBuf) -> Result<Self> {
         let io = |e| Error::io_at(&canonical_parent, e);
-        let dir = Dir::open(&canonical_parent).map_err(io)?;
+        let dir = Dir::open_export(&canonical_parent).map_err(io)?;
         let stamp = dir.stamp().map_err(io)?;
         if stamp.kind != Kind::Folder {
             return Err(Error::InvalidInput(
@@ -2779,7 +2783,10 @@ impl CheckedExportDir {
     }
 
     fn reverify(&self, dest: &Path) -> Result<Dir> {
-        let current = Dir::open(&self.path).map_err(|_| destination_changed())?;
+        let current = self
+            .dir
+            .reopen(&self.path)
+            .map_err(|_| destination_changed())?;
         if current
             .stamp()
             .map_err(|e| Error::io_at(dest, e))?
@@ -2792,9 +2799,11 @@ impl CheckedExportDir {
     }
 
     /// Re-verifies this exact directory still sits at `self.path` without
-    /// following symlinks, then writes and publishes `name` atomically with
-    /// no-clobber and directory sync (mode 0600 on Unix; destination folder
-    /// permissions on Windows).
+    /// following symlinks or junctions, writes a private scratch file inside
+    /// it, publishes `name` without clobbering (`persist_noclobber`), checks
+    /// the published target identity through the pinned directory handle, and
+    /// syncs the directory (mode 0600 on Unix; destination folder permissions
+    /// on Windows).
     pub fn write_new_private_file(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
         validate_export_file_name(name)?;
         let dest = self.path.join(name);
@@ -2808,9 +2817,11 @@ impl CheckedExportDir {
     }
 
     /// Re-verifies this exact directory still sits at `self.path` without
-    /// following symlinks, then writes and atomically replaces `name` through
-    /// the pinned directory handle with directory sync (mode 0600 on Unix;
-    /// destination folder permissions on Windows).
+    /// following symlinks or junctions, then writes and atomically replaces
+    /// `name` bound to the pinned directory handle (`renameat` on Unix;
+    /// `NtSetInformationFile` relative to `RootDirectory` on Windows) with
+    /// directory sync (mode 0600 on Unix; destination folder permissions on
+    /// Windows).
     pub fn write_private_file(&self, name: &std::ffi::OsStr, bytes: &[u8]) -> Result<()> {
         validate_export_file_name(name)?;
         let dest = self.path.join(name);

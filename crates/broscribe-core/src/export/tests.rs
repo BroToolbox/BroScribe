@@ -336,28 +336,6 @@ fn absent_sections_are_omitted_and_reported() {
 }
 
 #[test]
-fn exports_are_written_owner_only_and_atomically() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("meeting.md");
-    std::fs::write(&path, "old").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    write_export(&path, "new text").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-    // No temporary file is left behind.
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-
-#[test]
 fn parity_export_includes_detected_app_and_the_summarys_own_instructions() {
     let mut m = meeting();
     m.app = Some("synthetic-app".into());
@@ -1333,5 +1311,47 @@ fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_s
         assert_eq!(err.code(), "destination_changed", "{label}: {err}");
         assert!(!protected_root.join(leaf).exists());
         assert!(!moved.join(leaf).exists());
+    }
+
+    // On Windows, `CheckedExportDir::open` refuses an ancestor junction even
+    // while permitting non-name-surrogate cloud folders, and `write_private_file`
+    // atomically replaces an existing file held open with delete sharing.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const SHARE_ALL: u32 = 1 | 2 | 4;
+
+        let target = out.join("open-leaf.md");
+        checked
+            .write_private_file(OsStr::new("open-leaf.md"), b"before open")
+            .unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(&target)
+            .unwrap();
+        checked
+            .write_private_file(OsStr::new("open-leaf.md"), b"after open")
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"after open");
+
+        let junction = tmp.path().join("export-junction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        if status.success() {
+            assert!(
+                CheckedExportDir::open(junction.clone()).is_err(),
+                "CheckedExportDir::open must reject a Windows directory junction"
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
     }
 }

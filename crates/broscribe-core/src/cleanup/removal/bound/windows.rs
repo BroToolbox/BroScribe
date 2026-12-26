@@ -7,7 +7,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
+    FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, OBJ_CASE_INSENSITIVE,
@@ -18,21 +20,16 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
+/// Microsoft reparse-tag bit marking a name surrogate (symlinks, junctions,
+/// mount points). Non-surrogate directory reparse points such as OneDrive
+/// `IO_REPARSE_TAG_CLOUD_*` do not redirect paths.
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+fn is_non_surrogate_reparse_tag(tag: u32) -> bool {
+    tag != 0 && tag & REPARSE_TAG_NAME_SURROGATE == 0
+}
+
 pub(super) fn rename_noclobber(source: &Path, target: &Path) -> io::Result<()> {
-    rename_with(source, target, 0)
-}
-
-pub(super) fn replace_file(
-    _dir: &File,
-    _from: &OsStr,
-    _to: &OsStr,
-    source: &Path,
-    target: &Path,
-) -> io::Result<()> {
-    rename_with(source, target, MOVEFILE_REPLACE_EXISTING)
-}
-
-fn rename_with(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
     let wide = |path: &Path| -> io::Result<Vec<u16>> {
         let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
         if path.contains(&0) {
@@ -45,42 +42,132 @@ fn rename_with(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
     let target = wide(target)?;
     // The scratch is already an ordinary file. Changing its attributes before
     // a failed rename would invalidate its verified change time on retry.
-    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// Atomically replaces `to` inside the pinned `dir` handle using the verified
+/// open `scratch` handle via `NtSetInformationFile` (no Win32 path traversal).
+/// Prefers POSIX semantics so an open destination file with delete sharing can
+/// be replaced, falling back to `FileRenameInformation` on filesystems that do
+/// not support `FileRenameInformationEx`.
+pub(super) fn replace_file(
+    dir: &File,
+    scratch: &File,
+    _from: &OsStr,
+    to: &OsStr,
+) -> io::Result<()> {
+    let name: Vec<u16> = to.encode_wide().collect();
+    if name.is_empty() || name.iter().any(|&c| matches!(c, 0 | 47 | 58 | 92)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name_bytes = u32::try_from(
+        name.len()
+            .checked_mul(2)
+            .ok_or(io::ErrorKind::InvalidInput)?,
+    )
+    .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let header = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let total = header
+        .checked_add(name_bytes as usize)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let total_u32 = u32::try_from(total).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let align_units = total.div_ceil(size_of::<FILE_RENAME_INFORMATION>());
+    let mut storage = vec![FILE_RENAME_INFORMATION::default(); align_units.max(1)];
+    // `storage` is aligned for `FILE_RENAME_INFORMATION` and spans at least `total` bytes.
+    unsafe {
+        let base = storage.as_mut_ptr();
+        (*base).RootDirectory = dir.as_raw_handle();
+        (*base).FileNameLength = name_bytes;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            base.cast::<u8>().add(header),
+            name_bytes as usize,
+        );
+    }
+
+    let mut set_rename =
+        |info_class, flags_or_replace: FILE_RENAME_INFORMATION_0| -> io::Result<()> {
+            storage[0].Anonymous = flags_or_replace;
+            let mut status = IO_STATUS_BLOCK::default();
+            // `storage` stays alive across this synchronous NT call and spans `total_u32` bytes.
+            let nt = unsafe {
+                NtSetInformationFile(
+                    scratch.as_raw_handle(),
+                    &mut status,
+                    storage.as_ptr().cast(),
+                    total_u32,
+                    info_class,
+                )
+            };
+            if nt < 0 {
+                Err(io::Error::from_raw_os_error(
+                    unsafe { RtlNtStatusToDosError(nt) } as i32,
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+    match set_rename(
+        FileRenameInformationEx,
+        FILE_RENAME_INFORMATION_0 {
+            Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        },
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if unsupported_info(&error) => set_rename(
+            FileRenameInformation,
+            FILE_RENAME_INFORMATION_0 {
+                ReplaceIfExists: true,
+            },
+        ),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn root(path: &Path) -> io::Result<File> {
+    root_with(path, false)
+}
+
+pub(super) fn root_with(path: &Path, allow_non_surrogate_dir: bool) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .and_then(directory)
+        .and_then(|file| directory(file, allow_non_surrogate_dir))
 }
 
-fn directory(file: File) -> io::Result<File> {
+fn directory(file: File, allow_non_surrogate_dir: bool) -> io::Result<File> {
     let attrs = basic(&file)?.FileAttributes;
-    if kind(attrs) == Kind::Folder {
+    if kind_for(&file, attrs, allow_non_surrogate_dir) == Kind::Folder {
         Ok(file)
     } else {
         Err(io::ErrorKind::NotADirectory.into())
     }
 }
 
-pub(super) fn child(dir: &File, name: &OsStr) -> io::Result<File> {
-    open(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE).and_then(directory)
+pub(super) fn child_with(
+    dir: &File,
+    name: &OsStr,
+    allow_non_surrogate_dir: bool,
+) -> io::Result<File> {
+    open(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE)
+        .and_then(|file| directory(file, allow_non_surrogate_dir))
 }
 
 pub(super) fn create_child(dir: &File, name: &OsStr) -> io::Result<File> {
-    open_with(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE).and_then(directory)
+    open_with(dir, name, FILE_TRAVERSE, FILE_DIRECTORY_FILE, FILE_CREATE)
+        .and_then(|file| directory(file, false))
 }
 
 pub(super) fn create_file(dir: &File, name: &OsStr) -> io::Result<File> {
     open_with(
         dir,
         name,
-        FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE,
         FILE_NON_DIRECTORY_FILE,
         FILE_CREATE,
     )
@@ -172,9 +259,42 @@ fn basic(file: &File) -> io::Result<FILE_BASIC_INFO> {
     }
 }
 
-fn kind(attributes: u32) -> Kind {
+fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // The class and size match the writable output buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
+
+fn is_non_surrogate_dir_reparse(file: &File) -> bool {
+    attribute_tag(file).is_ok_and(|info| {
+        info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                || is_non_surrogate_reparse_tag(info.ReparseTag))
+    })
+}
+
+fn kind_for(file: &File, attributes: u32, allow_non_surrogate_dir: bool) -> Kind {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        Kind::Link
+        if allow_non_surrogate_dir
+            && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && is_non_surrogate_dir_reparse(file)
+        {
+            Kind::Folder
+        } else {
+            Kind::Link
+        }
     } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         Kind::Folder
     } else {
@@ -245,9 +365,13 @@ fn number_of_links(file: &File) -> io::Result<u64> {
 }
 
 pub(super) fn stamp(file: &File) -> io::Result<Stamp> {
+    dir_stamp(file, false)
+}
+
+pub(super) fn dir_stamp(file: &File, allow_non_surrogate_dir: bool) -> io::Result<Stamp> {
     let basic = basic(file)?;
     Ok(Stamp {
-        kind: kind(basic.FileAttributes),
+        kind: kind_for(file, basic.FileAttributes, allow_non_surrogate_dir),
         id: file_id(file)?,
         len: file.metadata()?.len(),
         times: (basic.LastWriteTime, basic.ChangeTime, basic.CreationTime, 0),
@@ -327,5 +451,48 @@ mod tests {
         let mut content = Vec::new();
         reader.read_to_end(&mut content).unwrap();
         assert_eq!(content, b"meeting");
+    }
+
+    #[test]
+    fn non_surrogate_reparse_tag_excludes_symlinks_junctions_and_zero() {
+        // Cloud placeholder tags (OneDrive Files On-Demand) do not set bit 29.
+        assert!(is_non_surrogate_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(is_non_surrogate_reparse_tag(0x9000_601A)); // IO_REPARSE_TAG_CLOUD_6
+        // Name surrogates (symlinks, junctions / mount points) and zero fail closed.
+        assert!(!is_non_surrogate_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_non_surrogate_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_non_surrogate_reparse_tag(0));
+    }
+
+    #[test]
+    fn bound_replace_file_atomically_replaces_an_open_destination() {
+        use std::io::{Read as _, Write as _};
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("exports");
+        std::fs::create_dir(&folder).unwrap();
+        let target = folder.join("meeting.md");
+        std::fs::write(&target, b"old version").unwrap();
+
+        // Hold the existing destination open with delete sharing so replacement
+        // exercises POSIX semantics through `NtSetInformationFile`.
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE)
+            .open(&target)
+            .unwrap();
+        let dir = root_with(&folder, true).unwrap();
+        let scratch_name = OsStr::new(".broscribe-copy-test");
+        let mut scratch = create_file(&dir, scratch_name).unwrap();
+        scratch.write_all(b"new version").unwrap();
+        replace_file(&dir, &scratch, scratch_name, OsStr::new("meeting.md")).unwrap();
+        drop(scratch);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new version");
+        assert!(!folder.join(scratch_name).exists());
+        let mut old = Vec::new();
+        reader.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"old version");
     }
 }

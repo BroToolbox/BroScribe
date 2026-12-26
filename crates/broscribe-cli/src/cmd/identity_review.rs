@@ -54,6 +54,7 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
     })?;
     let publications = identify_publications(&outcome);
     super::retain_publications(ctx, &lib, &publications);
+    // Every committed `NameOutcome` carries a queued `LearningRequest`.
     if !outcome.named.is_empty() {
         super::kick_recheck(ctx);
     }
@@ -113,7 +114,7 @@ pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
     let outcome = ops::with_index(&lib, |tx, index| {
         ops::merge_people(tx, index, &spec, model, config.thresholds(model).as_ref())
     })?;
-    if ops::voiceprint_summary(&lib, &outcome.keep).is_ok_and(|summary| summary.1 > 0) {
+    if outcome.learning_requested {
         super::kick_recheck(ctx);
     }
     ctx.emit(json!(outcome), |out| {

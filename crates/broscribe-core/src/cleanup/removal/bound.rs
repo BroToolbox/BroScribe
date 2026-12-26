@@ -96,7 +96,7 @@ impl Stamp {
     }
 }
 
-pub(super) struct Dir(File);
+pub(super) struct Dir(File, bool);
 
 pub(super) fn persist_noclobber(
     scratch: tempfile::NamedTempFile,
@@ -117,6 +117,22 @@ pub(super) fn persist_noclobber(
 
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    /// Opens an export destination one component at a time without following
+    /// symlinks or junctions, while permitting Windows non-name-surrogate
+    /// directory reparse points (such as OneDrive cloud folders).
+    pub fn open_export(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    /// Re-opens `path` using the same directory-reparse policy as `self`.
+    pub fn reopen(&self, path: &Path) -> io::Result<Self> {
+        Self::open_with(path, self.1)
+    }
+
+    fn open_with(path: &Path, allow_non_surrogate_dir: bool) -> io::Result<Self> {
         let mut components = path.components().peekable();
         let mut root = PathBuf::new();
         if let Some(Component::Prefix(prefix)) = components.peek() {
@@ -127,7 +143,10 @@ impl Dir {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         root.push(Component::RootDir.as_os_str());
-        let mut dir = Self(native::root(&root)?);
+        let mut dir = Self(
+            native::root_with(&root, allow_non_surrogate_dir)?,
+            allow_non_surrogate_dir,
+        );
         for component in components {
             let Component::Normal(name) = component else {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -138,11 +157,11 @@ impl Dir {
     }
 
     pub fn child(&self, name: &OsStr) -> io::Result<Self> {
-        native::child(&self.0, name).map(Self)
+        native::child_with(&self.0, name, self.1).map(|file| Self(file, self.1))
     }
 
     pub fn create_child(&self, name: &OsStr) -> io::Result<Self> {
-        native::create_child(&self.0, name).map(Self)
+        native::create_child(&self.0, name).map(|file| Self(file, self.1))
     }
 
     pub fn create_file(&self, name: &OsStr) -> io::Result<File> {
@@ -210,7 +229,7 @@ impl Dir {
     }
 
     pub fn stamp(&self) -> io::Result<Stamp> {
-        native::stamp(&self.0)
+        native::dir_stamp(&self.0, self.1)
     }
 
     pub fn entry(&self, name: &OsStr) -> io::Result<Stamp> {
@@ -237,14 +256,8 @@ impl Dir {
         native::unlink(&self.0, name, expected)
     }
 
-    pub fn replace_file(
-        &self,
-        from: &OsStr,
-        to: &OsStr,
-        scratch_path: &Path,
-        target_path: &Path,
-    ) -> io::Result<()> {
-        native::replace_file(&self.0, from, to, scratch_path, target_path)
+    pub fn replace_file(&self, scratch: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        native::replace_file(&self.0, scratch, from, to)
     }
 }
 
@@ -307,8 +320,20 @@ mod unix {
         Ok(fs::open(path, WALK, Mode::empty())?.into())
     }
 
+    pub(super) fn root_with(path: &Path, _allow_non_surrogate_dir: bool) -> io::Result<File> {
+        root(path)
+    }
+
     pub(super) fn child(dir: &File, name: &OsStr) -> io::Result<File> {
         Ok(fs::openat(dir, name, WALK, Mode::empty())?.into())
+    }
+
+    pub(super) fn child_with(
+        dir: &File,
+        name: &OsStr,
+        _allow_non_surrogate_dir: bool,
+    ) -> io::Result<File> {
+        child(dir, name)
     }
 
     pub(super) fn create_child(dir: &File, name: &OsStr) -> io::Result<File> {
@@ -360,6 +385,10 @@ mod unix {
         Ok((from_stat(stat), stat.st_nlink as u64))
     }
 
+    pub(super) fn dir_stamp(file: &File, _allow_non_surrogate_dir: bool) -> io::Result<Stamp> {
+        stamp(file)
+    }
+
     pub(super) fn entry(dir: &File, name: &OsStr) -> io::Result<Stamp> {
         Ok(from_stat(fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?))
     }
@@ -384,10 +413,9 @@ mod unix {
 
     pub(super) fn replace_file(
         dir: &File,
+        _scratch: &File,
         from: &OsStr,
         to: &OsStr,
-        _scratch_path: &Path,
-        _target_path: &Path,
     ) -> io::Result<()> {
         Ok(fs::renameat(dir, from, dir, to)?)
     }

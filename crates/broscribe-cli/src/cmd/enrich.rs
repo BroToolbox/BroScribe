@@ -20,7 +20,11 @@
 //! enriched (and saved) before the interruption keep their results and get
 //! their search vectors and retention, the meeting in flight saved nothing
 //! and the rest were not started; the report says `"status":
-//! "interrupted"` and the exit code is 130.
+//! "interrupted"` and the exit code is 130. When an approval check
+//! (`confirmation_changed` or `template_changed`) stops `--all` after earlier
+//! outcomes, it keeps those outcomes, emits `"status": "refused"` with
+//! `"refused"` and any `"not_started"` IDs, and exits with 1 (a refusal before
+//! any outcome returns a plain error).
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -174,9 +178,10 @@ struct EnrichSelection {
 /// through the same path.
 ///
 /// Scans in bounded parallel waves while preserving deterministic ID order.
-/// For `missing_only`, prefilters on metadata without parsing segments and
-/// fully loads only survivors. Unreadable calendar branches or meetings are
-/// collected alongside targets instead of aborting the scan.
+/// For `missing_only`, prefilters on metadata without materializing segments
+/// or words (`load_meeting_without_segments_at`) and fully loads only
+/// survivors. Unreadable calendar branches or meetings are collected in
+/// canonical order alongside targets instead of aborting the scan.
 fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<EnrichSelection> {
     let scanned = if missing_only {
         lib.filter_map_meeting_homes(
@@ -221,6 +226,9 @@ fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<EnrichSelecti
             }),
         }
     }
+    selection
+        .unreadable
+        .sort_by(|a, b| a.code.cmp(b.code).then_with(|| a.message.cmp(&b.message)));
     Ok(selection)
 }
 
@@ -1827,6 +1835,7 @@ mod tests {
 
     #[test]
     fn unreadable_meeting_is_reported_and_skipped_in_batch_and_manifest_enrich() {
+        use broscribe_core::config::ProviderConfig;
         use broscribe_core::schema::{
             Handling, Note, ProcessingStatus, Recording, RecordingState, Source, now, sha256_hex,
         };
@@ -1837,7 +1846,18 @@ mod tests {
         let deps = crate::Deps::fake(root);
         let paths =
             broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
-        Config::default().save(&paths.data_dir).unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.save(&paths.data_dir).unwrap();
         let library = Library::open(&paths.default_library_dir).unwrap();
 
         let audio_bytes = b"synthetic-manifest-audio";
@@ -1883,41 +1903,82 @@ mod tests {
         )
         .unwrap();
 
+        let dry_preview = || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            Ctx::scoped(
+                &deps,
+                true,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    run(
+                        ctx,
+                        EnrichArgs {
+                            all: true,
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            (
+                serde_json::from_slice::<Value>(&out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
         // 1. `enrich --all --dry-run` succeeds, reports `unreadable: 1`, and prints a note.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        Ctx::scoped(
-            &deps,
-            true,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                run(
-                    ctx,
-                    EnrichArgs {
-                        all: true,
-                        dry_run: true,
-                        ..Default::default()
-                    },
-                )
-            },
-        )
-        .unwrap();
-        let preview: Value = serde_json::from_slice(&out).unwrap();
+        let (preview, err_text) = dry_preview();
         assert_eq!(preview["meetings"], 1, "{preview}");
         assert_eq!(preview["unreadable"], 1, "{preview}");
-        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            preview["provider_confirmation"].is_string(),
+            "provider must be configured so approval tests bind unreadable entries: {preview}"
+        );
         assert!(
             err_text.contains("skipped unreadable meeting"),
             "expected unreadable note on stderr: {err_text}"
         );
         let token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+        let (repeat_preview, _) = dry_preview();
+        assert_eq!(
+            repeat_preview["preview_confirmation"], token,
+            "unchanged unreadable omissions must keep a stable preview token"
+        );
 
-        // 2. Removing the unreadable meeting invalidates the approval token.
+        // 2. Replacing the omitted home with a different unreadable meeting keeps
+        //    `unreadable: 1` but changes the preview token (exact omission binding).
         std::fs::remove_dir_all(&bad_dir).unwrap();
+        let mut other_bad =
+            Meeting::new(MeetingId::parse("m-0000d3").unwrap(), Source::Import, now());
+        other_bad.processing.status = ProcessingStatus::Done;
+        let other_bad_dir = library
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&other_bad)?;
+                tx.save_meeting(&other_bad)?;
+                Ok(dir)
+            })
+            .unwrap();
+        std::fs::write(
+            other_bad_dir.join(broscribe_core::paths::MEETING_JSON),
+            b"{truncated-meeting-json",
+        )
+        .unwrap();
+        let (swapped_preview, _) = dry_preview();
+        assert_eq!(swapped_preview["unreadable"], 1, "{swapped_preview}");
+        assert_ne!(
+            swapped_preview["preview_confirmation"].as_str().unwrap(),
+            token,
+            "swapping which unreadable meeting was omitted must invalidate the token"
+        );
+
+        // 3. Removing the unreadable meeting invalidates the approval token on `--expect-preview`.
+        std::fs::remove_dir_all(&other_bad_dir).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let res = Ctx::scoped(
@@ -1942,7 +2003,7 @@ mod tests {
         );
         assert_eq!(res.unwrap_err().code(), confirmation::CHANGED_CODE);
 
-        // 3. `unenriched_manifest_meetings` skips the unreadable folder and matches the valid one.
+        // 4. `unenriched_manifest_meetings` skips the unreadable folder and matches the valid one.
         std::fs::create_dir_all(&bad_dir).unwrap();
         std::fs::write(
             bad_dir.join(broscribe_core::paths::MEETING_JSON),
@@ -2053,7 +2114,7 @@ mod tests {
             .map(|t| t.meeting().clone())
             .collect();
         assert_eq!(found, missing_ids);
-        // Only the 2 unsummarized meetings parsed their segments/words (2 segs, 2 words each).
+        // Only the 2 unsummarized survivors materialize their segments/words (2 segs, 2 words each).
         assert_eq!(transcript_reads(), (4, 4));
     }
 

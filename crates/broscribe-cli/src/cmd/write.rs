@@ -1748,7 +1748,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
                 ))
             })?;
-            let _ = super::kick_agent(ctx);
+            if outcome.learning_requested {
+                super::kick_recheck(ctx);
+            }
             super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
             let speakers: Vec<SpeakerId> = outcome.group.speakers().collect();
             let message = format!(
@@ -1791,10 +1793,14 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         SpeakersCmd::UndoLiveName { meeting, speaker } => {
             let mid = meeting_id(&meeting)?;
             let sid = speaker_id(&speaker)?;
-            let (undone, publication) =
+            let (undone, publication, queued) =
                 ops::with_index(&lib, |tx, index| undo_recording_name(tx, index, &mid, sid))?;
             super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
-            super::kick_recheck(ctx);
+            if queued.learning_requested {
+                super::kick_recheck(ctx);
+            } else if queued.vectors_requested {
+                let _ = super::kick_agent(ctx);
+            }
             ctx.emit(
                 json!({"meeting_id": mid, "speaker_id": sid, "undone": undone}),
                 |out| {
@@ -1841,7 +1847,11 @@ pub(crate) fn undo_recording_name(
     index: &mut Index,
     meeting: &MeetingId,
     speaker: SpeakerId,
-) -> Result<(live_identity::LiveSpeakerNaming, TranscriptRevision)> {
+) -> Result<(
+    live_identity::LiveSpeakerNaming,
+    TranscriptRevision,
+    ops::UndoLivePromotionOutcome,
+)> {
     let current = tx.library().load_meeting_without_words(meeting)?;
     let naming = live_identity::speaker_namings(&current)
         .into_iter()
@@ -1849,9 +1859,9 @@ pub(crate) fn undo_recording_name(
         .ok_or_else(|| {
             Error::InvalidInput("This speaker has no name to undo from the recording.".into())
         })?;
-    ops::undo_live_promotion(tx, index, meeting, &naming)?;
+    let queued = ops::undo_live_promotion(tx, index, meeting, &naming)?;
     let publication = TranscriptRevision::capture(&tx.load_meeting(meeting)?)?;
-    Ok((naming, publication))
+    Ok((naming, publication, queued))
 }
 
 /// `speakers live-review [--meeting]`: live decisions awaiting review

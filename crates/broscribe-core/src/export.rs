@@ -15,8 +15,9 @@
 //!   [`ExportDoc::omitted`] and `timestamps` does not apply.
 //! - Markdown and `.srt` can carry a saved translation instead of the original
 //!   transcript ([`render_export_in`]), whole or not at all.
-//! - [`write_export`] writes atomically with mode 0600: an export holds a
-//!   transcript.
+//! - File exports pin their validated parent folder through
+//!   [`crate::cleanup::CheckedExportDir`], writing atomically with mode 0600
+//!   on Unix because an export holds a transcript.
 
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,7 @@ use crate::render::{
 };
 use crate::schema::{Action, ActionStatus, Meeting, TemplateResult};
 use crate::translation::{Line, View};
-use crate::{Error, MeetingId, Result, fsutil};
+use crate::{Error, MeetingId, Result};
 
 mod srt;
 
@@ -292,12 +293,6 @@ pub fn outside_profile_parent(
         .canonicalize()
         .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;
     Ok(outside_library_parent(library, file).filter(|parent| !parent.starts_with(&data_dir)))
-}
-
-/// Writes an export to `path` atomically, readable by its owner only (mode
-/// 0600 where the platform has Unix permissions).
-pub fn write_export(path: &Path, text: &str) -> Result<()> {
-    fsutil::write_atomic_with_mode(path, text.as_bytes(), Some(0o600))
 }
 
 /// Deterministic, unique filename `<YYYY-MM-DD-slug-id>.<ext>` for batch

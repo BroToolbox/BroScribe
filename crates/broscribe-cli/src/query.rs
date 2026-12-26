@@ -577,7 +577,7 @@ mod tests {
     };
 
     #[test]
-    fn people_rows_uses_cached_voiceprint_summary_and_falls_back_to_zero_on_corrupt_file() {
+    fn people_rows_preserves_order_tracks_voiceprint_updates_and_falls_back_on_corrupt_file() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let p1 = Person::new(
@@ -625,18 +625,15 @@ mod tests {
         let (people, _) = Index::read_people(&lib, || Ok(())).unwrap();
         assert_eq!(people.len(), 2);
 
-        // First read populates the cached summary; second read matches.
-        for _ in 0..2 {
-            let rows = people_rows(&lib, &people).unwrap();
-            assert_eq!(rows[0].0["id"], p1.id.as_str());
-            assert_eq!(rows[0].1, 2);
-            assert_eq!(rows[0].0["voice_samples"], 2);
-            assert_eq!(rows[1].0["id"], p2.id.as_str());
-            assert_eq!(rows[1].1, 0);
-            assert_eq!(rows[1].0["voice_samples"], 0);
-        }
+        let rows = people_rows(&lib, &people).unwrap();
+        assert_eq!(rows[0].0["id"], p1.id.as_str());
+        assert_eq!(rows[0].1, 2);
+        assert_eq!(rows[0].0["voice_samples"], 2);
+        assert_eq!(rows[1].0["id"], p2.id.as_str());
+        assert_eq!(rows[1].1, 0);
+        assert_eq!(rows[1].0["voice_samples"], 0);
 
-        // Writing voiceprints for p2 invalidates the stat-checked summary entry.
+        // Updating p2's voiceprints.json invalidates its stat-checked summary entry.
         let mut vp2 = Voiceprints::empty(p2.id.clone());
         vp2.embeddings.push(make_vp("vp-3"));
         lib.write(|tx| tx.save_voiceprints(&vp2)).unwrap();

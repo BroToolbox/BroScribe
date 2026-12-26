@@ -2729,7 +2729,7 @@ impl Server {
         let id = meeting.clone();
         let (undone, publication, search_config) = self
             .gated_write(ctx, move |lib, config, cancel| {
-                let (undone, publication) = ops::with_index_checked(
+                let (undone, publication, _queued) = ops::with_index_checked(
                     &lib,
                     || cancel.check(),
                     |tx, index| crate::cmd::undo_recording_name(tx, index, &id, speaker),

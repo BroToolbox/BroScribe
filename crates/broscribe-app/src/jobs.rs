@@ -3168,6 +3168,16 @@ fn cli_result(status: ExitStatus, out: &[u8]) -> std::result::Result<serde_json:
     cli_result_inner(status.success(), || format!("{status}"), out)
 }
 
+fn is_partial_cli_report(report: &serde_json::Value) -> bool {
+    report["uninstall_report"] == true
+        || report["repair_report"] == true
+        || (report["status"].as_str() == Some("refused")
+            && report["refused"].is_object()
+            && report["refused"]["code"].is_string()
+            && report["enriched"].is_array()
+            && report["failed"].is_array())
+}
+
 fn cli_result_inner(
     success: bool,
     status_display: impl FnOnce() -> String,
@@ -3179,11 +3189,7 @@ fn cli_result_inner(
         let message = error["message"].as_str().unwrap_or("the command failed");
         return Err(CliError::answered(code, message));
     }
-    if !success
-        && !value.as_ref().is_some_and(|report| {
-            report["uninstall_report"] == true || report["repair_report"] == true
-        })
-    {
+    if !success && !value.as_ref().is_some_and(is_partial_cli_report) {
         return Err(CliError::new(
             "exit",
             format!("the CLI exited with {}", status_display()),
@@ -3300,6 +3306,33 @@ mod tests {
         let status = ExitStatus::from_raw(1);
         let report = br#"{"repair_report":true,"status":"partly_done","scopes":{"index":{"status":"preview_changed"}}}"#;
         assert_eq!(cli_result(status, report).unwrap()["status"], "partly_done");
+    }
+
+    #[test]
+    fn settings_reads_a_refused_batch_summary_report_with_exit_one_and_rejects_ordinary_failures() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        #[cfg(unix)]
+        let status = ExitStatus::from_raw(1 << 8);
+        #[cfg(windows)]
+        let status = ExitStatus::from_raw(1);
+
+        let refused = br#"{"status":"refused","enriched":[{"meeting_id":"m-0000a1"}],"failed":[{"meeting_id":"m-0000a2","code":"template_changed","message":"changed"}],"refused":{"meeting_id":"m-0000a2","code":"template_changed","message":"changed"},"queued":[],"not_started":[],"unreadable":0}"#;
+        let parsed = cli_result(status, refused).unwrap();
+        assert_eq!(parsed["status"], "refused");
+        assert_eq!(parsed["refused"]["code"], "template_changed");
+        assert_eq!(parsed["enriched"].as_array().unwrap().len(), 1);
+
+        // Ordinary non-zero JSON without the narrow partial-report shape stays fatal.
+        let ordinary = br#"{"status":"failed","detail":"unexpected"}"#;
+        assert_eq!(cli_result(status, ordinary).unwrap_err().code, "exit");
+        let missing_refused_obj = br#"{"status":"refused","enriched":[],"failed":[]}"#;
+        assert_eq!(
+            cli_result(status, missing_refused_obj).unwrap_err().code,
+            "exit"
+        );
     }
 
     /// WRT-04: every kind of failure has words of its own; none shows its

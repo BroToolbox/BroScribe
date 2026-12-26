@@ -499,6 +499,9 @@ struct PendingMerge {
     /// Earlier pending merges listed every file in the folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     verified_enrollment: Vec<(String, crate::ledger::Mark)>,
+    /// Whether committing this merge requested a background speaker recheck.
+    #[serde(default)]
+    learning_requested: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -508,6 +511,10 @@ pub struct MergePeopleOutcome {
     pub meetings_changed: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_in_place: Vec<PathBuf>,
+    /// Whether committing this merge queued a background speaker recheck.
+    /// Kept off the serialized CLI/MCP JSON wire shape.
+    #[serde(skip)]
+    pub learning_requested: bool,
 }
 
 pub fn pending_person_merge(lib: &Library) -> Result<Option<MergePeople>> {
@@ -663,6 +670,7 @@ pub fn merge_people(
             cleanup: false,
             first_email: false,
             verified_enrollment: Vec::new(),
+            learning_requested: false,
         }
     };
 
@@ -780,7 +788,8 @@ pub fn merge_people(
             }
             pending.verified_enrollment.push((sample.name, mark));
         }
-        learning::request_all(tx, models)?;
+        let learning = learning::request_all(tx, models)?;
+        pending.learning_requested = !learning.is_empty();
         // Record every affected meeting's repair mark in a single durable batch
         // before the profile, whose first e-mail they show, is published. So
         // saving M meetings does 1 journal write instead of M.
@@ -865,6 +874,7 @@ pub fn merge_people(
         source: request.source.clone(),
         meetings_changed: pending.affected.len(),
         left_in_place,
+        learning_requested: pending.learning_requested,
     })
 }
 

@@ -417,7 +417,7 @@ impl MeetingView {
                         })
                     },
                     |view, result, _, cx| match result {
-                        Ok(()) => {
+                        Ok(_) => {
                             view.state.update(cx, |state, cx| {
                                 state.kick_jobs(cx);
                                 state.refresh_recheck(cx);

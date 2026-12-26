@@ -141,7 +141,7 @@ fn run_single(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
     }
     match destination {
         Some((checked_dir, name, path_text)) => {
-            if ctx.request_cancel.is_some() {
+            if ctx.request_library.is_some() || ctx.request_cancel.is_some() {
                 ctx.check_request_cancelled()?;
                 checked_dir.write_new_private_file(&name, doc.content.as_bytes())?;
             } else {

@@ -3195,6 +3195,7 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
             out.push(entry.path());
         }
     }
+    out.sort();
     Ok(out)
 }
 

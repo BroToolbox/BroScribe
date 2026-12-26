@@ -6732,8 +6732,9 @@ fn uninstall_lists_quarantined_update_siblings_without_removing_them() {
 #[test]
 fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit() {
     use broscribe_core::config::Config;
+    use broscribe_core::learning::{REIDENTIFY_KIND, request as request_learning};
     use broscribe_core::live_identity::LivePromotion;
-    use broscribe_core::queue::{ENRICH_KIND, Queue};
+    use broscribe_core::queue::{ENRICH_KIND, JobState, Queue};
     use broscribe_core::schema::{
         Assignment, Centroid, Meeting, Person, ProcessingStatus, Segment, Source, Speaker,
         Strength, Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector,
@@ -6741,6 +6742,7 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     use broscribe_core::{Library, MeetingId, SpeakerId, ops};
     use broscribe_ipc::{Call, Response};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let home = temp_home();
     let deps = fixture(home.path());
@@ -6771,7 +6773,10 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
 
     let expect_one_kick = || {
         spawn_agent(&deps, |mut listener| async move {
-            let (_, mut writer, request) = next_request(&mut listener).await;
+            let (_, mut writer, request) =
+                tokio::time::timeout(Duration::from_secs(5), next_request(&mut listener))
+                    .await
+                    .expect("expected KickQueue within 5s");
             assert_eq!(request.call, Call::KickQueue);
             writer
                 .write_line(
@@ -6784,8 +6789,92 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
         })
     };
 
-    // 1. `speakers unmerge` kicks the running agent.
+    let run_counting_kicks = |work: &dyn Fn()| -> usize {
+        let done = Arc::new(AtomicBool::new(false));
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let done_bg = done.clone();
+        let kicks_bg = kicks.clone();
+        let server = spawn_agent(&deps, move |mut listener| async move {
+            while !done_bg.load(Ordering::SeqCst) {
+                let Ok(accepted) =
+                    tokio::time::timeout(Duration::from_millis(10), listener.accept()).await
+                else {
+                    continue;
+                };
+                let (mut reader, mut writer) = accepted.unwrap().into_split();
+                if let Ok(Some(line)) = reader.read_line().await {
+                    let request = broscribe_ipc::Request::parse(&line).unwrap();
+                    if request.call == Call::KickQueue {
+                        kicks_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    writer
+                        .write_line(
+                            Response::ok(request.id, json!({ "job_ids": [] }))
+                                .to_line()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        work();
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        kicks.load(Ordering::SeqCst)
+    };
+
+    // 1a. `speakers unmerge` no-work control: unnamed speakers queue nothing -> 0 kicks.
+    let m_unmerge_noop = MeetingId::parse("m-0000d0").unwrap();
+    let mut meeting_noop = Meeting::new(m_unmerge_noop.clone(), Source::Import, now);
+    meeting_noop.processing.status = ProcessingStatus::Done;
+    meeting_noop
+        .speakers
+        .push(Speaker::new(SpeakerId::new(1).unwrap(), "t0"));
+    meeting_noop
+        .speakers
+        .push(Speaker::new(SpeakerId::new(2).unwrap(), "t0"));
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&meeting_noop)?;
+        tx.save_meeting(&meeting_noop)?;
+        let fence = ops::SpeakerFence::of(&meeting_noop);
+        ops::group_speakers(
+            tx,
+            index,
+            &m_unmerge_noop,
+            SpeakerId::new(1).unwrap(),
+            &[SpeakerId::new(2).unwrap()],
+            broscribe_core::schema::GroupOrigin::User,
+            &fence,
+            &model,
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let noop_group_id = lib.load_meeting(&m_unmerge_noop).unwrap().speaker_groups[0]
+        .id
+        .clone();
+    let noop_kicks = run_counting_kicks(&|| {
+        let (code, res) = command(
+            &deps,
+            &[
+                "speakers",
+                "unmerge",
+                m_unmerge_noop.as_str(),
+                &noop_group_id,
+            ],
+        );
+        assert_eq!(code, 0, "{res}");
+    });
+    assert_eq!(
+        noop_kicks, 0,
+        "unmerge with no queued work must not send KickQueue"
+    );
+
+    // 1b. `speakers unmerge` with a live-promoted speaker whose sample retracts -> 1 kick.
     let m_unmerge = MeetingId::parse("m-0000d1").unwrap();
+    let p_unmerge = Person::new(lib.new_person_id(), "Unmerge Live Synthetic");
     let mut meeting = Meeting::new(m_unmerge.clone(), Source::Import, now);
     meeting.processing.status = ProcessingStatus::Done;
     meeting
@@ -6795,6 +6884,8 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
         .speakers
         .push(Speaker::new(SpeakerId::new(2).unwrap(), "t0"));
     ops::with_index(&lib, |tx, index| {
+        tx.save_person(&p_unmerge)?;
+        index.upsert_person(tx, &p_unmerge)?;
         tx.create_meeting_dir(&meeting)?;
         tx.save_meeting(&meeting)?;
         let fence = ops::SpeakerFence::of(&meeting);
@@ -6809,6 +6900,41 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
             &model,
             None,
         )?;
+        let mut grouped = tx.load_meeting(&m_unmerge)?;
+        let sp = grouped.speaker_mut(SpeakerId::new(1).unwrap()).unwrap();
+        sp.assignment = Assignment::Confirmed;
+        sp.person_id = Some(p_unmerge.id.clone());
+        sp.live_promotion = Some(LivePromotion {
+            person_id: p_unmerge.id.clone(),
+            decision_ids: vec![1],
+            line_count: 1,
+            required_lines: 1,
+            at: now,
+        });
+        tx.save_meeting(&grouped)?;
+        let mut vps = broscribe_core::schema::Voiceprints::empty(p_unmerge.id.clone());
+        vps.embeddings.push(Voiceprint {
+            id: "vp-unmerge-live".into(),
+            model: model.clone(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::LiveConfirmation,
+                meeting_id: Some(m_unmerge.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 2.0,
+                ranges: Vec::new(),
+                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_track: None,
+                speaker_namespace: grouped.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: now,
+        });
+        tx.save_voiceprints(&vps)?;
         Ok(())
     })
     .unwrap();
@@ -6822,8 +6948,16 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     );
     assert_eq!(code, 0, "{res}");
     agent.join().unwrap();
+    assert!(
+        lib.load_voiceprints(&p_unmerge.id)
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "unmerge must have retracted the live sample that queued learning"
+    );
 
-    // 2. `speakers undo-live-name` kicks the running agent.
+    // 2a. `speakers undo-live-name` (vectors-only: no live voiceprint) kicks the running
+    //     agent, and when no agent is running does not emit a misleading speaker-recheck note.
     let m_live = MeetingId::parse("m-0000d2").unwrap();
     let p_live = Person::new(lib.new_person_id(), "Live Named Synthetic");
     let mut live_meeting = Meeting::new(m_live.clone(), Source::Import, now);
@@ -6856,7 +6990,198 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     assert_eq!(code, 0, "{res}");
     agent.join().unwrap();
 
-    // 3. `people merge` (with voiceprints) kicks the running agent.
+    // Vectors-only undo without a running agent must not claim a speaker recheck is queued.
+    let m_live_no_agent = MeetingId::parse("m-0000d6").unwrap();
+    let mut live_no_agent = Meeting::new(m_live_no_agent.clone(), Source::Import, now);
+    live_no_agent.processing.status = ProcessingStatus::Done;
+    let mut sp_na = Speaker::new(sid, "t0");
+    sp_na.assignment = Assignment::Confirmed;
+    sp_na.person_id = Some(p_live.id.clone());
+    sp_na.live_promotion = Some(LivePromotion {
+        person_id: p_live.id.clone(),
+        decision_ids: vec![2],
+        line_count: 1,
+        required_lines: 1,
+        at: now,
+    });
+    live_no_agent.speakers.push(sp_na);
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&live_no_agent)?;
+        tx.save_meeting(&live_no_agent)?;
+        index.upsert_meeting(tx, &live_no_agent)
+    })
+    .unwrap();
+    let (mut out_na, mut err_na) = (Vec::new(), Vec::new());
+    let code_na = broscribe_cli::run_with_input(
+        [
+            "broscribe",
+            "speakers",
+            "undo-live-name",
+            m_live_no_agent.as_str(),
+            "S1",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+        &deps,
+        None,
+        &mut out_na,
+        &mut err_na,
+    );
+    assert_eq!(code_na, 0, "{}", String::from_utf8_lossy(&err_na));
+    let err_na_text = String::from_utf8(err_na).unwrap();
+    assert!(
+        !err_na_text.contains("other speakers are rechecked"),
+        "vectors-only undo must not emit a speaker-recheck notice: {err_na_text}"
+    );
+
+    // 2b. `speakers undo-live-name` with a retracted LiveConfirmation sample kicks the agent.
+    let m_live_vp = MeetingId::parse("m-0000d7").unwrap();
+    let mut live_vp = Meeting::new(m_live_vp.clone(), Source::Import, now);
+    live_vp.processing.status = ProcessingStatus::Done;
+    let mut sp_vp = Speaker::new(sid, "t0");
+    sp_vp.assignment = Assignment::Confirmed;
+    sp_vp.person_id = Some(p_live.id.clone());
+    sp_vp.live_promotion = Some(LivePromotion {
+        person_id: p_live.id.clone(),
+        decision_ids: vec![3],
+        line_count: 1,
+        required_lines: 1,
+        at: now,
+    });
+    live_vp.speakers.push(sp_vp);
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&live_vp)?;
+        tx.save_meeting(&live_vp)?;
+        index.upsert_meeting(tx, &live_vp)?;
+        let mut vps = broscribe_core::schema::Voiceprints::empty(p_live.id.clone());
+        vps.embeddings.push(Voiceprint {
+            id: "vp-live-undo".into(),
+            model: model.clone(),
+            dim: 4,
+            vector_b64: encode_vector(&[0.5, 0.5, 0.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::LiveConfirmation,
+                meeting_id: Some(m_live_vp.clone()),
+                sha256: None,
+                start: 0.0,
+                end: 2.0,
+                ranges: Vec::new(),
+                speaker_id: Some(sid),
+                speaker_track: None,
+                speaker_namespace: live_vp.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: now,
+        });
+        tx.save_voiceprints(&vps)
+    })
+    .unwrap();
+    let agent = expect_one_kick();
+    let (code, res) = command(
+        &deps,
+        &["speakers", "undo-live-name", m_live_vp.as_str(), "S1"],
+    );
+    assert_eq!(code, 0, "{res}");
+    agent.join().unwrap();
+
+    // 3a. `people merge` no-work control: sample-free merge with no reidentify job -> 0 kicks.
+    // Clear any existing reidentify jobs first so this control has zero queued/completed jobs.
+    let queue = Queue::open(lib.root()).unwrap();
+    for job in queue.list(REIDENTIFY_KIND).unwrap() {
+        let _ = std::fs::remove_dir_all(lib.root().join(".queue").join(job.id.as_str()));
+    }
+    let p_empty_keep = Person::new(lib.new_person_id(), "Empty Merge Keep Synthetic");
+    let p_empty_src = Person::new(lib.new_person_id(), "Empty Merge Source Synthetic");
+    ops::with_index(&lib, |tx, index| {
+        tx.save_person(&p_empty_keep)?;
+        tx.save_person(&p_empty_src)?;
+        index.upsert_person(tx, &p_empty_keep)?;
+        index.upsert_person(tx, &p_empty_src)
+    })
+    .unwrap();
+    let (code, preview_empty) = command(
+        &deps,
+        &[
+            "people",
+            "merge-preview",
+            p_empty_keep.id.as_str(),
+            p_empty_src.id.as_str(),
+        ],
+    );
+    assert_eq!(code, 0, "{preview_empty}");
+    let empty_merge_spec = json!({
+        "keep": p_empty_keep.id,
+        "source": p_empty_src.id,
+        "revision": preview_empty["revision"],
+    })
+    .to_string();
+    let empty_merge_kicks = run_counting_kicks(&|| {
+        let (code, res) = run_with_stdin(&["people", "merge", "--spec-stdin"], &empty_merge_spec);
+        assert_eq!(code, 0, "{res}");
+    });
+    assert_eq!(
+        empty_merge_kicks, 0,
+        "sample-free merge with no reidentify job must not send KickQueue"
+    );
+
+    // 3b. `people merge` sample-free WITH an existing completed reidentify job:
+    //     `learning::request_all` re-queues the completed job -> 1 kick (even at 0 samples).
+    // Re-open with the profile marker now persisted in `data_dir` so `reid_job`
+    // matches the CLI's profile key and transitions directly from Done -> Queued.
+    let cli_lib = Library::open(&paths.default_library_dir)
+        .unwrap()
+        .with_cleanup_profile(&paths.data_dir);
+    let reid_job = cli_lib
+        .write(|tx| Ok(request_learning(tx, &model, None)?.job_id))
+        .unwrap();
+    let reid_holder = queue
+        .claim(&cli_lib, &reid_job, deps.process.as_ref())
+        .unwrap()
+        .unwrap();
+    reid_holder
+        .commit(&cli_lib, JobState::Done, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(queue.get(&reid_job).unwrap().state, JobState::Done);
+
+    let p_done_keep = Person::new(lib.new_person_id(), "Zero Sample Keep Synthetic");
+    let p_done_src = Person::new(lib.new_person_id(), "Zero Sample Source Synthetic");
+    ops::with_index(&lib, |tx, index| {
+        tx.save_person(&p_done_keep)?;
+        tx.save_person(&p_done_src)?;
+        index.upsert_person(tx, &p_done_keep)?;
+        index.upsert_person(tx, &p_done_src)
+    })
+    .unwrap();
+    let (code, preview_done) = command(
+        &deps,
+        &[
+            "people",
+            "merge-preview",
+            p_done_keep.id.as_str(),
+            p_done_src.id.as_str(),
+        ],
+    );
+    assert_eq!(code, 0, "{preview_done}");
+    let done_merge_spec = json!({
+        "keep": p_done_keep.id,
+        "source": p_done_src.id,
+        "revision": preview_done["revision"],
+    })
+    .to_string();
+    let agent = expect_one_kick();
+    let (code, res) = run_with_stdin(&["people", "merge", "--spec-stdin"], &done_merge_spec);
+    assert_eq!(code, 0, "{res}");
+    agent.join().unwrap();
+    assert_eq!(
+        queue.get(&reid_job).unwrap().state,
+        JobState::Queued,
+        "sample-free merge must re-queue the completed reidentify job"
+    );
+
+    // 3c. `people merge` (with voiceprints) kicks the running agent.
     let p_keep = Person::new(lib.new_person_id(), "Merge Keep Synthetic");
     let p_src = Person::new(lib.new_person_id(), "Merge Source Synthetic");
     let vp = |pid: &broscribe_core::PersonId, id: &str| {

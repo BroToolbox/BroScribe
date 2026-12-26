@@ -53,7 +53,18 @@ pub fn done_today_expiry_in<Tz: TimeZone>(
     let next_midnight = completed_local
         .date_naive()
         .succ_opt()
-        .and_then(|next_day| local_day_start_in(next_day, tz));
+        .and_then(|next_day| {
+            local_day_start_in(next_day, tz).or_else(|| {
+                // If the entire following calendar date was skipped, fall back to
+                // minute 1440 (the midnight after it) while keeping `local_day_start_in`
+                // strictly bounded to a single calendar day.
+                next_day
+                    .succ_opt()
+                    .and_then(|day_after| day_after.and_hms_opt(0, 0, 0))
+                    .and_then(|midnight| tz.from_local_datetime(&midnight).earliest())
+                    .map(|dt| dt.fixed_offset())
+            })
+        });
     next_midnight.map_or(min_expiry, |midnight| min_expiry.max(midnight))
 }
 

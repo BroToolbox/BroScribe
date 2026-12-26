@@ -514,11 +514,21 @@
   "maintenance.bulk_changes_outdated_only": "L’aperçu a trouvé {replacing} dans toute la bibliothèque avec un résumé obsolète qui sera remplacé. BroScribe revérifie la bibliothèque au début du traitement et l’autorisation du fournisseur avant chaque résumé. En cas de réussite, il enregistre le résumé et peut ajouter des décisions, des actions à mener, des sujets et des tags.",
   "maintenance.bulk_changes_with_outdated": "L’aperçu a trouvé {meetings} dans toute la bibliothèque : {missing} sans résumé et {replacing} avec un résumé obsolète qui sera remplacé. BroScribe revérifie la bibliothèque au début du traitement et l’autorisation du fournisseur avant chaque résumé. En cas de réussite, il enregistre le résumé et peut ajouter des décisions, des actions à mener, des sujets et des tags.",
   "maintenance.bulk_refresh_result": "Résumés générés {done} · En attente {queued} · Échecs {failed}.",
+  "maintenance.bulk_refused_approval": "Arrêté avant d’envoyer d’autres résumés car les paramètres approuvés ont changé. Affichez à nouveau l’aperçu du lot pour continuer.",
+  "maintenance.bulk_refused_remaining": {
+    "one": "{n} réunion restante n’a pas été commencée.",
+    "other": "{n} réunions restantes n’ont pas été commencées."
+  },
+  "maintenance.bulk_refused_template": "Arrêté avant d’envoyer d’autres résumés car le modèle choisi a changé. Affichez à nouveau l’aperçu du lot pour continuer.",
   "maintenance.bulk_result": "Résumés générés {done} · En attente {queued} · Résumés déjà enregistrés {skipped} · Échecs {failed}.",
   "maintenance.bulk_sharing": "BroScribe peut envoyer les dates des réunions, les transcriptions, votre liste de mots et le contexte textuel associé à {destinations}. L’audio et les données vocales restent sur cet ordinateur.",
   "maintenance.bulk_stays": "Les transcriptions et les résumés existants.",
   "maintenance.bulk_stays_outdated": "Les transcriptions, les résumés à jour et vos modifications manuelles des actions à mener.",
   "maintenance.bulk_title": "Résumer les réunions par lot ?",
+  "maintenance.bulk_unreadable": {
+    "one": "{n} réunion illisible a été ignorée.",
+    "other": "{n} réunions illisibles ont été ignorées."
+  },
   "maintenance.changed": "Réunions modifiées depuis l’aperçu",
   "maintenance.check": "Vérifier la bibliothèque",
   "maintenance.check_button": "Vérifier la bibliothèque",
@@ -609,6 +619,8 @@
   "maintenance.newly_due": "Si la règle attend les noms, nommer le dernier intervenant sans nom peut autoriser la suppression d’un enregistrement pendant cette vérification.",
   "maintenance.no_summary": "Aucune réunion n’a besoin d’un premier résumé pour le moment.",
   "maintenance.no_summary_or_outdated": "Aucune réunion n’a besoin d’un résumé ou n’a de résumé obsolète pour le moment.",
+  "maintenance.no_summary_or_outdated_unreadable": "Aucune réunion lisible n’a besoin d’un résumé ou n’a de résumé obsolète pour le moment. Impossible de lire certaines réunions.",
+  "maintenance.no_summary_unreadable": "Aucune réunion lisible n’a besoin d’un premier résumé pour le moment. Impossible de lire certaines réunions.",
   "maintenance.not_indexed": {
     "one": "{n} fichier de la bibliothèque n’a pas pu être indexé.",
     "other": "{n} fichiers de la bibliothèque n’ont pas pu être indexés."

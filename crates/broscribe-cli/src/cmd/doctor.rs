@@ -1739,5 +1739,13 @@ mod tests {
             !failed_models.is_empty(),
             "expected required failing model rows: {report3}"
         );
+        assert!(
+            failed_models.iter().any(|row| {
+                row["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("not a directory"))
+            }),
+            "expected store.doctor Err detail mentioning 'not a directory': {failed_models:?}"
+        );
     }
 }
