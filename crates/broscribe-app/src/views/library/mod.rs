@@ -4851,7 +4851,7 @@ mod tests {
                     crate::test_support::cli_result_json(serde_json::json!({"repaired": true}))
                 })
             });
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -4882,7 +4882,7 @@ mod tests {
         // automatically once the index is repaired elsewhere and search settles.
         let (_dir2, lib2, state2, window2, view2, _) =
             setup_library_test(cx, &["Synthetic recovery"]);
-        std::fs::remove_file(Index::path(lib2.root())).unwrap();
+        remove_index_files(lib2.root());
         state2.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual2 = gpui::VisualTestContext::from_window(window2.into(), cx);
@@ -5016,7 +5016,7 @@ mod tests {
         // 1. Detect missing index on Meetings, fail the banner repair, navigate
         // to Today, then repair there and stay on Today: BOTH shell banner
         // nodes must disappear without revisiting Meetings.
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(visual, |s, cx| s.rerun_search(cx));
         visual.run_until_parked();
         crate::ui::kit::dialog_gate::click(visual, "library-index-repair", Role::Button);
@@ -5048,7 +5048,7 @@ mod tests {
         // 2. Retrying via the global shell banner while staying on Today must
         // clear the attention banner, speak MaintenanceDoneRebuild once, stay
         // quiet on subsequent redraws, and leave no permanent banner.
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(visual, |s, cx| {
             s.navigate(crate::state::Route::Meetings, cx);
             s.rerun_search(cx);
@@ -5138,7 +5138,7 @@ mod tests {
                 init
             },
         );
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -5185,7 +5185,7 @@ mod tests {
     fn unrelated_query_error_does_not_veto_off_route_repair_clear(cx: &mut gpui::TestAppContext) {
         let (_dir, lib, state, window, view, _) =
             setup_library_test(cx, &["Synthetic unrelated error"]);
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -5288,7 +5288,7 @@ mod tests {
     ) {
         let (_dir, lib, state, window, view, _) =
             setup_library_test(cx, &["Synthetic probe fence"]);
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -5324,7 +5324,7 @@ mod tests {
 
         // Index goes missing again; refresh_all enters IndexUpgrade::Checking
         // and advances meetings_revision before returning early in the probe.
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(&mut visual, |state, cx| {
             state.set_index_upgrade_for_test(crate::state::IndexUpgrade::Idle, cx);
             state.refresh_all(cx);
