@@ -96,9 +96,14 @@ class RecoveryTests(unittest.TestCase):
         annotation = {"annotation_level": "failure",
                       "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
 
-        def posts():
-            results = {"actions/runs/17": run, "actions/runs/17/jobs?per_page=100": {"total_count": 1, "jobs": [job]},
-                       "check-runs/22/annotations": [annotation], "pulls/7": pr}
+        def posts(*other_jobs):
+            attempt = [job, {"name": "BroScribe CI", "conclusion": "failure"}, *other_jobs]
+            results = {
+                "actions/runs/17": run,
+                "actions/runs/17/jobs?per_page=100": {"total_count": len(attempt), "jobs": attempt},
+                "check-runs/22/annotations": [annotation],
+                "pulls/7": pr,
+            }
             sent = []
 
             def request(cmd):
@@ -119,6 +124,8 @@ class RecoveryTests(unittest.TestCase):
         for runner_id in (0, None):
             with patch.dict(job, runner_id=runner_id):
                 self.assertEqual([(f"repos/{SLUG}/actions/jobs/22/rerun", ["--method", "POST"])], posts())
+        # A Windows test failure alongside an unallocated Mac needs a fix before retrying.
+        self.assertEqual([], posts({"name": ci.WINDOWS, "conclusion": "failure"}))
         for obj, change in [(job, {"runner_id": 1}), (job, {"steps": [{}]}), (job, {"conclusion": "failure"}),
                             (annotation, {"message": "cancelled"}), (run, {"run_attempt": 2}),
                             (pr, {"head": {"sha": BASE}}), (pr, {"state": "closed"})]:
