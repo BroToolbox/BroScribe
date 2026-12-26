@@ -6,7 +6,7 @@ pub mod popup;
 
 use std::time::Duration;
 
-use broscribe_core::dictation::{DictationEntry, DictationId};
+use broscribe_core::dictation::{DictationDeliveryRecord, DictationEntry, DictationId};
 use broscribe_platform::{SettingsPane, SystemSettingsOpener};
 use broscribe_platform_native::NativePlatform;
 use gpui::component::button::ButtonVariants as _;
@@ -174,11 +174,28 @@ pub(crate) fn short_code(tag: &str) -> String {
     tag.split('-').next().unwrap_or(tag).to_uppercase()
 }
 
+/// Only locally defined codes may become UI copy. Older files may have no code.
+fn copy_key(reason: &str) -> Key {
+    match reason {
+        "copy_only" => Key::DictationCopyOnly,
+        "target_changed" => Key::DictationCopyTargetChanged,
+        "target_unknown" => Key::DictationCopyTargetUnknown,
+        "internal_target" => Key::DictationCopyInternalTarget,
+        "permission_missing" => Key::DictationCopyPermissionMissing,
+        "elevated_target" => Key::DictationCopyElevatedTarget,
+        "paste_unavailable" => Key::DictationCopyPasteUnavailable,
+        "unsupported" => Key::DictationCopyUnsupported,
+        _ => Key::DictationPopupCopied,
+    }
+}
+
 pub struct DictationView {
     state: Entity<AppState>,
     focus: FocusHandle,
     copied: Option<(DictationId, bool)>,
     copied_serial: u64,
+    /// Keep a cleaned or rewritten source folded until the user asks for it.
+    expanded_original: Option<DictationId>,
     /// The route visit last seen, so each arrival at the tab refreshes once.
     visit: Option<u64>,
     /// Whether the tab was the route at the last look.
@@ -201,6 +218,7 @@ impl DictationView {
             let on_tab = route == Route::Dictation;
             let was_on_tab = this.on_tab;
             if was_on_tab && !on_tab {
+                this.expanded_original = None;
                 // Leaving the tab stops a Recent clip it started.
                 if let Some(controller) = this.controller(cx) {
                     controller.update(cx, |ctl, cx| ctl.stop_recent(cx));
@@ -223,6 +241,7 @@ impl DictationView {
             focus: cx.focus_handle(),
             copied: None,
             copied_serial: 0,
+            expanded_original: None,
             visit: None,
             on_tab: false,
             _subscriptions: subscriptions,
@@ -487,6 +506,60 @@ impl DictationView {
         out
     }
 
+    fn delivery_note(
+        &self,
+        index: usize,
+        outcome: &DictationDeliveryRecord,
+        muted: gpui::Hsla,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        let locale = i18n::locale(cx);
+        let key = match outcome {
+            DictationDeliveryRecord::Copied { reason } => {
+                copy_key(reason.as_deref().unwrap_or_default())
+            }
+            DictationDeliveryRecord::SavedOnly { reason } => match reason.as_deref() {
+                Some("secure_field") => Key::DictationProtected,
+                Some("delivery_failed") => Key::DictationDeliveryFailed,
+                _ => return None,
+            },
+            DictationDeliveryRecord::Pasted => return None,
+        };
+        let mut line = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .child(
+                text_line(
+                    ("dictation-recent-outcome", index),
+                    Role::Label,
+                    i18n::t_in(locale, key),
+                )
+                .text_role(TextRole::Caption)
+                .text_color(muted)
+                .whitespace_normal(),
+            );
+        if key == Key::DictationCopyPermissionMissing
+            && let Some(controller) = self.controller(cx)
+            && !controller.read(cx).is_active()
+            && controller
+                .read(cx)
+                .notices(cx)
+                .contains(&Notice::Accessibility)
+            && let Some((pane, label)) =
+                notice_pane(Notice::Accessibility, controller.read(cx).system_settings())
+        {
+            line = line.child(kit::text_action(
+                ("dictation-recent-permission", index),
+                i18n::t_in(locale, label),
+                cx,
+                move |_, _, cx| controller.update(cx, |ctl, cx| ctl.open_permission(pane, cx)),
+            ));
+        }
+        Some(line)
+    }
+
     fn recent_row(
         &self,
         index: usize,
@@ -502,15 +575,17 @@ impl DictationView {
             .filter(|(id, _)| *id == entry.id)
             .map(|(_, o)| *o);
         let time = crate::ui::format::local_time_in(locale, &entry.created_at);
-        let app: SharedString = match entry.target_app.as_deref() {
-            Some(TEST_TARGET) => i18n::t_in(locale, Key::DictationRecentThisTest).into(),
-            Some(app) => app.to_owned().into(),
-            None => SharedString::default(),
+        let app: SharedString = match (entry.target_app.as_deref(), &entry.outcome) {
+            (Some(TEST_TARGET), DictationDeliveryRecord::SavedOnly { reason: None }) => {
+                i18n::t_in(locale, Key::DictationRecentThisTest).into()
+            }
+            (Some(app), _) => app.to_owned().into(),
+            (None, _) => SharedString::default(),
         };
-        let translated = entry
+        let original = entry
             .original_text
             .as_ref()
-            .zip(entry.target_language.as_deref());
+            .filter(|text| !text.is_empty() && **text != entry.text);
         let meta = kit::stack()
             .w(rems(4.5))
             .flex_none()
@@ -558,7 +633,27 @@ impl DictationView {
                         .child(short_code(target)),
                 )
             });
-        let original = translated.map(|(original, _)| {
+        let original = original.map(|original| {
+            // Translations already show their source inline.
+            let translated = entry.target_language.is_some();
+            let expanded = translated || self.expanded_original.as_ref() == Some(&entry.id);
+            let toggle = (!translated).then(|| {
+                let id = entry.id.clone();
+                let label = if expanded {
+                    Key::DictationHideOriginal
+                } else {
+                    Key::DictationShowOriginal
+                };
+                kit::text_action(
+                    ("dictation-recent-toggle-original", index),
+                    i18n::t_in(locale, label),
+                    cx,
+                    move |this, _, cx| {
+                        this.expanded_original = (!expanded).then(|| id.clone());
+                        cx.notify();
+                    },
+                )
+            });
             let source = entry
                 .source_language
                 .as_deref()
@@ -579,7 +674,8 @@ impl DictationView {
                 .flex_wrap()
                 .items_baseline()
                 .gap(kit::SPACE_2)
-                .when(!source.is_empty(), |row| {
+                .children(toggle)
+                .when(translated && !source.is_empty(), |row| {
                     row.child(
                         text_line(("dictation-recent-source", index), Role::Label, source)
                             .flex_none()
@@ -587,19 +683,21 @@ impl DictationView {
                             .text_color(muted),
                     )
                 })
-                .child(
-                    text_line(
-                        ("dictation-recent-original", index),
-                        Role::Label,
-                        original.clone(),
+                .when(expanded, |row| {
+                    row.child(
+                        text_line(
+                            ("dictation-recent-original", index),
+                            Role::Label,
+                            original.clone(),
+                        )
+                        .flex_grow(1.)
+                        .flex_basis(rems(10.))
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_role(TextRole::Caption)
+                        .text_color(muted),
                     )
-                    .flex_grow(1.)
-                    .flex_basis(rems(10.))
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_role(TextRole::Caption)
-                    .text_color(muted),
-                )
+                })
                 .child(kit::text_action(
                     ("dictation-recent-copy-original", index),
                     i18n::t_in(locale, label),
@@ -707,6 +805,7 @@ impl DictationView {
                         .whitespace_normal()
                         .text_role(TextRole::Body),
                     )
+                    .children(self.delivery_note(index, &entry.outcome, muted, cx))
                     .children(original),
             )
             .child(

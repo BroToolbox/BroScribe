@@ -1257,7 +1257,11 @@ A move whose files could not be checked spends no processing attempt and waits `
 `recents.json` stores the text and delivery outcome, `.lock` serializes writes, and
 `audio/d-<16 lowercase hex digits>.wav` holds optional audio. On Unix, directories
 are created with mode `0700` and files with mode `0600`. Reads show the newest
-entries first. Appends and retention sweeps keep the newest 5, 10 (default), 25,
+entries first. When the saved original differs from the final text, Recent
+offers Copy original and shows the source inline for translations. For
+cleanup or rewriting alone it offers Show original, with one entry expanded
+at a time. Leaving the tab folds it again.
+Appends and retention sweeps keep the newest 5, 10 (default), 25,
 50, or 100 entries, according to the configured cap. Audio is off by default.
 The retention choices are 3, 14, or 90 days from creation. On append and cleanup,
 a future creation date counts as now for retention only. Clock corrections
@@ -1892,7 +1896,17 @@ untimed capture. Ctrl+C closes the connection and cancels it. The CLI leaves
 clipboard and paste actions to the desktop client. If a transformation fails
 after recognition, the CLI returns the recovered text with a nonzero exit
 status. JSON retains the saved-only outcome and its reason. The desktop app
-records a successful paste or copy on the original history entry if it still exists.
+records the delivery result on the original history entry if it still exists.
+For a copy, the popup and Recent explain the reason. The optional JSON
+`outcome.reason` uses `copy_only`, `target_unknown`, `internal_target`,
+`target_changed`, `permission_missing`, `elevated_target`, `paste_unavailable`
+or `unsupported`. A protected field or delivery error leaves a saved-only
+entry with `secure_field` or `delivery_failed`. These desktop codes are
+distinct from an incomplete transformation reported by the agent. Older
+copies without a recognized reason show a generic confirmation. On Wayland,
+automatic paste is unsupported even when the target is unknown. An explicit
+copy takes precedence. A permission link opens system settings only on request,
+where supported and while the permission is still needed for paste.
 `broscribe dictate recents list|delete <id>|clear` accesses the profile history.
 `list` reads the saved file directly, as the app does, so it works without the
 agent; `delete` and `clear` go through the agent.

@@ -23,7 +23,7 @@ use broscribe_ipc::dictation::{DictationEvent, DictationMode, DictationStart};
 use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::overlay::{OverlayCapability, RecordingOverlay};
 use broscribe_platform::{
-    CuePlayer, DeliveryOptions, DeliveryOutcome, DictationOutput, GlobalHotkeyMonitor,
+    CopyReason, CuePlayer, DeliveryOptions, DeliveryOutcome, DictationOutput, GlobalHotkeyMonitor,
     HostPlatform, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyCapabilities, HotkeyKind,
     HotkeyPermissions, HotkeyRegistrationIssue, HotkeySubscription, PermissionState, SettingsPane,
     SystemSettingsOpener, TargetApp,
@@ -86,8 +86,10 @@ pub enum Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
     Pasted,
-    Copied,
-    /// Kept in Recent only: a test, or a password field.
+    /// Stable code shared with the saved outcome and CLI JSON.
+    Copied(&'static str),
+    Protected,
+    /// Try it only saves the result.
     Saved,
 }
 
@@ -103,6 +105,7 @@ pub enum Failure {
     MeetingStopped,
     /// Processing failed; the text heard so far is in Recent.
     KeptInRecent,
+    Delivery,
     Failed,
 }
 
@@ -1077,7 +1080,8 @@ impl DictationController {
         let external = target
             .as_ref()
             .is_some_and(|target| target.pid != std::process::id());
-        let paste = config.after_action == DictationAfterAction::Paste && external;
+        let requested_paste = config.after_action == DictationAfterAction::Paste;
+        let paste = requested_paste && external;
         let options = DeliveryOptions {
             paste,
             keep_clipboard: config.keep_clipboard,
@@ -1095,38 +1099,65 @@ impl DictationController {
             if let Some(hold) = hold {
                 let _ = hold.await;
             }
-            let outcome = output.deliver(&text, &options);
-            let record = match &outcome {
-                Ok(DeliveryOutcome::Pasted) => Some(DictationDeliveryRecord::Pasted),
-                Ok(DeliveryOutcome::Copied(_)) => {
-                    Some(DictationDeliveryRecord::Copied { reason: None })
+            let (phase, record) = match output.deliver(&text, &options) {
+                Ok(DeliveryOutcome::Pasted) => {
+                    (Phase::Done(Done::Pasted), DictationDeliveryRecord::Pasted)
                 }
-                _ => None,
+                Ok(DeliveryOutcome::Copied(reason)) => {
+                    // The platform sees paste=false for three different intentions.
+                    let code = match reason {
+                        CopyReason::CopyOnlyMode | CopyReason::Unsupported if !requested_paste => {
+                            "copy_only"
+                        }
+                        CopyReason::CopyOnlyMode if options.expected_target.is_none() => {
+                            "target_unknown"
+                        }
+                        CopyReason::CopyOnlyMode => "internal_target",
+                        CopyReason::TargetChanged => "target_changed",
+                        CopyReason::PermissionMissing => "permission_missing",
+                        CopyReason::ElevatedTarget => "elevated_target",
+                        CopyReason::PasteUnavailable => "paste_unavailable",
+                        CopyReason::Unsupported => "unsupported",
+                    };
+                    (
+                        Phase::Done(Done::Copied(code)),
+                        DictationDeliveryRecord::Copied {
+                            reason: Some(code.into()),
+                        },
+                    )
+                }
+                Ok(DeliveryOutcome::SavedOnlySecureField) => (
+                    Phase::Done(Done::Protected),
+                    DictationDeliveryRecord::SavedOnly {
+                        reason: Some("secure_field".into()),
+                    },
+                ),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "delivering dictation text");
+                    (
+                        Phase::Failed(Failure::Delivery),
+                        DictationDeliveryRecord::SavedOnly {
+                            reason: Some("delivery_failed".into()),
+                        },
+                    )
+                }
             };
-            if let Some(record) = record
-                && let Err(error) = store.record_delivery(&entry.id, record)
-            {
+            if let Err(error) = store.record_delivery(&entry.id, record) {
                 tracing::warn!(code = error.code(), "recording dictation delivery");
             }
-            outcome
+            phase
         });
         cx.spawn(async move |this, cx| {
-            let outcome = delivery.await;
+            let phase = delivery.await;
             let _ = this.update(cx, |this, cx| {
                 if this.session.as_ref().is_none_or(|s| s.serial != serial) {
                     return;
                 }
-                let phase = match outcome {
-                    Ok(DeliveryOutcome::Pasted) => Phase::Done(Done::Pasted),
-                    Ok(DeliveryOutcome::Copied(_)) => Phase::Done(Done::Copied),
-                    Ok(DeliveryOutcome::SavedOnlySecureField) => Phase::Done(Done::Saved),
-                    Err(error) => {
-                        tracing::warn!(code = error.code(), "delivering dictation text");
-                        Phase::Failed(Failure::KeptInRecent)
-                    }
-                };
                 if let Phase::Failed(failure) = phase {
                     this.last_failure = Some(failure);
+                } else if phase == Phase::Done(Done::Copied("permission_missing")) {
+                    // A grant can change while the Dictation tab is in the background.
+                    this.permissions = this.platform.monitor.permissions();
                 }
                 this.settle(phase, cx);
             });

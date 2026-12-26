@@ -220,12 +220,9 @@ impl DictationOutput for LinuxDictationOutput {
                 return Err(unsupported("Wayland dictation delivery was superseded"));
             }
             *clipboard = Some(super::wayland::Clipboard::copy(text.to_owned())?);
-            let reason = if opts.paste {
-                CopyReason::Unsupported
-            } else {
-                CopyReason::CopyOnlyMode
-            };
-            return Ok(DeliveryOutcome::Copied(reason));
+            // Wayland also prevents capturing the target, so the caller has
+            // already disabled paste. Only it knows if copy was intentional.
+            return Ok(DeliveryOutcome::Copied(CopyReason::Unsupported));
         }
         check_session()?;
         let mut worker = self.x11.lock().unwrap_or_else(|e| e.into_inner());

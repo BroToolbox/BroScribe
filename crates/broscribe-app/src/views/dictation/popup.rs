@@ -188,8 +188,8 @@ pub(crate) fn content_size(
         return size(px(360.), px(356.));
     }
     match session.phase {
-        Phase::Done(_) => size(px(220.), px(44.)),
-        Phase::Failed(_) => size(px(360.), px(44.)),
+        Phase::Done(Done::Pasted | Done::Saved) => size(px(220.), px(44.)),
+        Phase::Done(_) | Phase::Failed(_) => size(px(360.), px(44.)),
         _ if mode == DictationPopupMode::WithText && has_text => size(px(400.), px(112.)),
         _ => size(px(300.), px(44.)),
     }
@@ -762,7 +762,8 @@ pub(crate) fn level_bars(level: u8, palette: Palette) -> gpui::Div {
 pub(crate) fn done_key(done: Done) -> Key {
     match done {
         Done::Pasted => Key::DictationPopupPasted,
-        Done::Copied => Key::DictationPopupCopied,
+        Done::Copied(reason) => super::copy_key(reason),
+        Done::Protected => Key::DictationProtected,
         Done::Saved => Key::DictationPopupSaved,
     }
 }
@@ -774,6 +775,7 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::Agent => Key::DictationPopupAgent,
         Failure::Meeting => Key::DictationPopupMeeting,
         Failure::MeetingStopped => Key::DictationPopupMeetingStopped,
+        Failure::Delivery => Key::DictationDeliveryFailed,
         Failure::KeptInRecent => Key::DictationPopupKept,
         Failure::Failed => Key::DictationPopupFailed,
     }
@@ -890,6 +892,8 @@ impl Render for DictationPopup {
                 let words = i18n::t_in(locale, done_key(done));
                 (
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_role(TextRole::Label)
                         .child(words)
                         .into_any_element(),
