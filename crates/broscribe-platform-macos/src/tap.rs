@@ -39,6 +39,84 @@ const FORMAT_CHANGED: u8 = 2;
 const ROUTE_CHANGED: u8 = 3;
 const CLOCK_LOST: u8 = 4;
 
+// Process-lifetime atomic slots for Core Audio HAL property listeners.
+// `property_changed` receives only an opaque `HalListeners` token (never a
+// pointer to `TapRing`), so in-flight callbacks after `close()` or partial
+// open rollback can never dereference freed memory or disturb a later session.
+const LISTENER_SLOT_COUNT: usize = 16;
+const SLOT_UNARMED: usize = usize::MAX;
+const SLOT_RESERVED: usize = usize::MAX;
+
+struct ListenerSlot {
+    token: AtomicUsize,
+    route_generation: AtomicU64,
+    process_list_generation: AtomicU64,
+}
+
+impl ListenerSlot {
+    const fn new() -> Self {
+        Self {
+            token: AtomicUsize::new(0),
+            route_generation: AtomicU64::new(0),
+            process_list_generation: AtomicU64::new(0),
+        }
+    }
+}
+
+static LISTENER_SLOTS: [ListenerSlot; LISTENER_SLOT_COUNT] =
+    [const { ListenerSlot::new() }; LISTENER_SLOT_COUNT];
+static NEXT_LISTENER_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+struct ListenerSlotLease {
+    index: usize,
+    token: usize,
+}
+
+impl ListenerSlotLease {
+    fn claim(token: usize) -> Result<(Self, u64, u64)> {
+        if token == 0 || token == SLOT_RESERVED {
+            return Err(Error::Internal(
+                "invalid Core Audio property listener token".into(),
+            ));
+        }
+        let start = NEXT_LISTENER_SLOT.fetch_add(1, Ordering::Relaxed) % LISTENER_SLOT_COUNT;
+        for offset in 0..LISTENER_SLOT_COUNT {
+            let index = (start + offset) % LISTENER_SLOT_COUNT;
+            let slot = &LISTENER_SLOTS[index];
+            if slot
+                .token
+                .compare_exchange(0, SLOT_RESERVED, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let route_gen = slot.route_generation.load(Ordering::Acquire);
+                let proc_gen = slot.process_list_generation.load(Ordering::Acquire);
+                slot.token.store(token, Ordering::Release);
+                return Ok((Self { index, token }, route_gen, proc_gen));
+            }
+        }
+        Err(Error::Internal(
+            "too many active Core Audio tap listeners".into(),
+        ))
+    }
+
+    fn process_list_generation(&self) -> u64 {
+        LISTENER_SLOTS[self.index]
+            .process_list_generation
+            .load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ListenerSlotLease {
+    fn drop(&mut self) {
+        let _ = LISTENER_SLOTS[self.index].token.compare_exchange(
+            self.token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 // Shared with the microphone edge: both tracks inhabit exactly one Instant
 // clock, irrespective of which capture starts first. Bracket the native read
 // to remove most of the anchor call's scheduling error.
@@ -155,7 +233,8 @@ struct TapRing {
     block_write: AtomicUsize,
     block_read: AtomicUsize,
     failure: AtomicU8,
-    refresh: AtomicBool,
+    listener_slot: AtomicUsize,
+    route_baseline: AtomicU64,
     updating: AtomicBool,
 }
 
@@ -176,9 +255,28 @@ impl TapRing {
             block_write: AtomicUsize::new(0),
             block_read: AtomicUsize::new(0),
             failure: AtomicU8::new(0),
-            refresh: AtomicBool::new(false),
+            listener_slot: AtomicUsize::new(SLOT_UNARMED),
+            route_baseline: AtomicU64::new(0),
             updating: AtomicBool::new(false),
         }
+    }
+
+    fn arm_route(&self, slot_index: usize, baseline: u64) {
+        self.route_baseline.store(baseline, Ordering::Relaxed);
+        self.listener_slot.store(slot_index, Ordering::Release);
+    }
+
+    fn disarm_route(&self) {
+        self.listener_slot.store(SLOT_UNARMED, Ordering::Release);
+    }
+
+    fn route_changed(&self) -> bool {
+        let idx = self.listener_slot.load(Ordering::Acquire);
+        if idx >= LISTENER_SLOT_COUNT {
+            return false;
+        }
+        let baseline = self.route_baseline.load(Ordering::Relaxed);
+        LISTENER_SLOTS[idx].route_generation.load(Ordering::Acquire) != baseline
     }
 
     fn fail(&self, reason: u8) {
@@ -252,12 +350,17 @@ unsafe extern "C-unwind" fn io_proc(
     _: NonNull<AudioTimeStamp>,
     context: *mut c_void,
 ) -> i32 {
-    // SAFETY: a dedicated Arc reference remains alive until all callbacks have
-    // been unregistered. Core Audio owns the buffer/timestamp for this call.
+    // SAFETY: a dedicated Arc reference remains alive until `io_proc` is
+    // synchronously stopped and destroyed. Core Audio owns the buffer/timestamp
+    // for this call.
     let ring = unsafe { &*context.cast::<TapRing>() };
-    // Only the exclusion property write gates IO; a pending process-list scan
-    // (`refresh`) never drops audio.
+    // Only route failure or an exclusion property write gates IO; a pending
+    // process-list scan never drops audio.
     if ring.failure.load(Ordering::Acquire) != 0 || ring.updating.load(Ordering::Acquire) {
+        return 0;
+    }
+    if ring.route_changed() {
+        ring.fail(ROUTE_CHANGED);
         return 0;
     }
     // SAFETY: the HAL supplies valid, read-only IOProc arguments.
@@ -301,14 +404,24 @@ unsafe extern "C-unwind" fn property_changed(
     addresses: NonNull<AudioObjectPropertyAddress>,
     context: *mut c_void,
 ) -> i32 {
-    // SAFETY: the HAL provides `count` addresses; the retained callback context
-    // outlives listener removal. No allocation, lock or HAL query here.
-    let ring = unsafe { &*context.cast::<TapRing>() };
+    // SAFETY: `context` is an opaque `HalListeners` token (never dereferenced),
+    // and the HAL provides `count` valid addresses for this call. No
+    // allocation, lock, pointer dereference or HAL query happens here.
+    let token = context as usize;
+    if token == 0 || token == SLOT_RESERVED || count == 0 {
+        return 0;
+    }
+    let Some(slot) = LISTENER_SLOTS
+        .iter()
+        .find(|slot| slot.token.load(Ordering::Acquire) == token)
+    else {
+        return 0;
+    };
     let addresses = unsafe { std::slice::from_raw_parts(addresses.as_ptr(), count as usize) };
     for address in addresses {
         if address.mSelector == kAudioHardwarePropertyProcessObjectList {
             // Schedule an ungated scan; only an actual property update gates IO.
-            ring.refresh.store(true, Ordering::Release);
+            slot.process_list_generation.fetch_add(1, Ordering::Release);
         } else if matches!(
             address.mSelector,
             kAudioHardwarePropertyDefaultOutputDevice
@@ -316,7 +429,7 @@ unsafe extern "C-unwind" fn property_changed(
                 | kAudioDevicePropertyDeviceIsAlive
                 | kAudioTapPropertyFormat
         ) {
-            ring.fail(ROUTE_CHANGED);
+            slot.route_generation.fetch_add(1, Ordering::Release);
         }
     }
     0
@@ -441,10 +554,16 @@ struct NativeTap {
     device: AudioObjectID,
     io_proc: AudioDeviceIOProcID,
     started: bool,
-    listeners: Vec<(AudioObjectID, AudioObjectPropertyAddress)>,
-    // One strong reference belongs to HAL callbacks; release only after every
-    // registration is removed. Store its address as an integer so this owner
-    // can move to the worker without an unsafe Send implementation.
+    // Property listeners pass only an opaque token to process-lifetime atomic
+    // slots, completely decoupled from `callback_ref` (which belongs to
+    // `io_proc` alone).
+    listeners: Option<crate::devices::HalListeners>,
+    listener_slot: Option<ListenerSlotLease>,
+    process_list_generation: u64,
+    // One strong reference belongs solely to `io_proc`; release only after
+    // `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` quiesce it. Store its
+    // address as an integer so this owner can move to the worker without an
+    // unsafe Send implementation.
     callback_ref: usize,
     ring: Arc<TapRing>,
     excluded: ExcludedProcesses,
@@ -484,7 +603,9 @@ impl NativeTap {
             device: 0,
             io_proc: None,
             started: false,
-            listeners: Vec::new(),
+            listeners: None,
+            listener_slot: None,
+            process_list_generation: 0,
             callback_ref: 0,
             ring: Arc::new(TapRing::new(sample_rate)),
             excluded,
@@ -548,30 +669,26 @@ impl NativeTap {
             },
             "registering system-audio IOProc",
         )?;
-        for (object, selector) in [
-            (system_object(), kAudioHardwarePropertyDefaultOutputDevice),
-            (system_object(), kAudioHardwarePropertyProcessObjectList),
-            (native.output, kAudioDevicePropertyNominalSampleRate),
-            (native.output, kAudioDevicePropertyDeviceIsAlive),
-            (native.device, kAudioDevicePropertyNominalSampleRate),
-            (native.device, kAudioDevicePropertyDeviceIsAlive),
-            (native.tap, kAudioTapPropertyFormat),
-        ] {
-            let address = address(selector);
-            // SAFETY: context remains retained through listener removal.
-            check(
-                unsafe {
-                    AudioObjectAddPropertyListener(
-                        object,
-                        NonNull::from(&address),
-                        Some(property_changed),
-                        native.context(),
-                    )
-                },
-                "observing system-audio route",
-            )?;
-            native.listeners.push((object, address));
-        }
+        let listeners = crate::devices::HalListeners::install(
+            Some(property_changed),
+            [
+                (system_object(), kAudioHardwarePropertyDefaultOutputDevice),
+                (system_object(), kAudioHardwarePropertyProcessObjectList),
+                (native.output, kAudioDevicePropertyNominalSampleRate),
+                (native.output, kAudioDevicePropertyDeviceIsAlive),
+                (native.device, kAudioDevicePropertyNominalSampleRate),
+                (native.device, kAudioDevicePropertyDeviceIsAlive),
+                (native.tap, kAudioTapPropertyFormat),
+            ],
+        )
+        .map_err(|status| {
+            Error::Internal(format!("observing system-audio route: OSStatus {status}"))
+        })?;
+        let (slot_lease, route_gen, proc_gen) = ListenerSlotLease::claim(listeners.token())?;
+        native.ring.arm_route(slot_lease.index, route_gen);
+        native.process_list_generation = proc_gen;
+        native.listener_slot = Some(slot_lease);
+        native.listeners = Some(listeners);
         native.poll_route()?;
         native.refresh_exclusions(exclusions)?;
         check(
@@ -586,8 +703,17 @@ impl NativeTap {
         self.callback_ref as *mut c_void
     }
 
+    fn process_list_changed(&self) -> bool {
+        self.listener_slot
+            .as_ref()
+            .is_some_and(|slot| slot.process_list_generation() != self.process_list_generation)
+    }
+
     fn refresh_exclusions(&mut self, exclusions: &Exclusions) -> Result<()> {
-        self.ring.refresh.store(false, Ordering::Release);
+        let process_generation = self.listener_slot.as_ref().map_or(
+            self.process_list_generation,
+            ListenerSlotLease::process_list_generation,
+        );
         let result = (|| {
             let generation = exclusions.generation.load(Ordering::Acquire);
             let excluded = excluded_processes(exclusions)?;
@@ -614,6 +740,7 @@ impl NativeTap {
                 self.excluded = excluded;
             }
             self.generation = generation;
+            self.process_list_generation = process_generation;
             Ok(())
         })();
         if result.is_ok() {
@@ -649,32 +776,32 @@ impl NativeTap {
         }
         self.closed = true;
         let mut first_error = None;
-        let mut callbacks_removed = true;
-        for (object, address) in self.listeners.drain(..) {
-            let status = unsafe {
-                AudioObjectRemovePropertyListener(
-                    object,
-                    NonNull::from(&address),
-                    Some(property_changed),
-                    self.callback_ref as *mut c_void,
-                )
-            };
-            callbacks_removed &= status == 0;
-            remember_error(&mut first_error, status, "removing system-audio listener");
+        // Stop matching our opaque token first so late HAL callbacks become
+        // harmless no-ops, then unregister every HAL listener.
+        let _ = self.listener_slot.take();
+        if let Some(mut listeners) = self.listeners.take() {
+            listeners.close();
         }
+        let mut io_proc_removed = true;
         if self.started {
             let status = unsafe { AudioDeviceStop(self.device, self.io_proc) };
             remember_error(&mut first_error, status, "stopping system-audio IO");
         }
         if self.io_proc.is_some() {
             let status = unsafe { AudioDeviceDestroyIOProcID(self.device, self.io_proc) };
-            callbacks_removed &= status == 0;
+            io_proc_removed &= status == 0;
             remember_error(
                 &mut first_error,
                 status,
                 "unregistering system-audio IOProc",
             );
         }
+        // Latch any route failure reported before teardown, then disarm so a
+        // later session reusing the slot cannot affect this finished ring.
+        if self.ring.route_changed() {
+            self.ring.fail(ROUTE_CHANGED);
+        }
+        self.ring.disarm_route();
         if self.device != 0 {
             remember_error(
                 &mut first_error,
@@ -689,10 +816,12 @@ impl NativeTap {
                 "destroying system-audio tap",
             );
         }
-        if self.callback_ref != 0 && callbacks_removed {
-            // SAFETY: precisely the strong reference handed to HAL, now with no
-            // remaining callback registrations. If unregistering failed, retain
-            // that bounded allocation rather than risk a dangling HAL context.
+        if self.callback_ref != 0 && io_proc_removed {
+            // SAFETY: precisely the strong reference handed to `io_proc`, now
+            // synchronously quiesced by `AudioDeviceStop` +
+            // `AudioDeviceDestroyIOProcID`. Property listeners never receive
+            // this pointer. If unregistering `io_proc` failed, retain that
+            // bounded allocation rather than risk a dangling callback context.
             unsafe { drop(Arc::from_raw(self.callback_ref as *const TapRing)) };
         }
         self.callback_ref = 0;
@@ -781,12 +910,16 @@ fn run_worker(
     }
     let mut next_refresh = Instant::now();
     loop {
+        if native.ring.route_changed() {
+            native.ring.fail(ROUTE_CHANGED);
+            break;
+        }
         if stop.load(Ordering::Acquire) || native.ring.failure.load(Ordering::Acquire) != 0 {
             break;
         }
         let now = Instant::now();
         if now >= next_refresh
-            || native.ring.refresh.load(Ordering::Acquire)
+            || native.process_list_changed()
             || exclusions.generation.load(Ordering::Acquire) != native.generation
         {
             let result = autoreleasepool(|_| {
@@ -867,7 +1000,11 @@ impl CaptureSession for MacTapSession {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(|| {
-                let reason = match self.ring.failure.load(Ordering::Acquire) {
+                let code = match self.ring.failure.load(Ordering::Acquire) {
+                    0 if self.ring.route_changed() => ROUTE_CHANGED,
+                    other => other,
+                };
+                let reason = match code {
                     OVERFLOW => "system-audio ring overflow; restart the capture segment",
                     FORMAT_CHANGED => {
                         "system-audio callback format changed; restart the capture segment"
@@ -1035,16 +1172,16 @@ mod tests {
     #[test]
     fn process_list_listener_requests_scan_without_gating_audio() {
         let ring = TapRing::new(48_000);
+        // Use a non-pointer opaque token: `property_changed` must never dereference it.
+        let token = 0xDEAD_BEEFusize;
+        let (lease, route_gen, proc_gen) = ListenerSlotLease::claim(token).unwrap();
+        ring.arm_route(lease.index, route_gen);
         let mut property = address(kAudioHardwarePropertyProcessObjectList);
         unsafe {
-            property_changed(
-                0,
-                1,
-                NonNull::from(&mut property),
-                (&ring as *const TapRing).cast_mut().cast(),
-            );
+            property_changed(0, 1, NonNull::from(&mut property), token as *mut c_void);
         }
-        assert!(ring.refresh.load(Ordering::Acquire));
+        assert_ne!(lease.process_list_generation(), proc_gen);
+        assert!(!ring.route_changed());
         assert!(!ring.updating.load(Ordering::Acquire));
         // A pending scan must not drop the IO cycle.
         deliver(&ring, 480, 1_000);
@@ -1060,6 +1197,68 @@ mod tests {
         ring.updating.store(false, Ordering::Release);
         deliver(&ring, 480, 3_000);
         assert!(ring.pop(48_000).is_some());
+    }
+
+    #[test]
+    fn route_listener_immediately_gates_io_and_ignores_in_flight_callbacks_after_teardown() {
+        let first_ring = TapRing::new(48_000);
+        let first_token = 0x1111_0001usize;
+        let (first_lease, first_route_gen, _) = ListenerSlotLease::claim(first_token).unwrap();
+        first_ring.arm_route(first_lease.index, first_route_gen);
+
+        // Route change fires on the active session: IO is gated immediately.
+        let mut route_prop = address(kAudioHardwarePropertyDefaultOutputDevice);
+        unsafe {
+            property_changed(
+                0,
+                1,
+                NonNull::from(&mut route_prop),
+                first_token as *mut c_void,
+            );
+        }
+        assert!(first_ring.route_changed());
+        deliver(&first_ring, 480, 1_000);
+        assert!(first_ring.pop(48_000).is_none());
+        assert_eq!(first_ring.failure.load(Ordering::Acquire), ROUTE_CHANGED);
+
+        // Teardown releases the slot lease and disarms the ring, simulating
+        // `NativeTap::close()` (or partial setup rollback).
+        drop(first_lease);
+        first_ring.disarm_route();
+        drop(first_ring);
+
+        // Start a fresh session immediately afterwards.
+        let second_ring = TapRing::new(48_000);
+        let second_token = 0x1111_0002usize;
+        let (second_lease, second_route_gen, second_proc_gen) =
+            ListenerSlotLease::claim(second_token).unwrap();
+        second_ring.arm_route(second_lease.index, second_route_gen);
+
+        // In-flight HAL notifications carrying the retired token (and an
+        // arbitrary invalid/freed pointer address) must be harmless no-ops.
+        for selector in [
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioDevicePropertyDeviceIsAlive,
+            kAudioTapPropertyFormat,
+            kAudioHardwarePropertyProcessObjectList,
+        ] {
+            let mut prop = address(selector);
+            unsafe {
+                property_changed(0, 1, NonNull::from(&mut prop), first_token as *mut c_void);
+                property_changed(
+                    0,
+                    1,
+                    NonNull::from(&mut prop),
+                    0xBAD0_C0DEusize as *mut c_void,
+                );
+            }
+        }
+        assert!(!second_ring.route_changed());
+        assert_eq!(second_lease.process_list_generation(), second_proc_gen);
+        deliver(&second_ring, 480, 2_000);
+        assert!(second_ring.pop(48_000).is_some());
+        assert_eq!(second_ring.failure.load(Ordering::Acquire), 0);
     }
     #[test]
     #[ignore = "hardware/TCC: run only on an otherwise silent system; plays a generated 3 s tone, never meeting audio"]

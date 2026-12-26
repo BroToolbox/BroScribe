@@ -1,11 +1,133 @@
 //! Pure-Rust rules for Linux audio capture and PipeWire proxy teardown.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// PipeWire's core proxy id (`PW_ID_CORE`).
 pub(crate) const CORE_ID: u32 = 0;
+
+/// Key of the sink monitor in the worker's monitor map; per-app monitors
+/// are keyed by their target's node id.
+pub(crate) const CLOCK_MONITOR: u32 = u32::MAX;
+
+/// Stable target identifier passed to PipeWire's `target.object` property:
+/// `object.serial` (preferred, monotonic per PipeWire server lifetime) or an
+/// unambiguous `node.name`. Never a numeric global node ID, which PipeWire
+/// reuses across streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetIdentity {
+    Serial(String),
+    Name(String),
+}
+
+impl TargetIdentity {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Serial(value) | Self::Name(value) => value.as_str(),
+        }
+    }
+}
+
+/// Chooses the `target.object` identity for playback node `id`: `object.serial`
+/// if present and non-empty, else `node.name` only when no other node in the
+/// graph shares that name.
+pub(crate) fn select_target_identity<'a>(
+    id: u32,
+    properties: &HashMap<String, String>,
+    all_nodes: impl IntoIterator<Item = (u32, &'a HashMap<String, String>)>,
+) -> Option<TargetIdentity> {
+    if let Some(serial) = properties.get("object.serial").filter(|s| !s.is_empty()) {
+        return Some(TargetIdentity::Serial(serial.clone()));
+    }
+    let name = properties.get("node.name").filter(|s| !s.is_empty())?;
+    let unique = all_nodes.into_iter().all(|(other_id, other)| {
+        other_id == id || other.get("node.name").map(String::as_str) != Some(name.as_str())
+    });
+    unique.then(|| TargetIdentity::Name(name.clone()))
+}
+
+/// Whether the graph node currently occupying a numeric ID still has the same
+/// target identity as a previously attached monitor.
+pub(crate) fn node_matches_target(
+    target: &TargetIdentity,
+    properties: Option<&HashMap<String, String>>,
+) -> bool {
+    let Some(properties) = properties else {
+        return false;
+    };
+    match target {
+        TargetIdentity::Serial(serial) => {
+            properties.get("object.serial").map(String::as_str) == Some(serial.as_str())
+        }
+        TargetIdentity::Name(name) => {
+            properties.get("object.serial").is_none_or(String::is_empty)
+                && properties.get("node.name").map(String::as_str) == Some(name.as_str())
+        }
+    }
+}
+
+/// Returns per-app monitor IDs that must be reaped during reconciliation:
+/// targets that left/became excluded, AND monitors whose target ID was reused
+/// for a replacement stream with a different identity.
+pub(crate) fn stale_monitors<'a>(
+    monitors: impl IntoIterator<Item = (u32, Option<&'a TargetIdentity>)>,
+    targets: &HashMap<u32, TargetIdentity>,
+) -> Vec<u32> {
+    monitors
+        .into_iter()
+        .filter_map(|(id, target)| {
+            (id != CLOCK_MONITOR && targets.get(&id) != target).then_some(id)
+        })
+        .collect()
+}
+
+/// Which failed monitors (`failed`, `(monitor_id, target_identity)`) are
+/// reaped: per-app monitors whose original target generation left the graph
+/// (`node.dont-reconnect` makes PipeWire destroy the monitor of an ended
+/// stream). `Err` names the first failure that ends capture: the clock monitor,
+/// or a per-app monitor whose original target generation is still present.
+pub(crate) fn reaped_monitors(
+    failed: &[(u32, Option<&TargetIdentity>)],
+    target_present: impl Fn(u32, &TargetIdentity) -> bool,
+) -> std::result::Result<Vec<u32>, u32> {
+    failed
+        .iter()
+        .map(|&(id, target)| {
+            if id == CLOCK_MONITOR || target.is_none_or(|t| target_present(id, t)) {
+                Err(id)
+            } else {
+                Ok(id)
+            }
+        })
+        .collect()
+}
+
+/// Startup readiness for system capture: requires the clock monitor to have
+/// negotiated plus every per-app monitor whose matching target is Running
+/// (`Some(true)`) or has not yet reported its state (`None`). Paused/corked
+/// targets (`Some(false)`) keep their passive monitor registered without
+/// blocking startup.
+pub(crate) fn startup_ready<'a>(
+    monitors: impl IntoIterator<Item = (u32, Option<&'a TargetIdentity>, bool)>,
+    target_running: impl Fn(u32, &TargetIdentity) -> Option<Option<bool>>,
+) -> bool {
+    let mut clock_ready = false;
+    for (id, target, negotiated) in monitors {
+        if id == CLOCK_MONITOR {
+            if !negotiated {
+                return false;
+            }
+            clock_ready = true;
+        } else if let Some(target) = target
+            && target_running(id, target).is_some_and(|running| running != Some(false))
+            && !negotiated
+        {
+            return false;
+        }
+    }
+    clock_ready
+}
 
 /// Only `Audio/Sink` proxies are tracked as bound: their `-ENOENT`/`-ESTALE`
 /// errors stay fatal, while `Monitor` nodes (`Stream/Input/Audio`) stay
@@ -224,5 +346,138 @@ mod tests {
         drained.set(true);
         drop(retirements);
         assert_eq!(drops.get(), 4);
+    }
+
+    #[test]
+    fn startup_readiness_ignores_paused_streams_while_gating_on_clock_and_active_sources() {
+        let live = TargetIdentity::Serial("101".into());
+        let corked = TargetIdentity::Serial("102".into());
+        let unknown = TargetIdentity::Serial("103".into());
+        let states = |id: u32, target: &TargetIdentity| match (id, target) {
+            (11, t) if t == &live => Some(Some(true)),
+            (12, t) if t == &corked => Some(Some(false)),
+            (13, t) if t == &unknown => Some(None),
+            _ => None,
+        };
+
+        // Clock unnegotiated blocks startup even with no active per-app targets.
+        assert!(!startup_ready(
+            [(CLOCK_MONITOR, None, false), (12, Some(&corked), false)],
+            states
+        ));
+
+        // Clock + active live stream unnegotiated blocks startup.
+        assert!(!startup_ready(
+            [
+                (CLOCK_MONITOR, None, true),
+                (11, Some(&live), false),
+                (12, Some(&corked), false),
+            ],
+            states
+        ));
+
+        // Once clock + live stream negotiate, the corked stream does not block startup.
+        assert!(startup_ready(
+            [
+                (CLOCK_MONITOR, None, true),
+                (11, Some(&live), true),
+                (12, Some(&corked), false),
+            ],
+            states
+        ));
+
+        // Unknown node state is treated conservatively until it reports paused or negotiates.
+        assert!(!startup_ready(
+            [(CLOCK_MONITOR, None, true), (13, Some(&unknown), false)],
+            states
+        ));
+        assert!(startup_ready(
+            [(CLOCK_MONITOR, None, true), (13, Some(&unknown), true)],
+            states
+        ));
+
+        // When the corked stream later becomes active before announcement, it must negotiate.
+        let resumed = |id: u32, target: &TargetIdentity| match (id, target) {
+            (11, t) if t == &live => Some(Some(true)),
+            (12, t) if t == &corked => Some(Some(true)),
+            _ => None,
+        };
+        assert!(!startup_ready(
+            [
+                (CLOCK_MONITOR, None, true),
+                (11, Some(&live), true),
+                (12, Some(&corked), false),
+            ],
+            resumed
+        ));
+        assert!(startup_ready(
+            [
+                (CLOCK_MONITOR, None, true),
+                (11, Some(&live), true),
+                (12, Some(&corked), true),
+            ],
+            resumed
+        ));
+    }
+
+    #[test]
+    fn target_identity_and_node_id_reuse_reap_old_generation_without_dropping_track() {
+        let props = |entries: &[(&str, &str)]| -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let n1 = props(&[("object.serial", "501"), ("node.name", "firefox")]);
+        let n2 = props(&[("node.name", "unique-player")]);
+        let n3 = props(&[("node.name", "dup-player")]);
+        let n4 = props(&[("node.name", "dup-player")]);
+        let n5 = props(&[]);
+        let all: HashMap<u32, HashMap<String, String>> =
+            HashMap::from([(10, n1), (11, n2), (12, n3), (13, n4), (14, n5)]);
+        let refs = || all.iter().map(|(&id, p)| (id, p));
+
+        assert_eq!(
+            select_target_identity(10, &all[&10], refs()),
+            Some(TargetIdentity::Serial("501".into()))
+        );
+        assert_eq!(
+            select_target_identity(11, &all[&11], refs()),
+            Some(TargetIdentity::Name("unique-player".into()))
+        );
+        // Ambiguous node.name or missing serial+name must fail explicitly (no global ID fallback).
+        assert_eq!(select_target_identity(12, &all[&12], refs()), None);
+        assert_eq!(select_target_identity(14, &all[&14], refs()), None);
+
+        // Node ID 10 is reused by a new stream with serial 600 before reconciliation.
+        let old_gen = TargetIdentity::Serial("501".into());
+        let new_gen = TargetIdentity::Serial("600".into());
+        let new_props = props(&[("object.serial", "600"), ("node.name", "zoom")]);
+        assert!(!node_matches_target(&old_gen, Some(&new_props)));
+        assert!(node_matches_target(&new_gen, Some(&new_props)));
+
+        let targets = HashMap::from([(10, new_gen.clone())]);
+        assert_eq!(
+            stale_monitors([(CLOCK_MONITOR, None), (10, Some(&old_gen))], &targets),
+            vec![10]
+        );
+        assert!(stale_monitors([(CLOCK_MONITOR, None), (10, Some(&new_gen))], &targets).is_empty());
+
+        // Old monitor failing after ID 10 was reused is reaped rather than treated as live loss.
+        let present = |id: u32, target: &TargetIdentity| {
+            let current = (id == 10).then_some(&new_props);
+            node_matches_target(target, current)
+        };
+        assert_eq!(
+            reaped_monitors(&[(10, Some(&old_gen))], present),
+            Ok(vec![10])
+        );
+        // Genuine failure of the active replacement generation still fails the track.
+        assert_eq!(reaped_monitors(&[(10, Some(&new_gen))], present), Err(10));
+        // Clock failure is always fatal.
+        assert_eq!(
+            reaped_monitors(&[(CLOCK_MONITOR, None)], present),
+            Err(CLOCK_MONITOR)
+        );
     }
 }

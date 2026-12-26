@@ -19,7 +19,9 @@ use crate::audio_ring::{
 use crate::default_nodes::DefaultNodes;
 use crate::mic_watch::MicWatch;
 use crate::pipewire_error::{
-    RetiredProxies, is_bound_sink_class, mic_error_is_fatal, note_core_error,
+    CLOCK_MONITOR, RetiredProxies, TargetIdentity, is_bound_sink_class, mic_error_is_fatal,
+    node_matches_target, note_core_error, reaped_monitors, select_target_identity, stale_monitors,
+    startup_ready,
 };
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
@@ -936,7 +938,7 @@ fn capture_targets(
     clients: &HashMap<u32, HashMap<String, String>>,
     excluded: &[u32],
     mut own: impl FnMut(u32) -> bool,
-) -> Result<HashMap<u32, String>> {
+) -> Result<HashMap<u32, TargetIdentity>> {
     let mut targets = HashMap::new();
     for (id, node) in nodes {
         if node.properties.get("media.class").map(String::as_str) != Some("Stream/Output/Audio")
@@ -958,13 +960,20 @@ fn capture_targets(
                 ));
             }
         }
-        targets.insert(
+        let identity = select_target_identity(
             *id,
-            node.properties
-                .get("object.serial")
-                .cloned()
-                .unwrap_or_else(|| id.to_string()),
-        );
+            &node.properties,
+            nodes
+                .iter()
+                .map(|(&node_id, other)| (node_id, &other.properties)),
+        )
+        .ok_or_else(|| {
+            crate::platform_error(
+                "enforcing system-audio exclusions",
+                "PipeWire did not expose a unique playback stream identity",
+            )
+        })?;
+        targets.insert(*id, identity);
     }
     Ok(targets)
 }
@@ -978,31 +987,6 @@ fn forwards_audio(node: &Node) -> bool {
     let set = |key: &str| node.properties.get(key).is_some_and(|v| !v.is_empty());
     let yes = |key: &str| node.properties.get(key).map(String::as_str) == Some("true");
     set("node.link-group") || yes("node.virtual") || yes("stream.is-loopback")
-}
-
-/// Key of the sink monitor in the worker's monitor map; per-app monitors
-/// are keyed by their target's node id.
-const CLOCK_MONITOR: u32 = u32::MAX;
-
-/// Which failed monitors (`failed`, monitor keys) are reaped: per-app
-/// monitors whose target node left the graph (`node.dont-reconnect` makes
-/// PipeWire destroy the monitor of an ended stream). `Err` names the first
-/// failure that ends the capture: the clock monitor, or a per-app monitor
-/// whose target is still present.
-fn reaped_monitors(
-    failed: &[u32],
-    target_present: impl Fn(u32) -> bool,
-) -> std::result::Result<Vec<u32>, u32> {
-    failed
-        .iter()
-        .map(|&id| {
-            if id == CLOCK_MONITOR || target_present(id) {
-                Err(id)
-            } else {
-                Ok(id)
-            }
-        })
-        .collect()
 }
 
 #[derive(Default)]
@@ -1113,13 +1097,15 @@ struct Monitor {
     _listener: pw::stream::StreamListener<CaptureData>,
     stream: pw::stream::StreamRc,
     ring: Arc<TimedRing>,
+    target: Option<TargetIdentity>,
     failed: Arc<AtomicBool>,
     negotiated: Arc<AtomicBool>,
 }
 impl Monitor {
     fn new(
         core: &pw::core::CoreRc,
-        target: Option<&str>,
+        target_object: Option<&str>,
+        target: Option<TargetIdentity>,
         record: bool,
         clock: bool,
         invalid_audio: &Arc<AtomicBool>,
@@ -1128,8 +1114,8 @@ impl Monitor {
         if clock {
             props.insert("node.always-process", "true");
         }
-        if let Some(target) = target {
-            props.insert("target.object", target);
+        if let Some(target_object) = target_object {
+            props.insert("target.object", target_object);
         }
         let stream = pw::stream::StreamRc::new(core.clone(), "BroScribe system capture", props)
             .map_err(|e| crate::platform_error("creating PipeWire monitor stream", e))?;
@@ -1270,6 +1256,7 @@ impl Monitor {
             _listener: listener,
             stream,
             ring,
+            target,
             failed,
             negotiated,
         })
@@ -1330,7 +1317,14 @@ fn system_worker(
     // leave out BroScribe's own playback and the excluded processes.
     monitors.insert(
         CLOCK_MONITOR,
-        Monitor::new(&core, initial.sink.as_deref(), false, true, &invalid_audio)?,
+        Monitor::new(
+            &core,
+            initial.sink.as_deref(),
+            None,
+            false,
+            true,
+            &invalid_audio,
+        )?,
     );
     let clock = monitors[&CLOCK_MONITOR].ring.clone();
     let mut ended_rings = Vec::new();
@@ -1359,11 +1353,10 @@ fn system_worker(
                     |pid| own.is_own(pid),
                 )?;
                 own.end_revision();
-                let removed: Vec<_> = monitors
-                    .keys()
-                    .copied()
-                    .filter(|id| *id != CLOCK_MONITOR && !targets.contains_key(id))
-                    .collect();
+                let removed = stale_monitors(
+                    monitors.iter().map(|(&id, m)| (id, m.target.as_ref())),
+                    &targets,
+                );
                 for id in removed {
                     if let Some(monitor) = monitors.remove(&id) {
                         overrun |= reap(monitor, &mut ended_rings);
@@ -1376,7 +1369,8 @@ fn system_worker(
                     if let std::collections::hash_map::Entry::Vacant(entry) = monitors.entry(id) {
                         entry.insert(Monitor::new(
                             &core,
-                            Some(&target),
+                            Some(target.as_str()),
+                            Some(target),
                             true,
                             false,
                             &invalid_audio,
@@ -1387,24 +1381,24 @@ fn system_worker(
             }
             loop_.loop_().iterate(pw::loop_::Timeout::Finite(TICK));
             graph.reap_retired();
-            let failed = |monitors: &HashMap<u32, Monitor>| -> Vec<u32> {
-                monitors
+            let classify_failed = |monitors: &HashMap<u32, Monitor>| {
+                let failed: Vec<_> = monitors
                     .iter()
                     .filter(|(_, m)| m.failed.load(Ordering::Acquire))
-                    .map(|(id, _)| *id)
-                    .collect()
+                    .map(|(&id, m)| (id, m.target.as_ref()))
+                    .collect();
+                let nodes = graph.nodes.borrow();
+                reaped_monitors(&failed, |id, target| {
+                    node_matches_target(target, nodes.get(&id).map(|n| &n.properties))
+                })
             };
-            let mut decision = reaped_monitors(&failed(&monitors), |id| {
-                graph.nodes.borrow().contains_key(&id)
-            });
+            let mut decision = classify_failed(&monitors);
             if matches!(decision, Err(id) if id != CLOCK_MONITOR) {
                 // The target's removal may still be queued behind its monitor's
                 // failure: settle the graph once before deciding.
                 roundtrip(loop_.loop_(), &core, &error)?;
                 graph.reap_retired();
-                decision = reaped_monitors(&failed(&monitors), |id| {
-                    graph.nodes.borrow().contains_key(&id)
-                });
+                decision = classify_failed(&monitors);
             }
             // Stop can arrive inside iterate or the settling roundtrip.
             // Check the last graph events before leaving this iteration.
@@ -1431,9 +1425,18 @@ fn system_worker(
             {
                 break;
             }
-            let configured = monitors
-                .values()
-                .all(|m| m.negotiated.load(Ordering::Acquire));
+            let configured = {
+                let nodes = graph.nodes.borrow();
+                startup_ready(
+                    monitors.iter().map(|(&id, m)| {
+                        (id, m.target.as_ref(), m.negotiated.load(Ordering::Acquire))
+                    }),
+                    |id, target| {
+                        let node = nodes.get(&id)?;
+                        node_matches_target(target, Some(&node.properties)).then_some(node.running)
+                    },
+                )
+            };
             if !announced && configured {
                 ready
                     .send(Ok(()))
@@ -1670,9 +1673,9 @@ mod tests {
         assert_eq!(
             targets,
             HashMap::from([
-                (12, "61".to_owned()),
-                (13, "71".to_owned()),
-                (14, "81".to_owned())
+                (12, TargetIdentity::Serial("61".to_owned())),
+                (13, TargetIdentity::Serial("71".to_owned())),
+                (14, TargetIdentity::Serial("81".to_owned())),
             ])
         );
         // With explicit exclusions an anonymous stream cannot be attributed.
@@ -1680,7 +1683,10 @@ mod tests {
         let mut identified = nodes;
         identified.remove(&14);
         let targets = capture_targets(&identified, &HashMap::new(), &[700], own).unwrap();
-        assert_eq!(targets, HashMap::from([(12, "61".to_owned())]));
+        assert_eq!(
+            targets,
+            HashMap::from([(12, TargetIdentity::Serial("61".to_owned()))])
+        );
     }
 
     /// An excluded player routed into a virtual sink reaches the speakers
@@ -1718,25 +1724,44 @@ mod tests {
         ]);
         let own = |pid| pid == 500;
         let targets = capture_targets(&nodes, &HashMap::new(), &[], own).unwrap();
-        assert_eq!(targets, HashMap::from([(11, "61".to_owned())]));
+        assert_eq!(
+            targets,
+            HashMap::from([(11, TargetIdentity::Serial("61".to_owned()))])
+        );
     }
 
     /// A per-app monitor fails when its stream ends (`node.dont-reconnect`):
-    /// it is reaped once the target left the graph, while a failed clock
-    /// monitor, or one whose target is still present, ends the capture.
+    /// it is reaped once the target generation left the graph, while a failed
+    /// clock monitor, or one whose original target generation is still present,
+    /// ends the capture.
     #[test]
     fn monitors_of_ended_streams_are_reaped_not_fatal() {
-        let present = |id| id == 12;
+        let s11 = TargetIdentity::Serial("110".into());
+        let s12 = TargetIdentity::Serial("120".into());
+        let s12_reused = TargetIdentity::Serial("121".into());
+        let s13 = TargetIdentity::Serial("130".into());
+        let present = |id, target: &TargetIdentity| id == 12 && target == &s12;
         assert_eq!(reaped_monitors(&[], present), Ok(vec![]));
-        assert_eq!(reaped_monitors(&[11, 13], present), Ok(vec![11, 13]));
-        assert_eq!(reaped_monitors(&[11, 12], present), Err(12));
         assert_eq!(
-            reaped_monitors(&[11, CLOCK_MONITOR], present),
+            reaped_monitors(&[(11, Some(&s11)), (13, Some(&s13))], present),
+            Ok(vec![11, 13])
+        );
+        // Same numeric node ID with a different serial is a stale generation, not live loss.
+        assert_eq!(
+            reaped_monitors(&[(12, Some(&s12_reused))], present),
+            Ok(vec![12])
+        );
+        assert_eq!(
+            reaped_monitors(&[(11, Some(&s11)), (12, Some(&s12))], present),
+            Err(12)
+        );
+        assert_eq!(
+            reaped_monitors(&[(11, Some(&s11)), (CLOCK_MONITOR, None)], present),
             Err(CLOCK_MONITOR)
         );
         // The sink monitor fails the capture even if its id were "gone".
         assert_eq!(
-            reaped_monitors(&[CLOCK_MONITOR], |_| false),
+            reaped_monitors(&[(CLOCK_MONITOR, None)], |_, _| false),
             Err(CLOCK_MONITOR)
         );
     }
@@ -1755,7 +1780,9 @@ mod tests {
         if is_bound_sink_class(Some("Stream/Input/Audio")) {
             bound_sinks.insert(16);
         }
-        let present = |id| id == 12;
+        let s11 = TargetIdentity::Serial("110".into());
+        let s12 = TargetIdentity::Serial("120".into());
+        let present = |id, target: &TargetIdentity| id == 12 && target == &s12;
 
         // Pending bind race plus both WirePlumber `-ENOENT` deliveries on a
         // dying app's monitor (stream proxy 15 and Graph's monitor proxy 16).
@@ -1764,14 +1791,14 @@ mod tests {
         note_error(&error, &bound_sinks, 15, -libc::ENOENT, "target not found");
         note_error(&error, &bound_sinks, 16, -libc::ENOENT, "target not found");
         assert!(check_segment_health(&error, 1, 1).is_ok());
-        assert_eq!(reaped_monitors(&[11], present), Ok(vec![11]));
+        assert_eq!(reaped_monitors(&[(11, Some(&s11))], present), Ok(vec![11]));
 
         // Own stream errors and output-route changes still end the segment.
         assert_eq!(
-            reaped_monitors(&[CLOCK_MONITOR], present),
+            reaped_monitors(&[(CLOCK_MONITOR, None)], present),
             Err(CLOCK_MONITOR)
         );
-        assert_eq!(reaped_monitors(&[12], present), Err(12));
+        assert_eq!(reaped_monitors(&[(12, Some(&s12))], present), Err(12));
         assert!(check_segment_health(&error, 2, 1).is_err());
 
         // Unrelated bound `Audio/Sink`, core, and other error codes fail.
@@ -1845,7 +1872,10 @@ mod tests {
             let targets =
                 capture_targets(&nodes, &HashMap::new(), &[], |pid| own.is_own(pid)).unwrap();
             own.end_revision();
-            assert_eq!(targets, HashMap::from([(12, "61".to_owned())]));
+            assert_eq!(
+                targets,
+                HashMap::from([(12, TargetIdentity::Serial("61".to_owned()))])
+            );
         }
         let sorted = |probes: &[u32]| {
             let mut probes = probes.to_vec();

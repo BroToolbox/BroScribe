@@ -108,9 +108,14 @@ fn start_worker(
     let state = State::new();
     let worker_state = state.clone();
     let (tx, rx) = mpsc::sync_channel(1);
+    let thread_name = name.to_owned();
     let thread = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            broscribe_platform::priority::raise_capture_thread(
+                &crate::native::WinProcessPriority,
+                &thread_name,
+            );
             if let Err(e) = run(worker_state.clone(), tx.clone()) {
                 let _ = tx.try_send(Err(crate::error("starting audio capture", &e)));
                 worker_state.fail(e);
