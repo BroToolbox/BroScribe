@@ -430,14 +430,16 @@ impl MeetingSearch {
                 }
                 self.recording_sessions.extend(batch.recording_sessions);
                 if !batch.snippets.is_empty() {
-                    let mut positions: std::collections::HashMap<MeetingId, usize> =
+                    let mut snippet_slots =
                         std::collections::HashMap::with_capacity(self.results.len());
-                    for (idx, hit) in self.results.iter().enumerate() {
-                        positions.entry(hit.meeting_id.clone()).or_insert(idx);
+                    for hit in &mut self.results {
+                        snippet_slots
+                            .entry(&hit.meeting_id)
+                            .or_insert(&mut hit.snippet);
                     }
                     for (id, matched) in batch.snippets {
-                        if let Some(&idx) = positions.get(&id) {
-                            self.results[idx].snippet = Some(matched.snippet.clone());
+                        if let Some(slot) = snippet_slots.get_mut(&id) {
+                            **slot = Some(matched.snippet.clone());
                         }
                         self.transcript_matches.insert(id, matched);
                     }
