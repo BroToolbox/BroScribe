@@ -1662,6 +1662,7 @@ mod tests {
             turns.push((Some(1), duration));
             let id = import_captioned_turns(&fx, "Niko Example", &turns);
             let event = ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                methods: Default::default(),
                 participant_key: "niko".into(),
                 display_name: "Niko Example".into(),
                 is_self: false,

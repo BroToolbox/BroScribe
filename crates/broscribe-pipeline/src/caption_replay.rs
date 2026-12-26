@@ -21,7 +21,6 @@ use broscribe_core::schema::{Meeting, Person, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx, cleanup, ops};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_readers::alignment::{self, CaptionNaming, RangeEmbeddings};
-use broscribe_readers::captions::folded_name;
 use broscribe_readers::{ActivityNaming, RosterMember, activity};
 
 use crate::Env;
@@ -589,9 +588,8 @@ fn drop_forgotten_with<'a, T: Clone>(
     match_person: impl Fn(&T, &'a [Person], &[RosterMember], &Meeting) -> Option<&'a Person>,
 ) -> Result<Vec<T>> {
     let mut kept = Vec::with_capacity(names.len());
-    'naming: for naming in names {
-        let mut keys: Vec<&str> = Vec::new();
-        let mut name_keys: Vec<&str> = Vec::new();
+    for naming in names {
+        let mut unlinked = None;
         let person = match participant_of(meeting, naming) {
             Some(participant) => match &participant.person_id {
                 Some(id) => match people.iter().find(|p| p.id == *id) {
@@ -612,40 +610,14 @@ fn drop_forgotten_with<'a, T: Clone>(
                 None => continue,
             },
             None => {
-                let raw_name = name_of(naming);
-                let name = folded_name(raw_name);
-                name_keys.push(raw_name);
-                keys.extend(is_self(naming).then_some("self"));
-                keys.extend(
-                    roster
-                        .iter()
-                        .filter(|r| folded_name(&r.name) == name)
-                        .filter_map(|r| r.email.as_deref()),
-                );
+                unlinked = Some((name_of(naming), is_self(naming)));
                 match_person(naming, people, roster, meeting)
             }
         };
-        if let Some(p) = person {
-            keys.push(p.id.as_str());
-            keys.extend(p.emails.iter().map(String::as_str));
-            name_keys.extend(
-                std::iter::once(&p.name)
-                    .chain(&p.aliases)
-                    .map(String::as_str),
-            );
+        if broscribe_readers::evidence::identity_is_current(lib, meeting, roster, unlinked, person)?
+        {
+            kept.push(naming.clone());
         }
-        let forgotten = |at: Option<_>| at.is_some_and(|at| at >= meeting.started_at);
-        for key in keys {
-            if forgotten(ops::forgotten_since(lib, key)?) {
-                continue 'naming;
-            }
-        }
-        for name in name_keys {
-            if forgotten(ops::name_forgotten_since(lib, name)?) {
-                continue 'naming;
-            }
-        }
-        kept.push(naming.clone());
     }
     Ok(kept)
 }
@@ -2287,6 +2259,7 @@ mod bounded_caption_tests {
 
         let speaking_events = vec![
             ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                methods: Default::default(),
                 participant_key: "carla mendes".into(),
                 display_name: "Carla Mendes".into(),
                 is_self: false,
@@ -2295,6 +2268,7 @@ mod bounded_caption_tests {
                 end_s: 5.0,
             }),
             ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                methods: Default::default(),
                 participant_key: "carla mendes".into(),
                 display_name: "Carla Mendes".into(),
                 is_self: false,
@@ -2303,6 +2277,7 @@ mod bounded_caption_tests {
                 end_s: 10.0,
             }),
             ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                methods: Default::default(),
                 participant_key: "carla mendes".into(),
                 display_name: "Carla Mendes".into(),
                 is_self: false,
@@ -2346,9 +2321,34 @@ mod bounded_caption_tests {
         assert!(spk.person_id.is_none());
         assert_eq!(spk.auto_source, Some(AutoNameSource::UiActivity));
 
+        // This fixture was recorded before reader methods were stored.
+        use broscribe_readers::{ActivityMethod, evidence::EvidenceReader};
+        let dir = lib.meeting_dir(&m_off).unwrap();
+        let explanation = EvidenceReader::new(&lib)
+            .for_meeting(&dir, &loaded)
+            .unwrap();
+        let evidence = &explanation[&spk.id];
+        assert_eq!(evidence.overlap_s, 12.);
+        assert_eq!(evidence.ranges, [[1., 5.], [6., 10.], [11., 15.]]);
+        assert_eq!(
+            evidence.cues[&ActivitySignal::Speaking],
+            [ActivityMethod::Unknown].into()
+        );
+        let mut rejected = loaded.clone();
+        rejected.speakers[0]
+            .rejected_person_ids
+            .push(existing_person_id.clone());
+        assert!(
+            EvidenceReader::new(&lib)
+                .for_meeting(&dir, &rejected)
+                .unwrap()
+                .is_empty()
+        );
+
         // 3. `SoleVisiblePresence` stays suggestion-only even in `Auto` mode and
         //    never creates new People records or UiActivity voiceprints.
         let presence_only = vec![ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+            methods: Default::default(),
             participant_key: "carla mendes".into(),
             display_name: "Carla Mendes".into(),
             is_self: false,
@@ -2433,6 +2433,34 @@ mod bounded_caption_tests {
         assert_eq!(spk.assignment, Assignment::Auto);
         assert_eq!(spk.person_id.as_ref(), Some(&existing_person_id));
         assert_eq!(spk.auto_source, Some(AutoNameSource::UiActivity));
+
+        let dir = lib.meeting_dir(&m_mixed).unwrap();
+        assert!(
+            EvidenceReader::new(&lib)
+                .for_meeting(&dir, &loaded)
+                .unwrap()
+                .contains_key(&spk.id)
+        );
+        let mut forgotten = loaded.clone();
+        for p in &mut forgotten.participants {
+            p.person_id = None;
+        }
+        assert!(
+            EvidenceReader::new(&lib)
+                .for_meeting(&dir, &forgotten)
+                .unwrap()
+                .is_empty()
+        );
+        // A syntactically valid but unverified replacement cannot supply evidence.
+        let path = dir.join("captions.jsonl");
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        assert!(
+            EvidenceReader::new(&lib)
+                .for_meeting(&dir, &loaded)
+                .unwrap()
+                .is_empty()
+        );
 
         // 6. Republish (`preserve_review`) carries `"ui_activity"` participant
         //    links (both renamed and forgotten `person_id: None`) so a user

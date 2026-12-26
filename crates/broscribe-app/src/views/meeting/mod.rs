@@ -454,11 +454,7 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                     state.person_id.as_ref().map(|p| Proposal {
                         person_id: p.clone(),
                         name: PersonLabel::receipt(people, p),
-                        score: if s.live_suggestion_lines.is_some() {
-                            None
-                        } else {
-                            state.score
-                        },
+                        score: state.score.filter(|_| s.live_suggestion_lines.is_none()),
                     })
                 }
                 Assignment::Confirmed | Assignment::None => None,
@@ -1193,6 +1189,7 @@ pub(crate) fn command_menu(
 /// Everything the view shows, read off the main thread.
 #[derive(Clone, Debug)]
 pub struct MeetingData {
+    activity: std::collections::BTreeMap<SpeakerId, broscribe_readers::evidence::ActivityEvidence>,
     /// On-disk `meeting.json` directory and file version captured during load,
     /// allowing unrelated `meetings_revision` bumps to skip re-parsing this
     /// meeting when its canonical record, audio, retention and jobs are unchanged.
@@ -1621,7 +1618,16 @@ fn load_meeting_data_inner(
     let participants = participant_chips(&meeting, &people);
     let enrichment_stale = ops::enrichment_is_stale(&meeting);
     let app_name = meeting.app.clone();
+    let activity = meeting_dir
+        .as_deref()
+        .and_then(|dir| {
+            broscribe_readers::evidence::EvidenceReader::new(lib)
+                .for_meeting(dir, &meeting)
+                .ok()
+        })
+        .unwrap_or_default();
     Ok(MeetingData {
+        activity,
         reference_voices,
         library_tags,
         app_name,
@@ -2403,6 +2409,8 @@ pub struct PlaybackStatus {
     /// Recording-relative seconds.
     pub position_s: f64,
     pub current_line: Option<usize>,
+    /// Prefer the chosen voice during overlapping speech until playback leaves its line.
+    activity_line: Option<usize>,
     /// Waiting for the playback cache; plays from here when it is ready.
     pub pending_start: Option<f64>,
     /// Whether `pending_start` should open paused once the cache is ready.
@@ -3220,7 +3228,7 @@ pub struct MeetingView {
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
     pending_generated: Option<MeetingTab>,
-    pending_time: Option<f64>,
+    pending_time: Option<(f64, Option<SpeakerId>)>,
     find_input: Entity<InputState>,
     find_open: bool,
     find_hits: Vec<usize>,
@@ -3300,6 +3308,7 @@ pub struct MeetingView {
     samples: SamplePlayback,
     /// The speaker whose samples are current and their clip.
     sample_cursor: SampleCursor,
+    activity_cursor: Option<(SpeakerId, usize)>,
     generate: Entity<GeneratePanel>,
     templates: Entity<TemplatesTab>,
     /// The Export… form while open.
@@ -3673,6 +3682,7 @@ impl MeetingView {
             last_edit: None,
             samples: SamplePlayback::default(),
             sample_cursor: SampleCursor::default(),
+            activity_cursor: None,
             undo: None,
             undo_edits: Vec::new(),
             redo_edits: Vec::new(),
@@ -4540,7 +4550,22 @@ impl MeetingView {
             self.enrichment_scroll.set_offset(place.overview);
         }
         self.ensure_slider(data.meeting.duration_s, window, cx);
-        self.playback.current_line = line_at(&data.lines, self.playback.position_s);
+        // Cache preparation reloads the meeting. Re-find the selected speech
+        // instead of retaining a row index across transcript edits.
+        let at = self.playback.position_s;
+        self.playback.activity_line = self.playback.activity_line.and_then(|ix| {
+            let previous = self.data.as_ref()?.lines.get(ix)?;
+            data.lines.iter().position(|line| {
+                line.speaker == previous.speaker
+                    && line.segment_ids == previous.segment_ids
+                    && line.start <= at
+                    && at < line.end
+            })
+        });
+        self.playback.current_line = self
+            .playback
+            .activity_line
+            .or_else(|| line_at(&data.lines, at));
         if self.transcript_invalidated && had_playback_away {
             self.playback_away_row = self
                 .playback
@@ -4762,8 +4787,8 @@ impl MeetingView {
         if first_load && self.detail_focus.is_focused(window) {
             self.detail_focus().focus(window, cx);
         }
-        if let Some(at) = self.pending_time.take() {
-            self.open_transcript_time(at, window, cx);
+        if let Some((at, speaker)) = self.pending_time.take() {
+            self.open_transcript_time(at, speaker, window, cx);
         }
         if let Some(start) = self.playback.pending_start
             && let Playable::File(path) = self.playable()
@@ -4846,25 +4871,47 @@ impl MeetingView {
         self.focus_tab(tab, window, cx);
     }
 
-    /// Shows the transcript at a time without choosing a line for it.
+    /// Activity links also select the matching voice when several lines overlap.
     pub(crate) fn open_transcript_time(
         &mut self,
         at: f64,
+        speaker: Option<SpeakerId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.set_tab(MeetingTab::Transcript, cx);
         let Some(data) = &self.data else {
-            self.pending_time = Some(at);
+            self.pending_time = Some((at, speaker));
             return;
         };
-        let index = line_at(&data.lines, at).unwrap_or(0);
-        if !self.playback.loaded && !self.playback.preparing {
+        let matched = speaker.and_then(|id| {
+            data.lines
+                .iter()
+                .rposition(|line| line.speaker == Some(id) && line.start <= at && at < line.end)
+        });
+        let index = matched.or_else(|| line_at(&data.lines, at)).unwrap_or(0);
+        self.playback.activity_line = None;
+        if speaker.is_some() {
+            // A pending keyboard scrub must not seek back after this jump.
+            self.scrub = None;
+            if at < self.duration() {
+                self.playback.finished = false;
+            }
+            self.seek(at, window, cx);
+            if let Some(ix) = matched {
+                self.playback.activity_line = Some(ix);
+                self.playback.current_line = Some(ix);
+            }
+        } else if !self.playback.loaded && !self.playback.preparing {
             // The arrow keys start from the paused position.
             self.set_position(at, false, window, cx);
         }
         self.following_transcript = false;
         if let Some(row) = self.unhidden_row(index, window, cx) {
+            if speaker.is_some() {
+                // Let the matched playback line drive selection, even before Play.
+                self.transcript_cursor = None;
+            }
             self.place_transcript().scroll_to(gpui::ListOffset {
                 item_ix: self.transcript_item(row),
                 offset_in_item: px(0.),
@@ -5052,9 +5099,20 @@ impl MeetingView {
     /// Plays from `start_s` (seconds into the recording). Formats the player
     /// cannot open wait for the playback cache, queued on first use.
     pub fn play_from(&mut self, start_s: f64, window: &mut Window, cx: &mut Context<Self>) {
+        // An explicit line or marker supersedes a previous activity selection,
+        // even if the two choices happen to start at the same instant.
+        self.playback.activity_line = None;
+        self.play_following(start_s, window, cx);
+    }
+
+    fn play_following(&mut self, start_s: f64, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.playable(), Playable::Nothing) {
             self.following_transcript = true;
-            if let Some(ix) = self.data.as_ref().and_then(|d| line_at(&d.lines, start_s)) {
+            if let Some(ix) = self
+                .playback
+                .activity_line
+                .or_else(|| self.data.as_ref().and_then(|d| line_at(&d.lines, start_s)))
+            {
                 self.reveal_transcript_line(ix);
             }
         }
@@ -5314,7 +5372,7 @@ impl MeetingView {
         } else if self.playback.loaded && self.playback.loaded_cache {
             // Some players reopen the file when resuming from pause.
             self.stop_owned_playback(cx);
-            self.play_from(self.playback.position_s, window, cx);
+            self.play_following(self.playback.position_s, window, cx);
         } else if self.playback.loaded {
             self.stop_sample(cx);
             let resumed = self.state.update(cx, |s, _| {
@@ -5341,18 +5399,21 @@ impl MeetingView {
             cx.notify();
         } else {
             let duration = self.duration();
-            let mut start = self
-                .focused_playback_position(window)
-                .unwrap_or(self.playback.position_s);
-            if duration > 0.0 && start >= duration - 0.5 {
+            let focused = self.focused_playback_position(window);
+            if focused.is_some() {
+                self.playback.activity_line = None;
+            }
+            let mut start = focused.unwrap_or(self.playback.position_s);
+            if self.playback.activity_line.is_none() && duration > 0.0 && start >= duration - 0.5 {
                 start = 0.0;
             }
-            self.play_from(start, window, cx);
+            self.play_following(start, window, cx);
         }
     }
 
     /// Moves the position; keeps playing or paused as before.
     pub fn seek(&mut self, position_s: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.playback.activity_line = None;
         if self.playback.loaded || self.playback.preparing {
             let paused = if self.playback.preparing {
                 self.playback.preparing_paused
@@ -5627,6 +5688,8 @@ impl MeetingView {
             }
             Some(PlayerState::Finished { position_s }) => {
                 self.set_position(position_s, true, window, cx);
+                // The recording can end slightly before the final transcript line.
+                self.playback.activity_line = None;
                 self.playback.playing = false;
                 self.playback.loaded = false;
                 self.playback.finished = true;
@@ -5664,10 +5727,16 @@ impl MeetingView {
         cx: &mut Context<Self>,
     ) {
         self.playback.position_s = position_s;
-        let line = self
-            .data
-            .as_ref()
-            .and_then(|d| line_at(&d.lines, position_s));
+        let line = self.data.as_ref().and_then(|d| {
+            self.playback.activity_line = self.playback.activity_line.filter(|&ix| {
+                d.lines
+                    .get(ix)
+                    .is_some_and(|l| l.start <= position_s && position_s < l.end)
+            });
+            self.playback
+                .activity_line
+                .or_else(|| line_at(&d.lines, position_s))
+        });
         if line != self.playback.current_line {
             self.playback.current_line = line;
             if follow
@@ -15164,11 +15233,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn activity_controls_open_the_selected_interval_on_the_recording_clock(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_readers::{ActivityMethod, ActivitySignal, evidence::ActivityEvidence};
+        let (view, visual, _app, _lib, _s, _dir) = open_edited_rooted(cx, |meeting, _| {
+            meeting.segments[2].start = 14.;
+            meeting.segments[2].speaker = Some(sid(1));
+            // A later start on the other track wins ordinary time-only navigation.
+            let mut overlap = meeting.segments[1].clone();
+            overlap.id = 4;
+            overlap.start = 14.5;
+            overlap.end = 15.8;
+            overlap.track = "mic".into();
+            meeting.segments.push(overlap);
+        });
+        view.update(visual, |view, cx| {
+            view.data.as_mut().unwrap().activity.insert(
+                sid(1),
+                ActivityEvidence {
+                    cues: [(
+                        ActivitySignal::Active,
+                        [ActivityMethod::Accessibility].into(),
+                    )]
+                    .into(),
+                    overlap_s: 2.,
+                    ranges: vec![[5., 6.], [15.2, 16.2]],
+                    applied_lag_s: 1.5,
+                },
+            );
+            view.transcript_cursor = Some(3);
+            view.scrub = Some(5.);
+            view.playback.finished = true;
+            view.set_tab(MeetingTab::Speakers, cx);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        click_meeting_control(visual, "activity-next-1");
+        click_meeting_control(visual, "activity-open-1");
+        view.update_in(visual, |view, window, cx| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.playback.position_s, 15.2);
+            assert!(view.scrub.is_none());
+            assert!(!view.playback.finished);
+            assert_eq!(view.active_transcript_row(), view.transcript_row(2));
+            assert_eq!(line_at(&view.data.as_ref().unwrap().lines, 15.2), Some(3));
+            assert_eq!(view.playback.current_line, Some(2));
+            let data = view.data.clone().unwrap();
+            view.apply_load(view.load_generation, Ok(data), window, cx);
+            assert_eq!(view.playback.current_line, Some(2));
+            view.set_position(15.3, true, window, cx);
+            assert_eq!(view.playback.current_line, Some(2));
+            view.play_from(14.5, window, cx);
+            assert!(view.playback.activity_line.is_none());
+            view.open_transcript_time(15.2, Some(sid(1)), window, cx);
+            view.seek(15.3, window, cx);
+            assert_eq!(view.playback.current_line, Some(3));
+        });
+    }
+
+    #[gpui::test]
     fn a_time_opens_the_transcript_there_without_choosing_a_line(cx: &mut TestAppContext) {
         let (view, visual, ..) = open_edited_rooted(cx, |_, _| {});
         view.update_in(visual, |view, window, cx| {
             view.set_tab(MeetingTab::Overview, cx);
-            view.open_transcript_time(11., window, cx);
+            view.open_transcript_time(11., None, window, cx);
             assert_eq!(view.tab(), MeetingTab::Transcript);
             assert_eq!(view.playback.position_s, 11.);
             assert_eq!(view.playback.current_line, Some(1));
@@ -15176,8 +15305,8 @@ mod tests {
             assert_eq!(view.focused_transcript_row(window), None);
             // While the meeting is still being read, the time waits.
             let data = view.data.take();
-            view.open_transcript_time(5., window, cx);
-            assert_eq!(view.pending_time, Some(5.));
+            view.open_transcript_time(5., None, window, cx);
+            assert_eq!(view.pending_time, Some((5., None)));
             view.data = data;
         });
     }

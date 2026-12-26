@@ -3033,6 +3033,12 @@ pub(crate) enum SpeakersCmd {
         #[arg(long)]
         too_short: bool,
     },
+    /// Meeting-app signals and matching speech intervals for a current name.
+    Evidence {
+        meeting: String,
+        /// S1, S2, … (a merged member's ID means its group).
+        speaker: String,
+    },
     /// The lines of a speaker worth playing to recognise the voice, best
     /// first (the app plays the same clips).
     Samples {

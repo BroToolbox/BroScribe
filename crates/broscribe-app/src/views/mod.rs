@@ -4,6 +4,7 @@
 pub mod about;
 pub mod actions;
 pub mod activity;
+mod activity_evidence;
 pub mod delete_meeting;
 pub mod dictation;
 pub mod export;

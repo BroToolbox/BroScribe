@@ -2163,90 +2163,21 @@ pub(crate) fn evidence_names(
     Ok((roster, aligner.names(&spans, reader_setup(setup))))
 }
 
-/// Self display names and aliases gathered from People and the session roster,
-/// for behavioural and label-based self exclusion during UI activity alignment.
-pub(crate) fn self_names_for(
-    people: &[schema::Person],
-    roster: &[broscribe_readers::RosterMember],
-) -> Vec<String> {
-    let mut names = Vec::new();
-    for person in people.iter().filter(|p| p.is_self) {
-        names.push(person.name.clone());
-        names.extend(person.aliases.iter().cloned());
-    }
-    for member in roster.iter().filter(|m| m.is_self) {
-        names.push(member.name.clone());
-    }
-    names
-}
+pub(crate) use broscribe_readers::evidence::self_names_for;
 
-/// Aligns verified `captions.jsonl` bytes (speaker-activity and legacy
-/// active-speaker events) against `meeting`'s diarized speaker turns.
 pub(crate) fn reader_activity_evidence_bytes(
     captions: Option<&[u8]>,
     meeting: &Meeting,
     setup: Setup,
     self_names: &[String],
 ) -> Result<Vec<broscribe_readers::ActivityNaming>> {
-    use broscribe_readers::{
-        ActivityAligner, ReaderEvent, SpeakerTurn, alignment::Track as ReaderTrack,
-    };
-    let Some(captions) = captions else {
-        return Ok(Vec::new());
-    };
-    let mut aligner = ActivityAligner::default();
-    let mut saw_activity = false;
-    let mut legacy_active = Vec::new();
-    use std::io::BufRead;
-    for line in captions.lines() {
-        let line = line.map_err(|e| Error::Schema(format!("captions: {e}")))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<ReaderEvent>(&line) else {
-            continue;
-        };
-        match event {
-            ReaderEvent::SpeakerActivity(activity) if activity.start_s <= meeting.duration_s => {
-                saw_activity = true;
-                aligner.ingest(activity);
-            }
-            ReaderEvent::ActiveSpeaker(active) if active.observed_s <= meeting.duration_s => {
-                legacy_active.push(active);
-            }
-            _ => {}
-        }
-    }
-    // Use legacy `ActiveSpeaker` events only for older journals that lack
-    // `SpeakerActivity` intervals; otherwise a multi-speaker banner such as
-    // "Ana, Marco" would be counted alongside the split per-speaker intervals.
-    if !saw_activity {
-        for active in &legacy_active {
-            aligner.ingest_legacy_active(active);
-        }
-    }
-    if aligner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let turns: Vec<SpeakerTurn> = meeting
-        .segments
-        .iter()
-        .filter_map(|s| {
-            s.speaker.map(|speaker_id| SpeakerTurn {
-                speaker_id,
-                track: if s.track == "mic" {
-                    ReaderTrack::Mic
-                } else {
-                    ReaderTrack::System
-                },
-                start_s: s.start,
-                end_s: s.end,
-            })
-        })
-        .collect();
-    Ok(aligner
-        .align(&turns, reader_setup(setup), self_names)
-        .namings)
+    Ok(broscribe_readers::evidence::align_activity(
+        captions,
+        meeting,
+        reader_setup(setup),
+        self_names,
+    )?
+    .namings)
 }
 
 fn reader_setup(setup: Setup) -> broscribe_readers::alignment::Setup {
@@ -2259,28 +2190,7 @@ fn reader_setup(setup: Setup) -> broscribe_readers::alignment::Setup {
     }
 }
 
-/// The meeting's own participant that an earlier naming from `evidence`
-/// (`captions` or `ui_activity`) linked under `name`. Its `person_id` is
-/// cleared when that person was forgotten.
-fn reader_participant<'a>(
-    meeting: &'a Meeting,
-    name: &str,
-    evidence: &str,
-) -> Option<&'a schema::Participant> {
-    use broscribe_readers::captions::folded_name;
-    let name = folded_name(name);
-    meeting.participants.iter().find(|p| {
-        p.evidence.iter().any(|e| e == evidence)
-            && p.name.as_deref().is_some_and(|n| folded_name(n) == name)
-    })
-}
-
-pub(crate) fn activity_participant<'a>(
-    meeting: &'a Meeting,
-    naming: &broscribe_readers::ActivityNaming,
-) -> Option<&'a schema::Participant> {
-    reader_participant(meeting, &naming.name, "ui_activity")
-}
+pub(crate) use broscribe_readers::evidence::{activity_participant, reader_participant};
 
 /// Self namings resolve through the self person instead.
 pub(crate) fn caption_participant<'a>(

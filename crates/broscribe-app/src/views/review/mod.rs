@@ -172,6 +172,7 @@ pub fn accept_target(item: &ReviewItem) -> Option<&PersonId> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewRow {
     pub entry: ReviewEntry,
+    activity: Option<broscribe_readers::evidence::ActivityEvidence>,
     /// The recording the samples play from; missing without one.
     pub source: Option<ClipSource>,
     /// `ops::sample_clips` of the speaker, in rank order.
@@ -546,6 +547,8 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
         .any(|entry| entry.too_short)
         .then(|| ops::ShortReviewPreview::read_using(config, &queue, &mut files));
     let dismissed_rows = ops::dismissed_speakers_using(lib, &mut files)?;
+    let mut evidence = broscribe_readers::evidence::EvidenceReader::new(lib);
+    let mut activities = HashMap::new();
     let mut loaded: HashMap<MeetingId, (Arc<Meeting>, Arc<SpeakerFence>)> = HashMap::new();
     for id in queue
         .entries
@@ -589,7 +592,21 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
             continue;
         }
         let clips = clips_by_meeting.get(&item.meeting_id);
+        let activity = meeting.and_then(|(m, _)| {
+            let voice = m.speaker(item.speaker_id)?;
+            if voice.auto_source != Some(broscribe_core::schema::AutoNameSource::UiActivity)
+                || ops::SpeakerState::of(voice).person_id.as_ref() != accept_target(item)
+            {
+                return None;
+            }
+            let (dir, _) = files.find(&item.meeting_id).ok()?;
+            activities
+                .entry(item.meeting_id.clone())
+                .or_insert_with(|| evidence.for_meeting(dir, m).unwrap_or_default())
+                .remove(&item.speaker_id)
+        });
         rows.push(ReviewRow {
+            activity,
             source: meeting.as_ref().and_then(|(m, _)| sample_source(m)),
             samples: meeting
                 .as_ref()
@@ -1080,6 +1097,7 @@ pub struct ReviewView {
     playback: SamplePlayback,
     /// The speaker whose samples are current and their clip.
     cursor: SampleCursor,
+    activity_cursor: Option<(RowKey, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1246,6 +1264,7 @@ impl ReviewView {
             latest_live_naming: None,
             playback: SamplePlayback::default(),
             cursor: SampleCursor::default(),
+            activity_cursor: None,
             _subscriptions: subscriptions,
         };
         // A list box that takes focus shows its selected row: its keys act
@@ -2669,6 +2688,45 @@ impl ReviewView {
         true
     }
 
+    fn activity_line(
+        &self,
+        ix: usize,
+        row: &ReviewRow,
+        tab_stop: bool,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        use super::activity_evidence::{self, Action};
+        let evidence = row.activity.as_ref()?;
+        let key = row.key();
+        let selected = self
+            .activity_cursor
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map_or(0, |(_, i)| *i);
+        Some(activity_evidence::line(
+            ix,
+            evidence,
+            selected,
+            tab_stop,
+            &voice_label(&row.entry.item, cx),
+            cx,
+            move |this, action, _, cx| {
+                if !this.select_in_tab(&key, cx) {
+                    return;
+                }
+                match action {
+                    Action::Select(i) => {
+                        this.activity_cursor = Some((key.clone(), i));
+                        cx.notify();
+                    }
+                    Action::Open(at) => this.state.update(cx, |state, cx| {
+                        state.open_meeting_at_time(key.0.clone(), at, Some(key.1), cx)
+                    }),
+                }
+            },
+        ))
+    }
+
     fn open_meeting(&mut self, key: &RowKey, cx: &mut Context<Self>) {
         if self.select_in_tab(key, cx) {
             self.state
@@ -3259,6 +3317,59 @@ mod tests {
                 meeting: Some(meeting)
             }
         );
+    }
+
+    #[gpui::test]
+    fn review_opens_verified_activity_at_the_matched_speech(cx: &mut TestAppContext) {
+        use broscribe_core::ledger::{self, Kind, Owner, Store};
+        let (window, app, _lib, s, _dir) = open_review_with(cx, |lib, s| {
+            lib.write(|tx| {
+                let mut m = tx.load_meeting(&s.meeting)?;
+                m.speakers.retain(|voice| voice.id == sid(2));
+                m.speakers[0].auto_source =
+                    Some(broscribe_core::schema::AutoNameSource::UiActivity);
+                m.segments = vec![seg(1, 2, 10.7, 20.7, "Synthetic turn")];
+                tx.save_meeting(&m)?;
+                broscribe_core::index::Index::rebuild(tx)?;
+                Ok(())
+            })
+            .unwrap();
+            let path = lib.meeting_dir(&s.meeting).unwrap().join("captions.jsonl");
+            let body = r#"{"type":"speaker_activity","data":{"display_name":"José Pereira","participant_key":"jose pereira","is_self":false,"signal":"speaking","start_s":10.7,"end_s":20.7}}"#;
+            std::fs::write(&path, body).unwrap();
+            Store::library(lib.root())
+                .record_mark(
+                    &Owner::Meeting(s.meeting.clone()),
+                    &path,
+                    Kind::Sidecar,
+                    ledger::full_bytes_mark(body.as_bytes()),
+                )
+                .unwrap();
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = opened.clone();
+        let _events = visual.update(|_, cx| {
+            cx.subscribe(&app, move |_, event: &crate::state::AppEvent, _| {
+                if let crate::state::AppEvent::OpenMeetingTime { id, at, speaker } = event {
+                    *seen.borrow_mut() = Some((id.clone(), *at, *speaker));
+                }
+            })
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.name.contains("speaking indicator (unknown method)"))
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.to_lowercase().contains("voice similarity"))
+        );
+        kit::dialog_gate::click(&mut visual, "activity-open-0", gpui::Role::Button);
+        assert_eq!(*opened.borrow(), Some((s.meeting, 10.7, Some(sid(2)))));
     }
 
     #[gpui::test]

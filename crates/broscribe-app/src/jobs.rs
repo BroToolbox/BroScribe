@@ -3083,6 +3083,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
         "speakers",
         &[
             "review",
+            "evidence",
             "samples",
             "dismiss",
             "dismiss-short",

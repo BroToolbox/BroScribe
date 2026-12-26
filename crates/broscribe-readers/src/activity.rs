@@ -14,7 +14,9 @@ use broscribe_core::schema::{
 use broscribe_core::{MeetingId, PersonId, SpeakerId};
 
 use crate::alignment::{RangeEmbeddings, Setup, Track};
-use crate::{ActiveSpeakerEvent, ActivitySignal, RosterMember, SpeakerActivityEvent};
+use crate::{
+    ActiveSpeakerEvent, ActivityMethod, ActivitySignal, RosterMember, SpeakerActivityEvent,
+};
 
 /// Hysteresis hold for `speaking` and `active` intervals (seconds). Exceeds
 /// `ReaderHost::HEARTBEAT_S` (1.5 s, ~2.0 s effective on a 1 Hz tick) plus
@@ -70,18 +72,33 @@ const MIN_REMOTE_SPEECH_FRACTION: f64 = 0.50;
 const SELF_PRONOUNS: &[&str] = &["you", "me", "voce", "eu", "vous", "moi", "ich"];
 
 /// One participant observed in a single readable UI snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SampleParticipant {
     pub display_name: String,
     pub is_self: bool,
     pub speaking: bool,
     pub active: bool,
     pub muted: bool,
+    /// Only true when a missing accessibility label was actually filled by OCR.
+    pub ocr_name: bool,
+    /// A visual badge supplied the cue when accessibility did not.
+    pub visual_speaking: bool,
+}
+
+#[derive(Default)]
+struct ObservedParticipant {
+    display_name: String,
+    is_self: bool,
+    muted: bool,
+    present: BTreeSet<ActivityMethod>,
+    speaking: BTreeSet<ActivityMethod>,
+    active: BTreeSet<ActivityMethod>,
 }
 
 #[derive(Clone, Debug)]
 struct OpenInterval {
     display_name: String,
+    methods: BTreeSet<ActivityMethod>,
     is_self: bool,
     start_s: f64,
     last_seen_s: f64,
@@ -209,7 +226,7 @@ impl IntervalBuilder {
         // combining flags additively and suppressing speaking/active when muted.
         // Generic/rejected non-self names still count as anonymous remote
         // occupants so sole-visible presence never fires erroneously.
-        let mut by_key: BTreeMap<String, SampleParticipant> = BTreeMap::new();
+        let mut by_key: BTreeMap<String, ObservedParticipant> = BTreeMap::new();
         let mut anon_remote = anonymous_remote_count;
         for p in participants {
             let explicit_self = p.is_self || has_self_tag(&p.display_name);
@@ -223,21 +240,28 @@ impl IntervalBuilder {
             if key.is_empty() {
                 continue;
             }
-            let entry = by_key.entry(key).or_insert_with(|| SampleParticipant {
+            let entry = by_key.entry(key).or_insert_with(|| ObservedParticipant {
                 display_name: clean,
-                is_self: explicit_self,
-                speaking: false,
-                active: false,
-                muted: p.muted,
+                ..Default::default()
             });
             entry.is_self |= explicit_self;
             entry.muted |= p.muted;
-            if !entry.muted {
-                entry.speaking |= p.speaking;
-                entry.active |= p.active;
+            let label = if p.ocr_name {
+                ActivityMethod::OcrName
             } else {
-                entry.speaking = false;
-                entry.active = false;
+                ActivityMethod::Accessibility
+            };
+            entry.present.extend([label, ActivityMethod::Accessibility]);
+            if p.speaking {
+                let cue = if p.visual_speaking {
+                    ActivityMethod::VisualIndicator
+                } else {
+                    ActivityMethod::Accessibility
+                };
+                entry.speaking.extend([label, cue]);
+            }
+            if p.active {
+                entry.active.extend([label, ActivityMethod::Accessibility]);
             }
         }
 
@@ -257,7 +281,7 @@ impl IntervalBuilder {
             }
             if !p.is_self {
                 has_remote_present = true;
-                if p.speaking || p.active {
+                if !p.muted && (!p.speaking.is_empty() || !p.active.is_empty()) {
                     self.saw_remote_activity = true;
                     self.silent_warning = false;
                 }
@@ -296,12 +320,14 @@ impl IntervalBuilder {
         let credits = &self.roster_credit_s;
 
         // Helper to open, split after long gap, or extend an interval,
-        // emitting only on initial credit/open or coarse checkpoint spacing.
+        // emitting on opening, coarse checkpoints or a new method within
+        // an already published interval.
         let mut touch = |signal: ActivitySignal,
                          key: String,
                          display_name: &str,
                          is_self: bool,
-                         credited: bool| {
+                         credited: bool,
+                         methods: &BTreeSet<ActivityMethod>| {
             let id = (signal, key.clone());
             seen_signals.insert(id.clone());
             let hold = Self::hold_for(signal);
@@ -318,23 +344,34 @@ impl IntervalBuilder {
             }
             let interval = open.entry(id).or_insert_with(|| OpenInterval {
                 display_name: display_name.to_owned(),
+                methods: BTreeSet::new(),
                 is_self,
                 start_s: observed_s,
                 last_seen_s: observed_s,
                 last_emitted_end_s: None,
             });
             interval.is_self |= is_self;
+            let previous_methods = interval.methods.len();
+            interval.methods.extend(methods);
             interval.last_seen_s = interval.last_seen_s.max(observed_s);
             let end_s = interval.last_seen_s.max(interval.start_s + 0.5 * hold);
             let due = match interval.last_emitted_end_s {
                 None => credited,
-                Some(prev) => credited && (end_s - prev) >= checkpoint,
+                // Stop and pause may drop the reader without a closing sample.
+                // Publish extra provenance for time already on disk immediately,
+                // without moving the next checkpoint or extending the interval.
+                Some(prev) => {
+                    credited
+                        && ((end_s - prev) >= checkpoint
+                            || (end_s <= prev && interval.methods.len() > previous_methods))
+                }
             };
             if due {
                 interval.last_emitted_end_s = Some(end_s);
                 events.push(SpeakerActivityEvent {
                     participant_key: key,
                     display_name: interval.display_name.clone(),
+                    methods: interval.methods.clone(),
                     is_self: interval.is_self,
                     signal,
                     start_s: interval.start_s,
@@ -352,31 +389,41 @@ impl IntervalBuilder {
                     &p.display_name,
                     p.is_self,
                     credited,
+                    &p.present,
                 );
             }
-            if p.speaking && !p.muted {
+            if !p.speaking.is_empty() && !p.muted {
                 touch(
                     ActivitySignal::Speaking,
                     key.clone(),
                     &p.display_name,
                     p.is_self,
                     true,
+                    &p.speaking,
                 );
             }
-            if p.active && !p.muted {
+            if !p.active.is_empty() && !p.muted {
                 touch(
                     ActivitySignal::Active,
                     key.clone(),
                     &p.display_name,
                     p.is_self,
                     true,
+                    &p.active,
                 );
             }
         }
         // Record anonymous remote occupants on complete snapshots so
         // `sole_visible_intervals` sees them as co-occupants.
         for (key, credited) in anon_keys {
-            touch(ActivitySignal::Present, key, "", false, credited);
+            touch(
+                ActivitySignal::Present,
+                key,
+                "",
+                false,
+                credited,
+                &BTreeSet::new(),
+            );
         }
 
         // Close intervals that have gone unseen longer than their hold window.
@@ -439,6 +486,7 @@ impl IntervalBuilder {
         Some(SpeakerActivityEvent {
             participant_key: key,
             display_name: iv.display_name,
+            methods: iv.methods,
             is_self: iv.is_self,
             signal,
             start_s: iv.start_s,
@@ -471,12 +519,14 @@ pub struct ActivityNaming {
     pub speaker_id: SpeakerId,
     pub name: String,
     pub source: ActivitySource,
+    /// Only signals that intersected this speaker, and the methods behind them.
+    pub cues: BTreeMap<ActivitySignal, BTreeSet<ActivityMethod>>,
     /// Total overlapping seconds with the winning participant.
     pub overlap_s: f64,
     /// Share of all overlapping UI seconds (`winner / total`, in `0.0..=1.0`).
     pub dominance: f64,
     /// Exact remote speech ranges of this cluster that overlapped the winner.
-    pub ranges: Vec<[f32; 2]>,
+    pub ranges: Vec<[f64; 2]>,
 }
 
 /// Full output of [`ActivityAligner::align`].
@@ -492,9 +542,17 @@ pub struct ActivityAlignment {
 
 #[derive(Clone, Debug)]
 struct StoredInterval {
+    methods: BTreeSet<ActivityMethod>,
     participant_key: String,
     start_s: f64,
     end_s: f64,
+}
+
+fn adjusted_activity(start: f64, end: f64, lag: f64) -> (f64, f64) {
+    (
+        (start - PAD_BEFORE_S - lag).max(0.0),
+        (end + PAD_AFTER_S - lag).max(0.0),
+    )
 }
 
 /// Aligns UI speaking/active/presence intervals with diarized speaker turns.
@@ -517,7 +575,7 @@ impl ActivityAligner {
 
     /// Ingests one [`SpeakerActivityEvent`], validating timestamps, caps, and
     /// extending open-interval updates in place.
-    pub fn ingest(&mut self, event: SpeakerActivityEvent) {
+    pub fn ingest(&mut self, mut event: SpeakerActivityEvent) {
         if !event.start_s.is_finite()
             || !event.end_s.is_finite()
             || event.start_s < 0.0
@@ -525,6 +583,9 @@ impl ActivityAligner {
             || (event.end_s - event.start_s) > MAX_INTERVAL_DURATION_S
         {
             return;
+        }
+        if event.methods.is_empty() {
+            event.methods.insert(ActivityMethod::Unknown);
         }
         // Anonymous remote occupant presence markers keep co-occupant counts
         // honest without ever entering `display_names` or naming anyone.
@@ -535,12 +596,14 @@ impl ActivityAligner {
             let id = (event.participant_key.clone(), start_ms);
             if let Some(existing) = self.presence.get_mut(&id) {
                 existing.end_s = existing.end_s.max(event.end_s);
+                existing.methods.extend(event.methods);
                 return;
             }
             if self.presence.len() < MAX_PRESENCE_INTERVALS {
                 self.presence.insert(
                     id,
                     StoredInterval {
+                        methods: event.methods,
                         participant_key: event.participant_key,
                         start_s: event.start_s,
                         end_s: event.end_s,
@@ -565,10 +628,12 @@ impl ActivityAligner {
                 let id = (anon_key.clone(), start_ms);
                 if let Some(existing) = self.presence.get_mut(&id) {
                     existing.end_s = existing.end_s.max(event.end_s);
+                    existing.methods.extend(event.methods);
                 } else if self.presence.len() < MAX_PRESENCE_INTERVALS {
                     self.presence.insert(
                         id,
                         StoredInterval {
+                            methods: event.methods,
                             participant_key: anon_key,
                             start_s: event.start_s,
                             end_s: event.end_s,
@@ -595,6 +660,7 @@ impl ActivityAligner {
                 let id = (event.signal, key.clone(), start_ms);
                 if let Some(existing) = self.activity.get_mut(&id) {
                     existing.end_s = existing.end_s.max(event.end_s);
+                    existing.methods.extend(event.methods);
                     return;
                 }
                 if self.activity.len() >= MAX_ACTIVITY_INTERVALS {
@@ -604,6 +670,7 @@ impl ActivityAligner {
                 self.activity.insert(
                     id,
                     StoredInterval {
+                        methods: event.methods,
                         participant_key: key,
                         start_s: event.start_s,
                         end_s: event.end_s,
@@ -614,6 +681,7 @@ impl ActivityAligner {
                 let id = (key.clone(), start_ms);
                 if let Some(existing) = self.presence.get_mut(&id) {
                     existing.end_s = existing.end_s.max(event.end_s);
+                    existing.methods.extend(event.methods);
                     return;
                 }
                 if self.presence.len() >= MAX_PRESENCE_INTERVALS {
@@ -623,6 +691,7 @@ impl ActivityAligner {
                 self.presence.insert(
                     id,
                     StoredInterval {
+                        methods: event.methods,
                         participant_key: key,
                         start_s: event.start_s,
                         end_s: event.end_s,
@@ -639,6 +708,7 @@ impl ActivityAligner {
             return;
         }
         self.ingest(SpeakerActivityEvent {
+            methods: Default::default(),
             participant_key: IntervalBuilder::participant_key(&event.speaker_name),
             display_name: event.speaker_name.clone(),
             is_self: false,
@@ -646,6 +716,41 @@ impl ActivityAligner {
             start_s: event.observed_s,
             end_s: event.observed_s + 1.5,
         });
+    }
+
+    /// Restrict provenance to the winning participant and the actual agreed
+    /// ranges. Presence is unshifted, as in the sole-visible vote.
+    fn cues_for(
+        &self,
+        key: &str,
+        agreed: &[(f64, f64)],
+        source: ActivitySource,
+        lag: f64,
+    ) -> BTreeMap<ActivitySignal, BTreeSet<ActivityMethod>> {
+        let mut cues = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut include = |signal, iv: &StoredInterval, (start, end): (f64, f64)| {
+            let i = agreed.partition_point(|&(_, b)| b <= start);
+            if end > start && agreed.get(i).is_some_and(|&(a, _)| a < end) {
+                cues.entry(signal).or_default().extend(&iv.methods);
+            }
+        };
+        match source {
+            ActivitySource::SpeakingIndicator => {
+                for signal in [ActivitySignal::Speaking, ActivitySignal::Active] {
+                    let id = |time| (signal, key.to_owned(), time);
+                    for (_, iv) in self.activity.range(id(i64::MIN)..=id(i64::MAX)) {
+                        include(signal, iv, adjusted_activity(iv.start_s, iv.end_s, lag));
+                    }
+                }
+            }
+            ActivitySource::SoleVisiblePresence => {
+                let id = |time| (key.to_owned(), time);
+                for (_, iv) in self.presence.range(id(i64::MIN)..=id(i64::MAX)) {
+                    include(ActivitySignal::Present, iv, (iv.start_s, iv.end_s));
+                }
+            }
+        }
+        cues
     }
 
     /// Aligns ingested UI intervals against diarized `turns`.
@@ -757,8 +862,7 @@ impl ActivityAligner {
                 let shifted = ivs
                     .iter()
                     .filter_map(|&(a, b)| {
-                        let start = (a - PAD_BEFORE_S - calibrated_lag_s).max(0.0);
-                        let end = (b + PAD_AFTER_S - calibrated_lag_s).max(0.0);
+                        let (start, end) = adjusted_activity(a, b, calibrated_lag_s);
                         (end > start).then_some((start, end))
                     })
                     .collect();
@@ -804,13 +908,15 @@ impl ActivityAligner {
                     .and_then(|n| clean_ui_speaker_name(n))
                 {
                     let agreed = intersect_intervals(remote, &padded_activity[winner_key]);
+                    let source = ActivitySource::SpeakingIndicator;
                     namings.push(ActivityNaming {
                         speaker_id,
                         name: display_name,
-                        source: ActivitySource::SpeakingIndicator,
+                        source,
+                        cues: self.cues_for(winner_key, &agreed, source, calibrated_lag_s),
                         overlap_s: winner_s,
                         dominance,
-                        ranges: to_f32_ranges(&agreed),
+                        ranges: agreed.into_iter().map(Into::into).collect(),
                     });
                 }
             }
@@ -855,16 +961,18 @@ impl ActivityAligner {
                             .and_then(|n| clean_ui_speaker_name(n))
                     {
                         let agreed = intersect_intervals(remote, &sole_visible[winner_key]);
+                        let source = ActivitySource::SoleVisiblePresence;
                         candidates_by_key
                             .entry(winner_key)
                             .or_default()
                             .push(ActivityNaming {
                                 speaker_id,
                                 name: display_name,
-                                source: ActivitySource::SoleVisiblePresence,
+                                source,
+                                cues: self.cues_for(winner_key, &agreed, source, calibrated_lag_s),
                                 overlap_s: winner_s,
                                 dominance,
-                                ranges: to_f32_ranges(&agreed),
+                                ranges: agreed.into_iter().map(Into::into).collect(),
                             });
                     }
                 }
@@ -1062,13 +1170,6 @@ fn subtract_intervals(base: &[(f64, f64)], remove: &[(f64, f64)]) -> Vec<(f64, f
     out
 }
 
-fn to_f32_ranges(intervals: &[(f64, f64)]) -> Vec<[f32; 2]> {
-    intervals
-        .iter()
-        .map(|&(a, b)| [a as f32, b as f32])
-        .collect()
-}
-
 fn normalize_local_part(text: &str) -> String {
     fold_search_text(text)
         .chars()
@@ -1217,7 +1318,14 @@ pub fn apply_activity_naming(
 
 /// Clean speech ranges of `speaker` that agreed with `naming`.
 pub fn agreed_clean_ranges(speaker: &Speaker, naming: &ActivityNaming) -> Vec<[f32; 2]> {
-    crate::alignment::intersect_clean_ranges(speaker, &naming.ranges, false)
+    // Only the voiceprint path uses f32. Navigation needs the exact f64
+    // start, otherwise rounding down can select the preceding line.
+    let ranges: Vec<_> = naming
+        .ranges
+        .iter()
+        .map(|&[a, b]| [a as f32, b as f32])
+        .collect();
+    crate::alignment::intersect_clean_ranges(speaker, &ranges, false)
 }
 
 /// Enrolls a weak [`VoiceprintKind::UiActivity`] sample for an accepted
@@ -1283,6 +1391,7 @@ mod tests {
         is_self: bool,
     ) -> SpeakerActivityEvent {
         SpeakerActivityEvent {
+            methods: Default::default(),
             participant_key: IntervalBuilder::participant_key(name),
             display_name: name.into(),
             is_self,
@@ -1300,16 +1409,14 @@ mod tests {
                 display_name: "Ana Silva (External)".into(),
                 is_self: false,
                 speaking: true,
-                active: false,
                 muted,
+                ..Default::default()
             }]
         };
         let idle = vec![SampleParticipant {
             display_name: "Ana Silva".into(),
             is_self: false,
-            speaking: false,
-            active: false,
-            muted: false,
+            ..Default::default()
         }];
 
         // Starts speaking at t=1.0; brief dropout at t=1.4 (< 0.6s hold) keeps
@@ -1367,6 +1474,26 @@ mod tests {
         let _ = builder.observe(14.0, false, &[]);
         assert!(builder.open.is_empty());
 
+        // A method can change within the minimum hold without moving
+        // the end. A stop may follow immediately, without a closing sample.
+        let mut visual = speaking(false);
+        visual[0].visual_speaking = true;
+        let _ = builder.observe(16., true, &visual);
+        visual[0].ocr_name = true;
+        let changed = builder.observe(17., true, &visual);
+        assert!(changed.iter().any(|e| {
+            e.signal == ActivitySignal::Speaking
+                && e.start_s == 16.
+                && e.end_s == 17.5
+                && e.methods
+                    == [
+                        ActivityMethod::Accessibility,
+                        ActivityMethod::OcrName,
+                        ActivityMethod::VisualIndicator,
+                    ]
+                    .into()
+        }));
+
         // Separate builder with roster only for 185s triggers silent warning.
         let mut silent = IntervalBuilder::default();
         let _ = silent.observe(0.0, true, &idle);
@@ -1416,14 +1543,20 @@ mod tests {
         // 70 seconds of remote speech from speaker 1, UI delayed by +1.5s.
         for i in 0..7 {
             let start = 10.0 + (i as f64) * 15.0;
-            aligner.ingest(ev(
+            let mut cue = ev(
                 "Marco Costa",
                 ActivitySignal::Speaking,
                 start + 1.5,
                 start + 11.5,
                 false,
-            ));
+            );
+            cue.methods.insert(ActivityMethod::Accessibility);
+            aligner.ingest(cue);
         }
+        // The same participant had a visual highlight outside the agreed speech.
+        let mut unrelated = ev("Marco Costa", ActivitySignal::Active, 140.0, 141.0, false);
+        unrelated.methods.insert(ActivityMethod::VisualIndicator);
+        aligner.ingest(unrelated);
         // Local user's UI tile (without is_self flag!) overlaps mic speech for 12s.
         aligner.ingest(ev(
             "Local Host",
@@ -1441,7 +1574,19 @@ mod tests {
         turns.push(turn(9, Track::Mic, 120.0, 132.0));
 
         let res = aligner.align(&turns, Setup::Headphones, &[]);
-        assert!(res.calibrated_lag_s >= 1.0, "lag={}", res.calibrated_lag_s);
+        assert_eq!(res.calibrated_lag_s, 1.5);
+        let naming = &res.namings[0];
+        assert_eq!(naming.ranges.len(), 7);
+        assert_eq!(naming.ranges[0], [10., 20.]);
+        assert_eq!(naming.ranges[6], [100., 110.]);
+        assert_eq!(naming.overlap_s, 70.);
+        assert_eq!(
+            naming.cues,
+            BTreeMap::from([(
+                ActivitySignal::Speaking,
+                BTreeSet::from([ActivityMethod::Accessibility])
+            )])
+        );
         assert!(res.self_keys.contains("local host"));
         assert_eq!(res.namings.len(), 1);
         assert_eq!(res.namings[0].name, "Marco Costa");
@@ -1460,6 +1605,14 @@ mod tests {
         assert_eq!(res.namings.len(), 1);
         assert_eq!(res.namings[0].name, "Elena Vance");
         assert_eq!(res.namings[0].source, ActivitySource::SoleVisiblePresence);
+        assert_eq!(res.namings[0].ranges, [[2., 15.]]);
+        assert_eq!(
+            res.namings[0].cues,
+            BTreeMap::from([(
+                ActivitySignal::Present,
+                BTreeSet::from([ActivityMethod::Unknown])
+            )])
+        );
 
         // Two distinct remote speakers overlapping one sole-visible participant
         // must NOT both get named as Elena (exclusivity guard).
@@ -1517,6 +1670,7 @@ mod tests {
             speaker_id: sid(1),
             name: "Daria Solis".into(),
             source: ActivitySource::SpeakingIndicator,
+            cues: BTreeMap::new(),
             overlap_s: 12.0,
             dominance: 0.95,
             ranges: vec![[0.0, 12.0]],

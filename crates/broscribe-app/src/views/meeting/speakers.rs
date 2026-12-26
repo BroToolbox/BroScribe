@@ -1347,6 +1347,33 @@ impl MeetingView {
             })
             .children(samples.status(("speaker-sample-status", id), &self.samples, cx))
             .children(samples.line(("speaker-sample-line", id), &self.sample_cursor, cx))
+            .children(data.activity.get(&speaker).map(|evidence| {
+                use crate::views::activity_evidence::{self, Action};
+                let interval = self
+                    .activity_cursor
+                    .filter(|(s, _)| *s == speaker)
+                    .map_or(0, |(_, i)| i);
+                activity_evidence::line(
+                    id,
+                    evidence,
+                    interval,
+                    selected,
+                    label,
+                    cx,
+                    move |this, action, window, cx| {
+                        this.select_speaker(speaker, cx);
+                        match action {
+                            Action::Select(i) => {
+                                this.activity_cursor = Some((speaker, i));
+                                cx.notify();
+                            }
+                            Action::Open(at) => {
+                                this.open_transcript_time(at, Some(speaker), window, cx);
+                            }
+                        }
+                    },
+                )
+            }))
             .when(!self.voice_review_owns_status(speaker), |row| {
                 row.children(self.naming_edit_line(
                     EditTarget::Speaker(speaker),

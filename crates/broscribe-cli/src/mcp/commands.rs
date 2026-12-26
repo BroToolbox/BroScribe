@@ -143,7 +143,8 @@ fn check_command(command: &Command) -> Result<()> {
                 )
             }
             | Command::Speakers {
-                action: SpeakersCmd::Merge { .. }
+                action: SpeakersCmd::Evidence { .. }
+                    | SpeakersCmd::Merge { .. }
                     | SpeakersCmd::Unmerge { .. }
                     | SpeakersCmd::NotSame { .. }
             }
@@ -478,6 +479,7 @@ mod tests {
             &["people", "merge", "--spec-stdin"],
             &["people", "merge", "--resume"],
             &["people", "edit", "synthetic", "--notes-file", "./notes.txt"],
+            &["speakers", "evidence", "m-000001", "S1"],
             &["speakers", "merge", "m-000001", "S1", "S2"],
             &["speakers", "unmerge", "m-000001", "S1"],
             &["speakers", "not-same", "m-000001", "S1", "S2"],

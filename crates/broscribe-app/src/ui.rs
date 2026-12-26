@@ -677,14 +677,15 @@ impl MainWindow {
                             });
                         }
                     }
-                    if let crate::state::AppEvent::OpenMeetingTime { id, at } = event {
+                    if let crate::state::AppEvent::OpenMeetingTime { id, at, speaker } = event {
                         this.sync_sidebar_targets(cx);
                         this.sync_route(window, cx);
                         if let Some((shown, meeting)) = &this.meeting
                             && shown == id
                         {
-                            meeting
-                                .update(cx, |view, cx| view.open_transcript_time(*at, window, cx));
+                            meeting.update(cx, |view, cx| {
+                                view.open_transcript_time(*at, *speaker, window, cx)
+                            });
                         }
                     }
                     if let crate::state::AppEvent::PreviewPeopleMerge(pair) = event {

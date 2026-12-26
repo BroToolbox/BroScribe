@@ -1411,6 +1411,12 @@ impl Speaker {
         }
     }
 
+    /// Activity suggestions internally rank by time overlap. It is not a
+    /// voice similarity score and must not be presented as one.
+    pub fn voice_score(&self, score: Option<f32>) -> Option<f32> {
+        score.filter(|_| self.auto_source != Some(AutoNameSource::UiActivity))
+    }
+
     /// The person this speaker is named as (`confirmed` or `auto`), if any.
     pub fn named_person(&self) -> Option<&PersonId> {
         match self.assignment {

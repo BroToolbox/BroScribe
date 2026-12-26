@@ -359,6 +359,12 @@ impl ReviewView {
             dismissed: false,
         };
         let row_conflict = row.conflict_text(cx);
+        let activity = self.activity_line(
+            ix,
+            row,
+            self.waiting_tab_row(ix >= self.primary_len) == Some(ix),
+            cx,
+        );
         let row = self.render_row(
             &common,
             div().flex().flex_wrap().items_center().gap_2().map(|line| {
@@ -399,6 +405,7 @@ impl ReviewView {
             crate::ui::text_line(("review-live-origin", ix), Role::Label, text)
                 .text_role(TextRole::Caption)
         }))
+        .children(activity)
         .children(row_conflict.map(|text| {
             crate::ui::text_line(("review-speaker-conflict", ix), Role::Label, text)
                 .text_role(TextRole::Caption)

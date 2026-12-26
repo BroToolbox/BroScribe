@@ -11903,6 +11903,106 @@ fn providers_test_of_an_embedding_provider_names_the_model_the_server_reported()
     );
 }
 
+#[test]
+fn meeting_app_evidence_reports_only_coincident_intervals_and_methods() {
+    use broscribe_core::ledger::{self, Kind, Owner, Store};
+    use broscribe_core::schema::{
+        Assignment, AutoNameSource, GroupOrigin, Person, SpeakerGroup, Suggestion,
+    };
+    let f = Fixture::new();
+    let id = import_one(&f, "activity.wav");
+    let args = ["speakers", "evidence", &id, "S2"];
+    assert_eq!(f.json(&args)["activity"], Value::Null);
+    let lib = f.library();
+    let mid = MeetingId::parse(&id).unwrap();
+    let person = Person::new(lib.new_person_id(), "Riley Synthetic");
+    let other = Person::new(lib.new_person_id(), "Other Synthetic");
+    lib.write(|tx| {
+        tx.save_person(&other)?;
+        tx.save_person(&person)?;
+        let mut m = tx.load_meeting(&mid)?;
+        let s = &mut m.speakers[0];
+        s.assignment = Assignment::Suggested;
+        s.auto_source = Some(AutoNameSource::UiActivity);
+        s.suggestion = Some(Suggestion {
+            person_id: person.id.clone(),
+            score: 0.93,
+        });
+        // Neither fragment can win alone. Only their automatic group
+        // passes the eight-second minimum, including via member redirection.
+        let kept = s.id;
+        let member = m.speakers[1].id;
+        m.speaker_groups = vec![SpeakerGroup::new(
+            kept,
+            [member],
+            GroupOrigin::Auto { score: 0.96 },
+        )];
+        m.segments.truncate(2);
+        for (i, (voice, turn)) in m.speakers.iter_mut().zip(&mut m.segments).enumerate() {
+            voice.track = "system".into();
+            voice.talk_s = 4.5;
+            turn.track = "system".into();
+            turn.speaker = Some(voice.id);
+            turn.start = 0.5 + 4.5 * i as f64;
+            turn.end = turn.start + 4.5;
+        }
+        tx.save_meeting(&m)?;
+        broscribe_core::index::Index::rebuild(tx)?;
+        Ok(())
+    })
+    .unwrap();
+    let review = f.json(&["speakers", "review"]);
+    let entry = review["speakers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["speaker_id"] == "S1")
+        .unwrap();
+    assert_eq!(entry["suggested_name"], "Riley Synthetic");
+    assert!(entry["suggested_score"].is_null());
+    let shown = f.json(&["show", &id]);
+    assert_eq!(
+        shown["speakers"][0]["suggestion"]["name"],
+        "Riley Synthetic"
+    );
+    assert!(shown["speakers"][0]["suggestion"]["score"].is_null());
+    let (_, text, _) = f.run(&["show", &id]);
+    assert!(text.contains("suggestion: Riley Synthetic") && !text.contains("(0.93)"));
+    let path = lib.meeting_dir(&mid).unwrap().join("captions.jsonl");
+    let body = br#"{"type":"speaker_activity","data":{"display_name":"Riley Synthetic","participant_key":"riley synthetic","is_self":false,"signal":"active","methods":["accessibility","future_method"],"start_s":0.5,"end_s":9.5}}"#;
+    std::fs::write(&path, body).unwrap();
+    Store::library(lib.root())
+        .record_mark(
+            &Owner::Meeting(mid),
+            &path,
+            Kind::Sidecar,
+            ledger::full_bytes_mark(body),
+        )
+        .unwrap();
+    let result = f.json(&args);
+    assert_eq!(result["redirected_from"], "S2");
+    assert_eq!(result["speaker_id"], "S1");
+    assert_eq!(
+        result["activity"],
+        serde_json::json!({
+            "cues":{"active":["accessibility","unknown"]},
+            "overlap_s":9.0, "ranges":[[0.5,9.5]], "applied_lag_s":0.0
+        })
+    );
+    assert!(!result.to_string().contains("Riley"));
+    let (code, text, error) = f.run(&args);
+    assert_eq!(code, 0, "{error}");
+    assert!(text.contains("0.500–9.500") && !text.contains("Riley"));
+    assert!(text.contains("Speaker highlight: accessibility, unknown method"));
+    // Rejecting another person keeps the suggestion, without turning its
+    // temporal dominance into voice similarity.
+    let rejected = f.json(&["speakers", "reject", &id, "S1", other.id.as_str()]);
+    assert_eq!(rejected["after"]["person_id"], person.id.as_str());
+    assert_eq!(rejected["after"]["score"], Value::Null);
+    std::fs::write(path.with_file_name("roster.json"), b"unverified").unwrap();
+    assert!(f.json(&args)["activity"].is_null());
+}
+
 /// "Can't tell" from the terminal: every unresolved speaker dismissed
 /// leaves no false "all resolved": the empty state counts the dismissed.
 #[test]
