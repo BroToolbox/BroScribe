@@ -79,7 +79,7 @@ use crate::audio::{
     KeptSamples, Samples as _, TARGET_RATE, decode_meeting_ranges, decode_meeting_track,
 };
 use crate::batch::{
-    AccountingError, job_batch_active, job_deferred_in_batch, resume_batches_for_worker,
+    AccountingError, fail_abandoned_manifest_job, job_batch_active, resume_batches_for_worker,
 };
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
@@ -1692,39 +1692,29 @@ fn manifest_jobs(
                     Ok(j) if j.state == JobState::Failed => {
                         if j.failure_attempt_after(job).is_some() {
                             Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
-                        } else if !resumed.failed_by_job.contains_key(&job.id) {
-                            match job_deferred_in_batch(
-                                queue,
-                                env.lib,
-                                env.probe,
-                                &job.id,
-                                &resumed.stale_only_batches,
-                            ) {
-                                // Unchanged pre-existing failure on a job that
-                                // an active, non-stale batch still expects to
-                                // process (e.g., waiting on a held sibling).
-                                Ok(true) => Ok(Outcome::Busy),
-                                // No active non-stale batch will retry this job
-                                // (e.g., already in `failed_jobs` of an open
-                                // batch, or only in a stale-only batch):
-                                // advance one attempt per run keeping its
-                                // actionable error so it stops at `MAX_ATTEMPTS`.
-                                Ok(false) => {
-                                    let message = j.error.unwrap_or_else(|| "failed".into());
-                                    fail_job(env, queue, &job.id, &message)
-                                        .and(Err(Error::Internal(message)))
-                                }
-                                Err(e) => Err(e),
-                            }
                         } else {
-                            let message = j.error.unwrap_or_else(|| {
-                                resumed.failed_by_job.get(&job.id).map_or_else(
-                                    || "failed".into(),
-                                    |f| format!("{} ({})", f.message, f.code),
-                                )
-                            });
-                            fail_job(env, queue, &job.id, &message)
-                                .and(Err(Error::Internal(message)))
+                            let fresh_failure = resumed.failed_by_job.get(&job.id);
+                            let message = fresh_failure
+                                .map(|f| f.message.clone())
+                                .or(j.error.clone())
+                                .unwrap_or_else(|| "failed".into());
+                            match fail_abandoned_manifest_job(
+                                env,
+                                queue,
+                                &j,
+                                &message,
+                                &resumed.stale_only_batches,
+                                fresh_failure.is_some(),
+                            ) {
+                                Ok(true) => Err(Error::Internal(message)),
+                                Ok(false) | Err(Error::LibraryBusy(_)) => Ok(Outcome::Busy),
+                                Err(err) => Err(Error::Service {
+                                    code: err.code(),
+                                    message: format!(
+                                        "could not record the abandoned manifest failure: {err}"
+                                    ),
+                                }),
+                            }
                         }
                     }
                     Ok(_) => Ok(Outcome::Busy),

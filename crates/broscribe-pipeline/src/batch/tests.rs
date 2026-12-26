@@ -4082,4 +4082,243 @@ fn worker_bounds_unchanged_failed_job_in_open_batch_failed_jobs() {
     let final_x = queue.get(&job_x).unwrap();
     assert!(!final_x.is_claimable());
     assert!(!runnable(&queue, &final_x, &fx.probe));
+
+    // (b) Same open batch B(U, X) PLUS an abandoned, unowned second manifest
+    // A interrupted in phase 1 (`AfterEntry`, `phase1_complete == false`) that
+    // shares X: unowned incomplete A must NOT defer X into an endless loop; X
+    // still advances once per run with its original error through MAX_ATTEMPTS.
+    let fx2 = Fixture::new();
+    let u2_wav = fx2.wav("open-u2.wav", &[(Some(0), 4.0)]);
+    let x2_wav = fx2.wav("failed-x2.wav", &[(Some(1), 4.0)]);
+    let extra_wav = fx2.wav("incomplete-y2.wav", &[(Some(2), 4.0)]);
+    let mut man_b = manifest(
+        Vec::new(),
+        vec![
+            entry(0, &u2_wav, 1, Vec::new()),
+            entry(1, &x2_wav, 1, Vec::new()),
+        ],
+    );
+    man_b.id = "batch-b-open-failed-x".into();
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx2.env(), &mut models(), &man_b, &options).unwrap_err();
+
+    // Start manifest A sharing X (same source_id and hints) and interrupt it
+    // after X's entry so A stays sealed with `phase1_complete == false` and no
+    // live owner.
+    let mut man_a = manifest(
+        Vec::new(),
+        vec![
+            entry(1, &x2_wav, 1, Vec::new()),
+            entry(2, &extra_wav, 1, Vec::new()),
+        ],
+    );
+    man_a.id = "batch-a-abandoned-phase1".into();
+    FAIL_AT.set(Some(FailPoint::AfterEntry));
+    import_manifest(&fx2.env(), &mut models(), &man_a, &options).unwrap_err();
+
+    let q2 = Queue::open(fx2.lib.root()).unwrap();
+    let batch_a = load_batch(&q2, &man_a.id).unwrap().unwrap();
+    assert!(batch_a.sealed && !batch_a.phase1_complete && batch_a.owner.is_none());
+
+    let mid_u2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
+    let mid_x2 = meeting_by_source(&fx2.lib, "other-tool-1").id;
+    fx2.lib
+        .write(|tx| {
+            tx.update_meeting(&mid_u2, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    std::fs::remove_file(&u2_wav).unwrap();
+    std::fs::remove_dir_all(fx2.lib.meeting_dir(&mid_x2).unwrap()).unwrap();
+
+    let job_x2 = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    assert!(batch_a.jobs.contains(&job_x2));
+
+    let mut orig_err2: Option<String> = None;
+    for round in 1..=MAX_ATTEMPTS {
+        let summary = work_job(
+            &fx2.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx2),
+            &job_x2,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            summary.requested_failed, 1,
+            "round {round}: abandoned incomplete peer A must not defer X: {summary:?}"
+        );
+        let stored = q2.get(&job_x2).unwrap();
+        assert_eq!(
+            (stored.state, stored.attempts),
+            (JobState::Failed, round),
+            "round {round}: X must advance exactly once per run"
+        );
+        assert!(
+            stored
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("interrupted before it was published")),
+            "round {round}: X must keep its original error: {:?}",
+            stored.error
+        );
+        if let Some(prev) = &orig_err2 {
+            assert_eq!(stored.error.as_deref(), Some(prev.as_str()));
+        } else {
+            orig_err2 = stored.error.clone();
+        }
+    }
+    let final_x2 = q2.get(&job_x2).unwrap();
+    assert!(!final_x2.is_claimable());
+    assert!(!runnable(&q2, &final_x2, &fx2.probe));
+}
+
+#[test]
+fn worker_rechecks_repaired_stale_sibling_before_charging_abandoned_failed_job() {
+    use std::sync::Arc;
+
+    use broscribe_core::queue::MAX_ATTEMPTS;
+    use broscribe_models::fakes::FakeModelProvider;
+
+    use crate::worker::{WorkerEventKind, WorkerOptions, runnable, work_job};
+
+    let worker_options = |fx: &Fixture| {
+        WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        )
+    };
+
+    // Helper: create a single sealed phase-complete batch B(J, K) where J is
+    // at `Failed, 2` (usable meeting, prior model-load error) and K has a
+    // mismatched checkpoint fingerprint.
+    let setup = |restore_k_hook: bool| {
+        let fx = Fixture::new();
+        let j_wav = fx.wav("healthy-j.wav", &[(Some(0), 4.0)]);
+        let k_wav = fx.wav("sibling-k.wav", &[(Some(1), 4.0)]);
+        let mut man_b = manifest(
+            Vec::new(),
+            vec![
+                entry(0, &j_wav, 1, Vec::new()),
+                entry(1, &k_wav, 1, Vec::new()),
+            ],
+        );
+        man_b.id = "batch-b-stale-fallback".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+        let job_k = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+        let prior_err = "resolving the manifest batch failed: temporary embedder load error";
+        for _ in 0..2 {
+            let lease = queue.claim(&fx.lib, &job_j, &fx.probe).unwrap().unwrap();
+            lease.fail(&fx.lib, prior_err).unwrap();
+            lease.release(&fx.lib).unwrap();
+        }
+        assert_eq!(
+            (
+                queue.get(&job_j).unwrap().state,
+                queue.get(&job_j).unwrap().attempts
+            ),
+            (JobState::Failed, 2)
+        );
+
+        let k_path = queue.job_dir(&job_k).join(HINTS_JSON);
+        let original_k_bytes = std::fs::read(&k_path).unwrap();
+        let stale_k_bytes = {
+            let mut stale = HintsFile::read(&k_path).unwrap();
+            stale.entry_fingerprint = "mismatched-other-manifest-fp".into();
+            serde_json::to_vec_pretty(&stale).unwrap()
+        };
+        queue
+            .write_metadata(&job_k, HINTS_JSON, &stale_k_bytes)
+            .unwrap();
+
+        if restore_k_hook {
+            let q_hook = Queue::open(fx.lib.root()).unwrap();
+            let job_k_hook = job_k.clone();
+            BEFORE_FAIL_UNAVAILABLE.set(Some(Box::new(move || {
+                q_hook
+                    .write_metadata(&job_k_hook, HINTS_JSON, &original_k_bytes)
+                    .unwrap();
+            })));
+        }
+        (fx, queue, job_j, job_k, prior_err)
+    };
+
+    // (a) K is repaired via verified metadata write before worker accounting:
+    // J must NOT be charged its final attempt (no JobFailed event, keeps
+    // Failed, 2 + prior error), and the next scan resolves both J and K.
+    {
+        let (fx, queue, job_j, job_k, prior_err) = setup(true);
+        let mut events = Vec::new();
+        let s1 = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx),
+            &job_j,
+            &mut |ev| events.push(ev.clone()),
+        )
+        .unwrap();
+        assert!(BEFORE_FAIL_UNAVAILABLE.take().is_none(), "hook ran");
+        assert_eq!(
+            (s1.failed, s1.requested_failed),
+            (0, 0),
+            "repaired K must defer charging J: {s1:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str()) && e.event == WorkerEventKind::JobFailed
+            }),
+            "J must not emit JobFailed when K was repaired: {events:?}"
+        );
+        let after1 = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (after1.state, after1.attempts, after1.error.as_deref()),
+            (JobState::Failed, 2, Some(prior_err))
+        );
+
+        // Next scan resolves both J and K cleanly!
+        let s2 = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx),
+            &job_j,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s2.done, s2.failed, s2.requested_failed), (2, 0, 0));
+        assert!(matches!(queue.get(&job_j), Err(Error::NotFound(_))));
+        assert!(matches!(queue.get(&job_k), Err(Error::NotFound(_))));
+    }
+
+    // (b) Persistently stale control: when K remains mismatched, J advances to
+    // MAX_ATTEMPTS preserving its prior error and drops out of scheduling.
+    {
+        let (fx, queue, job_j, _job_k, prior_err) = setup(false);
+        let s = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx),
+            &job_j,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.failed, s.requested_failed), (1, 1));
+        let after = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (after.state, after.attempts, after.error.as_deref()),
+            (JobState::Failed, MAX_ATTEMPTS, Some(prior_err))
+        );
+        assert!(!after.is_claimable());
+        assert!(!runnable(&queue, &after, &fx.probe));
+    }
 }

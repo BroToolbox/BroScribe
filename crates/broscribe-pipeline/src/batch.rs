@@ -952,41 +952,67 @@ pub(crate) enum AccountingError {
 /// Worker-facing result of [`resume_batches_for_worker`], pairing the batch
 /// summary (completed work, retention, search) with per-job unavailable
 /// accounting errors, per-job failures keyed by originating [`JobId`], and
-/// batches skipped solely due to stale checkpoints.
+/// stale-checkpoint mismatch evidence for batches skipped as stale-only.
 pub(crate) struct ResumeOutcome {
     pub summary: BatchSummary,
     pub accounting_errors: BTreeMap<JobId, AccountingError>,
     pub failed_by_job: BTreeMap<JobId, MeetingFailure>,
-    pub stale_only_batches: BTreeSet<String>,
+    pub stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>>,
 }
 
-/// Whether any unfinished batch still expects to process `id` on a future
-/// automatic resume: lists `id`, has not recorded `id` in `failed_jobs`, and
-/// is neither skipped as stale-only nor fenced by a foreign-profile job while
-/// unowned.
-pub(crate) fn job_deferred_in_batch(
+/// Atomically charges one bounded failure attempt on an unchanged `Failed`
+/// manifest job `observed` only if no unfinished, active batch still expects
+/// to process it on a future automatic resume.
+///
+/// Re-reads all batches and re-verifies any `stale_only_batches` via live
+/// [`peer_still_stale_only`] under the same `LibraryLock -> claim_fence ->
+/// QueueLock` transaction ([`Queue::fail_if_unchanged`]) that writes the
+/// attempt: if a stale sibling was repaired, a batch gained a live owner, or
+/// `observed` was restarted/changed meanwhile, returns `Ok(false)` without
+/// spending an attempt. Unowned incomplete (`!sealed || !phase1_complete`),
+/// persistently stale, or foreign-profile batches do not defer charging.
+///
+/// When `force_charge` is `true` (a batch recorded a fresh failure for
+/// `observed.id` during this resume without advancing its attempt counter),
+/// skips the deferral check while still guarding the write with
+/// [`Queue::fail_if_unchanged`] so a concurrently restarted job is never
+/// charged.
+pub(crate) fn fail_abandoned_manifest_job(
+    env: &Env<'_>,
     queue: &Queue,
-    lib: &Library,
-    probe: &dyn ProcessProbe,
-    id: &JobId,
-    stale_only_batches: &BTreeSet<String>,
+    observed: &Job,
+    error: &str,
+    stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
+    force_charge: bool,
 ) -> Result<bool> {
-    for b in list_batches(queue)? {
-        if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
-            continue;
-        }
-        if owned(&b, probe) {
-            return Ok(true);
-        }
-        if stale_only_batches.contains(&b.id) {
-            continue;
-        }
-        if peer_has_foreign_profile_job(queue, lib, &b)? {
-            continue;
-        }
-        return Ok(true);
-    }
-    Ok(false)
+    env.lib.write(|tx| {
+        queue.fail_if_unchanged(tx, observed, env.probe, error, |_| {
+            if force_charge {
+                return Ok(true);
+            }
+            for b in list_batches(queue)? {
+                if !b.jobs.contains(&observed.id) || b.failed_jobs.contains(&observed.id) {
+                    continue;
+                }
+                if owned(&b, env.probe) {
+                    return Ok(false);
+                }
+                if !b.sealed || !b.phase1_complete {
+                    continue;
+                }
+                if let Some(observed_stale) = stale_only_batches.get(&b.id)
+                    && peer_still_stale_only(queue, env.probe, &b, observed_stale)?
+                {
+                    continue;
+                }
+                if peer_has_foreign_profile_job(queue, env.lib, &b)? {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        })
+    })
 }
 
 /// Finishes every batch an earlier `import --manifest` left unfinished:
@@ -1019,6 +1045,7 @@ pub(crate) fn resume_batches_for_worker(
     let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
     let mut stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>> = BTreeMap::new();
     let mut failed_by_job: BTreeMap<JobId, MeetingFailure> = BTreeMap::new();
+    let mut resolved_jobs: BTreeSet<JobId> = BTreeSet::new();
     for batch in list_batches(&queue)? {
         let batch_id = batch.id.clone();
         let mut run = Run {
@@ -1036,6 +1063,7 @@ pub(crate) fn resume_batches_for_worker(
         };
         let outcome = run.finish_batch(&mut summary, embedder, true)?;
         failed_by_job.extend(outcome.failed_by_job);
+        resolved_jobs.extend(outcome.resolved_jobs);
         if !outcome.stale_only_members.is_empty() {
             stale_only_batches.insert(batch_id.clone(), outcome.stale_only_members);
         }
@@ -1045,6 +1073,9 @@ pub(crate) fn resume_batches_for_worker(
                 .or_default()
                 .insert(batch_id.clone(), candidate);
         }
+    }
+    for id in &resolved_jobs {
+        failed_by_job.remove(id);
     }
     #[cfg(test)]
     if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {
@@ -1062,7 +1093,7 @@ pub(crate) fn resume_batches_for_worker(
         summary,
         accounting_errors,
         failed_by_job,
-        stale_only_batches: stale_only_batches.into_keys().collect(),
+        stale_only_batches,
     })
 }
 
@@ -1268,7 +1299,7 @@ struct UnavailableCandidate {
 }
 
 #[derive(Clone)]
-struct StaleCheckpoint {
+pub(crate) struct StaleCheckpoint {
     job_id: JobId,
     expected_fingerprint: String,
     checkpoint_mark: broscribe_core::ledger::Mark,
@@ -1280,6 +1311,7 @@ struct Phase3Outcome {
     unavailable: BTreeMap<JobId, UnavailableCandidate>,
     stale_only_members: Vec<StaleCheckpoint>,
     failed_by_job: BTreeMap<JobId, MeetingFailure>,
+    resolved_jobs: BTreeSet<JobId>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -2695,6 +2727,7 @@ impl Run<'_, '_> {
                 let released = lease.release(lib);
                 let f = result?;
                 released?;
+                outcome.resolved_jobs.insert(job.id.clone());
                 if let Some((f, search, retention)) = f {
                     summary.resolved += 1;
                     summary.search.extend(search);
