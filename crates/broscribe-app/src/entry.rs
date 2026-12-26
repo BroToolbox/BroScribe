@@ -1352,7 +1352,7 @@ fn restart_reload_when_idle(
             true
         })
     };
-    let mut guards = Vec::with_capacity(3);
+    let mut guards = Vec::with_capacity(6);
     {
         let check = try_restart.clone();
         guards.push(cx.observe(&state, move |_, cx| {
@@ -1368,6 +1368,26 @@ fn restart_reload_when_idle(
     if let Some(daemon) = state.read(cx).daemon().cloned() {
         let check = try_restart.clone();
         guards.push(cx.observe(&daemon, move |_, cx| {
+            check(cx);
+        }));
+    }
+    if let Some(dictation) = state.read(cx).dictation().cloned() {
+        let check = try_restart.clone();
+        guards.push(cx.observe(&dictation, move |_, cx| {
+            check(cx);
+        }));
+    }
+    {
+        let downloads = state.read(cx).model_downloads().clone();
+        let check = try_restart.clone();
+        guards.push(cx.observe(&downloads, move |_, cx| {
+            check(cx);
+        }));
+    }
+    {
+        let catalog = state.read(cx).model_catalog().clone();
+        let check = try_restart.clone();
+        guards.push(cx.observe(&catalog, move |_, cx| {
             check(cx);
         }));
     }
@@ -1917,7 +1937,7 @@ mod tests {
         visual.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
         visual.run_until_parked();
         click(&mut visual, "Switch and restart");
-        assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+        assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
         cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
         cx.run_until_parked();
         let main = shell.borrow().as_ref().unwrap().window.unwrap();
@@ -1938,7 +1958,7 @@ mod tests {
         assert!(
             visual
                 .update(tree)
-                .contains("the next time BroScribe opens")
+                .contains("the library switch won't happen")
         );
         let cancel = choice == "Cancel switch and keep working";
         if cancel {
@@ -1966,7 +1986,7 @@ mod tests {
                 "Recording controls should return"
             );
             assert!(!visual.update(tree).contains("A library switch is pending"));
-            assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+            assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
             visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
             visual.run_until_parked();
 
@@ -2036,7 +2056,7 @@ mod tests {
         );
         assert_eq!(restarts.get(), 0);
         let saved = Config::load(&data).unwrap();
-        assert_eq!(saved.library, Some(if cancel { prior } else { target }));
+        assert_eq!(saved.library, Some(prior));
         if cancel {
             assert!(!saved.open_at_login());
         }

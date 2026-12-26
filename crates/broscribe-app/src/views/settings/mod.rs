@@ -281,7 +281,7 @@ fn other_window_drafts(cx: &App) -> bool {
         || super::meeting::pending_notes(cx).is_some()
 }
 
-/// A library switch waits for recording, local jobs and open drafts.
+/// A library switch waits for recording, dictation, model work, local jobs and open drafts.
 pub fn library_switch_busy(state: &AppState, imports: &ImportRuns, cx: &App) -> bool {
     library_activity_busy(state, imports, cx) || exit_drafts_pending(cx)
 }
@@ -290,6 +290,10 @@ fn library_activity_busy(state: &AppState, imports: &ImportRuns, cx: &App) -> bo
     state
         .daemon()
         .is_some_and(|daemon| daemon.read(cx).panel.recording.is_some())
+        || state
+            .dictation()
+            .is_some_and(|dictation| dictation.read(cx).is_active())
+        || state.model_catalog().read(cx).is_busy(cx)
         || jobs_busy(state, imports)
 }
 
@@ -1343,8 +1347,9 @@ pub(crate) fn library_open_failure(error: broscribe_core::Error) -> String {
     SettingNotice::library_open_failure(error).text_in(Locale::EnUs)
 }
 
-/// Only an empty folder or a recognizable library can be opened for writing.
-fn open_chosen_library(path: &Path) -> Result<Library> {
+/// Read-only check that `path` is either an empty folder or a recognizable
+/// BroScribe library, without creating library subdirectories yet.
+fn validate_chosen_library(path: &Path) -> Result<()> {
     use broscribe_core::Error;
     use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
 
@@ -1367,7 +1372,7 @@ fn open_chosen_library(path: &Path) -> Result<Library> {
         }
     }
     if !has_content {
-        return Library::open(path);
+        return Ok(());
     }
     match Library::open_existing(path) {
         Ok(lib) => {
@@ -1377,7 +1382,7 @@ fn open_chosen_library(path: &Path) -> Result<Library> {
                 .into_iter()
                 .all(|name| path.join(name).is_dir());
             if initialized || !lib.list_meeting_dirs()?.is_empty() {
-                return Library::open(path);
+                return Ok(());
             }
         }
         Err(Error::NotFound(_)) => {}
@@ -1387,6 +1392,12 @@ fn open_chosen_library(path: &Path) -> Result<Library> {
         code: "not_a_library",
         message: i18n::t_in(Locale::EnUs, Key::SettingsLibraryNotLibrary).into(),
     })
+}
+
+/// Only an empty folder or a recognizable library can be opened for writing.
+fn open_chosen_library(path: &Path) -> Result<Library> {
+    validate_chosen_library(path)?;
+    Library::open(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,14 +1548,60 @@ impl LoginModel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum LibrarySwitch {
     Idle,
     Opening,
-    /// Chosen and saved; waits for running jobs to finish.
+    /// Validated; waits for active recording, dictation, downloads, jobs and drafts to finish.
     Waiting(PathBuf),
+    /// Coordinating with BroScribe Agent, committing `config.library` and verifying the new root.
+    Switching {
+        path: PathBuf,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    },
     Cancelling,
 }
+
+impl PartialEq for LibrarySwitch {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Idle, Self::Idle)
+            | (Self::Opening, Self::Opening)
+            | (Self::Cancelling, Self::Cancelling) => true,
+            (Self::Waiting(a), Self::Waiting(b))
+            | (Self::Switching { path: a, .. }, Self::Switching { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+struct OwnedSwitchDeps {
+    autostart: Box<dyn broscribe_platform::Autostart>,
+    agent_instance: Box<dyn broscribe_platform::AgentInstanceProbe>,
+    process: Box<dyn broscribe_platform::ProcessProbe>,
+    timeout: std::time::Duration,
+}
+
+impl OwnedSwitchDeps {
+    fn native() -> std::result::Result<Self, broscribe_platform_native::library_switch::SwitchError>
+    {
+        let exe = std::env::current_exe().map_err(|e| {
+            broscribe_platform_native::library_switch::SwitchError {
+                error: broscribe_core::Error::io("locating BroScribe", e),
+                config_saved: false,
+            }
+        })?;
+        Ok(Self {
+            autostart: NativePlatform::autostart(exe),
+            agent_instance: Box::new(broscribe_platform_native::ipc::NativeAgentInstanceProbe),
+            process: NativePlatform::process_probe(),
+            timeout: std::time::Duration::from_secs(60),
+        })
+    }
+}
+
+#[cfg(test)]
+type LibrarySwitchDepsFactory = Arc<dyn Fn() -> OwnedSwitchDeps + Send + Sync>;
 
 pub(crate) type SettingsExit = fn(&mut Window, &mut App);
 
@@ -1649,8 +1706,11 @@ pub struct SettingsView {
     tray_place: broscribe_platform::StatusIconPlace,
     library_switch: LibrarySwitch,
     library_before_switch: Option<PathBuf>,
+    library_switch_old: Option<PathBuf>,
     library_switch_quit_prompt: bool,
     library_change_focus: FocusHandle,
+    #[cfg(test)]
+    library_switch_deps: Option<LibrarySwitchDepsFactory>,
     disk_use: Option<storage::DiskUseSnapshot>,
     disk_use_generation: Arc<AtomicU64>,
     models: ModelsModel,
@@ -1973,8 +2033,11 @@ impl SettingsView {
             tray_place: crate::ui::status_icon_place(cx),
             library_switch: LibrarySwitch::Idle,
             library_before_switch: None,
+            library_switch_old: None,
             library_switch_quit_prompt: false,
             library_change_focus: cx.focus_handle(),
+            #[cfg(test)]
+            library_switch_deps: None,
             disk_use: None,
             disk_use_generation: Arc::new(AtomicU64::new(0)),
             models: ModelsModel {
@@ -2027,6 +2090,7 @@ impl SettingsView {
         if let Some(controller) = state.read(cx).dictation().cloned() {
             this._subscriptions
                 .push(cx.observe(&controller, |this, _, cx| {
+                    this.maybe_switch_library(cx);
                     if this.window_page == SettingsPage::Dictation {
                         cx.notify();
                     }
@@ -2044,13 +2108,17 @@ impl SettingsView {
         let downloads = state.read(cx).model_downloads().clone();
         this._subscriptions
             .push(cx.observe(&downloads, |this, _, cx| {
+                this.maybe_switch_library(cx);
                 if shows_models(this.window_page) {
                     cx.notify();
                 }
             }));
         let catalog = state.read(cx).model_catalog().clone();
         this._subscriptions
-            .push(cx.observe(&catalog, |_, _, cx| cx.notify()));
+            .push(cx.observe(&catalog, |this, _, cx| {
+                this.maybe_switch_library(cx);
+                cx.notify();
+            }));
         this._subscriptions
             .push(cx.observe(&this.providers, |_, _, cx| cx.notify()));
         this._subscriptions
@@ -2314,7 +2382,7 @@ impl SettingsView {
     pub(crate) fn library_switch_blocks_leave(&self) -> bool {
         matches!(
             self.library_switch,
-            LibrarySwitch::Opening | LibrarySwitch::Cancelling
+            LibrarySwitch::Opening | LibrarySwitch::Switching { .. } | LibrarySwitch::Cancelling
         )
     }
 
@@ -2324,7 +2392,9 @@ impl SettingsView {
             || self.speaker_grouping_busy()
             || matches!(
                 self.library_switch,
-                LibrarySwitch::Opening | LibrarySwitch::Cancelling
+                LibrarySwitch::Opening
+                    | LibrarySwitch::Switching { .. }
+                    | LibrarySwitch::Cancelling
             )
             || self.has_unsaved_edits(cx)
             || self.templates.read(cx).has_discard_prompt()
@@ -3201,9 +3271,10 @@ impl SettingsView {
         .detach();
     }
 
-    /// Opens (creating if empty) the chosen library, saves it in the config
-    /// and restarts the app on it once no job is running. Nothing is moved
-    /// between libraries.
+    /// Validates the chosen library folder, waits until local activity and
+    /// drafts are idle, then coordinates switch admission, config commit and
+    /// agent restart before relaunching the app. Nothing is moved between
+    /// libraries.
     fn select_library(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.library_switch != LibrarySwitch::Idle {
             return;
@@ -3230,23 +3301,26 @@ impl SettingsView {
         self.library_switch = LibrarySwitch::Opening;
         self.setting_notices.remove("library");
         cx.notify();
-        let data_dir = self.state.read(cx).paths().data_dir.clone();
+        let paths = self.state.read(cx).paths().clone();
         let target = path.clone();
         let task = self
             .state
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                open_chosen_library(&target)?;
-                Config::update(&data_dir, |config| Ok(config.library.replace(target)))
-                    .map(|(config, previous)| (config.into_effective(&data_dir), previous))
+                validate_chosen_library(&target)?;
+                let saved = Config::load(&paths.data_dir)?;
+                let old_library = std::path::absolute(
+                    paths.library(None, saved.library.as_deref()),
+                )
+                .map_err(|e| broscribe_core::Error::io("resolving the current library", e))?;
+                Ok::<_, broscribe_core::Error>((saved.library, old_library))
             });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok((config, previous)) => {
-                    this.library_before_switch = previous;
-                    this.library_chosen(config, path, cx);
+                Ok((previous, old_library)) => {
+                    this.library_chosen(previous, old_library, path, cx);
                 }
                 Err(e) => {
                     this.library_switch = LibrarySwitch::Idle;
@@ -3259,12 +3333,19 @@ impl SettingsView {
         .detach();
     }
 
-    /// The chosen library is saved (`config`): a retention check or
-    /// confirmation taken on the open library no longer applies, and the app
-    /// restarts on the new one once no job runs.
-    fn library_chosen(&mut self, config: Config, path: PathBuf, cx: &mut Context<Self>) {
-        self.state
-            .update(cx, |s, cx| s.apply_saved_config(config, cx));
+    /// The chosen library is validated (`path`): any pending retention check
+    /// taken on the open library no longer applies, and once local work is
+    /// idle the switch coordinates with BroScribe Agent, commits the config
+    /// and restarts the app.
+    fn library_chosen(
+        &mut self,
+        expected_saved: Option<PathBuf>,
+        old_library: PathBuf,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.library_before_switch = expected_saved;
+        self.library_switch_old = Some(old_library);
         self.retention.invalidate();
         self.library_switch = LibrarySwitch::Waiting(path);
         self.maybe_switch_library(cx);
@@ -3272,11 +3353,12 @@ impl SettingsView {
     }
 
     fn maybe_switch_library(&mut self, cx: &mut Context<Self>) {
-        if self.library_switch_quit_prompt
-            || !matches!(self.library_switch, LibrarySwitch::Waiting(_))
-        {
+        if self.library_switch_quit_prompt {
             return;
         }
+        let LibrarySwitch::Waiting(path) = &self.library_switch else {
+            return;
+        };
         if self.has_unsaved_edits(cx)
             || self.speaker_grouping_has_unresolved_failure()
             || other_window_drafts(cx)
@@ -3284,9 +3366,124 @@ impl SettingsView {
         {
             return;
         }
-        self.library_switch = LibrarySwitch::Idle;
-        tracing::info!("restarting on the newly selected library");
-        cx.restart();
+        let target = path.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.library_switch = LibrarySwitch::Switching {
+            path: target.clone(),
+            cancel: Arc::clone(&cancel),
+        };
+        cx.notify();
+
+        let state = self.state.read(cx);
+        let data_dir = state.paths().data_dir.clone();
+        let old_library = self
+            .library_switch_old
+            .clone()
+            .unwrap_or_else(|| state.library().root().to_path_buf());
+        let expected_saved = if self.library_switch_old.is_some() {
+            self.library_before_switch.clone()
+        } else {
+            state.config().library.clone()
+        };
+        #[cfg(test)]
+        let test_deps = self.library_switch_deps.clone();
+        let task = state.cli().spawn(cx.background_executor(), async move {
+            use broscribe_platform_native::library_switch::{
+                SwitchDeps, SwitchRequest, switch_library,
+            };
+
+            let deps = {
+                #[cfg(test)]
+                if let Some(factory) = test_deps {
+                    factory()
+                } else {
+                    OwnedSwitchDeps::native()?
+                }
+                #[cfg(not(test))]
+                {
+                    OwnedSwitchDeps::native()?
+                }
+            };
+
+            switch_library(
+                SwitchRequest {
+                    data_dir: &data_dir,
+                    old_library: &old_library,
+                    expected_saved_library: expected_saved.as_deref(),
+                    target: &target,
+                    timeout: deps.timeout,
+                    coordinate_app: None,
+                },
+                SwitchDeps {
+                    autostart: deps.autostart.as_ref(),
+                    agent_instance: deps.agent_instance.as_ref(),
+                    process: deps.process.as_ref(),
+                },
+                &mut || {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err(broscribe_core::Error::Service {
+                            code: "cancelled",
+                            message: "library switch cancelled".into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut |p| {
+                    let resolved =
+                        std::path::absolute(p).map_err(|e| broscribe_core::Error::io_at(p, e))?;
+                    open_chosen_library(&resolved)
+                },
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(outcome) => {
+                    this.state
+                        .update(cx, |s, cx| s.apply_saved_config(outcome.config, cx));
+                    this.retention.invalidate();
+                    this.library_switch = LibrarySwitch::Idle;
+                    this.library_switch_old = None;
+                    tracing::info!("restarting on the newly selected library");
+                    cx.restart();
+                }
+                Err(err) => {
+                    reload_config(&this.state, cx).detach();
+                    this.retention.invalidate();
+                    this.library_switch = LibrarySwitch::Idle;
+                    this.library_switch_old = None;
+                    if !err.config_saved && err.error.code() == "cancelled" {
+                        this.report_setting(
+                            "library",
+                            SettingNotice::Done(Key::SettingsLibraryCanceled),
+                            cx,
+                        );
+                    } else if err.config_saved {
+                        tracing::warn!(
+                            code = err.error.code(),
+                            "library saved, but BroScribe Agent did not finish switching"
+                        );
+                        this.report_setting(
+                            "library",
+                            SettingNotice::Failure(
+                                Key::FeedbackSettingsLibrarySwitchPartial,
+                                setup::SetupCause::core(err.error),
+                            ),
+                            cx,
+                        );
+                    } else {
+                        tracing::warn!(code = err.error.code(), "switching the library");
+                        this.report_setting(
+                            "library",
+                            SettingNotice::library_open_failure(err.error),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn hold_library_switch_for_quit(&mut self) -> bool {
@@ -3300,47 +3497,26 @@ impl SettingsView {
     }
 
     pub(crate) fn cancel_library_switch(&mut self, cx: &mut Context<Self>) {
-        let LibrarySwitch::Waiting(path) = &self.library_switch else {
-            return;
-        };
-        let path = path.clone();
-        self.library_switch_quit_prompt = false;
-        self.library_switch = LibrarySwitch::Cancelling;
-        cx.notify();
-        let target = path.clone();
-        let restore = self.library_before_switch.clone();
-        let task = update_config(
-            &self.state,
-            move |config| {
-                if config.library.as_ref() == Some(&target) {
-                    config.library = restore;
-                }
-            },
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.library_switch = LibrarySwitch::Idle;
-                    this.retention.invalidate();
-                    this.report_setting(
-                        "library",
-                        SettingNotice::Done(Key::SettingsLibraryCanceled),
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    this.library_switch = LibrarySwitch::Waiting(path);
-                    this.report_setting(
-                        "library",
-                        SettingNotice::Failure(Key::SettingsSaveFailed, error),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+        match &self.library_switch {
+            LibrarySwitch::Waiting(_) => {
+                self.library_switch_quit_prompt = false;
+                self.library_switch = LibrarySwitch::Idle;
+                self.library_switch_old = None;
+                self.retention.invalidate();
+                self.report_setting(
+                    "library",
+                    SettingNotice::Done(Key::SettingsLibraryCanceled),
+                    cx,
+                );
+            }
+            LibrarySwitch::Switching { cancel, .. } => {
+                cancel.store(true, Ordering::SeqCst);
+                self.library_switch_quit_prompt = false;
+                self.library_switch = LibrarySwitch::Cancelling;
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     /// Reads the open-at-login setting with `app open-at-login status`.
@@ -3491,6 +3667,15 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.setting_notices.remove("retention");
+        if self.library_switch != LibrarySwitch::Idle
+            && retention.may_delete_more_than(self.state.read(cx).config().retention)
+        {
+            self.retention.invalidate();
+            self.retention
+                .fail(RetentionStatus::OtherLibrary(OtherLibrary::SwitchPending));
+            cx.notify();
+            return;
+        }
         let state = self.state.clone();
         request_retention_change(
             self,
@@ -3560,7 +3745,7 @@ impl SettingsView {
     ) -> bool {
         if matches!(
             self.library_switch,
-            LibrarySwitch::Opening | LibrarySwitch::Cancelling
+            LibrarySwitch::Opening | LibrarySwitch::Switching { .. } | LibrarySwitch::Cancelling
         ) || self.has_blocking_guard_or_dialog(window, cx)
         {
             return false;
@@ -9655,7 +9840,14 @@ mod tests {
     fn r71_settings_explains_why_quit_waits_for_a_library_switch(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (handle, settings) = open_settings_for_close_tests(dir.path(), cx);
-        for state in [LibrarySwitch::Opening, LibrarySwitch::Cancelling] {
+        for state in [
+            LibrarySwitch::Opening,
+            LibrarySwitch::Switching {
+                path: dir.path().join("other-library"),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            LibrarySwitch::Cancelling,
+        ] {
             cx.update(|cx| {
                 settings.update(cx, |view, cx| {
                     view.library_switch = state;
@@ -9705,6 +9897,7 @@ mod tests {
 
         let state = settings.read_with(cx, |this, _| this.state.clone());
         let target = dir.path().join("other-library");
+        std::fs::create_dir(&target).unwrap();
         let imports = cx.update(ImportRuns::global);
         let restarts = std::rc::Rc::new(Cell::new(0));
         let seen = restarts.clone();
@@ -9720,20 +9913,15 @@ mod tests {
             participants: Vec::new(),
             manifest: false,
         };
-        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
-        let (config, ()) = Config::update(&data, |config| {
-            config.library = Some(target.clone());
-            Ok(())
-        })
-        .unwrap();
+        let old = state.read_with(cx, |state, _| state.library().root().to_path_buf());
         handle
             .update(cx, |_, window, cx| {
                 state.update(cx, |state, cx| {
                     state.start_imports(vec![request], &imports, cx)
                 });
                 settings.update(cx, |this, cx| {
-                    this.library_chosen(config, target.clone(), cx);
-                    assert_eq!(this.library_switch, LibrarySwitch::Waiting(target));
+                    this.library_chosen(None, old.clone(), target.clone(), cx);
+                    assert_eq!(this.library_switch, LibrarySwitch::Waiting(target.clone()));
                 });
                 crate::ui::windows::close_window_checked(window, cx);
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -9748,6 +9936,11 @@ mod tests {
         assert!(cx.windows().contains(&handle));
         assert!(!imports.read_with(cx, |runs, _| runs.is_busy()));
         assert_eq!(restarts.get(), 1);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(target.canonicalize().unwrap())
+        );
     }
 
     #[gpui::test]
@@ -9768,6 +9961,7 @@ mod tests {
         };
         state.update(cx, |s, cx| s.start_imports(vec![request], &runs, cx));
         let other = dir.path().join("other-lib");
+        std::fs::create_dir(&other).unwrap();
         window
             .update(cx, |this, _, cx| {
                 assert!(jobs_busy(this.state.read(cx), this.imports.read(cx)));
@@ -9783,6 +9977,287 @@ mod tests {
                 assert_eq!(this.library_switch, LibrarySwitch::Idle)
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn library_switch_waits_for_active_dictation_and_model_downloads(cx: &mut TestAppContext) {
+        use crate::test_support::{FakeOverlay, attach_dictation};
+        use broscribe_platform::HotkeyAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                synthetic_cli(dir.path()).into_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    Library::open(dir.path().join("lib")).unwrap(),
+                ),
+                cx,
+            )
+        });
+        let fakes = attach_dictation(&state, std::rc::Rc::new(FakeOverlay::default()), cx);
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(gpui::init);
+        let window = cx.add_window(|window, cx| {
+            SettingsView::open_for_test(state.clone(), deps, SettingsPage::Storage, window, cx)
+        });
+        cx.run_until_parked();
+        let restarts = std::rc::Rc::new(Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        // Start a dictation session and an in-flight catalog pull.
+        assert!(fakes.monitor.emit(HotkeyAction::Toggle));
+        cx.run_until_parked();
+        let catalog = state.read_with(cx, |s, _| s.model_catalog().clone());
+        catalog.update(cx, |c, cx| {
+            c.pulls_mut_for_tests()
+                .insert("synthetic-asr".into(), PullState::Running(None));
+            cx.notify();
+        });
+        let other = dir.path().join("dictation-target");
+        std::fs::create_dir(&other).unwrap();
+        window
+            .update(cx, |this, _, cx| {
+                this.select_library(other.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                assert!(library_activity_busy(
+                    this.state.read(cx),
+                    this.imports.read(cx),
+                    cx
+                ));
+                assert_eq!(this.library_switch, LibrarySwitch::Waiting(other.clone()));
+            })
+            .unwrap();
+        assert_eq!(restarts.get(), 0);
+
+        // End dictation: model download still holds the switch.
+        fakes.controller.update(cx, |ctl, cx| ctl.cancel(cx));
+        cx.run_until_parked();
+        assert_eq!(restarts.get(), 0);
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.library_switch, LibrarySwitch::Waiting(other.clone()));
+            })
+            .unwrap();
+
+        // Finish the model pull: observer triggers maybe_switch_library and restarts.
+        catalog.update(cx, |c, cx| {
+            c.pulls_mut_for_tests().clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(restarts.get(), 1);
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(other.canonicalize().unwrap())
+        );
+    }
+
+    #[gpui::test]
+    fn library_switch_coordinates_agent_restart_and_surfaces_partial_failure(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_ipc::Call;
+        use broscribe_platform::fakes::FakeAgentInstanceProbe;
+        use broscribe_platform::{AgentServiceStatus, Autostart};
+        use broscribe_platform_native::ipc::Endpoint;
+        use broscribe_platform_native::library_switch::test_support::spawn_fake_switch_agent;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct FakeAgentAutostart {
+            on_start: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        }
+        impl Autostart for FakeAgentAutostart {
+            fn is_enabled(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn set_enabled(&self, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn agent_status(&self) -> Result<AgentServiceStatus> {
+                Ok(AgentServiceStatus::Running)
+            }
+            fn start(&self) -> Result<()> {
+                (self.on_start)()
+            }
+        }
+        struct AliveFlag {
+            pid: u32,
+            alive: Arc<AtomicBool>,
+        }
+        impl broscribe_platform::ProcessProbe for AliveFlag {
+            fn current_pid(&self) -> u32 {
+                1
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                pid == self.pid && self.alive.load(Ordering::Acquire)
+            }
+        }
+
+        // Case 1: running agent on A acquires switch lease, restarts on B, verifies root, then UI restarts.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let old_lib = state.read_with(cx, |s, _| s.library().root().to_path_buf());
+        Config::update(&data, |c| {
+            c.library = Some(old_lib.clone());
+            Ok(())
+        })
+        .unwrap();
+        let target = dir.path().join("lib-b");
+        std::fs::create_dir(&target).unwrap();
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive_a = Arc::new(AtomicBool::new(true));
+        let agent_a = spawn_fake_switch_agent(
+            data.clone(),
+            old_lib.clone(),
+            51_001,
+            false,
+            Arc::clone(&calls),
+            Arc::clone(&alive_a),
+        );
+        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let alive_b = Arc::new(AtomicBool::new(true));
+        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
+            let data = data.clone();
+            let calls = Arc::clone(&calls);
+            let alive_a = Arc::clone(&alive_a);
+            let alive_b = Arc::clone(&alive_b);
+            let agent_b_slot = Arc::clone(&agent_b_slot);
+            move || {
+                let data = data.clone();
+                let calls = Arc::clone(&calls);
+                let alive_b = Arc::clone(&alive_b);
+                let agent_b_slot = Arc::clone(&agent_b_slot);
+                OwnedSwitchDeps {
+                    autostart: Box::new(FakeAgentAutostart {
+                        on_start: Arc::new(move || {
+                            let saved = Config::load(&data)?.library.unwrap();
+                            *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
+                                data.clone(),
+                                saved,
+                                51_002,
+                                false,
+                                Arc::clone(&calls),
+                                Arc::clone(&alive_b),
+                            ));
+                            Ok(())
+                        }),
+                    }),
+                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                    process: Box::new(AliveFlag {
+                        pid: 51_001,
+                        alive: Arc::clone(&alive_a),
+                    }),
+                    timeout: Duration::from_secs(5),
+                }
+            }
+        });
+        let restarts = std::rc::Rc::new(Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+        window
+            .update(cx, |this, _, cx| {
+                this.library_switch_deps = Some(deps_factory);
+                this.select_library(target.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(restarts.get(), 1);
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(target.canonicalize().unwrap())
+        );
+        let seen_calls = calls.lock().unwrap().clone();
+        assert!(seen_calls.iter().any(|m| m == "library.switch_acquire"));
+        assert!(seen_calls.iter().any(|m| m == "daemon.stop"));
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(&data),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent_a.join().unwrap();
+        if let Some(h) = agent_b_slot.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+
+        // Case 2: partial failure (config saved, agent restart fails) does NOT restart UI and reports alert.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (state2, window2) =
+            settings_window(cx, dir2.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let data2 = state2.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let old2 = state2.read_with(cx, |s, _| s.library().root().to_path_buf());
+        Config::update(&data2, |c| {
+            c.library = Some(old2.clone());
+            Ok(())
+        })
+        .unwrap();
+        let target2 = dir2.path().join("lib-b");
+        std::fs::create_dir(&target2).unwrap();
+        let calls2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive2 = Arc::new(AtomicBool::new(true));
+        let agent2 = spawn_fake_switch_agent(
+            data2.clone(),
+            old2,
+            52_001,
+            false,
+            calls2,
+            Arc::clone(&alive2),
+        );
+        let fail_deps: LibrarySwitchDepsFactory = Arc::new(move || OwnedSwitchDeps {
+            autostart: Box::new(FakeAgentAutostart {
+                on_start: Arc::new(|| Err(broscribe_core::Error::Internal("start failed".into()))),
+            }),
+            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+            process: Box::new(AliveFlag {
+                pid: 52_001,
+                alive: Arc::clone(&alive2),
+            }),
+            timeout: Duration::from_secs(3),
+        });
+        let restarts2 = std::rc::Rc::new(Cell::new(0));
+        let seen2 = restarts2.clone();
+        let _watch2 = cx.update(|cx| cx.on_app_restart(move |_| seen2.set(seen2.get() + 1)));
+        window2
+            .update(cx, |this, _, cx| {
+                this.library_switch_deps = Some(fail_deps);
+                this.select_library(target2.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(restarts2.get(), 0, "partial failure must not restart UI");
+        assert_eq!(
+            Config::load(&data2).unwrap().library,
+            Some(target2.canonicalize().unwrap())
+        );
+        window2
+            .update(cx, |this, _, _| {
+                assert_eq!(this.library_switch, LibrarySwitch::Idle);
+                assert!(this.setting_notices["library"].is_error());
+                assert!(
+                    this.setting_notices["library"]
+                        .text_in(Locale::EnUs)
+                        .contains("The new library was saved")
+                );
+            })
+            .unwrap();
+        agent2.join().unwrap();
     }
 
     #[gpui::test]
@@ -12732,12 +13207,12 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         state.update(vcx, |s, _| s.set_worker_state(WorkerState::Running));
 
         let other = dir.path().join("other-lib");
-        let switched = edit_config(&data_dir, |c| c.library = Some(other.clone())).unwrap();
+        let old = state.read_with(vcx, |s, _| s.library().root().to_path_buf());
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.set_retention(PROCESSED, RetentionTrigger::Immediate, window, cx);
-                // The library choice is saved while the check runs.
-                this.library_chosen(switched, other.clone(), cx);
+                // The library switch is queued while the check runs.
+                this.library_chosen(None, old.clone(), other.clone(), cx);
                 assert_eq!(this.library_switch, LibrarySwitch::Waiting(other.clone()));
                 assert!(this.retention.status().is_none());
             });

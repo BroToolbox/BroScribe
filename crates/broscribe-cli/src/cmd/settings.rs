@@ -848,13 +848,9 @@ pub(super) fn switch_library(
     path: &std::path::Path,
     timeout: u64,
 ) -> Result<()> {
-    use broscribe_core::{
-        Error, Library,
-        lock::{AppInstanceLock, DaemonStartupLock},
-        queue::Queue,
-    };
-    use broscribe_ipc::{Call, IpcError};
+    use broscribe_core::{Error, Library};
     use broscribe_platform::shell::{HANDOFF_DONE, HandoffRequest};
+    use broscribe_platform_native::library_switch::{self, SwitchDeps, SwitchRequest};
     use std::time::{Duration, Instant};
 
     if ctx.paths.library_from_env.is_some() || ctx.library_flag.is_some() {
@@ -875,165 +871,33 @@ pub(super) fn switch_library(
     }
     let data = ctx.data_dir();
     let channel = broscribe_platform_native::NativePlatform::instance_channel(data);
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let total = Duration::from_secs(timeout);
+    let deadline = Instant::now() + total;
     let interval = Duration::from_millis(250);
     let remaining = || deadline.saturating_duration_since(Instant::now());
-    let wait_error = || {
-        Error::LibraryBusy("the app or agent did not become idle before the switch timeout".into())
-    };
-    let (mut held, app_lock, startup) = loop {
-        ctx.check_request_cancelled()?;
-        if remaining().is_zero() {
-            return Err(wait_error());
-        }
-        let app_lock = AppInstanceLock::try_acquire(data)?;
-        if app_lock.is_none() {
-            match channel
-                .request(
-                    HandoffRequest::LibrarySwitchStatus,
-                    remaining().min(Duration::from_secs(2)),
-                )?
-                .as_str()
-            {
-                "ready" => {}
-                "busy" => {
-                    std::thread::sleep(interval);
-                    continue;
-                }
-                _ => {
-                    return Err(Error::Unsupported(
-                        "the running app does not support library switching from the CLI".into(),
-                    ));
-                }
-            }
-        }
-        let mut held = super::daemon::connect(data, remaining().min(Duration::from_secs(2)))?;
-        let mut startup = None;
-        if let Some(client) = &mut held {
-            let state = client
-                .call(Call::Status)
-                .map_err(super::daemon::call_error)?;
-            if library_switch_busy(&state)
-                || ctx.deps.autostart.agent_status()?
-                    == broscribe_platform::AgentServiceStatus::NotInstalled
-            {
-                if !library_switch_busy(&state) {
-                    return Err(Error::Unsupported(
-                        "install BroScribe Agent before switching a manually launched agent".into(),
-                    ));
-                }
-                std::thread::sleep(interval);
-                continue;
-            }
-            let agent_library = state["library"]
-                .as_str()
-                .ok_or_else(|| Error::Internal("agent did not report its library".into()))?;
-            if std::path::Path::new(agent_library).canonicalize().ok() != old.canonicalize().ok() {
-                return Err(Error::InvalidInput(
-                    "the running agent uses a different library than this profile".into(),
-                ));
-            }
-            match client.call(Call::LibrarySwitchAcquire) {
-                Ok(_) => {}
-                Err(broscribe_platform_native::ipc::CallError::Remote(e))
-                    if matches!(e.code.as_str(), "recording_active" | "busy" | "installing") =>
-                {
-                    std::thread::sleep(interval);
-                    continue;
-                }
-                Err(e) => return Err(super::daemon::call_error(e)),
-            }
-            let after = client
-                .call(Call::Status)
-                .map_err(super::daemon::call_error)?;
-            if jobs_busy(&after) {
-                drop(held);
-                std::thread::sleep(interval);
-                continue;
-            }
-        } else {
-            startup = Some(loop {
-                ctx.check_request_cancelled()?;
-                if remaining().is_zero() {
-                    return Err(Error::Service {
-                        code: IpcError::BUSY,
-                        message: "timed out waiting for the profile's agent startup lock".into(),
-                    });
-                }
-                if let Some(guard) = DaemonStartupLock::try_acquire(data)? {
-                    break guard;
-                }
-                std::thread::sleep(interval.min(remaining()));
-            });
-            if super::daemon::agent_instance_held(data, ctx.deps.agent_instance.as_ref())? {
-                return Err(Error::Service {
-                    code: "agent_unreachable",
-                    message: "an agent holds this profile's instance lock without a reachable endpoint; the library folder was not changed".into(),
-                });
-            }
-        }
-        // Also include jobs leased by a standalone worker.
-        if let Some(queue) = Queue::open_existing(&old)?
-            && queue
-                .snapshot()?
-                .jobs
-                .iter()
-                .any(|job| queue.is_held(job, ctx.deps.process.as_ref()))
-        {
-            drop(held);
-            std::thread::sleep(interval);
-            continue;
-        }
-        break (held, app_lock, startup);
-    };
-    let new = Library::open(std::path::absolute(path).map_err(|e| Error::io_at(path, e))?)?;
-    let new_path = new
-        .root()
-        .canonicalize()
-        .map_err(|e| Error::io_at(new.root(), e))?;
-    Config::update(data, |fresh| {
-        ctx.check_request_cancelled()?;
-        if fresh.library != config.library {
-            return Err(Error::LibraryBusy(
-                "the saved library changed while waiting".into(),
-            ));
-        }
-        fresh.library = Some(new_path.clone());
-        Ok(())
-    })?;
-    drop(startup);
-    let had_app = app_lock.is_none();
-    drop(app_lock);
 
-    let had_agent = held.is_some();
-    if let Some(client) = &mut held {
-        let pid = super::daemon::ping(client)?.pid;
-        client
-            .call(Call::Shutdown)
-            .map_err(super::daemon::call_error)?;
-        drop(held);
-        if !super::daemon::wait_exit(ctx.deps.process.as_ref(), pid, remaining()) {
-            return Err(Error::LibraryBusy(
-                "library saved, but the previous agent did not stop before the timeout".into(),
-            ));
-        }
-        if super::daemon::connect(data, Duration::from_secs(1))?.is_none() {
-            ctx.deps.autostart.start()?;
-        }
-        while !super::daemon::optional_call(data, Call::Status)?
-            .and_then(|state| state["library"].as_str().map(std::path::PathBuf::from))
-            .and_then(|path| path.canonicalize().ok())
-            .is_some_and(|path| path == new_path)
-        {
-            if remaining().is_zero() {
-                return Err(Error::LibraryBusy(
-                    "library saved, but the agent did not open it before the timeout".into(),
-                ));
-            }
-            std::thread::sleep(interval);
-        }
-    }
-    if had_app {
+    let outcome = library_switch::switch_library(
+        SwitchRequest {
+            data_dir: data,
+            old_library: &old,
+            expected_saved_library: config.library.as_deref(),
+            target: path,
+            timeout: total,
+            coordinate_app: Some(channel.as_ref()),
+        },
+        SwitchDeps {
+            autostart: ctx.deps.autostart.as_ref(),
+            agent_instance: ctx.deps.agent_instance.as_ref(),
+            process: ctx.deps.process.as_ref(),
+        },
+        &mut || ctx.check_request_cancelled(),
+        &mut |target| {
+            Library::open(std::path::absolute(target).map_err(|e| Error::io_at(target, e))?)
+        },
+    )
+    .map_err(|err| err.error)?;
+
+    if outcome.had_app {
         loop {
             if remaining().is_zero() {
                 return Err(Error::LibraryBusy(
@@ -1075,23 +939,13 @@ pub(super) fn switch_library(
         }
     }
     ctx.emit(
-        json!({"library_folder": new_path, "agent_switched": had_agent, "app_switched": had_app}),
-        |out| writeln!(out, "Library folder: {}", new_path.display()),
+        json!({
+            "library_folder": outcome.library_folder,
+            "agent_switched": outcome.agent_switched,
+            "app_switched": outcome.had_app,
+        }),
+        |out| writeln!(out, "Library folder: {}", outcome.library_folder.display()),
     )
-}
-
-fn jobs_busy(state: &serde_json::Value) -> bool {
-    !state["jobs"]["running"].is_null()
-        || state["jobs"]["waiting"]
-            .as_u64()
-            .is_some_and(|waiting| waiting > 0)
-        || state["jobs"]["deferred"]
-            .as_u64()
-            .is_some_and(|deferred| deferred > 0)
-}
-
-fn library_switch_busy(state: &serde_json::Value) -> bool {
-    !state["recording"].is_null() || !state["install"].is_null() || jobs_busy(state)
 }
 
 #[cfg(test)]

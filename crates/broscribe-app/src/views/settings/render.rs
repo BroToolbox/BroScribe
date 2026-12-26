@@ -18,6 +18,11 @@ impl SettingsView {
         let text = match &self.library_switch {
             LibrarySwitch::Idle => return None,
             LibrarySwitch::Opening => i18n::t(Key::SettingsModelsLibraryOpening, cx).to_owned(),
+            LibrarySwitch::Switching { path, .. } => i18n::fmt(
+                Key::SettingsModelsLibrarySwitching,
+                &[("name", &folder_name(path))],
+                cx,
+            ),
             LibrarySwitch::Cancelling => {
                 i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned()
             }
