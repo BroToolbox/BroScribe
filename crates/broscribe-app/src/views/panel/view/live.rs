@@ -222,6 +222,11 @@ impl RecordingPanel {
         self.visible = presented && window.is_visible();
         self.sync_ticker(cx);
         self.sync_live_calendar(window, cx);
+        if self.visible {
+            self.sync_live_reviews(cx);
+            self.sync_roster(cx);
+            self.sync_dock_people(cx);
+        }
         cx.notify();
     }
 

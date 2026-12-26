@@ -938,4 +938,155 @@ mod cases {
         h.event(visual, idle());
         assert!(shown(visual, "live-start"));
     }
+
+    #[gpui::test]
+    fn hidden_and_idle_panels_defer_review_and_dock_reads_until_visible_and_recording(
+        cx: &mut TestAppContext,
+    ) {
+        let h = Harness::new(cx);
+        h.agent.answer(|call| match call {
+            Call::CalendarUpcoming { .. } => Ok(no_events()),
+            _ => Ok(json!({})),
+        });
+        h.window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let lib = h.state.read_with(cx, |s, _| s.library().clone());
+        let saved_id = h._s.meeting.as_str().to_owned();
+        let saved_state = |session: Option<&str>| {
+            let Event::State(mut state) = daemon_state(
+                session,
+                json!([]),
+                json!([{
+                    "session_id": "s-saved",
+                    "meeting_id": saved_id,
+                    "title": "Saved synthetic",
+                    "saved_at": "2026-11-14T11:00:00Z"
+                }]),
+            ) else {
+                unreachable!()
+            };
+            state.library = lib.root().display().to_string();
+            Event::State(state)
+        };
+        let (daemon, notifications, state, starter) = (
+            h.daemon.clone(),
+            h.notifications.clone(),
+            h.state.clone(),
+            h.starter.clone(),
+        );
+        let (panel, visual) = crate::ui::kit::root_window(cx, 880., 820., |window, cx| {
+            cx.new(|cx| RecordingPanel::embedded(daemon, notifications, state, starter, window, cx))
+        });
+        visual.run_until_parked();
+
+        // Embedded Live panel starts hidden: daemon state and unrelated edits do not read
+        // meeting.json or dock people.
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        h.daemon
+            .update(visual, |d, cx| d.received(saved_state(None), cx));
+        h.state.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    meetings: [std::path::PathBuf::from("2026/11/synthetic")]
+                        .into_iter()
+                        .collect(),
+                    people: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        panel.read_with(visual, |p, _| {
+            assert!(
+                p.live_reviews.is_empty(),
+                "hidden panel must not load live reviews"
+            );
+            assert!(
+                p.dock_known_revision.is_none(),
+                "hidden idle panel must not load dock people"
+            );
+        });
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "hidden panel must not read meeting.json on revision bumps"
+        );
+
+        // Presenting Live while idle loads saved-review notices but still skips dock people.
+        visual.update(|window, cx| {
+            panel.update(cx, |p, cx| p.present_live(true, window, cx));
+        });
+        visual.run_until_parked();
+        panel.read_with(visual, |p, _| {
+            assert!(
+                p.live_reviews.contains_key(&saved_id),
+                "visible idle panel must still load saved-review notices"
+            );
+            assert!(
+                p.dock_known_revision.is_none(),
+                "visible idle panel with no active recording must skip dock people"
+            );
+        });
+
+        // Starting a recording while visible loads dock people for the current people_revision.
+        h.daemon
+            .update(visual, |d, cx| d.received(saved_state(Some("s-live")), cx));
+        visual.run_until_parked();
+        let rev_before = h.state.read_with(visual, |s, _| s.people_revision());
+        panel.read_with(visual, |p, _| {
+            assert_eq!(p.dock_known_revision, Some(rev_before));
+        });
+
+        // Leaving Live hides the panel again: revision bumps while hidden defer reads until reshow.
+        visual.update(|window, cx| {
+            panel.update(cx, |p, cx| p.present_live(false, window, cx));
+        });
+        visual.run_until_parked();
+        #[cfg(debug_assertions)]
+        broscribe_core::library::reset_read_counters();
+        h.state.update(visual, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    meetings: [std::path::PathBuf::from("2026/11/synthetic")]
+                        .into_iter()
+                        .collect(),
+                    people: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        let rev_after = h.state.read_with(visual, |s, _| s.people_revision());
+        assert!(rev_after > rev_before);
+        panel.read_with(visual, |p, _| {
+            assert_eq!(
+                p.dock_known_revision,
+                Some(rev_before),
+                "hidden panel must defer dock people reload"
+            );
+        });
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            broscribe_core::library::meeting_reads(),
+            0,
+            "hidden panel must defer meeting.json reads"
+        );
+
+        // Reshowing Live catches up both live_reviews and dock people.
+        visual.update(|window, cx| {
+            panel.update(cx, |p, cx| p.present_live(true, window, cx));
+        });
+        visual.run_until_parked();
+        panel.read_with(visual, |p, _| {
+            assert_eq!(p.dock_known_revision, Some(rev_after));
+            assert!(p.live_reviews.contains_key(&saved_id));
+        });
+    }
 }

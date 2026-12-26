@@ -335,7 +335,8 @@ pub(super) fn export_file_name_ext(base: &str, ext: &str) -> String {
     let base: String = base
         .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' | '\0' => '-',
+            '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' => '-',
+            c if c.is_control() => '-',
             c => c,
         })
         .collect();
@@ -478,6 +479,8 @@ pub enum ExportEvent {
 pub struct ExportForm {
     state: gpui::Entity<AppState>,
     meeting: std::sync::Arc<Meeting>,
+    /// Saved Notes revision captured when the form opened.
+    notes_revision: String,
     sections: Vec<SectionChoice>,
     timestamps: bool,
     format: ExportFormat,
@@ -494,9 +497,11 @@ impl EventEmitter<ExportEvent> for ExportForm {}
 impl ExportForm {
     pub fn new(state: gpui::Entity<AppState>, meeting: impl Into<std::sync::Arc<Meeting>>) -> Self {
         let meeting = meeting.into();
+        let notes_revision = ops::notes_body_revision(&meeting);
         Self {
             state,
             sections: section_choices(&meeting),
+            notes_revision,
             meeting,
             timestamps: true,
             format: ExportFormat::Markdown,
@@ -640,8 +645,7 @@ impl ExportForm {
         let notes_options = ExportNotesOptions {
             include_saved_notes: (has_notes && saved_checked).then_some(true),
             include_timed_notes: (has_notes && !timed_checked).then_some(false),
-            saved_notes_revision: (has_notes && saved_checked)
-                .then(|| ops::notes_body_revision(&self.meeting)),
+            saved_notes_revision: (has_notes && saved_checked).then(|| self.notes_revision.clone()),
         };
         let state = self.state.read(cx);
         let data_dir = state.paths().data_dir.clone();
@@ -716,6 +720,20 @@ impl ExportForm {
             };
             this.update(cx, |this, cx| {
                 this.running = false;
+                let notes_changed_err = matches!(
+                    &result,
+                    Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED
+                );
+                let refreshed_notes_changed = edited.as_ref().is_some_and(|(meeting, _)| {
+                    ops::notes_body_revision(meeting) != this.notes_revision
+                });
+                if notes_changed_err || refreshed_notes_changed {
+                    this.withhold_saved_notes();
+                    cx.emit(ExportEvent::NotesChanged);
+                }
+                if notes_changed_err {
+                    this.notice = Some(ExportError::NotesChanged);
+                }
                 if let Some((meeting, stale)) = edited {
                     // The form's own count and advice, not another folder.
                     (this.meeting, this.stale_lines) = (meeting.into(), stale);
@@ -728,11 +746,7 @@ impl ExportForm {
                 }
                 match result {
                     Ok(_) => cx.emit(ExportEvent::Saved(path)),
-                    Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED => {
-                        this.withhold_saved_notes();
-                        cx.emit(ExportEvent::NotesChanged);
-                        this.notice = Some(ExportError::NotesChanged);
-                    }
+                    Err(ExportError::Command(error)) if error.code == ops::NOTES_CHANGED => {}
                     Err(error) => this.notice = Some(error),
                 }
                 cx.notify();
@@ -1525,6 +1539,156 @@ mod tests {
         assert_eq!(
             *sent.lock().unwrap(),
             [json!(seen), json!(null), json!(fresh)]
+        );
+    }
+
+    #[gpui::test]
+    fn stale_translation_cannot_authorize_changed_saved_notes(cx: &mut TestAppContext) {
+        use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, now, sha256_hex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let specs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let specs_log = specs.clone();
+        let notes_rev: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+        let cli_notes = notes_rev.clone();
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let spec: serde_json::Value = serde_json::from_slice(req.stdin.unwrap()).unwrap();
+            specs_log.lock().unwrap().push(spec.clone());
+            if spec["include_saved_notes"] == json!(true)
+                && spec["saved_notes_revision"] != *cli_notes.lock().unwrap()
+            {
+                return Err(CliError::answered(ops::NOTES_CHANGED, "changed"));
+            }
+            if req.full_joined().contains(" --translation ") {
+                return Err(CliError::answered("invalid_input", "1 line changed"));
+            }
+            Ok(json!({"path": "x", "sections": [], "omitted": []}))
+        });
+
+        let mut meeting = generated_meeting(&lib, &s.meeting);
+        meeting.notes_body = Some("Original saved notes".into());
+        let opening_rev = ops::notes_body_revision(&meeting);
+        let segments = meeting.segments.iter().map(|seg| TranslatedSegment {
+            segment_id: seg.id,
+            track: seg.track.clone(),
+            start: seg.start,
+            end: seg.end,
+            source_text_sha256: sha256_hex(seg.text.as_bytes()),
+            text: "Linha sintética".into(),
+        });
+        meeting.translations.insert(
+            "pt-BR".into(),
+            TranscriptTranslation {
+                target_lang: "pt-BR".into(),
+                provider: "synthetic".into(),
+                destination: None,
+                model: None,
+                translated_at: now(),
+                source_fingerprint: broscribe_core::translation::source_fingerprint(&meeting),
+                segments: segments.collect(),
+            },
+        );
+
+        let form = cx.new(|_| ExportForm::new(app.clone(), meeting.clone()));
+        let notes_changed_events = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let event_counter = notes_changed_events.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&form, move |_, ev: &ExportEvent, _| {
+                if matches!(ev, ExportEvent::NotesChanged) {
+                    event_counter.set(event_counter.get() + 1);
+                }
+            })
+        });
+
+        // External edits change both a translated transcript line and Saved Notes.
+        let mut edited = meeting.clone();
+        edited.segments[0].text = "Edited transcript line".into();
+        edited.notes_body = Some("Unseen replacement saved notes".into());
+        *notes_rev.lock().unwrap() = ops::notes_body_revision(&edited);
+        lib.write(|tx| tx.save_meeting(&edited)).unwrap();
+
+        let saved_ix = form.read_with(cx, |f, _| {
+            f.sections.iter().position(|c| c.saved_notes_only).unwrap()
+        });
+        form.update(cx, |f, cx| {
+            f.set_translation("pt-BR", cx);
+            f.toggle_section(saved_ix, cx);
+            f.export(cx);
+        });
+        let out = dir.path().join("simultaneous.md");
+        cx.simulate_new_path_selection(move |_| Some(out));
+        cx.run_until_parked();
+
+        form.read_with(cx, |f, _| {
+            assert_eq!(f.blocking_lines(), 1);
+            assert_eq!(f.notice(), Some(&ExportError::NotesChanged));
+            let saved = &f.sections[saved_ix];
+            assert!(!saved.checked && !saved.available);
+        });
+        assert_eq!(notes_changed_events.get(), 1);
+
+        // Switching to Original and retrying in the same dialog must not send Saved Notes.
+        form.update(cx, |f, cx| {
+            f.set_translation("", cx);
+            assert_eq!(f.blocking_lines(), 0);
+            f.export(cx);
+        });
+        let out = dir.path().join("retry-original.md");
+        cx.simulate_new_path_selection(move |_| Some(out));
+        cx.run_until_parked();
+        form.read_with(cx, |f, _| assert_eq!(f.notice(), None));
+
+        {
+            let recorded = specs.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0]["include_saved_notes"], json!(true));
+            assert_eq!(recorded[0]["saved_notes_revision"], json!(opening_rev));
+            assert!(recorded[1].get("include_saved_notes").is_none());
+            assert!(recorded[1].get("saved_notes_revision").is_none());
+        }
+
+        // Even when Saved Notes was unchecked on the stale-translation attempt,
+        // refreshing the meeting with changed Saved Notes still withholds the opt-in.
+        let form2 = cx.new(|_| ExportForm::new(app, meeting));
+        let events2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter2 = events2.clone();
+        let _sub2 = cx.update(|cx| {
+            cx.subscribe(&form2, move |_, ev: &ExportEvent, _| {
+                if matches!(ev, ExportEvent::NotesChanged) {
+                    counter2.set(counter2.get() + 1);
+                }
+            })
+        });
+        form2.update(cx, |f, cx| {
+            f.set_translation("pt-BR", cx);
+            f.export(cx);
+        });
+        let out = dir.path().join("unchecked-stale.md");
+        cx.simulate_new_path_selection(move |_| Some(out));
+        cx.run_until_parked();
+        form2.read_with(cx, |f, _| {
+            assert_eq!(f.blocking_lines(), 1);
+            let saved = &f.sections[saved_ix];
+            assert!(!saved.checked && !saved.available);
+        });
+        assert_eq!(events2.get(), 1);
+    }
+
+    #[test]
+    fn suggested_export_names_replace_windows_invalid_and_control_characters() {
+        assert_eq!(
+            export_file_name_ext("Ready to ship? <v1>* \"ok\"|a/b\\c:d\t\n\0", "md"),
+            "Ready to ship- -v1-- -ok--a-b-c-d---.md"
+        );
+        let mut meeting = Meeting::new(
+            MeetingId::random(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        meeting.title = Some("Ready to ship?".into());
+        assert_eq!(
+            suggested_file_name(&meeting, ExportFormat::Markdown),
+            "Ready to ship-.md"
         );
     }
 }

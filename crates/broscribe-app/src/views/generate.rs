@@ -767,6 +767,7 @@ pub struct GeneratePanel {
     options: Option<OptionsAnchor>,
     options_dialog: bool,
     focus_provider: bool,
+    focus_invalid: Option<gpui::FocusHandle>,
     header_focus: gpui::FocusHandle,
     options_opener: Option<gpui::FocusHandle>,
     options_focus_out: Option<Subscription>,
@@ -886,6 +887,7 @@ impl GeneratePanel {
             options: None,
             options_dialog: false,
             focus_provider: false,
+            focus_invalid: None,
             header_focus: cx.focus_handle(),
             options_opener: None,
             options_focus_out: None,
@@ -1586,17 +1588,55 @@ impl GeneratePanel {
         }
     }
 
+    fn instructions_error(&self, locale: Locale, cx: &gpui::App) -> Option<String> {
+        let text = self.instructions_override(cx)?;
+        if validate_instructions(&text).is_ok() {
+            return None;
+        }
+        if text.chars().count() > INSTRUCTIONS_MAX_CHARS {
+            Some(i18n::fmt_in(
+                locale,
+                Key::SettingsTemplatesErrBodyTooLong,
+                &[(
+                    "limit",
+                    &crate::ui::format::integer_in(locale, INSTRUCTIONS_MAX_CHARS),
+                )],
+            ))
+        } else {
+            Some(i18n::t_in(locale, Key::SettingsTemplatesErrBodyControlChars).into())
+        }
+    }
+
+    fn reveal_validation_error(
+        &mut self,
+        focus: gpui::FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_loaded(cx);
+        if self.options.is_none() {
+            self.open_options(OptionsAnchor::Header, window, cx);
+        }
+        self.focus_provider = false;
+        self.focus_invalid = Some(focus);
+        cx.notify();
+    }
+
     /// Queues the generation (`enrich --queue`, `templates run --queue`)
     /// through the app, which reserves the run, reads its baseline from the
     /// meeting file and watches (and announces) exactly that run; the panel
     /// follows the receipt's job against the receipt's baseline.
-    pub fn generate(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_generate() {
             return;
         }
         let (Some(provider), Some(choice)) = (self.provider.clone(), self.choice.clone()) else {
             return;
         };
+        let instructions = self.instructions_override(cx);
+        let invalid_instructions = instructions
+            .as_deref()
+            .is_some_and(|text| validate_instructions(text).is_err());
         let model = match self.model_arg(cx) {
             Ok(model) => {
                 self.other_error = None;
@@ -1604,15 +1644,20 @@ impl GeneratePanel {
             }
             Err(message) => {
                 self.other_error = Some(message);
-                cx.notify();
+                if invalid_instructions {
+                    self.instructions.open = true;
+                }
+                self.reveal_validation_error(self.other.read(cx).focus_handle(cx), window, cx);
                 return;
             }
         };
-        let instructions = self.instructions_override(cx);
-        if instructions
-            .as_deref()
-            .is_some_and(|text| validate_instructions(text).is_err())
-        {
+        if invalid_instructions {
+            self.instructions.open = true;
+            self.reveal_validation_error(
+                self.instructions.input.read(cx).focus_handle(cx),
+                window,
+                cx,
+            );
             return;
         }
         let Some(provider_confirmation) = self
@@ -2674,6 +2719,7 @@ impl GeneratePanel {
                                 panel.options = None;
                                 panel.options_dialog = false;
                                 panel.options_opener = None;
+                                panel.focus_invalid = None;
                                 cx.notify();
                             })
                             .ok();
@@ -2686,6 +2732,7 @@ impl GeneratePanel {
     fn close_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.options = None;
         self.options_focus_out = None;
+        self.focus_invalid = None;
         if std::mem::take(&mut self.options_dialog) {
             window.close_dialog(cx);
         }
@@ -2769,16 +2816,23 @@ impl GeneratePanel {
                 heading("generate-title", title)
             });
         if matches!(&self.providers, Some(Ok(rows)) if !rows.is_empty()) {
-            let focus = std::mem::take(&mut self.focus_provider).then(|| {
-                let focus = std::rc::Rc::new(std::cell::RefCell::new(None::<gpui::FocusHandle>));
-                let target = focus.clone();
-                window.defer(cx, move |window, cx| {
-                    if let Some(handle) = target.borrow().as_ref() {
-                        handle.focus(window, cx);
-                    }
-                });
-                focus
-            });
+            let focus = if let Some(invalid) = self.focus_invalid.take() {
+                self.focus_provider = false;
+                window.defer(cx, move |window, cx| invalid.focus(window, cx));
+                None
+            } else {
+                std::mem::take(&mut self.focus_provider).then(|| {
+                    let focus =
+                        std::rc::Rc::new(std::cell::RefCell::new(None::<gpui::FocusHandle>));
+                    let target = focus.clone();
+                    window.defer(cx, move |window, cx| {
+                        if let Some(handle) = target.borrow().as_ref() {
+                            handle.focus(window, cx);
+                        }
+                    });
+                    focus
+                })
+            };
             body = body.child(self.generation_fields(focus, cx));
         } else if let Some(status) = self.provider_status(cx) {
             body = body.child(status);
@@ -2793,11 +2847,8 @@ impl GeneratePanel {
                     .text_color(cx.theme().muted_foreground),
             );
         }
-        let instructions_valid = self
-            .instructions_override(cx)
-            .as_deref()
-            .is_none_or(|text| validate_instructions(text).is_ok());
-        let can_submit = self.can_generate() && instructions_valid;
+        let instructions_error = self.instructions_error(i18n::locale(cx), cx);
+        let can_submit = self.can_generate() && instructions_error.is_none();
         let hint = crate::ui::keymap::shortcuts(
             broscribe_platform_native::NativePlatform::host_platform(),
         )
@@ -2827,9 +2878,10 @@ impl GeneratePanel {
                     !can_submit,
                     cx,
                 )
-                .when_some(self.disabled_reason(cx), |button, reason| {
-                    kit::disable_with_reason(button, true, reason, cx)
-                }),
+                .when_some(
+                    self.disabled_reason(cx).or(instructions_error),
+                    |button, reason| kit::disable_with_reason(button, true, reason, cx),
+                ),
             )
             .children(hint.map(|keystroke| {
                 use gpui::base::TestTextExt as _;
@@ -2972,6 +3024,7 @@ impl GeneratePanel {
                                         this.options = None;
                                         this.options_opener = None;
                                         this.options_focus_out = None;
+                                        this.focus_invalid = None;
                                         cx.notify();
                                     },
                                 ));
@@ -3625,6 +3678,7 @@ impl GeneratePanel {
         } else {
             title.to_owned()
         };
+        let invalid_error = self.instructions_error(locale, cx);
         let mut el = crate::ui::kit::stack()
             .w_full()
             .child(crate::ui::kit::disclosure(
@@ -3635,6 +3689,14 @@ impl GeneratePanel {
                 |this, window, cx| this.toggle_instructions(window, cx),
             ));
         if !self.instructions.open {
+            if let Some(error) = invalid_error {
+                el = el.child(status_line(
+                    self.live_id("instructions-error"),
+                    StatusKind::Failed,
+                    error,
+                    cx,
+                ));
+            }
             return Some(el);
         }
         let help = if summary {
@@ -3708,11 +3770,19 @@ impl GeneratePanel {
                     }),
                 ),
             );
+        if let Some(error) = &invalid_error {
+            el = el.child(status_line(
+                self.live_id("instructions-error"),
+                StatusKind::Failed,
+                error.clone(),
+                cx,
+            ));
+        }
         if summary {
             el = el.child(button(
                 "instructions-save",
                 i18n::t(Key::GenerateSaveDefault, cx),
-                idle && !self.instructions.saving && length <= INSTRUCTIONS_MAX_CHARS,
+                idle && !self.instructions.saving && invalid_error.is_none(),
                 cx,
                 |this, _, cx| this.save_instructions_default(cx),
             ));
@@ -6524,5 +6594,148 @@ mod tests {
                 "pending poll must never follow a symlinked meeting directory"
             );
         });
+    }
+
+    #[gpui::test]
+    fn overview_generate_reveals_hidden_invalid_instructions_and_other_model(
+        cx: &mut TestAppContext,
+    ) {
+        let f = open(cx);
+        let mut visual = gpui::VisualTestContext::from_window(f.window.into(), cx);
+        f.panel
+            .update(&mut visual, |p, cx| p.choose_provider("agent-a".into(), cx));
+        visual.run_until_parked();
+
+        // 1) Collapsed over-limit instructions: clicking Overview Generate opens Summary Options,
+        //    expands Instructions, retains the draft, focuses the field, and exposes an Alert.
+        let too_long = "x".repeat(INSTRUCTIONS_MAX_CHARS + 5);
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            p.toggle_instructions(window, cx);
+            p.instructions.input.update(cx, |input, cx| {
+                input.set_value(too_long.clone(), window, cx)
+            });
+            p.toggle_instructions(window, cx);
+            assert!(!p.instructions.open);
+            assert!(p.options.is_none());
+        });
+        f.panel
+            .update_in(&mut visual, |p, window, cx| p.generate(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        visual.run_until_parked();
+        let expected_too_long = i18n::fmt_in(
+            Locale::EnUs,
+            Key::SettingsTemplatesErrBodyTooLong,
+            &[(
+                "limit",
+                &crate::ui::format::integer_in(Locale::EnUs, INSTRUCTIONS_MAX_CHARS),
+            )],
+        );
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            assert!(p.options.is_some(), "Options must open to show the error");
+            assert!(p.instructions.open, "collapsed instructions must expand");
+            assert_eq!(p.instructions.input.read(cx).value().as_str(), too_long);
+            assert!(
+                p.instructions
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "invalid instructions field must receive focus"
+            );
+            assert!(p.phase() == &Phase::Idle);
+        });
+        let err_id = f
+            .panel
+            .read_with(&visual, |p, _| p.live_id("instructions-error"));
+        assert_eq!(
+            tree.read(tree.find(err_id.as_ref())),
+            ("Alert", expected_too_long.as_str())
+        );
+        assert!(enrich_calls(f.dir.path()).is_empty());
+
+        // Control characters in collapsed instructions while Options is open + keyboard submit.
+        let with_ctrl = "Synthetic\u{0007}note".to_owned();
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            p.instructions.input.update(cx, |input, cx| {
+                input.set_value(with_ctrl.clone(), window, cx)
+            });
+            p.toggle_instructions(window, cx);
+            assert!(!p.instructions.open);
+            p.submit_options(window, cx);
+        });
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        visual.run_until_parked();
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            assert!(p.options.is_some());
+            assert!(p.instructions.open);
+            assert_eq!(p.instructions.input.read(cx).value().as_str(), with_ctrl);
+            assert!(
+                p.instructions
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "control-character instructions field must receive focus"
+            );
+            for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
+                assert_eq!(
+                    p.instructions_error(locale, cx).as_deref(),
+                    Some(i18n::t_in(
+                        locale,
+                        Key::SettingsTemplatesErrBodyControlChars
+                    )),
+                    "control-character error must be localized for {locale:?}"
+                );
+            }
+        });
+        assert_eq!(
+            tree.read(tree.find(err_id.as_ref())),
+            (
+                "Alert",
+                i18n::t_in(Locale::EnUs, Key::SettingsTemplatesErrBodyControlChars)
+            )
+        );
+
+        // Close Options, clear invalid instructions, select invalid ModelChoice::Other,
+        // and invoke Overview Generate: Options reopens with model-other-error Alert.
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            p.instructions
+                .input
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            p.choose_model(ModelChoice::Other, cx);
+            p.other
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            p.close_options(window, cx);
+            assert!(p.options.is_none());
+            p.generate(window, cx);
+        });
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        visual.run_until_parked();
+        f.panel.update_in(&mut visual, |p, window, cx| {
+            assert!(
+                p.options.is_some(),
+                "Options must open for invalid Other model"
+            );
+            assert!(p.other_error().is_some());
+            assert!(
+                p.other.read(cx).focus_handle(cx).is_focused(window),
+                "invalid Other model field must receive focus"
+            );
+            assert!(p.phase() == &Phase::Idle);
+        });
+        let other_err_id = f
+            .panel
+            .read_with(&visual, |p, _| p.live_id("model-other-error"));
+        assert_eq!(
+            tree.read(tree.find(other_err_id.as_ref())),
+            (
+                "Alert",
+                i18n::t_in(Locale::EnUs, Key::SettingsProvidersModelInvalid)
+            )
+        );
+        assert!(enrich_calls(f.dir.path()).is_empty());
     }
 }

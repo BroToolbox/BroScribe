@@ -5292,6 +5292,7 @@
   "settings.templates.err_name_empty": "Give the template a name.",
   "settings.templates.err_body_empty": "Write the template's instructions.",
   "settings.templates.err_body_too_long": "Use {limit} characters or fewer for instructions.",
+  "settings.templates.err_body_control_chars": "Remove control characters from instructions.",
   "settings.templates.saved_notice": "Saved {name}.",
   "settings.templates.saved_while_editing": "Saved {name}. Changes typed since are not saved yet.",
   "settings.templates.save_failed": "Couldn't save {name}.",

@@ -2405,6 +2405,8 @@ pub struct PlaybackStatus {
     pub current_line: Option<usize>,
     /// Waiting for the playback cache; plays from here when it is ready.
     pub pending_start: Option<f64>,
+    /// Whether `pending_start` should open paused once the cache is ready.
+    pending_start_paused: bool,
     /// The queued `playback-cache` job.
     pub cache_job: Option<JobId>,
     /// The cache job failed (it is retried by the next worker run).
@@ -2414,8 +2416,18 @@ pub struct PlaybackStatus {
     error: Option<PlaybackCause>,
     /// The file is being opened off the UI loop; it plays once ready.
     pub preparing: bool,
+    /// Whether an in-flight preparation should pause once opened, preserving
+    /// paused state across repeated seeks after retiring the prior stream.
+    preparing_paused: bool,
     /// Playback reached the end of the recording.
     pub finished: bool,
+}
+
+impl PlaybackStatus {
+    fn clear_pending_start(&mut self) {
+        self.pending_start = None;
+        self.pending_start_paused = false;
+    }
 }
 
 /// Notes the user should check on the meeting (references enrichment or
@@ -4392,7 +4404,7 @@ impl MeetingView {
         }
         if !playable {
             self.stop_owned_playback(cx);
-            self.playback.pending_start = None;
+            self.playback.clear_pending_start();
             self.playback.cache_changed = false;
         }
         if let Some(key) = self.samples.active() {
@@ -4680,9 +4692,10 @@ impl MeetingView {
         self.notes.sync(&data.meeting, window, cx);
         // An async translation can arrive while the original is being edited.
         // Leave the original visible and focused until the editor closes.
+        let mut translation_changed = false;
         if self.line_edit.is_none() {
             let was_active = self.translation.active();
-            self.translation.refresh(&data);
+            translation_changed = self.translation.refresh(&data);
             if !was_active && self.translation.active() {
                 self.close_line_actions(Some(window), cx);
             }
@@ -4691,6 +4704,26 @@ impl MeetingView {
             self.last_neighbours = data.neighbours.clone();
         }
         self.data = Some(data);
+        if translation_changed && !self.transcript_rows.is_empty() {
+            self.snapshot_playback_away();
+            self.transcript_invalidated = true;
+            let scroll = self.transcript_list.logical_scroll_top();
+            let start = self.transcript_item(0);
+            let end = start + self.transcript_rows.len();
+            self.transcript_list
+                .splice_focusable(start..end, self.transcript_rows.iter().cloned().map(Some));
+            self.hint_transcript_row_heights();
+            self.place_transcript().scroll_to(scroll);
+            if scroll.offset_in_item > gpui::Pixels::ZERO
+                && scroll.item_ix >= start
+                && scroll.item_ix < end
+            {
+                // Re-arm GPUI's `PendingScroll::Absolute` clamp so a shrinking
+                // translated anchor row never overshoots its new measured height.
+                self.transcript_list
+                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
+            }
+        }
         self.prune_hidden_line_clip(cx);
         // A job already running when the page opens: its end is a change too.
         self.job_display = self.job_display(cx);
@@ -4735,8 +4768,9 @@ impl MeetingView {
         if let Some(start) = self.playback.pending_start
             && let Playable::File(path) = self.playable()
         {
-            self.playback.pending_start = None;
-            self.start_playback(path, start, false, window, cx);
+            let paused = self.playback.pending_start_paused;
+            self.playback.clear_pending_start();
+            self.start_playback(path, start, paused, window, cx);
         }
         cx.notify();
     }
@@ -4927,7 +4961,7 @@ impl MeetingView {
             && !matches!(&self.playback.cache_failed, Some(PlaybackCause::CacheJob(old)) if old == &stored)
         {
             self.playback.cache_failed = Some(PlaybackCause::CacheJob(stored));
-            self.playback.pending_start = None;
+            self.playback.clear_pending_start();
             cx.notify();
         }
         if reload || job_transition {
@@ -5027,20 +5061,29 @@ impl MeetingView {
         self.play_at(start_s, false, window, cx);
     }
 
+    fn clamp_playback_position(&self, position_s: f64) -> f64 {
+        let duration = self.duration();
+        if duration > 0.0 {
+            position_s.clamp(0.0, duration)
+        } else {
+            position_s.max(0.0)
+        }
+    }
+
     /// [`Self::play_from`], paused there once it is open when `paused`.
     fn play_at(&mut self, start_s: f64, paused: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The bar takes the player back from a speaker sample.
         self.stop_sample(cx);
-        let duration = self.duration();
-        let start = if duration > 0.0 {
-            start_s.clamp(0.0, duration)
-        } else {
-            start_s.max(0.0)
-        };
+        let start = self.clamp_playback_position(start_s);
         match self.playable() {
             Playable::File(path) => self.start_playback(path, start, paused, window, cx),
             Playable::NeedsCache => {
+                // Retire any prior owned playback, preparation, or tick before
+                // waiting on a fresh cache copy so Cancel cannot leave old
+                // audio playing and old ticks cannot overwrite the seek target.
+                self.stop_owned_playback(cx);
                 self.playback.pending_start = Some(start);
+                self.playback.pending_start_paused = paused;
                 self.set_position(start, false, window, cx);
                 self.request_cache(window, cx);
                 cx.notify();
@@ -5062,6 +5105,13 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Retire any previous playback and tick before opening a replacement so
+        // old ticks never overwrite the seek target and Cancel/errors never
+        // leave the prior stream playing.
+        self.stop_owned_playback(cx);
+        self.playback.clear_pending_start();
+        self.playback.error = None;
+        self.playback.cache_failed = None;
         self.ensure_player(cx);
         let (owner, preparation) = self.state.update(cx, |s, _| {
             let owner = s.claim_player();
@@ -5075,17 +5125,15 @@ impl MeetingView {
         let preparation = match preparation {
             Ok(preparation) => preparation,
             Err(e) => {
-                self.playback.loaded = false;
-                self.playback.playing = false;
-                self.playback.preparing = false;
+                self.stop_owned_playback(cx);
                 self.playback.error = Some(e);
                 cx.notify();
                 return;
             }
         };
         self.playback.preparing = true;
+        self.playback.preparing_paused = paused;
         self.playback.finished = false;
-        self.playback.error = None;
         self.set_position(start, false, window, cx);
         cx.notify();
         let original = self.native;
@@ -5121,6 +5169,7 @@ impl MeetingView {
                     return;
                 }
                 view.playback.preparing = false;
+                view.playback.preparing_paused = false;
                 let started = prepared.and_then(|prepared| {
                     view.state.update(cx, |s, _| {
                         let rate = s.playback_rate;
@@ -5145,6 +5194,7 @@ impl MeetingView {
                         view.playback.loaded = true;
                         view.playback.loaded_cache = !original;
                         view.playback.playing = !paused;
+                        view.playback.cache_failed = None;
                         view.set_position(start, false, window, cx);
                         if paused {
                             view.stop_tick();
@@ -5178,9 +5228,8 @@ impl MeetingView {
                         view.play_at(start, paused, window, cx);
                     }
                     Err(e) => {
-                        view.playback.loaded = false;
-                        view.playback.playing = false;
-                        view.playback.cache_failed = Some(PlaybackCause::Core(e));
+                        view.stop_owned_playback(cx);
+                        view.playback.error = Some(PlaybackCause::Core(e));
                     }
                 }
                 cx.notify();
@@ -5245,7 +5294,15 @@ impl MeetingView {
 
     /// Play / pause.
     pub fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.playback.loaded && self.playback.playing {
+        if self.playback.pending_start.is_some() {
+            self.playback.clear_pending_start();
+            // Leave the cache job running. Its completion no longer starts audio.
+            cx.notify();
+        } else if self.playback.preparing {
+            // Pressed again while the file is still opening: cancel it.
+            self.stop_owned_playback(cx);
+            cx.notify();
+        } else if self.playback.loaded && self.playback.playing {
             self.state.update(cx, |s, _| {
                 if let Some(p) = self.player_owner.and_then(|owner| s.player_owned(owner)) {
                     p.pause();
@@ -5282,13 +5339,6 @@ impl MeetingView {
                 }
             }
             cx.notify();
-        } else if self.playback.pending_start.take().is_some() {
-            // Leave the cache job running. Its completion no longer starts audio.
-            cx.notify();
-        } else if self.playback.preparing {
-            // Pressed again while the file is still opening: cancel it.
-            self.stop_owned_playback(cx);
-            cx.notify();
         } else {
             let duration = self.duration();
             let mut start = self
@@ -5304,8 +5354,16 @@ impl MeetingView {
     /// Moves the position; keeps playing or paused as before.
     pub fn seek(&mut self, position_s: f64, window: &mut Window, cx: &mut Context<Self>) {
         if self.playback.loaded || self.playback.preparing {
-            let paused = self.playback.loaded && !self.playback.playing;
+            let paused = if self.playback.preparing {
+                self.playback.preparing_paused
+            } else {
+                !self.playback.playing
+            };
             self.play_at(position_s, paused, window, cx);
+        } else if self.playback.pending_start.is_some() {
+            let start = self.clamp_playback_position(position_s);
+            self.playback.pending_start = Some(start);
+            self.set_position(start, false, window, cx);
         } else {
             self.set_position(position_s.max(0.0), false, window, cx);
         }
@@ -5321,8 +5379,10 @@ impl MeetingView {
             self.state.update(cx, |s, _| s.release_player(owner));
         }
         self.playback.loaded = false;
+        self.playback.loaded_cache = false;
         self.playback.playing = false;
         self.playback.preparing = false;
+        self.playback.preparing_paused = false;
         self.playback.finished = false;
         self.player_owner = None;
         self.tick = None;
@@ -5427,7 +5487,7 @@ impl MeetingView {
         if self.playback.loaded || self.playback.preparing || self.playback.pending_start.is_some()
         {
             self.stop_owned_playback(cx);
-            self.playback.pending_start = None;
+            self.playback.clear_pending_start();
         }
         self.ensure_player(cx);
     }
@@ -5539,7 +5599,11 @@ impl MeetingView {
 
     /// One 4 Hz poll; `false` ends the tick.
     fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.ticking || !self.playback.loaded || !self.playback.playing {
+        if !self.ticking
+            || self.playback.preparing
+            || !self.playback.loaded
+            || !self.playback.playing
+        {
             self.ticking = false;
             return false;
         }
@@ -5710,7 +5774,7 @@ impl MeetingView {
                         view.reload(window, cx);
                     }
                     Err(e) => {
-                        view.playback.pending_start = None;
+                        view.playback.clear_pending_start();
                         tracing::warn!(code = e.code(), "queueing the playback cache");
                         view.playback.error = Some(PlaybackCause::Core(e));
                     }
@@ -10649,13 +10713,21 @@ mod tests {
         app.update(cx, |s, _| assert!(!s.player_mut().unwrap().is_playing()));
     }
 
-    #[gpui::test]
-    fn a_recording_the_player_cannot_play_faithfully_plays_from_the_cache(cx: &mut TestAppContext) {
+    fn open_needs_cache_meeting(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<AppState>,
+        broscribe_core::Library,
+        fixtures::Synthetic,
+        gpui::WindowHandle<MeetingView>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) = fixtures::state(cx, dir.path());
         lib.write(|tx| {
             let mut m = tx.library().load_meeting(&s.meeting)?;
             with_recording(&mut m, &s);
+            m.duration_s = 60.0;
             tx.save_meeting(&m)
         })
         .unwrap();
@@ -10672,6 +10744,35 @@ mod tests {
             move |window, cx| MeetingView::new(app, id, window, cx)
         });
         cx.run_until_parked();
+        (dir, app, lib, s, window)
+    }
+
+    fn publish_verified_playback_cache(
+        app: &Entity<AppState>,
+        lib: &broscribe_core::Library,
+        meeting: &broscribe_core::MeetingId,
+        cache: &Path,
+        bytes: &[u8],
+        cx: &TestAppContext,
+    ) {
+        use broscribe_core::ledger::Store;
+
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(cache, bytes).unwrap();
+        let cache_dir = app.read_with(cx, |state, _| state.paths().cache_dir.clone());
+        Store::cache(&cache_dir, lib.root())
+            .record_playback(
+                meeting,
+                cache,
+                broscribe_core::ledger::file_mark(cache).unwrap(),
+                lib.load_meeting(meeting).unwrap().recording.unwrap().sha256,
+            )
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_recording_the_player_cannot_play_faithfully_plays_from_the_cache(cx: &mut TestAppContext) {
+        let (_dir, app, lib, s, window) = open_needs_cache_meeting(cx);
         window
             .update(cx, |view, window, cx| view.play_from(20.0, window, cx))
             .unwrap();
@@ -10690,22 +10791,7 @@ mod tests {
             })
             .unwrap();
         // The cache is made (as the CLI job would); the reload plays it.
-        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        std::fs::write(&cache, b"synthetic wav").unwrap();
-        use broscribe_core::ledger::Store;
-        let cache_dir = app.read_with(cx, |state, _| state.paths().cache_dir.clone());
-        Store::cache(&cache_dir, lib.root())
-            .record_playback(
-                &s.meeting,
-                &cache,
-                broscribe_core::ledger::file_mark(&cache).unwrap(),
-                lib.load_meeting(&s.meeting)
-                    .unwrap()
-                    .recording
-                    .unwrap()
-                    .sha256,
-            )
-            .unwrap();
+        publish_verified_playback_cache(&app, &lib, &s.meeting, &cache, b"synthetic wav", cx);
         window
             .update(cx, |view, window, cx| view.reload(window, cx))
             .unwrap();
@@ -10719,6 +10805,416 @@ mod tests {
         assert_eq!(
             player_state(&app, cx),
             PlayerState::Playing { position_s: 20.0 }
+        );
+
+        // If the cache disappears while playing and a reload clears cache_ready,
+        // seeking enters NeedsCache by retiring the old stream/tick immediately.
+        // A second seek updates only pending_start, ticks cannot move the target,
+        // and Cancel ensures a fresh verified copy starts nothing.
+        std::fs::remove_file(&cache).unwrap();
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(matches!(
+                    view.data().unwrap().audio,
+                    AudioSource::Available {
+                        cache_ready: false,
+                        ..
+                    }
+                ));
+                assert!(view.playback().loaded && view.playback().playing);
+                view.seek(30.0, window, cx);
+                assert!(!view.playback().loaded && !view.playback().playing);
+                assert!(!view.playback().preparing && !view.ticking);
+                assert_eq!(view.playback().pending_start, Some(30.0));
+                assert_eq!(view.playback().position_s, 30.0);
+            })
+            .unwrap();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+        cx.run_until_parked();
+
+        let gen_after_first_seek = window
+            .update(cx, |view, window, cx| {
+                let load_gen = view.load_generation;
+                view.seek(40.0, window, cx);
+                assert_eq!(view.playback().pending_start, Some(40.0));
+                assert_eq!(view.playback().position_s, 40.0);
+                load_gen
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert_eq!(
+                    view.load_generation, gen_after_first_seek,
+                    "a second seek while waiting must not trigger request_cache again"
+                );
+                assert_eq!(view.playback().position_s, 40.0);
+                assert_eq!(view.playback().pending_start, Some(40.0));
+                view.toggle_playback(window, cx);
+                assert_eq!(view.playback().pending_start, None);
+                assert!(!view.playback().loaded && !view.playback().playing);
+            })
+            .unwrap();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+
+        publish_verified_playback_cache(&app, &lib, &s.meeting, &cache, b"synthetic wav v2", cx);
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(!view.playback().loaded && !view.playback().playing);
+                assert!(!view.playback().preparing);
+                assert_eq!(view.playback().pending_start, None);
+            })
+            .unwrap();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+
+        // Repeat from paused playback without cancelling: seeking twice while
+        // waiting preserves the paused state and opens paused at the last target.
+        window
+            .update(cx, |view, window, cx| view.play_from(10.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| view.toggle_playback(window, cx))
+            .unwrap();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Paused { position_s: 10.0 }
+        );
+
+        std::fs::remove_file(&cache).unwrap();
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                assert!(view.playback().loaded && !view.playback().playing);
+                view.seek(25.0, window, cx);
+                assert!(!view.playback().loaded && !view.playback().playing);
+                assert_eq!(view.playback().pending_start, Some(25.0));
+                assert_eq!(view.playback().position_s, 25.0);
+            })
+            .unwrap();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+        cx.run_until_parked();
+
+        let gen_after_paused_seek = window
+            .update(cx, |view, window, cx| {
+                let load_gen = view.load_generation;
+                view.seek(35.0, window, cx);
+                assert_eq!(view.playback().pending_start, Some(35.0));
+                assert_eq!(view.playback().position_s, 35.0);
+                load_gen
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.load_generation, gen_after_paused_seek);
+            })
+            .unwrap();
+
+        publish_verified_playback_cache(&app, &lib, &s.meeting, &cache, b"synthetic wav v3", cx);
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.playback().loaded && !view.playback().playing);
+                assert!(!view.playback().preparing);
+                assert_eq!(view.playback().pending_start, None);
+                assert_eq!(view.playback().position_s, 35.0);
+            })
+            .unwrap();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Paused { position_s: 35.0 }
+        );
+    }
+
+    #[gpui::test]
+    fn seek_while_waiting_for_playback_cache_updates_pending_start_without_requeueing(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::queue::{PLAYBACK_KIND, Queue};
+
+        let (_dir, app, lib, s, window) = open_needs_cache_meeting(cx);
+        window
+            .update(cx, |view, window, cx| view.play_from(20.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let queue = Queue::open(lib.root()).unwrap();
+        let jobs_before = queue.list(PLAYBACK_KIND).unwrap().len();
+        assert_eq!(jobs_before, 1);
+
+        // Seeking while waiting clamps and updates pending_start without running request_cache again.
+        let (cache, gen_before) = window
+            .update(cx, |view, window, cx| {
+                let gen_before = view.load_generation;
+                assert_eq!(view.playback().pending_start, Some(20.0));
+                view.seek(999.0, window, cx);
+                assert_eq!(view.playback().pending_start, Some(60.0));
+                assert_eq!(view.playback().position_s, 60.0);
+                view.seek(45.0, window, cx);
+                assert_eq!(view.playback().pending_start, Some(45.0));
+                assert_eq!(view.playback().position_s, 45.0);
+                let cache = match &view.data().unwrap().audio {
+                    AudioSource::Available { cache, .. } => cache.clone(),
+                    other => panic!("audio: {other:?}"),
+                };
+                (cache, gen_before)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let jobs_after = queue.list(PLAYBACK_KIND).unwrap().len();
+        assert_eq!(jobs_after, 1);
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(
+                    view.load_generation, gen_before,
+                    "seeking while waiting for cache must not trigger request_cache/reload"
+                );
+            })
+            .unwrap();
+
+        // Once the cache finishes and reloads, playback starts at the sought timestamp.
+        publish_verified_playback_cache(&app, &lib, &s.meeting, &cache, b"synthetic wav", cx);
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.playback().loaded && view.playback().playing);
+                assert_eq!(view.playback().pending_start, None);
+                assert_eq!(view.playback().position_s, 45.0);
+            })
+            .unwrap();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 45.0 }
+        );
+    }
+
+    #[gpui::test]
+    fn seek_cancel_error_and_paused_reseek_leave_playback_and_errors_consistent(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::player::{
+            AudioPlayer, PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ControllablePlayer {
+            inner: broscribe_platform::fakes::FakeAudioPlayer,
+            requests: PlaybackRequests,
+            fail_probe: Arc<AtomicBool>,
+        }
+
+        impl AudioPlayer for ControllablePlayer {
+            fn can_play_natively(&self, path: &Path) -> bool {
+                self.inner.can_play_natively(path)
+            }
+            fn prepare(&mut self, path: &Path) -> broscribe_platform::Result<PlaybackPreparation> {
+                if self.fail_probe.load(Ordering::SeqCst) {
+                    return Ok(self.requests.begin(
+                        path,
+                        PREPARE_TIMEOUT,
+                        Box::new(|_, _| {
+                            Err(broscribe_platform::Error::InvalidInput(
+                                "synthetic probe failure".into(),
+                            ))
+                        }),
+                    ));
+                }
+                self.inner.prepare(path)
+            }
+            fn play_prepared(
+                &mut self,
+                prepared: PreparedPlayback,
+                start_s: f64,
+                end_s: Option<f64>,
+            ) -> broscribe_platform::Result<()> {
+                self.inner.play_prepared(prepared, start_s, end_s)
+            }
+            fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
+                self.inner.set_rate(rate)
+            }
+            fn pause(&mut self) {
+                self.inner.pause()
+            }
+            fn resume(&mut self) -> broscribe_platform::Result<()> {
+                self.inner.resume()
+            }
+            fn stop(&mut self) {
+                self.requests.supersede();
+                self.inner.stop()
+            }
+            fn position_s(&self) -> Option<f64> {
+                self.inner.position_s()
+            }
+            fn ends_clips(&self) -> bool {
+                self.inner.ends_clips()
+            }
+            fn is_playing(&self) -> bool {
+                self.inner.is_playing()
+            }
+            fn poll(&mut self) -> PlayerState {
+                self.inner.poll()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, s) = fixtures::state(cx, dir.path());
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            with_recording(&mut m, &s);
+            m.duration_s = 60.0;
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        std::fs::write(
+            lib.meeting_dir(&s.meeting).unwrap().join("audio.m4a"),
+            b"synthetic",
+        )
+        .unwrap();
+        let fail_probe = Arc::new(AtomicBool::new(false));
+        app.update(cx, |st, _| {
+            st.set_player(Box::new(ControllablePlayer {
+                inner: broscribe_platform::fakes::FakeAudioPlayer::new(60.0),
+                requests: PlaybackRequests::new(),
+                fail_probe: fail_probe.clone(),
+            }))
+        });
+        let id = s.meeting.clone();
+        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
+        let window = cx.add_window({
+            let app = app.clone();
+            move |window, cx| MeetingView::new(app, id, window, cx)
+        });
+        cx.run_until_parked();
+
+        // 1) Play at 10s, seek to 40s, then Cancel while still preparing:
+        //    the old stream stops immediately and completing the probe starts nothing.
+        window
+            .update(cx, |view, window, cx| view.play_from(10.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 10.0 }
+        );
+        window
+            .update(cx, |view, window, cx| {
+                view.seek(40.0, window, cx);
+                assert!(view.playback().preparing);
+                assert!(!view.playback().loaded && !view.playback().playing);
+                assert_eq!(view.playback().position_s, 40.0);
+                // Cancel button calls toggle_playback while preparing.
+                view.toggle_playback(window, cx);
+                assert!(!view.playback().preparing && !view.playback().loaded);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    !view.playback().loaded
+                        && !view.playback().playing
+                        && !view.playback().preparing
+                );
+                assert_eq!(view.playback().position_s, 40.0);
+            })
+            .unwrap();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+
+        // 2) Repeated seeks while paused preserve the paused state.
+        window
+            .update(cx, |view, window, cx| view.play_from(10.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_playback(window, cx);
+                assert!(view.playback().loaded && !view.playback().playing);
+                view.seek(25.0, window, cx);
+                assert!(view.playback().preparing);
+                view.seek(35.0, window, cx);
+                assert!(view.playback().preparing);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.playback().loaded && !view.playback().playing);
+                assert_eq!(view.playback().position_s, 35.0);
+            })
+            .unwrap();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Paused { position_s: 35.0 }
+        );
+
+        // 3) Ordinary preparation error during seek stops the previous stream,
+        //    records playback.error (not cache_failed), and a successful retry clears
+        //    both error and any stale cache_failed banner.
+        window
+            .update(cx, |view, window, cx| view.play_from(10.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 10.0 }
+        );
+        fail_probe.store(true, Ordering::SeqCst);
+        window
+            .update(cx, |view, window, cx| view.seek(45.0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(player_state(&app, cx), PlayerState::Stopped);
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    !view.playback().loaded
+                        && !view.playback().playing
+                        && !view.playback().preparing
+                );
+                assert!(view.playback().error.is_some());
+                assert!(view.playback().cache_failed.is_none());
+            })
+            .unwrap();
+
+        // Retry after a stale cache_failed clears it once start_playback succeeds.
+        fail_probe.store(false, Ordering::SeqCst);
+        window
+            .update(cx, |view, window, cx| {
+                view.playback.cache_failed = Some(PlaybackCause::CacheJob(Some("stale".into())));
+                view.play_from(45.0, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.playback().loaded && view.playback().playing);
+                assert!(view.playback().error.is_none());
+                assert!(view.playback().cache_failed.is_none());
+            })
+            .unwrap();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 45.0 }
         );
     }
 
@@ -14467,6 +14963,79 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn editing_away_current_find_match_advances_to_next_match_and_wraps(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (handle, _app, lib, s, _dir) = open_edited(cx, |meeting, _| {
+            meeting.segments = vec![
+                Segment::new(1, "system", Some(s1), 0.0, 2.0, "Alpha misheard one"),
+                Segment::new(2, "system", Some(s2), 3.0, 5.0, "Beta misheard two"),
+                Segment::new(3, "system", Some(s1), 6.0, 8.0, "Gamma misheard three"),
+            ];
+        });
+        handle
+            .update(cx, |view, window, cx| {
+                view.open_find(window, cx);
+                view.find_input
+                    .update(cx, |input, cx| input.replace_all("misheard", window, cx));
+                view.update_find(cx);
+                assert_eq!(view.find_hits, vec![0, 1, 2]);
+                assert_eq!(view.find_index, Some(0));
+                // Step to match 2 (line 1).
+                view.step_find(true, cx);
+                assert_eq!(view.find_index, Some(1));
+                assert_eq!(view.find_hits[1], 1);
+            })
+            .unwrap();
+
+        // Correcting line 1 removes it from hits; reload advances to line 2 (not back to 0).
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            m.segments[1].text = "Beta corrected two".into();
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, _, _| {
+                assert_eq!(view.find_hits, vec![0, 2]);
+                assert_eq!(view.find_index, Some(1));
+                assert_eq!(view.transcript_cursor, view.transcript_row(2));
+            })
+            .unwrap();
+
+        // Correcting the last match (line 2) wraps cleanly back to the first surviving match (0).
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            m.segments[2].text = "Gamma corrected three".into();
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, window, cx| {
+                assert_eq!(view.find_hits, vec![0]);
+                assert_eq!(view.find_index, Some(0));
+                assert_eq!(view.transcript_cursor, view.transcript_row(0));
+                // Changing the query starts at the first match for the new query.
+                view.find_input
+                    .update(cx, |input, cx| input.replace_all("corrected", window, cx));
+                view.update_find(cx);
+                assert_eq!(view.find_hits, vec![1, 2]);
+                assert_eq!(view.find_index, Some(0));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

@@ -1277,6 +1277,16 @@ impl DictationController {
                         });
                     }
                 }
+                if let Some((playing_id, _)) = &this.playing {
+                    let still_playable = this.recents.as_ref().is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| entry.id == *playing_id && entry.audio_file.is_some())
+                    });
+                    if !still_playable {
+                        this.stop_recent(cx);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1424,7 +1434,9 @@ impl DictationController {
             let prepared = run.await;
             let outcome =
                 state.update(cx, |state, _| match (prepared, state.player_owned(owner)) {
-                    (Ok(prepared), Some(player)) => match player.play_prepared(prepared, 0.0, None)
+                    (Ok(prepared), Some(player)) => match player
+                        .set_rate_for_start(1.0)
+                        .and_then(|()| player.play_prepared(prepared, 0.0, None))
                     {
                         Ok(()) => PlayStart::Started,
                         Err(error) => {

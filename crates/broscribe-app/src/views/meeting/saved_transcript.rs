@@ -2478,7 +2478,9 @@ impl MeetingView {
     }
 
     pub(super) fn update_find(&mut self, cx: &mut Context<Self>) {
-        self.find_query = fold_search_text(self.find_input.read(cx).value().trim());
+        let query = fold_search_text(self.find_input.read(cx).value().trim());
+        let same_query = query == self.find_query;
+        self.find_query = query;
         let previous = self
             .find_index
             .and_then(|ix| self.find_hits.get(ix))
@@ -2537,7 +2539,17 @@ impl MeetingView {
         }
         self.find_index = previous.and_then(|ix| self.find_hits.iter().position(|hit| *hit == ix));
         if self.find_index.is_none() {
-            self.step_find(true, cx);
+            if same_query
+                && let Some(prev) = previous
+                && !self.find_hits.is_empty()
+                && self.find_open
+            {
+                let index =
+                    self.find_hits.partition_point(|hit| *hit < prev) % self.find_hits.len();
+                self.select_find_hit(index);
+            } else {
+                self.step_find(true, cx);
+            }
         }
         self.update_replacement(cx);
         cx.notify();
@@ -2740,6 +2752,14 @@ impl MeetingView {
         .detach();
     }
 
+    fn select_find_hit(&mut self, index: usize) {
+        self.find_index = Some(index);
+        let ix = self.find_hits[index];
+        self.following_transcript = false;
+        self.transcript_cursor = self.transcript_row(ix);
+        self.reveal_transcript_line(ix);
+    }
+
     pub(crate) fn step_find(&mut self, next: bool, cx: &mut Context<Self>) {
         if !self.find_open {
             return;
@@ -2752,11 +2772,7 @@ impl MeetingView {
                 (None, true) => 0,
                 (None, false) => len - 1,
             };
-            self.find_index = Some(index);
-            let ix = self.find_hits[index];
-            self.following_transcript = false;
-            self.transcript_cursor = self.transcript_row(ix);
-            self.reveal_transcript_line(ix);
+            self.select_find_hit(index);
         }
         cx.notify();
     }
@@ -3108,7 +3124,8 @@ impl MeetingView {
                     export::remember_export_dir(data_dir, library, saved_path, bg).await
                 {
                     let _ = this.update(cx, |this, cx| {
-                        this.state.update(cx, |s, cx| s.set_config(config, cx));
+                        this.state
+                            .update(cx, |s, cx| s.apply_saved_config(config, cx));
                     });
                 }
             }
@@ -4475,7 +4492,9 @@ impl MeetingView {
         };
         let line = &data.lines[ix];
         let current = self.playback.current_line == Some(ix)
-            && (self.playback.loaded || self.playback.pending_start.is_some());
+            && (self.playback.loaded
+                || self.playback.preparing
+                || self.playback.pending_start.is_some());
         let focus = &self.transcript_rows[row_ix];
         let focused = focus.is_focused(window);
         let selected = self.active_transcript_row() == Some(row_ix);
