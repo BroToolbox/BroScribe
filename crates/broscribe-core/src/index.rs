@@ -761,8 +761,8 @@ impl Index {
     /// (`SQLITE_NOTADB` or `SQLITE_CORRUPT`) on a verified single-link regular
     /// index file, rebuild excludes active readers via `.index/.access.lock`
     /// (returning `library_busy` before removing anything if a reader is open),
-    /// removes `broscribe.sqlite` with its `-wal` and `-shm` sidecars, and
-    /// recreates the schema from files. Links, hard-linked targets, and
+    /// removes `broscribe.sqlite` with its `-wal`, `-shm`, and proven empty
+    /// `-journal` sidecars, and recreates the schema from files. Links, hard-linked targets, and
     /// unrecognized populated databases are refused untouched. Works when
     /// `.index/` was deleted. Unreadable files are skipped and reported, and
     /// stay listed for [`Index::repair_pending`] (never current until they
@@ -872,7 +872,7 @@ impl Index {
         pre_probe: Option<&VerifiedIndexPaths>,
     ) -> std::result::Result<(RebuildReport, Connection), RebuildAttemptError> {
         let lib = tx.library();
-        let mut conn = open_rw_raw(lib.root(), pre_probe)?;
+        let (mut conn, pre_open) = open_rw_raw(lib.root(), pre_probe)?;
         let page_size = conn
             .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
             .ok();
@@ -883,6 +883,7 @@ impl Index {
                 lib.root(),
                 conn,
                 pre_probe,
+                pre_open.as_ref(),
                 page_size,
                 probe.error,
             )),
@@ -2257,11 +2258,12 @@ fn corrupt_with_probe_sidecars(
     lib_root: &Path,
     conn: Connection,
     pre_probe: Option<&VerifiedIndexPaths>,
+    pre_open: Option<&VerifiedIndexPaths>,
     page_size: Option<u32>,
     error: rusqlite::Error,
 ) -> RebuildAttemptError {
     let mut probe_sidecars = pre_probe
-        .map(|pre| capture_probe_sidecars_metadata(lib_root, pre))
+        .map(|pre| capture_probe_sidecars_metadata(lib_root, pre, pre_open))
         .unwrap_or([None, None]);
     drop(conn);
     let files = index_db_files(&Index::path(lib_root));
@@ -2280,15 +2282,21 @@ fn corrupt_with_probe_sidecars(
 }
 
 /// Metadata-only (`statat` / `GetFileInformationByHandle`) capture of sidecars
-/// that were absent in `pre_probe` and exist while `conn` is open.
+/// that were absent in BOTH `pre_probe` and the pre-SQLite-open snapshot
+/// `pre_open` and exist while `conn` is open. Files already visible before
+/// SQLite opened are excluded so concurrent arrivals can never be mistaken for
+/// probe-created sidecars.
 fn capture_probe_sidecars_metadata(
     lib_root: &Path,
     pre_probe: &VerifiedIndexPaths,
+    pre_open: Option<&VerifiedIndexPaths>,
 ) -> [Option<crate::cleanup::FileIdentity>; 2] {
     let files = index_db_files(&Index::path(lib_root));
     let mut out = [None, None];
     for idx in [1usize, 2usize] {
+        let absent_before_open = pre_open.is_none_or(|now| now.identities[idx].is_none());
         if pre_probe.identities[idx].is_none()
+            && absent_before_open
             && let Ok(Some((id, _))) = pre_probe.store.regular_file_info(&files[idx])
         {
             out[idx - 1] = Some(id);
@@ -2698,10 +2706,11 @@ fn configure_writer_durability(conn: &Connection, durable: bool) -> rusqlite::Re
 }
 
 /// A writable connection in WAL mode, creating `.index/` and the file if needed.
+/// Returns the connection together with the pre-SQLite-open regular-path snapshot.
 fn open_rw_raw(
     lib_root: &Path,
     pre_probe: Option<&VerifiedIndexPaths>,
-) -> std::result::Result<Connection, RebuildAttemptError> {
+) -> std::result::Result<(Connection, Option<VerifiedIndexPaths>), RebuildAttemptError> {
     let verified = verify_regular_index_paths(lib_root).map_err(RebuildAttemptError::Other)?;
     let db_path = Index::path(lib_root);
     if let Some(v) = verified.as_ref() {
@@ -2749,7 +2758,12 @@ fn open_rw_raw(
         Ok(_) => {}
         Err(e) if is_corrupt_sqlite(&e) => {
             return Err(corrupt_with_probe_sidecars(
-                lib_root, conn, pre_probe, None, e,
+                lib_root,
+                conn,
+                pre_probe,
+                verified.as_ref(),
+                None,
+                e,
             ));
         }
         Err(e) => return Err(RebuildAttemptError::Other(db(e))),
@@ -2763,17 +2777,19 @@ fn open_rw_raw(
     let durable = !cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
     if let Err(e) = configure_writer_durability(&conn, durable) {
         return Err(if is_corrupt_sqlite(&e) {
-            corrupt_with_probe_sidecars(lib_root, conn, pre_probe, None, e)
+            corrupt_with_probe_sidecars(lib_root, conn, pre_probe, verified.as_ref(), None, e)
         } else {
             RebuildAttemptError::Other(db(e))
         });
     }
     schema::register_has_text(&conn).map_err(map_rebuild_sqlite)?;
-    Ok(conn)
+    Ok((conn, verified))
 }
 
 fn open_rw(lib_root: &Path) -> Result<Connection> {
-    open_rw_raw(lib_root, None).map_err(RebuildAttemptError::into_error)
+    open_rw_raw(lib_root, None)
+        .map(|(conn, _)| conn)
+        .map_err(RebuildAttemptError::into_error)
 }
 
 use crate::fold;

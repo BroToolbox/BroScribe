@@ -4304,7 +4304,8 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
 
         // 4c. Positive case: corrupt middle pages with real pre-existing
         //     legitimate SQLite `-wal`/`-shm` sidecars genuinely trigger the
-        //     corrupt-retirement path (main DB FileIdentity changes!) and
+        //     corrupt-retirement path (verified portably via retirement hook +
+        //     fresh DB without `wal_probe`, avoiding inode-reuse flakes) and
         //     rebuild cleanly.
         {
             let conn = Connection::open(&db_path).unwrap();
@@ -4329,22 +4330,30 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             *byte = 0xFF;
         }
         fs::write(&db_path, &valid_bytes).unwrap();
-        let store_check = crate::cleanup::StoreRoot::open(lib.root())
-            .unwrap()
-            .unwrap();
-        let before_id = store_check.regular_file_info(&db_path).unwrap().unwrap().0;
+        let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retired_hook = std::sync::Arc::clone(&retired);
+        BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
+            retired_hook.store(true, std::sync::atomic::Ordering::Release);
+        })));
         let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
-        let after_id = store_check.regular_file_info(&db_path).unwrap().unwrap().0;
-        assert_ne!(
-            after_id, before_id,
-            "corrupt middle-page DB with real WAL/SHM must be retired & recreated (not served from WAL)"
+        assert!(
+            retired.load(std::sync::atomic::Ordering::Acquire),
+            "corrupt middle-page DB with real WAL/SHM must execute corrupt retirement (not be served from WAL)"
         );
-        let check: String = Connection::open(&db_path)
-            .unwrap()
+        let reopened = Connection::open(&db_path).unwrap();
+        let check: String = reopened
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(check, "ok");
+        let stale_wal_probe: rusqlite::Result<String> =
+            reopened.query_row("SELECT value FROM meta WHERE key = 'wal_probe'", [], |r| {
+                r.get(0)
+            });
+        assert!(
+            matches!(stale_wal_probe, Err(rusqlite::Error::QueryReturnedNoRows)),
+            "rebuilt database must be freshly recreated without stale WAL-only rows"
+        );
     }
 
     // 5. Absent `.access.lock` with creation denied refuses reader/health
@@ -4517,18 +4526,29 @@ fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
     {
         let conn = Connection::open(&src_db).unwrap();
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
-             CREATE TABLE foreign_hot(v TEXT);
-             INSERT INTO foreign_hot VALUES ('original-row');",
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = DELETE;
+             PRAGMA cache_size = 1;
+             CREATE TABLE foreign_hot(id INTEGER PRIMARY KEY, v TEXT);",
         )
         .unwrap();
+        let payload = "a".repeat(3000);
+        for i in 0..40 {
+            conn.execute(
+                "INSERT INTO foreign_hot(id, v) VALUES (?1, ?2)",
+                params![i, payload],
+            )
+            .unwrap();
+        }
+        // With `cache_size = 1`, updating 40 multi-page rows forces a pager
+        // cache spill so SQLite syncs the rollback journal (writing its real
+        // non-zero hot-journal magic header) and flushes dirty pages while the
+        // transaction stays uncommitted.
         conn.execute_batch(
             "BEGIN IMMEDIATE;
-             UPDATE foreign_hot SET v = 'uncommitted-dirty-row';",
+             UPDATE foreign_hot SET v = replace(v, 'a', 'b');",
         )
         .unwrap();
-        // Copy main + hot journal while transaction is uncommitted so the
-        // copied pair is a real crash-left hot rollback journal.
         assert!(
             src_journal.is_file() && fs::metadata(&src_journal).unwrap().len() > 0,
             "SQLite must have written a non-empty hot rollback journal"
@@ -4542,11 +4562,42 @@ fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
     }
     let hot_main_before = fs::read(&db_path).unwrap();
     let hot_journal_before = fs::read(&journal_path).unwrap();
-    assert!(Index::health(lib.root()).is_err());
-    assert!(Index::open_readonly(lib.root()).is_err());
-    assert!(Index::open(lib.root()).is_err());
-    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(
+        &hot_journal_before[..8],
+        &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+        "copied rollback journal must carry SQLite's non-zero hot-journal magic"
+    );
+    // Independently prove SQLite itself treats the copied fixture as a live
+    // hot rollback journal (SQLITE_READONLY_ROLLBACK = 776), not a cold file.
+    {
+        let ro = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let err = schema::stored_version_raw(&ro).unwrap_err();
+        let se = err
+            .sqlite_error()
+            .expect("direct read-only probe must return a SQLite error");
+        assert_eq!(se.code, rusqlite::ErrorCode::ReadOnly);
+        assert_eq!(
+            se.extended_code,
+            rusqlite::ffi::SQLITE_READONLY_ROLLBACK,
+            "fixture must trigger genuine SQLITE_READONLY_ROLLBACK before BroScribe checks"
+        );
+    }
+    for err in [
+        Index::health(lib.root()).unwrap_err(),
+        Index::open_readonly(lib.root()).err().unwrap(),
+        Index::open(lib.root()).err().unwrap(),
+        lib.write(|tx| Index::rebuild(tx)).unwrap_err(),
+        lib.write(Index::repair_pending).unwrap_err(),
+    ] {
+        assert!(
+            err.to_string().contains("active rollback journal"),
+            "expected hot-journal refusal, got: {err}"
+        );
+    }
     assert_eq!(
         fs::read(&db_path).unwrap(),
         hot_main_before,
@@ -4703,6 +4754,54 @@ fn rollback_journal_admission_hot_refusal_and_orphan_recovery() {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(check, "ok");
+    }
+
+    // 5. A 32-byte real 4096-byte-page WAL appearing AFTER `pre_probe` (so
+    //    visible in `open_rw_raw`'s pre-SQLite snapshot) beside a zeroed 4 KiB
+    //    main must NOT be mistaken for a probe-created WAL: rebuild must refuse
+    //    with main, incoming WAL, and pending evidence all intact.
+    {
+        let mut m1_direct = lib_direct.load_meeting(&mid(M1)).unwrap();
+        m1_direct.title = Some("Keep pending for pre-open WAL".into());
+        lib_direct.write(|tx| tx.save_meeting(&m1_direct)).unwrap();
+        let pending_direct = read_pending(lib_direct.root()).unwrap();
+
+        let wal_header_32 = truncated_real_wal[..32].to_vec();
+        assert_eq!(wal_header_32.len(), 32);
+        assert_eq!(
+            u32::from_be_bytes(wal_header_32[8..12].try_into().unwrap()),
+            4096
+        );
+        let zero_4k = vec![0u8; 4096];
+        fs::write(&direct_db, &zero_4k).unwrap();
+        let _ = fs::remove_file(&direct_wal);
+        let _ = fs::remove_file(&direct_shm);
+
+        let wal_dest = direct_wal.clone();
+        let wal_bytes = wal_header_32.clone();
+        AFTER_PRE_PROBE.set(Some(Box::new(move || {
+            fs::write(&wal_dest, &wal_bytes).unwrap();
+        })));
+
+        assert!(
+            lib_direct.write(|tx| Index::rebuild(tx)).is_err(),
+            "rebuild must refuse when a 32-byte WAL appears between pre_probe and SQLite open"
+        );
+        assert_eq!(
+            fs::read(&direct_db).unwrap(),
+            zero_4k,
+            "zeroed main DB must remain intact on pre-open WAL refusal"
+        );
+        assert_eq!(
+            fs::read(&direct_wal).unwrap(),
+            wal_header_32,
+            "incoming pre-open WAL must remain intact on refusal"
+        );
+        assert_eq!(
+            read_pending(lib_direct.root()).unwrap(),
+            pending_direct,
+            "pending evidence must remain intact on pre-open WAL refusal"
+        );
     }
 }
 
