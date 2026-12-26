@@ -10142,6 +10142,7 @@ mod tests {
     async fn malformed_and_over_long_stderr_never_stops_the_pull_or_its_progress(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         // Invalid UTF-8, one line far past the limit, then more stderr than
         // a pipe holds, then progress and the answer.
@@ -10172,6 +10173,7 @@ echo '{"installed":"synthetic-model"}'"#,
 
     #[gpui::test]
     async fn stdout_filling_its_pipe_before_stderr_closes_is_read_at_once(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         // More stdout than a pipe holds while stderr is still open: read
         // one after the other, neither would ever end.

@@ -2211,6 +2211,11 @@ impl CliRunner {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_fake(&self) -> bool {
+        self.fake.is_some()
+    }
+
     /// Hold matching `CliRunner::run` calls on a test-controlled oneshot channel
     /// so GPUI tests can deterministically interleave in-flight CLI commands.
     #[cfg(test)]

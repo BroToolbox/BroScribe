@@ -810,11 +810,40 @@ pub(crate) fn spawn_pull_with_cancel(
 ) -> (Task<std::result::Result<Value, CliError>>, PullProgress) {
     let progress = PullProgress::new();
     let slot = Arc::clone(&progress.shared);
-    let task = executor.spawn(async move {
-        let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
-        slot.close();
-        result
-    });
+    #[cfg(test)]
+    if cli.has_fake() {
+        let task = executor.spawn(async move {
+            let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
+            slot.close();
+            result
+        });
+        return (task, progress);
+    }
+    // Model downloads can run for minutes; keep them off GPUI's fixed
+    // background worker pool so reads and agent commands never starve.
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("model-pull".into())
+        .spawn(move || {
+            let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
+            slot.close();
+            let _ = tx.send(result);
+        });
+    let task = match spawned {
+        Ok(_) => executor.spawn(async move {
+            rx.await.unwrap_or_else(|_| {
+                Err(CliError::new(
+                    "io",
+                    "model download thread ended unexpectedly",
+                ))
+            })
+        }),
+        Err(error) => {
+            progress.shared.close();
+            let error = CliError::new("spawn", format!("starting model download thread: {error}"));
+            executor.spawn(async move { Err(error) })
+        }
+    };
     (task, progress)
 }
 
@@ -2578,5 +2607,38 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui::test]
+    async fn spawn_pull_runs_on_dedicated_thread_without_starving_background_pool(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let installed = r#"{"installed":"synthetic-model"}"#;
+        let cli_path = crate::test_support::write_cli(
+            &dir.path().join("synthetic-pull"),
+            &format!(
+                "echo 'synthetic-model: 25% of 1 MB' >&2\ncat >/dev/null\necho '{installed}'\n"
+            ),
+            &format!(
+                "fx_eecho 'synthetic-model: 25% of 1 MB';fx_drain_stdin;fx_echo {}",
+                crate::test_support::ps_str(installed)
+            ),
+        );
+        let cli = crate::test_support::runner(cli_path, dir.path().join("lib"));
+        let (task, mut progress, cancel) =
+            spawn_pull(cli, "synthetic-model".into(), None, &cx.executor());
+
+        assert_eq!(progress.next().await, Some(25));
+        // While the model download child is blocked waiting on stdin, GPUI's
+        // background executor stays free for other work.
+        let pool_answer = cx.background_executor.spawn(async { 99usize }).await;
+        assert_eq!(pool_answer, 99);
+
+        cancel.cancel();
+        let result = task.await;
+        assert_eq!(result.unwrap()["installed"], "synthetic-model");
+        assert_eq!(progress.next().await, None);
     }
 }

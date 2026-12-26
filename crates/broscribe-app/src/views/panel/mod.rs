@@ -5709,8 +5709,11 @@ mod tests {
             .unwrap()
             .contains("Me / Others only")
         );
-        // A lag asks for the authoritative rows again.
+        // A lag asks for the authoritative rows again once the replacement
+        // stream delivers its first State.
         h.event(cx, Event::Lagged { dropped: 4 });
+        assert_eq!(h.agent.snapshots(), ["s1"]);
+        h.event(cx, recording("s1"));
         assert_eq!(h.agent.snapshots(), ["s1", "s1"]);
         assert_eq!(
             turns(&h, cx)[1].revision,
@@ -9683,6 +9686,7 @@ mod tests {
             _ => Err(refusal("synthetic refusal (stale_revision)")),
         });
         h.event(&mut vcx, Event::Lagged { dropped: 1 });
+        h.event(&mut vcx, recording("s1"));
         assert_eq!(
             turns(&h, &mut vcx).first().map(|t| t.turn_id.clone()),
             Some(id(drop_before)),
@@ -10044,6 +10048,7 @@ mod tests {
         });
         h.event(cx, recording("s1"));
         h.event(cx, Event::Lagged { dropped: 3 });
+        h.event(cx, recording("s1"));
         assert_eq!(h.agent.snapshots(), ["s1", "s1"]);
         let shown = turns(&h, cx);
         assert_eq!(shown.len(), max);
