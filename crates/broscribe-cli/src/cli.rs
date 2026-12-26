@@ -3232,12 +3232,13 @@ pub(crate) enum ModelsCmd {
         /// Reinstall even when installed.
         #[arg(long)]
         force: bool,
-        /// Cancel the download as soon as stdin reaches end of file (the
-        /// app's path: it keeps stdin open as a pipe and closes it to
-        /// cancel). The pull stops before its next read, removes what it
-        /// staged, keeps an earlier install and fails with `cancelled`.
+        /// Cancel at end of stdin, discarding partial downloads, keeping
+        /// an earlier install and returning `cancelled`.
         #[arg(long)]
         cancel_on_stdin_eof: bool,
+        /// Desktop control pipe. A byte cancels, EOF alone pauses.
+        #[arg(long, hide = true, conflicts_with = "cancel_on_stdin_eof")]
+        pause_on_stdin_eof: bool,
     },
     /// Make a model active for a role (vad, asr, diarization,
     /// speaker_embedding, text_embedding).

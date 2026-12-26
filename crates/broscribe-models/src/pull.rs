@@ -7,20 +7,24 @@
 //! holds a finite overall deadline ([`PULL_DEADLINE`] by default) and an
 //! optional cancel check; it is checked while waiting for the model's lock,
 //! before every read while fetching and unpacking, and right before the
-//! install, so a stopped pull removes what it staged and keeps the earlier
-//! install.
+//! install. A stopped pull keeps the earlier install. Explicit cancellation
+//! also discards the resumable sources under `.partial/.resume/`.
+
+mod resume;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek as _, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use broscribe_core::cleanup::{FileIdentity, FileVersion, PinnedDirectory, StoreRoot};
 use broscribe_core::fsutil::{create_dir_durable, json_bytes, sync_dir};
 use broscribe_core::{Error, Result};
 use broscribe_platform::profile_cleanup::{
-    MODEL_PARTIAL_RECORD, ModelCleanup, ModelPartialEntries, clean_model,
+    MODEL_PARTIAL_RECORD, ModelCleanup, ModelPartialEntries, clean_model, is_os_metadata,
 };
 
 use crate::execution::ExecutionContext;
@@ -58,6 +62,8 @@ pub struct PullOptions {
     /// the model's lock, before every read and right before the install; a
     /// read already blocked ends at the deadline or the per-read timeout.
     pub cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Loss of the requesting UI stops work without discarding checkpoints.
+    pub pause: Option<Arc<AtomicBool>>,
 }
 
 impl Default for PullOptions {
@@ -68,6 +74,7 @@ impl Default for PullOptions {
             mirror: None,
             deadline: PULL_DEADLINE,
             cancel: None,
+            pause: None,
         }
     }
 }
@@ -122,6 +129,7 @@ pub fn pull(
     let stop = Stop {
         deadline: Instant::now() + opts.deadline,
         cancel: opts.cancel.as_deref(),
+        pause: opts.pause.as_deref(),
     };
     entry.check_license(opts.allow_unverified_license)?;
     if entry.is_built_in() {
@@ -149,23 +157,69 @@ pub fn pull(
     let _lock = lock_model(&store, &entry.id, stop)?;
     store.recover_replacement(&dir, &entry.id)?;
     if !opts.force && store.doctor(entry, false)? == Health::Installed {
+        // A previous forced reinstall may have left an abandoned download.
+        let _ = clean_download(&dir, ModelCleanup::RestartDownload);
         return Ok(PullOutcome::AlreadyInstalled);
     }
 
     let partial = dir.join(PARTIAL_DIR);
-    clean_download(&dir, ModelCleanup::RestartDownload)?;
+    let sizes: Vec<_> = entry.files.iter().map(|f| f.bytes).collect();
+    let restart = ModelCleanup::ResumeDownload(&sizes);
+    clean_download(&dir, restart)?;
     create_dir_durable(&partial)?;
 
-    // The last stop check: `install` replaces the earlier install.
-    let staged = stage(&store, entry, &partial, opts, stop, progress, execution).and_then(
-        |(files, record)| {
-            prepare_install(entry, &dir, &partial, files, record)?;
-            stop.check()
-                .map_err(|e| Error::io(format!("installing model {}", entry.id), e))
-        },
-    );
+    let staging_dir = PinnedDirectory::open(&partial).map_err(|e| Error::io_at(&partial, e))?;
+    let partial_entries = ModelPartialEntries {
+        id: entry.id.clone(),
+        sources: resume::inventory(entry),
+        ..Default::default()
+    };
+    partial_entries.save(&partial)?;
+    let path = partial.join(resume::DIR);
+    create_dir_durable(&path)?;
+    let io = |e| Error::io_at(&path, e);
+    let downloads = PinnedDirectory::open(&path).map_err(io)?;
+    let staging = Staging {
+        partial: &partial,
+        downloads: &downloads,
+        partial_entries,
+    };
+    let fetched = stage(&store, entry, staging, opts, stop, progress, execution);
+    // Never run path-based cleanup on a directory substituted during a GET.
+    downloads.check().map_err(io)?;
+    if fetched.is_ok() {
+        // Finder or Explorer can create metadata while a download runs.
+        // Leave every other unexpected entry for remove_dir to reject.
+        for item in fs::read_dir(&path).map_err(io)? {
+            let item = item.map_err(io)?;
+            if item.file_name().to_str().is_some_and(is_os_metadata) {
+                downloads.remove(&item.path()).map_err(io)?;
+            }
+        }
+    }
+    drop(downloads);
+    // Once the last source is staged there is no checkpoint to pause.
+    // Finish local verification even if the desktop goes away. Explicit
+    // cancellation and the overall deadline continue to apply.
+    let stop = Stop {
+        pause: None,
+        ..stop
+    };
+    let staged = fetched.and_then(|(files, record)| {
+        fs::remove_dir(&path).map_err(io)?;
+        prepare_install(entry, &dir, &partial, &staging_dir, files, record, stop)?;
+        stop.check()
+            .map_err(|e| Error::io(format!("installing model {}", entry.id), e))
+    });
+    staging_dir.check().map_err(|e| Error::io_at(&partial, e))?;
+    drop(staging_dir);
     if let Err(e) = staged {
-        let _ = clean_download(&dir, ModelCleanup::RestartDownload);
+        let cleanup = if stop.cancel.is_some_and(|cancelled| cancelled()) {
+            ModelCleanup::RestartDownload
+        } else {
+            restart
+        };
+        let _ = clean_download(&dir, cleanup);
         return Err(e);
     }
     install(&store, &entry.id, &dir)?;
@@ -199,12 +253,19 @@ fn lock_model(store: &ModelStore, id: &str, stop: Stop<'_>) -> Result<ModelLock>
 struct Stop<'a> {
     deadline: Instant,
     cancel: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    pause: Option<&'a AtomicBool>,
 }
 
 impl Stop<'_> {
     fn check(&self) -> std::io::Result<()> {
         if self.cancel.is_some_and(|cancelled| cancelled()) {
             return Err(std::io::Error::other("the pull was cancelled"));
+        }
+        if self
+            .pause
+            .is_some_and(|paused| paused.load(Ordering::Acquire))
+        {
+            return Err(std::io::Error::other("download client disconnected"));
         }
         if Instant::now() >= self.deadline {
             return Err(std::io::Error::new(
@@ -256,12 +317,18 @@ impl<R: Read> Read for Bounded<R> {
     }
 }
 
+struct Staging<'a> {
+    partial: &'a Path,
+    downloads: &'a PinnedDirectory,
+    partial_entries: ModelPartialEntries,
+}
+
 /// Fetches, verifies and extracts every file into `partial`; returns the
 /// installed files relative to `partial` and the staging record.
 fn stage(
     store: &ModelStore,
     entry: &ModelEntry,
-    partial: &Path,
+    staging: Staging<'_>,
     opts: &PullOptions,
     stop: Stop<'_>,
     progress: &mut dyn FnMut(u64, u64),
@@ -270,72 +337,83 @@ fn stage(
     let total = entry.total_bytes();
     let mut done = 0u64;
     progress(done, total);
-    let mut partial_entries = ModelPartialEntries {
-        id: entry.id.clone(),
-        files: entry
-            .files
-            .iter()
-            .filter(|f| !f.archive)
-            .map(|f| f.file_name().to_owned())
-            .collect(),
-        dirs: Vec::new(),
-        sources: entry
-            .files
-            .iter()
-            .filter(|f| f.archive)
-            .map(|f| f.file_name().to_owned())
-            .collect(),
-        moved: Vec::new(),
-    };
-    partial_entries.save(partial)?;
+    let Staging {
+        partial,
+        downloads,
+        mut partial_entries,
+    } = staging;
+    let revision = resume::revision(entry);
     let mut installed = Vec::new();
-    for f in &entry.files {
+    let mut fetched = Vec::new();
+    for (slot, f) in entry.files.iter().enumerate() {
         let name = f.file_name();
         let context = || format!("fetching {name} for model {}", entry.id);
         stop.check().map_err(|e| Error::io(context(), e))?;
-        let dest = partial.join(name);
         let mut on_bytes = |n: u64| {
             done += n;
             progress(done, total);
         };
+        let source = resume::Source::new(downloads, partial, &revision, slot, f);
         let (bytes, sha) = match opts.mirror.as_deref().map(|m| m.join(name)) {
-            Some(src) if src.is_file() => copy_file(&src, &dest, f.bytes, stop, &mut on_bytes)?,
-            _ => match try_reuse_installed_file(store, &entry.id, f, &dest, stop, &mut on_bytes)? {
+            Some(src) if src.is_file() => {
+                source.clear()?;
+                copy_file(&src, &source, stop, &mut on_bytes)?
+            }
+            _ => match try_reuse_installed_file(store, &entry.id, &source, stop, &mut on_bytes)? {
                 Some(reused) => reused,
-                None => download(
-                    execution.http_agent(&f.url)?,
-                    &f.url,
-                    &dest,
-                    f.bytes,
-                    stop,
-                    &mut on_bytes,
-                )?,
+                None => download(execution, &source, stop, &mut on_bytes)?,
             },
         };
-        if !sha.eq_ignore_ascii_case(&f.sha256) {
-            let _ = std::fs::remove_file(&dest);
+        let mismatch = if !sha.eq_ignore_ascii_case(&f.sha256) {
+            Some(format!(
+                "SHA-256 mismatch: expected {}, got {sha}",
+                f.sha256
+            ))
+        } else if bytes != f.bytes {
+            Some(format!(
+                "size mismatch: {} bytes pinned, got {bytes}",
+                f.bytes
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = mismatch {
+            source.clear()?;
             return Err(Error::io(
                 format!("verifying {name} for model {}", entry.id),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("SHA-256 mismatch: expected {}, got {sha}", f.sha256),
-                ),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, reason),
             ));
         }
-        if bytes != f.bytes {
-            let _ = std::fs::remove_file(&dest);
-            return Err(Error::io(
-                format!("verifying {name} for model {}", entry.id),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("size mismatch: {} bytes pinned, got {bytes}", f.bytes),
-                ),
-            ));
-        }
+        fetched.push((source, sha));
+    }
+    // Leave completed HTTP sources available if a subsequent file stalls.
+    // Only verified bytes enter the tree that will be published.
+    clean_download(partial.parent().unwrap(), ModelCleanup::CheckInstall)?;
+    for (source, sha) in fetched {
+        let f = source.pin;
+        let name = f.file_name();
+        let bytes = f.bytes;
+        let context = || format!("staging {name} for model {}", entry.id);
+        stop.check().map_err(|e| Error::io(context(), e))?;
+        downloads.check().map_err(|e| Error::io(context(), e))?;
         if f.archive {
-            stop.check().map_err(|e| Error::io(context(), e))?;
-            installed.extend(extract_tar_bz2(&dest, partial, stop, &mut partial_entries)?);
-            std::fs::remove_file(&dest).map_err(|e| Error::io_at(&dest, e))?;
+            // Validate both mirror and HTTP packages. The same file must
+            // remain unchanged throughout extraction, including in-place writes.
+            let path = &source.path;
+            let (mut input, version) = verified_file(path, bytes, &sha, stop)?;
+            input.rewind().map_err(|e| Error::io(context(), e))?;
+            installed.extend(extract_tar_bz2(
+                &input,
+                name,
+                partial,
+                downloads,
+                stop,
+                &mut partial_entries,
+            )?);
+            if FileVersion::from_file(&input).map_err(|e| Error::io_at(path, e))? != version {
+                return Err(changed(path));
+            }
+            drop(input);
             if let Some(root) = f.path_in_archive_root.as_deref()
                 && !partial.join(root).is_dir()
             {
@@ -348,22 +426,100 @@ fn stage(
                 });
             }
         } else {
+            let dest = reserve_destination(partial, name, &mut partial_entries)?;
+            downloads.check().map_err(|e| Error::io(context(), e))?;
+            fs::rename(&source.path, &dest).map_err(|e| Error::io_at(&dest, e))?;
             installed.push(InstalledFile {
                 path: name.to_owned(),
                 bytes,
                 sha256: sha,
             });
         }
+        source.clear()?;
     }
+    partial_entries.sources.clear();
     Ok((installed, partial_entries))
+}
+
+/// Only claim a destination immediately before placing a file there. A
+/// collision must never turn an unrelated file into a cleanup target.
+fn reserve_destination(
+    partial: &Path,
+    name: &str,
+    record: &mut ModelPartialEntries,
+) -> Result<PathBuf> {
+    let mut path = partial.to_path_buf();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io_at(&path, e)),
+            Ok(m)
+                if parts.peek().is_some()
+                    && m.is_dir()
+                    && !broscribe_platform::release_layout::is_reparse(&m) => {}
+            Ok(_) => {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate or unsafe model destination {name}"
+                )));
+            }
+        }
+    }
+    record.files.push(name.to_owned());
+    record.save(partial)?;
+    Ok(path)
+}
+
+fn changed(path: &Path) -> Error {
+    Error::io_at(
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "download changed before installation",
+        ),
+    )
+}
+
+fn verified_file(
+    path: &Path,
+    bytes: u64,
+    sha: &str,
+    stop: Stop<'_>,
+) -> Result<(File, FileVersion)> {
+    let io = |e| Error::io_at(path, e);
+    let mut input =
+        broscribe_platform::open_regular_nofollow(File::options().read(true), path).map_err(io)?;
+    let before = FileVersion::from_file(&input).map_err(io)?;
+    if FileIdentity::from_single_link(&input)
+        .map_err(io)?
+        .is_none()
+        || input.metadata().map_err(io)?.len() != bytes
+    {
+        return Err(changed(path));
+    }
+    let reader = Stopping {
+        inner: (&mut input).take(bytes),
+        stop,
+    };
+    let (len, hash) = crate::store::hash_reader(reader, |_| {}).map_err(io)?;
+    if len != bytes
+        || !hash.eq_ignore_ascii_case(sha)
+        || FileVersion::from_file(&input).map_err(io)? != before
+    {
+        return Err(changed(path));
+    }
+    Ok((input, before))
 }
 
 fn prepare_install(
     entry: &ModelEntry,
     dir: &Path,
     partial: &Path,
+    staging_dir: &PinnedDirectory,
     files: Vec<InstalledFile>,
     mut record: ModelPartialEntries,
+    stop: Stop<'_>,
 ) -> Result<()> {
     clean_download(dir, ModelCleanup::CheckInstall)?;
     let marker = VerifiedMarker {
@@ -384,14 +540,36 @@ fn prepare_install(
         files,
     };
     marker.check_inventory(entry)?;
-    record.files.push(VERIFIED_MARKER.into());
-    record.save(partial)?;
-    let path = partial.join(VERIFIED_MARKER);
-    let mut file = create(&path)?;
+    let root = StoreRoot::open(partial)?.ok_or_else(|| changed(partial))?;
+    let mut versions = Vec::with_capacity(marker.files.len());
+    for f in &marker.files {
+        let path = f
+            .path
+            .split('/')
+            .fold(partial.to_path_buf(), |p, name| p.join(name));
+        let (_, version) = verified_file(&path, f.bytes, &f.sha256, stop)?;
+        versions.push((path, version));
+    }
+    staging_dir.check().map_err(|e| Error::io_at(partial, e))?;
+    clean_download(dir, ModelCleanup::CheckInstall)?;
+    let path = reserve_destination(partial, VERIFIED_MARKER, &mut record)?;
+    let mut file = BufWriter::new(
+        staging_dir
+            .create(&path)
+            .map_err(|e| Error::io_at(&path, e))?,
+    );
     file.write_all(&json_bytes(&path, &marker)?)
         .map_err(|e| Error::io_at(&path, e))?;
     finish(file, &path)?;
-    sync_dir(partial)
+    sync_dir(partial)?;
+    // An earlier member can change while a later one is hashed. Check
+    // all versions through the store without following intermediate links.
+    for (path, version) in versions {
+        if root.file_version(&path) != Some(version) {
+            return Err(changed(&path));
+        }
+    }
+    clean_download(dir, ModelCleanup::CheckInstall)
 }
 
 fn install(store: &ModelStore, id: &str, dir: &Path) -> Result<()> {
@@ -417,7 +595,7 @@ fn install(store: &ModelStore, id: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn clean_download(dir: &Path, mode: ModelCleanup) -> Result<()> {
+fn clean_download(dir: &Path, mode: ModelCleanup<'_>) -> Result<()> {
     clean_model(dir, mode)?;
     Ok(())
 }
@@ -436,8 +614,8 @@ fn check_file_name(entry: &ModelEntry, f: &ModelFile) -> Result<()> {
         Ok(())
     } else {
         Err(Error::InvalidInput(format!(
-            "model {}: unusable file name in {}",
-            entry.id, f.url
+            "model {}: unusable download file name",
+            entry.id
         )))
     }
 }
@@ -457,8 +635,7 @@ fn finish(w: BufWriter<File>, path: &Path) -> Result<()> {
 
 fn copy_file(
     src: &Path,
-    dest: &Path,
-    pinned: u64,
+    source: &resume::Source<'_>,
     stop: Stop<'_>,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<(u64, String)> {
@@ -467,35 +644,32 @@ fn copy_file(
             inner: File::open(src).map_err(|e| Error::io_at(src, e))?,
             stop,
         },
-        left: pinned,
+        left: source.pin.bytes,
     };
-    let mut w = create(dest)?;
+    let dest = &source.path;
+    let mut w = source.create()?;
     let out = copy_hashing(reader, &mut w, on_bytes).map_err(|e| Error::io_at(src, e))?;
     finish(w, dest)?;
     Ok(out)
 }
 
-/// Maximum size accepted when reading a sibling model's `.verified` marker for
-/// cross-model file reuse.
-const MAX_SIBLING_MARKER_BYTES: u64 = 64 * 1024;
+/// Bound both cross-model verification markers and download checkpoints.
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
 
-/// Reads and parses a sibling model's `.verified` marker without following
-/// symlinks/reparse points, blocking on special files, or reading unbounded bytes.
-fn read_sibling_verified_marker(marker_path: &Path) -> Option<VerifiedMarker> {
+/// Never follow a link, block on a special file or read unbounded bytes.
+fn read_marker<T: serde::de::DeserializeOwned>(marker_path: &Path) -> Option<T> {
     let meta = fs::symlink_metadata(marker_path).ok()?;
     if !meta.is_file()
         || broscribe_platform::release_layout::is_reparse(&meta)
-        || meta.len() > MAX_SIBLING_MARKER_BYTES
+        || meta.len() > MAX_MARKER_BYTES
     {
         return None;
     }
     let file =
         broscribe_platform::open_regular_nofollow(File::options().read(true), marker_path).ok()?;
     let mut raw = Vec::new();
-    file.take(MAX_SIBLING_MARKER_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() as u64 > MAX_SIBLING_MARKER_BYTES {
+    file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_MARKER_BYTES {
         return None;
     }
     serde_json::from_slice(&raw).ok()
@@ -527,7 +701,7 @@ fn resolve_regular_under_dir(root: &Path, rel: &str, expected_bytes: u64) -> Opt
     Some(cur)
 }
 
-/// Looks for a verified copy of `f` (same filename, exact byte length, and
+/// Looks for a verified copy of the source (same filename, exact byte length, and
 /// matching SHA-256) in another already-installed model inside `store`. When
 /// found, copies it locally into `dest` while re-hashing every byte; if the
 /// candidate vanishes or fails verification, removes `dest` and falls back to
@@ -535,11 +709,12 @@ fn resolve_regular_under_dir(root: &Path, rel: &str, expected_bytes: u64) -> Opt
 fn try_reuse_installed_file(
     store: &ModelStore,
     current_id: &str,
-    f: &ModelFile,
-    dest: &Path,
+    source: &resume::Source<'_>,
     stop: Stop<'_>,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<Option<(u64, String)>> {
+    let f = source.pin;
+    let dest = &source.path;
     if f.archive {
         return Ok(None);
     }
@@ -567,7 +742,7 @@ fn try_reuse_installed_file(
             continue;
         }
         let marker_path = other_dir.join(VERIFIED_MARKER);
-        let Some(marker) = read_sibling_verified_marker(&marker_path) else {
+        let Some(marker) = read_marker::<VerifiedMarker>(&marker_path) else {
             continue;
         };
         if marker.id != other_id {
@@ -590,10 +765,26 @@ fn try_reuse_installed_file(
             else {
                 continue;
             };
-            let Ok(src_file) =
-                broscribe_platform::open_regular_nofollow(File::options().read(true), &candidate)
-            else {
-                continue;
+            let src_file = if dest.try_exists().map_err(|e| Error::io_at(dest, e))? {
+                // Never give up a resumable prefix for an unverified local
+                // copy. Rehash the same handle again as we copy it.
+                let checked = verified_file(&candidate, f.bytes, &f.sha256, stop);
+                // A stop during verification must not trigger an HTTP fallback.
+                stop.check().map_err(|e| Error::io_at(&candidate, e))?;
+                let Ok((mut file, _)) = checked else {
+                    continue;
+                };
+                file.rewind().map_err(|e| Error::io_at(&candidate, e))?;
+                source.clear()?;
+                file
+            } else {
+                let Ok(file) = broscribe_platform::open_regular_nofollow(
+                    File::options().read(true),
+                    &candidate,
+                ) else {
+                    continue;
+                };
+                file
             };
             if !src_file.metadata().is_ok_and(|m| m.len() == f.bytes) {
                 continue;
@@ -605,11 +796,11 @@ fn try_reuse_installed_file(
                 },
                 left: f.bytes,
             };
-            let mut w = create(dest)?;
+            let mut w = source.create()?;
             let copied = copy_hashing(reader, &mut w, |_| {});
             if let Err(stop_err) = stop.check() {
                 drop(w);
-                let _ = fs::remove_file(dest);
+                source.clear()?;
                 return Err(Error::io(
                     format!("reusing {target_name} for model {current_id}"),
                     stop_err,
@@ -623,7 +814,7 @@ fn try_reuse_installed_file(
                 }
                 _ => {
                     drop(w);
-                    let _ = fs::remove_file(dest);
+                    source.clear()?;
                 }
             }
         }
@@ -731,32 +922,75 @@ fn sleep_with_stop(duration: Duration, stop: Stop<'_>) -> std::io::Result<()> {
     }
 }
 
-/// One download through the context's shared agent (connections reused
-/// across the pull's files); an HTTP error status fails it. On transient
-/// mid-stream network/read errors after progress has been written, resumes
-/// in-call with `Range: bytes=<written>-` (and `If-Range: <etag>` when
-/// available) while enforcing strict `Content-Range`, pinned-size, HTTPS-only
-/// redirect, and full-file SHA-256 verification invariants.
-fn download(
-    agent: &ureq::Agent,
-    url: &str,
-    dest: &Path,
+fn validate_range(
+    headers: &ureq::http::HeaderMap,
+    length: Option<u64>,
+    written: u64,
     pinned: u64,
+) -> std::io::Result<()> {
+    let bad = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    if has_non_identity_content_encoding(headers) || length.is_none() {
+        return Err(bad(
+            "206 Partial Content reply missing uncompressed Content-Length header",
+        ));
+    }
+    let mut ranges = headers.get_all("content-range").iter();
+    let range = ranges
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range);
+    if ranges.next().is_some() || range != Some((written, pinned - 1, pinned)) {
+        return Err(bad(
+            "206 Partial Content reply has missing or mismatched Content-Range",
+        ));
+    }
+    if length != Some(pinned - written) {
+        return Err(bad(
+            "size mismatch: 206 remaining bytes differ from the pin",
+        ));
+    }
+    Ok(())
+}
+
+/// Resume across pulls only with a verified prefix and a matching strong
+/// validator. In-call transient retries still work without a validator.
+fn download(
+    execution: &ExecutionContext,
+    source: &resume::Source<'_>,
     stop: Stop<'_>,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<(u64, String)> {
     use sha2::Digest as _;
-    use std::io::{Seek as _, SeekFrom};
 
-    let context = || format!("downloading {url}");
+    let dest = &source.path;
+    let url = &source.pin.url;
+    let pinned = source.pin.bytes;
+    let context = || format!("downloading {}", source.pin.file_name());
     let https_only = crate::http::is_https(url);
-    let mut file: Option<BufWriter<File>> = None;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut file = None;
     let mut hasher = sha2::Sha256::new();
     let mut written = 0u64;
     let mut reported = 0u64;
-    let mut etag: Option<String> = None;
+    let mut etag = None;
     let mut retries = 0usize;
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut restored = false;
+    if let Some(prefix) = source.restore(stop, &mut buf)? {
+        written = prefix.offset;
+        hasher = prefix.hasher;
+        if written == pinned {
+            on_bytes(written);
+            return Ok((written, broscribe_core::schema::hex(&hasher.finalize())));
+        }
+        file = Some(BufWriter::new(prefix.file));
+        etag = prefix.etag;
+        restored = true;
+    } else {
+        source.clear()?;
+    }
+    let agent = execution.http_agent(url)?;
+    let mut saved = written;
+    let mut checkpointable = restored;
 
     loop {
         stop.check().map_err(|e| Error::io(context(), e))?;
@@ -784,7 +1018,43 @@ fn download(
             request = request.header("Accept-Encoding", "gzip");
         }
 
-        let response = match request.call() {
+        let reply = request.call();
+        let stale = match &reply {
+            Err(ureq::Error::StatusCode(416)) => resuming,
+            Ok(response) if resuming && response.status() == 206 => {
+                let headers = response.headers();
+                let range =
+                    validate_range(headers, response.body().content_length(), written, pinned);
+                match range {
+                    Err(_) if restored => true,
+                    Err(err) => return Err(Error::io(context(), err)),
+                    Ok(()) => {
+                        (restored || headers.contains_key("etag"))
+                            && etag.is_some()
+                            && strong_etag(headers) != etag
+                    }
+                }
+            }
+            _ => false,
+        };
+        if stale {
+            drop(file.take());
+            source.clear()?;
+            if retries == MAX_RESUME_RETRIES {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::other("server rejected download range"),
+                ));
+            }
+            retries += 1;
+            written = 0;
+            saved = 0;
+            restored = false;
+            etag = None;
+            hasher = sha2::Sha256::new();
+            continue;
+        }
+        let response = match reply {
             Ok(resp) => resp,
             Err(err) => {
                 if resuming
@@ -799,81 +1069,23 @@ fn download(
                     sleep_with_stop(backoff, stop).map_err(|e| Error::io(context(), e))?;
                     continue;
                 }
-                return Err(Error::io(context(), err.into_io()));
+                let err = match err {
+                    ureq::Error::RequireHttpsOnly(_) => {
+                        std::io::Error::other("refused non-HTTPS download redirect")
+                    }
+                    other => other.into_io(),
+                };
+                return Err(Error::io(context(), err));
             }
         };
 
         let status = response.status().as_u16();
         let is_partial = resuming && status == 206;
         let expected_left = if is_partial {
-            if has_non_identity_content_encoding(response.headers()) {
-                return Err(Error::io(
-                    context(),
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "the server returned a compressed 206 Partial Content reply",
-                    ),
-                ));
-            }
-            let range_hdr = response
-                .headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    Error::io(
-                        context(),
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "206 Partial Content reply missing Content-Range header",
-                        ),
-                    )
-                })?;
-            let Some((start, end, total)) = parse_content_range(range_hdr) else {
-                return Err(Error::io(
-                    context(),
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "206 Partial Content reply has invalid Content-Range header",
-                    ),
-                ));
-            };
-            if start != written || total != pinned || end.checked_add(1) != Some(pinned) {
-                return Err(Error::io(
-                    context(),
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "206 Content-Range bytes {start}-{end}/{total} does not match expected {written}-{}/{pinned}",
-                            pinned.saturating_sub(1)
-                        ),
-                    ),
-                ));
-            }
-            let left = pinned - written;
-            match response.body().content_length() {
-                Some(announced) if announced == left => {}
-                Some(announced) => {
-                    return Err(Error::io(
-                        context(),
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "size mismatch: the server announces {announced} remaining bytes; {left} are pinned"
-                            ),
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(Error::io(
-                        context(),
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "206 Partial Content reply missing uncompressed Content-Length header",
-                        ),
-                    ));
-                }
-            }
-            left
+            // The current call can still finish under the pinned SHA, but a
+            // missing validator must not advance any durable partial prefix.
+            checkpointable &= response.headers().contains_key("etag");
+            pinned - written
         } else if status == 200 {
             if let Some(announced) = response.body().content_length()
                 && announced != pinned
@@ -888,19 +1100,20 @@ fn download(
                     ),
                 ));
             }
+            // ureq removes the length when transparently decompressing.
+            // Only raw offsets with a known size can survive a restart.
             etag = strong_etag(response.headers());
+            checkpointable = response.body().content_length().is_some()
+                && !has_non_identity_content_encoding(response.headers())
+                && etag.as_deref().is_some_and(resume::persistable);
+            restored = false;
             if resuming {
-                // Server ignored Range or If-Range mismatched: restart cleanly from byte 0.
-                if let Some(w) = file.as_mut() {
-                    w.flush().map_err(|e| Error::io_at(dest, e))?;
-                    let inner = w.get_mut();
-                    inner.set_len(0).map_err(|e| Error::io_at(dest, e))?;
-                    inner
-                        .seek(SeekFrom::Start(0))
-                        .map_err(|e| Error::io_at(dest, e))?;
-                }
+                // A 200 replaces both the prefix and its old validator.
+                drop(file.take());
+                source.clear()?;
                 hasher = sha2::Sha256::new();
                 written = 0;
+                saved = 0;
             }
             pinned
         } else {
@@ -914,7 +1127,7 @@ fn download(
         };
 
         if file.is_none() {
-            file = Some(create(dest)?);
+            file = Some(source.create()?);
         }
         let w = file.as_mut().expect("partial file opened");
         let body_reader = if is_partial {
@@ -942,6 +1155,10 @@ fn download(
                     hasher.update(&buf[..n]);
                     w.write_all(&buf[..n]).map_err(|e| Error::io_at(dest, e))?;
                     written += n as u64;
+                    if checkpointable && written < pinned && written - saved >= resume::INTERVAL {
+                        source.save(w, &hasher, written, etag.as_deref())?;
+                        saved = written;
+                    }
                     if written > reported {
                         let delta = written - reported;
                         reported = written;
@@ -965,11 +1182,23 @@ fn download(
 
         match stream_err {
             None => {
-                let w = file.take().expect("partial file opened");
-                finish(w, dest)?;
-                return Ok((written, broscribe_core::schema::hex(&hasher.finalize())));
+                let sha = broscribe_core::schema::hex(&hasher.clone().finalize());
+                if sha.eq_ignore_ascii_case(&source.pin.sha256) {
+                    source.save(w, &hasher, written, None)?;
+                }
+                finish(file.take().expect("partial file opened"), dest)?;
+                return Ok((written, sha));
             }
             Some(err) => {
+                if written > saved
+                    && written < pinned
+                    && checkpointable
+                    && err.kind() != std::io::ErrorKind::InvalidData
+                    && !stop.cancel.is_some_and(|c| c())
+                {
+                    source.save(w, &hasher, written, etag.as_deref())?;
+                    saved = written;
+                }
                 if written > 0
                     && written < pinned
                     && retries < MAX_RESUME_RETRIES
@@ -988,22 +1217,32 @@ fn download(
     }
 }
 
+fn reserved_staging_name(top: &str) -> bool {
+    [
+        MODEL_PARTIAL_RECORD,
+        PARTIAL_DIR,
+        VERIFIED_MARKER,
+        resume::DIR,
+    ]
+    .iter()
+    .any(|reserved| top.eq_ignore_ascii_case(reserved))
+}
+
 /// Extracts the regular files of a `.tar.bz2` into `dest`, hashing
 /// each file and checking `stop` before every entry and read; other entry
 /// types are skipped and paths that could leave `dest` are refused.
 fn extract_tar_bz2(
-    archive: &Path,
+    input: &File,
+    name: &str,
     dest: &Path,
+    downloads: &PinnedDirectory,
     stop: Stop<'_>,
     entries: &mut ModelPartialEntries,
 ) -> Result<Vec<InstalledFile>> {
-    let file = Stopping {
-        inner: File::open(archive).map_err(|e| Error::io_at(archive, e))?,
-        stop,
-    };
+    let file = Stopping { inner: input, stop };
     let decoder = bzip2::read::MultiBzDecoder::new(BufReader::new(file));
     let mut tar = tar::Archive::new(decoder);
-    let context = || format!("extracting {}", archive.display());
+    let context = || format!("extracting {name}");
     let bad = |msg: String| Error::Io {
         context: context(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, msg),
@@ -1034,10 +1273,7 @@ fn extract_tar_bz2(
         if parts.is_empty() {
             continue;
         }
-        if [MODEL_PARTIAL_RECORD, PARTIAL_DIR, VERIFIED_MARKER]
-            .iter()
-            .any(|reserved| parts[0].eq_ignore_ascii_case(reserved))
-        {
+        if reserved_staging_name(parts[0]) {
             return Err(bad(format!(
                 "reserved model download path {}",
                 rel.display()
@@ -1047,11 +1283,8 @@ fn extract_tar_bz2(
         if !safe_model_path(&name) {
             return Err(bad(format!("unsafe path {}", rel.display())));
         }
-        if !entries.files.contains(&name) {
-            entries.files.push(name.clone());
-            entries.save(dest)?;
-        }
-        let target = parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s));
+        downloads.check().map_err(|e| Error::io(context(), e))?;
+        let target = reserve_destination(dest, &name, entries)?;
         if let Some(parent) = target.parent() {
             create_dir_durable(parent)?;
         }
@@ -1548,6 +1781,7 @@ mod tests {
 
         let store = ModelStore::new(data.path());
         assert!(!store.root().join(&old.id).exists());
+        assert_eq!(store.resume_bytes(&new), (0, 3));
         assert_eq!(store.doctor(&old, true).unwrap(), Health::Installed);
         assert_eq!(
             std::fs::read(store.content_dir(&old).unwrap().join("w.onnx")).unwrap(),
@@ -2569,6 +2803,153 @@ mod tests {
     }
 
     #[test]
+    fn fresh_pull_verifies_completed_sources_and_resumes_only_the_saved_prefix() {
+        let data = tempfile::tempdir().unwrap();
+        let server = serve_scripted("weights.bin?signature=synthetic", vec![
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n".into(), b"one".to_vec()),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".into(), b"abcd".to_vec()),
+            ("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(), vec![]),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".into(), b"efgh".to_vec()),
+        ]);
+        let mut first = plain("first.bin", b"one");
+        first.url = server.url.replace("weights.bin", "first.bin");
+        let mut second = plain("weights.bin", b"abcdefgh");
+        second.url = server.url.clone();
+        let model = entry("pair", vec![first, second]);
+        let store = ModelStore::new(data.path());
+        let target = store.model_dir(&model.id).unwrap();
+        let partial = target.join(PARTIAL_DIR);
+        let chunks = partial.join(resume::DIR);
+        let options = PullOptions::default();
+        pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap_err();
+        for marker in [
+            partial.join(MODEL_PARTIAL_RECORD),
+            chunks.join("0.json"),
+            chunks.join("1.json"),
+        ] {
+            let text = fs::read_to_string(marker).unwrap();
+            assert!(!text.contains("signature") && !text.contains("http:"));
+        }
+        assert_eq!(store.resume_bytes(&model), (7, 7));
+        // A crash between writing bytes and committing their checkpoint.
+        fs::write(chunks.join("1.next"), b"{").unwrap();
+        File::options()
+            .append(true)
+            .open(chunks.join("1.part"))
+            .unwrap()
+            .write_all(b"XX")
+            .unwrap();
+        assert_eq!(store.resume_bytes(&model), (7, 9));
+        // The next revision has only one file. Both old slots will free
+        // space, even though neither checkpoint can be reused.
+        let revised = entry("pair", vec![plain("whole.bin", b"oneabcdefgh")]);
+        assert_eq!(store.resume_bytes(&revised), (0, 9));
+        let mut points = Vec::new();
+        pull(
+            &model,
+            data.path(),
+            &options,
+            &mut |n, _| points.push(n),
+            &x(),
+        )
+        .unwrap();
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        let last = requests.last().unwrap().to_ascii_lowercase();
+        assert!(last.contains("range: bytes=4-") && last.contains("if-range: \"v1\""));
+        assert!(points.is_sorted());
+        assert_eq!(points.last(), Some(&11));
+        assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+        assert!(!target.join(resume::DIR).exists() && !partial.exists());
+    }
+
+    #[test]
+    fn unproven_prefix_or_remote_version_restarts_cleanly() {
+        for case in [
+            "prefix",
+            "pins",
+            "mutation",
+            "416",
+            "validator",
+            "range",
+            "200",
+            "remove",
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let full =
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+            let mut replies = vec![
+                (full.into(), b"abcd".to_vec()),
+                (
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into(),
+                    vec![],
+                ),
+            ];
+            match case {
+                "mutation" => replies.push(("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".into(),b"efgh".to_vec())),
+                "416" => replies.push(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(), vec![])),
+                "validator" | "range" => {
+                    let (tag,start) = if case == "validator" { ("v2",4) } else { ("v1",3) };
+                    replies.push((format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {start}-7/8\r\nETag: \"{tag}\"\r\nConnection: close\r\n\r\n"),b"junk".to_vec()));
+                }
+                _ => {}
+            }
+            replies.push((full.into(), b"abcdefgh".to_vec()));
+            let server = serve_scripted("weights.bin", replies);
+            let mut pin = plain("weights.bin", b"abcdefgh");
+            pin.url = server.url.clone();
+            let mut model = entry("resume", vec![pin]);
+            let options = PullOptions::default();
+            pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap_err();
+            let store = ModelStore::new(data.path());
+            let partial = store.model_dir(&model.id).unwrap().join(PARTIAL_DIR);
+            let chunks = partial.join(resume::DIR);
+            assert!(chunks.join("0.json").exists(), "{case}");
+            match case {
+                "mutation" => {
+                    // After rehashing the prefix, before promotion.
+                    let mut change = |done, _| {
+                        if done == 8 {
+                            fs::write(chunks.join("0.part"), b"XXXXefgh").unwrap();
+                        }
+                    };
+                    let err = pull(&model, data.path(), &options, &mut change, &x()).unwrap_err();
+                    assert!(err.to_string().contains("changed before installation"));
+                    assert_eq!(store.doctor(&model, true).unwrap(), Health::Missing);
+                    continue;
+                }
+                "prefix" => fs::write(chunks.join("0.part"), b"oops").unwrap(),
+                "pins" => model.files[0].url.push_str("?revision=2"),
+                "remove" => {
+                    let kept = chunks.join("foreign.bin");
+                    fs::write(&kept, b"keep").unwrap();
+                    let report = broscribe_platform::profile_cleanup::clean(
+                        data.path(),
+                        "data",
+                        true,
+                        &[],
+                        false,
+                    )
+                    .unwrap();
+                    assert!(report.kept.contains(&kept) && kept.is_file());
+                    assert!(!chunks.join("0.part").exists() && !chunks.join("0.json").exists());
+                    continue;
+                }
+                _ => {}
+            }
+            pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap();
+            let requests = server.finish();
+            let range = |i: usize| requests[i].to_ascii_lowercase().contains("range: bytes=4-");
+            assert_eq!(range(2), !matches!(case, "pins" | "prefix"), "{case}");
+            if matches!(case, "validator" | "416" | "range") {
+                assert!(!range(3), "{case}");
+            }
+            assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+        }
+    }
+
+    #[test]
     fn download_resumes_with_range_and_if_range_without_redownloading_bytes() {
         let data = tempfile::tempdir().unwrap();
         let payload: Vec<u8> = (0..65_536u32)
@@ -3384,11 +3765,11 @@ mod tests {
         std::fs::write(&ext_marker, &marker_json).unwrap();
         symlink(&ext_marker, sib1.join(VERIFIED_MARKER)).unwrap();
 
-        // Sibling 2: .verified exceeds MAX_SIBLING_MARKER_BYTES.
+        // Sibling 2: .verified exceeds MAX_MARKER_BYTES.
         let sib2 = store.root().join("sibling-oversized-marker");
         std::fs::create_dir_all(&sib2).unwrap();
         std::fs::write(sib2.join("jfk.wav"), &shared).unwrap();
-        let mut huge = vec![b' '; (MAX_SIBLING_MARKER_BYTES as usize) + 128];
+        let mut huge = vec![b' '; (MAX_MARKER_BYTES as usize) + 128];
         huge[..marker_json.len()].copy_from_slice(&marker_json);
         std::fs::write(sib2.join(VERIFIED_MARKER), &huge).unwrap();
 

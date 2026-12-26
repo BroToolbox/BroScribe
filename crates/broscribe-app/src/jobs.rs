@@ -2632,10 +2632,10 @@ impl CliRunner {
         output_too_large_for(self.max_output)
     }
 
-    /// Runs `broscribe --library <lib> --json <args…>`, a command its
-    /// caller ends cooperatively through stdin: the open pipe goes to
-    /// `stdin` (closing it is the command's own cancellation, as for
-    /// `models pull --cancel-on-stdin-eof`). Each stderr line up to
+    /// Runs `broscribe --library <lib> --json <args…>` and hands the open
+    /// pipe to `stdin`. The command defines its protocol. For desktop
+    /// model downloads a byte cancels and EOF alone pauses the transfer.
+    /// Each stderr line up to
     /// [`MAX_PROGRESS_LINE`] goes to `on_stderr` on its own thread (longer
     /// ones are skipped whole) while stdout is read up to the output limit
     /// on another, so neither pipe can fill and block the child. The child

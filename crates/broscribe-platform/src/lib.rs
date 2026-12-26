@@ -155,9 +155,10 @@ fn windows_volume(path: &std::path::Path) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Whether there is insufficient space for a model download and its margin.
-pub fn model_download_low_disk(needed: u64, free: Option<u64>) -> bool {
-    needed > 0 && free.is_some_and(|free| free < needed.saturating_add(needed / 10))
+/// The original 10% margin applies to the whole model. Checkpointed
+/// sources are already on this disk and do not need a second allocation.
+pub fn model_disk_required(total: u64, occupied: u64) -> u64 {
+    total.saturating_sub(occupied).saturating_add(total / 10)
 }
 
 /// Whether memory is below the desktop model recommendation.

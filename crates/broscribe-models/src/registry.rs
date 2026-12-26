@@ -192,7 +192,8 @@ pub struct ModelFile {
 impl ModelFile {
     /// Last URL path segment.
     pub fn file_name(&self) -> &str {
-        self.url.rsplit('/').next().unwrap_or(&self.url)
+        let path = self.url.split(['?', '#']).next().unwrap_or_default();
+        path.rsplit('/').next().unwrap_or_default()
     }
 }
 

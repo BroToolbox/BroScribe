@@ -30,7 +30,7 @@ pub(super) struct Stamp {
 }
 
 /// Physical identity of an opened file, preserved by a hard link.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity(u64, [u8; 16]);
 
 impl FileIdentity {
@@ -44,6 +44,12 @@ impl FileIdentity {
 
     pub fn from_file(file: &File) -> io::Result<Self> {
         native::stamp(file).map(Stamp::identity)
+    }
+
+    /// Only a regular file with one name may be modified in place on restart.
+    pub fn from_single_link(file: &File) -> io::Result<Option<Self>> {
+        let (stamp, links) = native::stamp_with_links(file)?;
+        Ok((stamp.kind == Kind::File && links == 1).then(|| stamp.identity()))
     }
 
     pub fn from_dir(path: &Path) -> io::Result<Self> {
@@ -97,6 +103,91 @@ impl Stamp {
 }
 
 pub(super) struct Dir(File, bool);
+
+/// Keep scratch-file mutations relative to one directory handle, even across
+/// long network waits. Pin its parent too, so relocating the same scratch
+/// directory into a replacement staging tree cannot redirect writes.
+pub struct PinnedDirectory(Dir, PathBuf, FileIdentity);
+
+impl PinnedDirectory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = Dir(native::root(parent)?, false);
+        Ok(Self(
+            dir.child(name)?,
+            path.to_owned(),
+            dir.stamp()?.identity(),
+        ))
+    }
+
+    pub fn check(&self) -> io::Result<FileIdentity> {
+        let id = self.0.stamp()?.identity();
+        if FileIdentity::from_dir(self.1.parent().unwrap())? != self.2
+            || FileIdentity::from_dir(&self.1)? != id
+        {
+            return Err(io::Error::other("scratch directory changed"));
+        }
+        Ok(id)
+    }
+
+    /// Inspect a relative file without traversing links. Removing a name
+    /// only frees space if it is the file's sole link.
+    pub fn single_link_file(&self, relative: &Path) -> Option<(FileIdentity, u64)> {
+        let mut dir = &self.0;
+        let mut child;
+        for component in relative.parent()?.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            child = dir.child(name).ok()?;
+            dir = &child;
+        }
+        let (stamp, links) = dir.entry_with_links(relative.file_name()?).ok()?;
+        (stamp.kind == Kind::File && links == 1).then(|| (stamp.identity(), stamp.len()))
+    }
+
+    fn leaf<'a>(&self, path: &'a Path) -> io::Result<&'a OsStr> {
+        if path.parent() != Some(&self.1) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        path.file_name().ok_or(io::ErrorKind::InvalidInput.into())
+    }
+
+    pub fn create(&self, path: &Path) -> io::Result<File> {
+        self.check()?;
+        self.0.create_file(self.leaf(path)?)
+    }
+
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        self.check()?;
+        let name = self.leaf(path)?;
+        match self.0.entry(name) {
+            Ok(stamp) if stamp.kind == Kind::File => self.0.unlink(name, stamp),
+            Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn replace(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (self.leaf(from)?, self.leaf(to)?);
+        let mut delays = [10, 25, 50, 100].into_iter();
+        loop {
+            self.check()?;
+            match self.0.replace_file(file, from, to) {
+                Err(e)
+                    if cfg!(windows)
+                        && matches!(e.raw_os_error(), Some(5 | 32))
+                        && let Some(ms) = delays.next() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(ms))
+                }
+                result => return result.and_then(|()| self.0.sync()),
+            }
+        }
+    }
+}
 
 pub(super) fn persist_noclobber(
     scratch: tempfile::NamedTempFile,

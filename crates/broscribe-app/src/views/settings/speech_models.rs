@@ -1744,6 +1744,8 @@ mod tests {
             license: "MIT".into(),
             license_verified: true,
             bytes: 500_000_000,
+            resume_bytes: 0,
+            partial_bytes: 0,
             disk_bytes: Some(500_000_000),
             state: "installed".into(),
             active_for: Vec::new(),

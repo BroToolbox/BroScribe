@@ -73,6 +73,8 @@ pub(crate) struct ModelRow {
     pub license: String,
     pub license_verified: bool,
     pub bytes: u64,
+    pub resume_bytes: u64,
+    pub partial_bytes: u64,
     pub disk_bytes: Option<u64>,
     /// `installed`, `missing` or `corrupt: …`.
     pub state: String,
@@ -410,6 +412,7 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let bytes = r["bytes"].as_u64().unwrap_or(0);
                     Some(ModelRow {
                         id: r["id"].as_str()?.to_owned(),
                         display_name: r["display_name"].as_str().map(str::to_owned),
@@ -424,7 +427,9 @@ pub(crate) fn parse_models_list(v: &Value) -> ModelsList {
                         live_model: r["live_model"].as_str().map(str::to_owned),
                         license: r["license"].as_str().unwrap_or("").to_owned(),
                         license_verified: r["license_verified"].as_bool().unwrap_or(false),
-                        bytes: r["bytes"].as_u64().unwrap_or(0),
+                        bytes,
+                        resume_bytes: r["resume_bytes"].as_u64().unwrap_or(0).min(bytes),
+                        partial_bytes: r["partial_bytes"].as_u64().unwrap_or(0).min(bytes),
                         disk_bytes: r["disk_bytes"].as_u64(),
                         state: r["state"].as_str().unwrap_or("").to_owned(),
                         active_for: strings(&r["active_for"]),
@@ -683,13 +688,14 @@ pub(crate) fn verify_failure_in(locale: Locale, cause: &str) -> String {
     failure_text(i18n::t_in(locale, Key::FeedbackModelVerify), cause, "")
 }
 
-/// Cancels a running [`spawn_pull`] by closing the child's stdin.
+/// Only an explicit byte cancels. An unexpected EOF leaves a checkpoint.
 #[derive(Clone, Default)]
 pub(crate) struct PullCancel(Arc<PullCancelInner>);
 
 #[derive(Default)]
 struct PullCancelInner {
     requested: AtomicBool,
+    disconnected: AtomicBool,
     stdin: Mutex<Option<ChildStdin>>,
 }
 
@@ -704,6 +710,13 @@ impl PullCancel {
 
     pub(crate) fn cancel(&self) {
         self.0.requested.store(true, Ordering::SeqCst);
+        if let Some(mut stdin) = self.stdin().take() {
+            let _ = std::io::Write::write_all(&mut stdin, b"C");
+        }
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.0.disconnected.store(true, Ordering::SeqCst);
         drop(self.stdin().take());
     }
 
@@ -711,12 +724,12 @@ impl PullCancel {
         self.0.stdin.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Holds the child's stdin open, or closes it at once when cancel came
-    /// before the child started.
     fn attach(&self, stdin: ChildStdin) {
-        let mut slot = self.stdin();
-        if !self.0.requested.load(Ordering::SeqCst) {
-            *slot = Some(stdin);
+        *self.stdin() = Some(stdin);
+        if self.is_cancelled() {
+            self.cancel();
+        } else if self.0.disconnected.load(Ordering::SeqCst) {
+            self.disconnect();
         }
     }
 }
@@ -861,7 +874,7 @@ pub(crate) fn run_pull(
     cancel: &PullCancel,
     progress: &Arc<PullProgressSlot>,
 ) -> std::result::Result<Value, CliError> {
-    let mut pull = args(["models", "pull", id, "--cancel-on-stdin-eof"]);
+    let mut pull = args(["models", "pull", id, "--pause-on-stdin-eof"]);
     if let Some(license) = accepted_license {
         pull.push("--allow-unverified-license".into());
         pull.push(format!("--expect-license={license}").into());
@@ -1454,6 +1467,10 @@ impl ModelCatalog {
     ) {
         self.pull_cancels.remove(&id);
         self.pulls.insert(id.clone(), state.clone());
+        // A failure can leave resumable bytes and a cancellation removes them.
+        if state != PullState::Done {
+            self.refresh(cx);
+        }
         if state == PullState::Done {
             self.invalidate_doctor(cx);
             if let Some(row) = Rc::make_mut(&mut self.list)
@@ -2074,6 +2091,8 @@ mod tests {
                 "is_built_in": false,
                 "live_model": "parakeet-tdt-0.6b-v3",
                 "disk_bytes": 250_000_000,
+                "resume_bytes": 100_000,
+                "partial_bytes": 101_000,
                 "platforms": ["macos", "linux", "windows"],
                 "languages": ["en"],
                 "license": "MIT",
@@ -2108,6 +2127,7 @@ mod tests {
         assert_eq!(row.score_proxy_note.as_deref(), Some("Proxy note"));
         assert_eq!(row.live_model.as_deref(), Some("parakeet-tdt-0.6b-v3"));
         assert_eq!(row.disk_bytes, Some(250_000_000));
+        assert_eq!((row.resume_bytes, row.partial_bytes), (100_000, 101_000));
         assert_eq!(row.platforms, vec!["macos", "linux", "windows"]);
         assert!(p5.all_profile_models_installed());
 
@@ -2120,6 +2140,7 @@ mod tests {
         assert!(legacy.orphaned_models.is_empty());
         assert!(legacy.migrations.is_empty());
         assert!(legacy.rows[0].platform_supported);
+        assert_eq!(legacy.rows[0].resume_bytes, 0);
         assert!(legacy.all_profile_models_installed());
     }
 
@@ -2160,6 +2181,8 @@ mod tests {
                 score_proxy_note: e.score_proxy_note.clone(),
                 is_built_in: false,
                 live_model: e.live_model.clone(),
+                resume_bytes: 0,
+                partial_bytes: 0,
                 disk_bytes: None,
                 platforms: Vec::new(),
                 languages: e.languages.clone(),
@@ -2626,10 +2649,10 @@ mod tests {
         let cli_path = crate::test_support::write_cli(
             &dir.path().join("synthetic-pull"),
             &format!(
-                "echo 'synthetic-model: 25% of 1 MB' >&2\ncat >/dev/null\necho '{installed}'\n"
+                "echo 'synthetic-model: 25% of 1 MB' >&2\ntest \"$(cat)\" = C || exit 2\necho '{installed}'\n"
             ),
             &format!(
-                "fx_eecho 'synthetic-model: 25% of 1 MB';fx_drain_stdin;fx_echo {}",
+                "fx_eecho 'synthetic-model: 25% of 1 MB';if($fx_in.ReadByte() -ne 67 -or $fx_in.ReadByte() -ne -1){{exit 2}};fx_echo {}",
                 crate::test_support::ps_str(installed)
             ),
         );
