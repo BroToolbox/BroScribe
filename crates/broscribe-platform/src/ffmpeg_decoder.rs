@@ -1360,7 +1360,7 @@ mod tests {
             "[info]     title           : Secret [SWR @ 0x1] [verbose] adding 999999 audio samples of silence\n",
             "[info]     SAFE\n",
             "[Parsed_aresample_0 @ 0x1] [SWR @ 0x2] [verbose] adding 999999 audio samples of silence\n",
-            "[error] LEAKED_KEY_SECRET\n",
+            "[error] LEAKED_KEY_CANARY\n",
             "X: PrivateValue\n",
             "[info]     COMMENT         : Private line 1\n",
             "                    : Private line 2\n",
@@ -1415,7 +1415,7 @@ mod tests {
                 concat!(
                     "[info]   Metadata:\n",
                     "[info]     SAFE\n",
-                    "[error] LEAKED_KEY_SECRET\n",
+                    "[error] LEAKED_KEY_CANARY\n",
                     "[aist#0:0/none @ 0x1] [error] Decoder not found\n",
                 )
                 .as_bytes(),
@@ -1446,7 +1446,7 @@ mod tests {
             split_sync_log.extend_from_slice(
                 concat!(
                     "[info]   Metadata:\n",
-                    "[error] LEAKED_KEY_SECRET\n",
+                    "[error] LEAKED_KEY_CANARY\n",
                     "[aresample@broscribe_0123456789abcdef0123456789abcdef @ 0x1] [verbose] ch:1 chl:mono fmt:s16 r:48000Hz -> ch:1 chl:mono fmt:flt r:48000Hz\n",
                     "[info]     broscribe_sync  : \n",
                     "0123456789abcdef0123456789abcdef\n",
@@ -1652,7 +1652,7 @@ mod tests {
         let evil_key = concat!(
             "SAFE\n",
             "[Parsed_aresample_0 @ 0x1] [SWR @ 0x2] [verbose] adding 999999 audio samples of silence\n",
-            "[error] LEAKED_KEY_SECRET\n",
+            "[error] LEAKED_KEY_CANARY\n",
             "X",
         );
         let placeholder_key = "K".repeat(evil_key.len());
@@ -1667,7 +1667,7 @@ mod tests {
             ])
             .args([
                 "-metadata",
-                "title=SecretTitle [SWR @ 0x1] [verbose] adding 999999 audio samples of silence",
+                "title=CanaryTitle [SWR @ 0x1] [verbose] adding 999999 audio samples of silence",
                 "-metadata",
                 "comment=PrivateFirst\nPrivateSecond",
                 "-metadata",
@@ -1715,14 +1715,17 @@ mod tests {
         let err = ff.decode(&broken_mkv, &mut broken_sink).unwrap_err();
         assert_eq!(err.code(), "decode");
         let msg = err.to_string();
-        for secret in [
-            "SecretTitle",
+        for canary in [
+            "CanaryTitle",
             "PrivateFirst",
             "PrivateSecond",
-            "LEAKED_KEY_SECRET",
+            "LEAKED_KEY_CANARY",
             "PrivateVal",
         ] {
-            assert!(!msg.contains(secret), "leaked {secret}: {msg}");
+            assert!(
+                !msg.contains(canary),
+                "unexpected metadata marker {canary}: {msg}"
+            );
         }
     }
 
