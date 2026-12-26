@@ -490,18 +490,8 @@ jobs:
           command -v shellcheck >/dev/null || { echo "shellcheck is required" >&2; exit 1; }
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
-      - name: Shipping-script unit tests (offline fixtures)
-        # One process per test file, the largest files first.
-        run: cd scripts/tests && ls -S test_*.py | xargs -n 1 -P 4 python3 -m unittest
-
-      - name: Lock-file publish age, yanked versions, checksums and sources
-        run: python3 scripts/check-publish-age.py Cargo.lock
-
-      - name: Install the pinned Rust toolchain and check formatting
-        run: |
-          set -euo pipefail
-          scripts/install-rust.sh rustfmt
-          cargo fmt --all --check
+      - name: Shipping-script tests, lock-file checks and formatting
+        run: scripts/ci-preflight.sh
 
   build:
     name: Build ${{ matrix.platform }}

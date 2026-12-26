@@ -119,10 +119,6 @@ jobs:
           command -v shellcheck >/dev/null || { echo "shellcheck is required" >&2; exit 1; }
           shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
 
-      - name: Shipping-script unit tests (offline fixtures)
-        # One process per test file, the largest files first.
-        run: cd scripts/tests && ls -S test_*.py | xargs -n 1 -P 4 python3 -m unittest
-
       - name: Localized release notes
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -140,17 +136,8 @@ jobs:
           fi
           python3 scripts/release-metadata.py "${args[@]}"
 
-      - name: Install the pinned Rust toolchain
-        run: scripts/install-rust.sh rustfmt
-
-      - name: Formatting
-        run: cargo fmt --all --check
-
-      - name: Lock-file publish age, yanked versions, checksums and sources
-        run: |
-          set -euo pipefail
-          python3 --version
-          python3 scripts/check-publish-age.py Cargo.lock
+      - name: Shipping-script tests, lock-file checks and formatting
+        run: scripts/ci-preflight.sh
 
       - name: Check shared Cargo registry cache (main push only)
         id: registry-cache
