@@ -456,6 +456,7 @@ fn probe_native(path: &Path) -> Result<ProbedPlayback> {
     Ok(ProbedPlayback {
         tracks: (0..info.audio_tracks as usize).collect(),
         duration_s: info.duration_s,
+        ..Default::default()
     })
 }
 

@@ -1647,6 +1647,76 @@ fn an_installed_update_can_be_rolled_back_until_confirmed() {
     assert_eq!(updater.status().unwrap(), UpdateStatus::Idle);
 }
 
+#[test]
+fn rollback_after_interrupted_confirmation_keeps_committed_phase_retryable() {
+    for mode in ["retired_slot", "removed_stage"] {
+        let world = World::new();
+        world.publish("1.1.0", 11, &payload(&identity("1.1.0", 11), SIGNER));
+        let mut updater = world.updater();
+        let staged = stage(&world, &mut updater);
+        let expected = expect(&staged);
+        let lease = world.admission.acquire().unwrap();
+        updater.install(&expected, &*lease, &Cancel::new()).unwrap();
+        drop(updater);
+
+        // Simulate `confirm()` interrupted after retiring the previous build
+        // (either moved to `deleting-previous` or after removing staging) but
+        // before clearing `journal.json`.
+        let staging = world.staging();
+        match mode {
+            "retired_slot" => {
+                std::fs::rename(staging.join("previous"), staging.join("deleting-previous"))
+                    .unwrap();
+            }
+            "removed_stage" => {
+                std::fs::remove_dir_all(&staging).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let mut updater = world.updater();
+        let err = updater.awaiting_expected(&expected).unwrap_err();
+        assert_eq!(err.code(), codes::RECOVERY_FAILED, "{mode}: {err}");
+        assert!(
+            err.to_string().contains("confirm"),
+            "{mode}: expected confirmation guidance, got {err}"
+        );
+
+        let counting_lease = CountingLease::default();
+        let started_called = std::cell::Cell::new(false);
+        let err = updater
+            .rollback_with(&expected, &counting_lease, || {
+                started_called.set(true);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), codes::RECOVERY_FAILED, "{mode}: {err}");
+        assert_eq!(
+            counting_lease.confirms(),
+            0,
+            "{mode}: lease must not be confirmed when previous build is absent"
+        );
+        assert!(
+            !started_called.get(),
+            "{mode}: started hook must not run when previous build is absent"
+        );
+        // Journal must stay Committed (AwaitingConfirmation), never RollingBack.
+        assert!(
+            matches!(
+                updater.status().unwrap(),
+                UpdateStatus::AwaitingConfirmation { .. }
+            ),
+            "{mode}: journal left AwaitingConfirmation"
+        );
+
+        // Retrying confirmation now finishes cleanup cleanly and returns to Idle.
+        assert_eq!(updater.confirm().unwrap(), identity("1.1.0", 11));
+        assert_eq!(world.installed(), identity("1.1.0", 11));
+        assert!(!staging.exists(), "{mode}: staging should be cleaned up");
+        assert_eq!(updater.status().unwrap(), UpdateStatus::Idle, "{mode}");
+    }
+}
+
 /// Stages release 1.1.0 build 11 in an updater that is closed again, as
 /// `update download` does in its own process.
 fn staged_elsewhere(world: &World) -> StagedUpdate {

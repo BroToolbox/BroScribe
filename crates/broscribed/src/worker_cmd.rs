@@ -82,6 +82,7 @@ impl WorkerCommand {
 
     pub fn std_command(&self, library: &Path, args: &[&OsStr]) -> std::process::Command {
         let mut cmd = std::process::Command::new(&self.program);
+        broscribe_platform::bounded::hide_console_window(&mut cmd);
         cmd.args(self.args(library, args));
         match &self.data_dir_override {
             Some(data_dir) => {

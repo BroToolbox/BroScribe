@@ -57,7 +57,9 @@ impl FfmpegEncoder {
         settings: &EncodeSettings,
         track: &mut EncoderTrack<'_>,
     ) -> Result<u64> {
-        let mut child = Command::new(ffmpeg)
+        let mut command = Command::new(ffmpeg);
+        crate::bounded::hide_console_window(&mut command);
+        let mut child = command
             .args([
                 "-nostdin", "-v", "error", "-n", "-f", "f32le", "-ac", "1", "-ar",
             ])
@@ -117,6 +119,7 @@ impl FfmpegEncoder {
 
     fn mux(&self, ffmpeg: &Path, parts: &[PathBuf], titles: &[&str], out: &Path) -> Result<()> {
         let mut cmd = Command::new(ffmpeg);
+        crate::bounded::hide_console_window(&mut cmd);
         cmd.args(["-nostdin", "-v", "error", "-n"]);
         for part in parts {
             cmd.arg("-i").arg(file_url(part));

@@ -198,6 +198,9 @@ pub struct ProbedPlayback {
     pub tracks: Vec<usize>,
     /// Length of the audio, when the file records it.
     pub duration_s: Option<f64>,
+    /// Container presentation time origin in seconds, when non-zero or known
+    /// (used by lavfi `amovie` graphs to trim preroll against media PTS).
+    pub start_time_s: Option<f64>,
 }
 
 /// A backend's probe: runs on a background thread, should return early once
@@ -283,6 +286,7 @@ impl PlaybackPreparation {
                         tracks: probed.tracks,
                         // Unusable metadata is no length at all.
                         duration_s: probed.duration_s.filter(|d| d.is_finite() && *d > 0.0),
+                        start_time_s: probed.start_time_s.filter(|t| t.is_finite()),
                         cache: None,
                     });
                 }
@@ -341,6 +345,7 @@ pub struct PreparedPlayback {
     path: PathBuf,
     tracks: Vec<usize>,
     duration_s: Option<f64>,
+    start_time_s: Option<f64>,
     cache: Option<OpenPlaybackCache>,
 }
 
@@ -357,6 +362,11 @@ impl PreparedPlayback {
     /// Length of the audio (finite, positive), when the file records it.
     pub fn duration_s(&self) -> Option<f64> {
         self.duration_s
+    }
+
+    /// Container presentation time origin in seconds, when finite and known.
+    pub fn start_time_s(&self) -> Option<f64> {
+        self.start_time_s
     }
 
     /// Carries the meeting's ledger-verified file through to the native open.
@@ -485,6 +495,7 @@ mod tests {
         ProbedPlayback {
             tracks: vec![0],
             duration_s: Some(3.0),
+            start_time_s: None,
         }
     }
 
@@ -538,6 +549,7 @@ mod tests {
             path: "/old.wav".into(),
             tracks: vec![0],
             duration_s: None,
+            start_time_s: None,
             cache: None,
         };
         assert_eq!(
@@ -631,6 +643,7 @@ mod tests {
         let empty = ProbedPlayback {
             tracks: Vec::new(),
             duration_s: None,
+            start_time_s: None,
         };
         let error = requests
             .begin(
@@ -644,6 +657,7 @@ mod tests {
         let no_length = ProbedPlayback {
             tracks: vec![1, 2],
             duration_s: Some(f64::NAN),
+            start_time_s: None,
         };
         let prepared = requests
             .begin(

@@ -1,3 +1,4 @@
+use broscribe_platform::media::{DecodeTimeline, emit_silence, frame_position_rounded};
 use broscribe_platform::{Error, MediaDecoder, MediaInfo, PcmSink, Result, TrackInfo};
 use std::path::Path;
 use windows::{
@@ -156,27 +157,13 @@ impl MediaDecoder for WinMediaDecoder {
             if channels == 0 || source.info.sample_rate == 0 {
                 return Err(Error::Decode("empty Media Foundation audio format".into()));
             }
+            const HNS_PER_SECOND: u32 = 10_000_000;
             // Read once before committing the sink, allowing the chain to fall back on codec errors.
             let mut formatted = false;
             let mut mono = Vec::new();
-            loop {
-                let mut flags = 0;
-                let mut sample = None;
-                source
-                    .reader
-                    .ReadSample(
-                        source.stream,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        None,
-                        Some(&mut sample),
-                    )
-                    .map_err(|e| crate::error("decoding Media Foundation audio", e))?;
-                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                    return Err(Error::Decode("audio format changed within source".into()));
-                }
-                if !formatted {
+            let mut timeline = DecodeTimeline::new(source.info.duration_s, source.info.sample_rate);
+            let ensure_format = |sink: &mut dyn PcmSink, formatted: &mut bool| -> Result<()> {
+                if !*formatted {
                     sink.format(source.info.sample_rate)?;
                     if let Some(dur) = source.info.duration_s.filter(|d| d.is_finite() && *d > 0.0)
                     {
@@ -186,9 +173,47 @@ impl MediaDecoder for WinMediaDecoder {
                                 .min(usize::MAX as f64) as usize,
                         );
                     }
-                    formatted = true;
+                    *formatted = true;
+                }
+                Ok(())
+            };
+            loop {
+                let mut flags = 0;
+                let mut timestamp = i64::MIN;
+                let mut sample = None;
+                source
+                    .reader
+                    .ReadSample(
+                        source.stream,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut timestamp),
+                        Some(&mut sample),
+                    )
+                    .map_err(|e| crate::error("decoding Media Foundation audio", e))?;
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    return Err(Error::Decode("audio format changed within source".into()));
+                }
+                if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 && formatted {
+                    let pts = (timestamp != i64::MIN)
+                        .then_some(timestamp)
+                        .and_then(|hns| {
+                            frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
+                        });
+                    let gap = timeline.gap_before(pts, 0)?;
+                    emit_silence(sink, gap, &mut mono)?;
+                    timeline.advance(pts, gap, 0);
                 }
                 if let Some(sample) = sample {
+                    ensure_format(sink, &mut formatted)?;
+                    let pts = sample
+                        .GetSampleTime()
+                        .ok()
+                        .or_else(|| (timestamp != i64::MIN).then_some(timestamp))
+                        .and_then(|hns| {
+                            frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
+                        });
                     let buffer = sample
                         .ConvertToContiguousBuffer()
                         .map_err(|e| crate::error("decoded audio buffer", e))?;
@@ -197,15 +222,18 @@ impl MediaDecoder for WinMediaDecoder {
                     buffer
                         .Lock(&mut ptr, None, Some(&mut len))
                         .map_err(|e| crate::error("locking decoded audio", e))?;
-                    let result = (|| {
+                    let result = (|| -> Result<(u64, u64)> {
                         if !(len as usize).is_multiple_of(channels * 4) {
                             return Err(Error::Decode("misaligned float PCM buffer".into()));
                         }
+                        let frame_count = (len as usize / (channels * 4)) as u64;
+                        let gap = timeline.gap_before(pts, frame_count)?;
                         let bytes = if len == 0 {
                             &[][..]
                         } else {
                             std::slice::from_raw_parts(ptr, len as usize)
                         };
+                        emit_silence(sink, gap, &mut mono)?;
                         mono.clear();
                         mono.extend(bytes.chunks_exact(channels * 4).map(|frame| {
                             frame
@@ -216,18 +244,21 @@ impl MediaDecoder for WinMediaDecoder {
                                 .sum::<f32>()
                                 / channels as f32
                         }));
-                        sink.samples(&mono)
+                        sink.samples(&mono)?;
+                        Ok((gap, frame_count))
                     })();
                     let unlock = buffer
                         .Unlock()
                         .map_err(|e| crate::error("unlocking decoded audio", e));
-                    result?;
+                    let (gap, frame_count) = result?;
                     unlock?;
+                    timeline.advance(pts, gap, frame_count);
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     break;
                 }
             }
+            ensure_format(sink, &mut formatted)?;
         }
         Ok(source.info)
     }

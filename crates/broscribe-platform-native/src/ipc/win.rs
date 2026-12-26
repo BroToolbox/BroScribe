@@ -4,12 +4,15 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::windows::io::AsRawHandle;
+use std::pin::Pin;
 use std::process::ChildStdin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use broscribe_platform::release_layout::is_reparse;
 pub(super) use broscribe_platform_windows::agent_instance_held;
-use broscribe_platform_windows::{PipeSecurity, WinPipeStream};
+use broscribe_platform_windows::{PipeSecurity, SessionEndAck, SessionEndWatcher, WinPipeStream};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 
 use super::framing;
@@ -119,19 +122,84 @@ pub(super) fn split(stream: ServerStream) -> (ReadHalf, WriteHalf) {
     tokio::io::split(stream)
 }
 
-pub(super) async fn termination() -> io::Result<()> {
+pub(super) struct TerminationGuard {
+    _session_end: Option<SessionEndAck>,
+}
+
+struct SessionEndSlot {
+    ack: Option<SessionEndAck>,
+    waker: Option<Waker>,
+    dropped: bool,
+}
+
+/// Bridges the Win32 `WM_ENDSESSION` callback to Tokio without depending on
+/// `tokio/sync`. Resolves only when `SessionEndAck` is actually delivered; an
+/// accidental window close or callback drop leaves the future pending.
+struct SessionEndFuture {
+    slot: Arc<Mutex<SessionEndSlot>>,
+}
+
+impl Future for SessionEndFuture {
+    type Output = SessionEndAck;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ack) = slot.ack.take() {
+            return Poll::Ready(ack);
+        }
+        slot.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for SessionEndFuture {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.dropped = true;
+        slot.waker = None;
+        let _ = slot.ack.take();
+    }
+}
+
+pub(super) async fn termination() -> io::Result<TerminationGuard> {
     use tokio::signal::windows;
     let mut interrupt = windows::ctrl_c()?;
     let mut close = windows::ctrl_close()?;
     let mut logoff = windows::ctrl_logoff()?;
     let mut shutdown = windows::ctrl_shutdown()?;
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = close.recv() => {}
-        _ = logoff.recv() => {}
-        _ = shutdown.recv() => {}
-    }
-    Ok(())
+    // GUI-subsystem binaries (`broscribed.exe`) do not receive console logoff
+    // or shutdown control events; watch `WM_ENDSESSION` on a hidden top-level
+    // window so user sign-out and OS shutdown still stop the agent cleanly.
+    let slot = Arc::new(Mutex::new(SessionEndSlot {
+        ack: None,
+        waker: None,
+        dropped: false,
+    }));
+    let callback_slot = Arc::clone(&slot);
+    let _session_end = SessionEndWatcher::start(move |ack| {
+        let waker = {
+            let mut guard = callback_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.dropped {
+                // Another signal won `select!`; drop `ack` now so `WM_ENDSESSION`
+                // does not wait unnecessarily.
+                return;
+            }
+            guard.ack = Some(ack);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    })?;
+    let session_end = SessionEndFuture { slot };
+    let ack = tokio::select! {
+        _ = interrupt.recv() => None,
+        _ = close.recv() => None,
+        _ = logoff.recv() => None,
+        _ = shutdown.recv() => None,
+        ack = session_end => Some(ack),
+    };
+    Ok(TerminationGuard { _session_end: ack })
 }
 
 pub(super) fn is_resource_exhaustion(error: &io::Error) -> bool {

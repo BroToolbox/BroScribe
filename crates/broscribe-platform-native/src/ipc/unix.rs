@@ -142,8 +142,11 @@ pub(super) fn split(stream: ServerStream) -> (ReadHalf, WriteHalf) {
     stream.into_split()
 }
 
-pub(super) async fn termination() -> io::Result<()> {
-    broscribe_platform_unix::signals::termination().await
+pub(super) struct TerminationGuard;
+
+pub(super) async fn termination() -> io::Result<TerminationGuard> {
+    broscribe_platform_unix::signals::termination().await?;
+    Ok(TerminationGuard)
 }
 
 pub(super) fn is_resource_exhaustion(error: &io::Error) -> bool {

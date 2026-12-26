@@ -127,8 +127,13 @@ fn main() {
             result.success(),
             "compile the Windows agent version resource"
         );
+        println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rustc-link-arg-bins={}", res.display());
         println!("cargo:rustc-link-arg-bins={}", agent_res.display());
+        // GUI subsystem so logon (Run key) and direct launches never allocate a
+        // console window whose close button would stop the agent mid-recording.
+        println!("cargo:rustc-link-arg-bin=broscribed=/SUBSYSTEM:WINDOWS");
+        println!("cargo:rustc-link-arg-bin=broscribed=/ENTRY:mainCRTStartup");
     } else {
         println!("cargo:rerun-if-changed=build.rs");
     }

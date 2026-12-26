@@ -253,6 +253,89 @@ try {
     throw 'Foreign audio-looking files were not kept and reported'
   }
 
+  # Verified model cleanup (including an interrupted publication with sibling
+  # `.verified` + `.entries.json` records at root and under `.partial`) must
+  # delete payloads before records and dependent records before the markers that
+  # prove them so a locked entry never leaves an orphaned record on retry.
+  $modelProfile = Join-Path $temp 'model-order-profile'
+  $modelDir = Join-Path $modelProfile 'models/synth-model'
+  $modelPartial = Join-Path $modelDir '.partial'
+  [void][IO.Directory]::CreateDirectory($modelPartial)
+  $payloadFile = Join-Path $modelDir 'z-weights.bin'
+  $verifiedFile = Join-Path $modelDir '.verified'
+  $rootEntriesFile = Join-Path $modelDir '.entries.json'
+  $stagedPayloadFile = Join-Path $modelPartial 'staged.bin'
+  $stagedVerifiedFile = Join-Path $modelPartial '.verified'
+  $stagedEntriesFile = Join-Path $modelPartial '.entries.json'
+  [IO.File]::WriteAllText($payloadFile, 'synthetic weights')
+  [IO.File]::WriteAllText($verifiedFile, '{"id":"synth-model","files":[{"path":"z-weights.bin"}]}')
+  [IO.File]::WriteAllText($rootEntriesFile, '{"id":"synth-model","files":["z-weights.bin",".verified"],"dirs":[]}')
+  [IO.File]::WriteAllText($stagedPayloadFile, 'staged weights')
+  [IO.File]::WriteAllText($stagedVerifiedFile, '{}')
+  [IO.File]::WriteAllText($stagedEntriesFile, '{"id":"synth-model","files":["staged.bin",".verified"],"dirs":[],"sources":[],"moved":[]}')
+  $kept = [Collections.Generic.List[string]]::new()
+  $keptParents = [Collections.Generic.List[string]]::new()
+  $planTasks = [Collections.Generic.List[object]]::new()
+  Plan-Owned $modelProfile $shapes.data '' @() $planTasks
+  $orderedTasks = @(Sort-CleanupTasks $planTasks)
+  $idxOf = {
+    param($target)
+    for ($i = 0; $i -lt $orderedTasks.Length; $i++) {
+      if ($orderedTasks[$i].path -ceq $target) { return $i }
+    }
+    return -1
+  }
+  $payloadIdx = & $idxOf $payloadFile
+  $stagedPayloadIdx = & $idxOf $stagedPayloadFile
+  $stagedVerifiedIdx = & $idxOf $stagedVerifiedFile
+  $stagedEntriesIdx = & $idxOf $stagedEntriesFile
+  $rootEntriesIdx = & $idxOf $rootEntriesFile
+  $verifiedIdx = & $idxOf $verifiedFile
+  foreach ($pair in @(
+    @{ first = $stagedPayloadIdx; second = $stagedVerifiedIdx; label = 'staged payload before .partial/.verified' },
+    @{ first = $stagedVerifiedIdx; second = $stagedEntriesIdx; label = '.partial/.verified before .partial/.entries.json' },
+    @{ first = $stagedEntriesIdx; second = $rootEntriesIdx; label = '.partial/.entries.json before root .entries.json' },
+    @{ first = $payloadIdx; second = $rootEntriesIdx; label = 'model payload before root .entries.json' },
+    @{ first = $rootEntriesIdx; second = $verifiedIdx; label = 'root .entries.json before root .verified' }
+  )) {
+    if ($pair.first -lt 0 -or $pair.second -lt 0 -or $pair.first -ge $pair.second) {
+      throw ("Cleanup ordering violated ({0}): {1} vs {2}" -f $pair.label, $pair.first, $pair.second)
+    }
+  }
+  if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    $lock = [IO.File]::Open($payloadFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $failed = $false
+    try {
+      try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
+    } finally { $lock.Dispose() }
+    if (!$failed) { throw 'Locked model payload did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile) -or !(Test-Path -LiteralPath $rootEntriesFile)) {
+      throw 'Ownership records were deleted before the locked model payload'
+    }
+    $lock = [IO.File]::Open($rootEntriesFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $failed = $false
+    try {
+      try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
+    } finally { $lock.Dispose() }
+    if (!$failed) { throw 'Exclusively locked root .entries.json did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile) -or !(Test-Path -LiteralPath $rootEntriesFile)) {
+      throw 'Root .verified was deleted when sibling .entries.json could not be read'
+    }
+    $lock = [IO.File]::Open($rootEntriesFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $failed = $false
+    try {
+      try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
+    } finally { $lock.Dispose() }
+    if (!$failed) { throw 'Delete-locked (FileShare.Read) root .entries.json did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile) -or !(Test-Path -LiteralPath $rootEntriesFile)) {
+      throw 'Root .verified was deleted before delete-locked sibling .entries.json'
+    }
+  }
+  Remove-Owned $modelProfile 'data' @()
+  if (Test-Path -LiteralPath $modelProfile) {
+    throw 'Retry after unlocking model entries did not remove the model folder'
+  }
+
   $outside = Join-Path $temp 'outside-journal'
   [void][IO.Directory]::CreateDirectory($outside)
   $linkProfile = Join-Path $temp 'linked-profile'

@@ -105,10 +105,24 @@ impl CancelToken {
     }
 }
 
+/// Keeps the platform's session-end handshake open until orderly shutdown
+/// finishes (on Windows, holds the `WM_ENDSESSION` handler until dropped).
+pub struct TerminationGuard {
+    _inner: platform::TerminationGuard,
+}
+
+impl TerminationGuard {
+    /// Completes the session-end handshake once orderly shutdown has finished.
+    pub fn release(self) {}
+}
+
 /// Termination request for the service (SIGTERM/Ctrl-C on Unix; console
-/// Ctrl-C, close, logoff and shutdown on Windows).
-pub async fn termination() -> std::io::Result<()> {
-    platform::termination().await
+/// Ctrl-C, close, logoff, shutdown, and `WM_ENDSESSION` on Windows).
+/// Hold the returned [`TerminationGuard`] until orderly shutdown finishes.
+pub async fn termination() -> std::io::Result<TerminationGuard> {
+    platform::termination()
+        .await
+        .map(|inner| TerminationGuard { _inner: inner })
 }
 
 /// Whether an accept failure is resource exhaustion, which only a pause

@@ -392,8 +392,12 @@ function Matches-CleanupRule($name, $shape, $type) {
 }
 
 function Read-ModelRecord($path, $id) {
-  if (!(Has-Type $path $false) -or ([IO.FileInfo]::new($path)).Length -gt 4194304) { return }
-  try { $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+  if (!(Has-Type $path $false)) { return }
+  try {
+    if (([IO.FileInfo]::new($path)).Length -gt 4194304) { return }
+    $text = [IO.File]::ReadAllText($path)
+  } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+  try { $record = $text | ConvertFrom-Json }
   catch { return }
   if ($record.id -ceq $id -and $null -ne $record.files) { return $record }
 }
@@ -573,6 +577,40 @@ function Clear-ModelMoves($folder, $tasks) {
   }
 }
 
+function Get-TaskTier($task) {
+  if ($task.kind -eq 'empty') { return 2 }
+  if ($task.kind -eq 'file') {
+    $name = [IO.Path]::GetFileName($task.path)
+    if ($name -in @(
+      '.verified', '.entries.json', 'meeting.json', 'meeting.md',
+      'broscribe.sqlite', '.broscribe-profile', '.broscribe-profile-location'
+    )) {
+      return 1
+    }
+  }
+  return 0
+}
+
+function Get-TaskRoleRank($task) {
+  if ($task.kind -ne 'file') { return 0 }
+  $name = [IO.Path]::GetFileName($task.path)
+  $parent = [IO.Path]::GetDirectoryName($task.path)
+  $inPartial = $parent -and ([IO.Path]::GetFileName($parent) -eq '.partial')
+  if ($inPartial) {
+    if ($name -eq '.entries.json') { return 1 }
+    return 0
+  }
+  if ($name -eq '.verified') { return 1 }
+  return 0
+}
+
+function Sort-CleanupTasks($tasks) {
+  return @($tasks | Sort-Object `
+    { Get-TaskTier $_ }, `
+    { -($_.path.Split([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Length) }, `
+    { Get-TaskRoleRank $_ })
+}
+
 function Remove-Owned($folder, $kind, $skip) {
   if ($null -eq (Attributes $folder)) { return }
   if (!(Has-Type $folder $true)) { $kept.Add($folder); return }
@@ -585,8 +623,12 @@ function Remove-Owned($folder, $kind, $skip) {
       $keptParents.Add($parent)
     }
   }
-  Clear-ModelMoves $folder $tasks
-  foreach ($task in $tasks) {
+  # Delete payloads and trees before ownership records (and dependent sibling
+  # records before the markers that prove them), and empty directories deepest
+  # first, so a locked entry never leaves an orphaned file behind on retry.
+  $ordered = Sort-CleanupTasks $tasks
+  Clear-ModelMoves $folder $ordered
+  foreach ($task in $ordered) {
     if ($task.kind -eq 'file' -and (Has-Type $task.path $false)) {
       [IO.File]::Delete($task.path)
     } elseif ((Has-Type $task.path $true)) {

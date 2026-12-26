@@ -26,6 +26,7 @@ use serde::Deserialize;
 
 use crate::bounded::output_within;
 use crate::ffmpeg_decoder::{file_url, find_binary};
+use crate::media::{MAX_DECODE_OUTPUT_S, MAX_PLAUSIBLE_DURATION_S};
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_audio_file, check_range, playback_cache_changed,
@@ -54,6 +55,7 @@ struct Current {
     tracks: Vec<usize>,
     end_s: Option<f64>,
     duration_s: Option<f64>,
+    start_time_s: Option<f64>,
     rate: f32,
     state: Playback,
 }
@@ -96,6 +98,7 @@ impl FfplayPlayer {
         self.ffplay.is_some() && self.ffprobe.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         path: &Path,
@@ -103,6 +106,8 @@ impl FfplayPlayer {
         cache_file: Option<File>,
         from_s: f64,
         end_s: Option<f64>,
+        duration_s: Option<f64>,
+        start_time_s: Option<f64>,
         rate: f32,
     ) -> Result<Child> {
         let ffplay = self.ffplay.as_deref().ok_or_else(|| {
@@ -117,8 +122,19 @@ impl FfplayPlayer {
                 message: reason.into(),
             });
         }
-        let args = ffplay_args(path, tracks, from_s, end_s, rate, cache_file.is_some());
-        Command::new(ffplay)
+        let args = ffplay_args(
+            path,
+            tracks,
+            from_s,
+            end_s,
+            duration_s,
+            start_time_s,
+            rate,
+            cache_file.is_some(),
+        );
+        let mut command = Command::new(ffplay);
+        crate::bounded::hide_console_window(&mut command);
+        command
             .args(args)
             .stdin(cache_file.map_or_else(Stdio::null, Stdio::from))
             .stdout(Stdio::null())
@@ -183,7 +199,7 @@ fn probe_tracks(ffprobe: &Path, path: &Path, cancel: &AtomicBool) -> Result<Prob
             "-select_streams",
             "a",
             "-show_entries",
-            "stream=index:format=duration",
+            "stream=index,start_time:format=duration,start_time",
             "-of",
             "json",
         ])
@@ -213,37 +229,61 @@ struct ProbeOutput {
 #[derive(Deserialize)]
 struct ProbeStream {
     index: usize,
+    start_time: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ProbeFormat {
     duration: Option<String>,
+    start_time: Option<String>,
 }
 
-/// Every audio stream is required (never silently omitted); the length is
-/// optional metadata.
+fn parse_finite_seconds(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// Every audio stream is required (never silently omitted); the length and
+/// container start time are optional metadata.
 fn parse_probe(stdout: &[u8]) -> Result<ProbedPlayback> {
     let output: ProbeOutput = serde_json::from_slice(stdout)
         .map_err(|e| Error::Decode(format!("ffprobe returned an invalid answer: {e}")))?;
     if output.streams.is_empty() {
         return Err(Error::Decode("no audio tracks to play".into()));
     }
+    let format_start = output
+        .format
+        .as_ref()
+        .and_then(|f| parse_finite_seconds(f.start_time.as_deref()));
+    let stream_start = output
+        .streams
+        .iter()
+        .filter_map(|s| parse_finite_seconds(s.start_time.as_deref()))
+        .reduce(f64::min);
     Ok(ProbedPlayback {
         tracks: output.streams.iter().map(|s| s.index).collect(),
         duration_s: output
             .format
-            .and_then(|f| f.duration)
-            .and_then(|d| d.trim().parse::<f64>().ok()),
+            .and_then(|f| parse_finite_seconds(f.duration.as_deref())),
+        start_time_s: format_start.or(stream_start),
     })
 }
 
+/// Finite upper bound (24 hours) for open-ended multi-track playback,
+/// preventing corrupt trailing timestamp jumps or multi-day declared durations
+/// from expanding unboundedly inside `aresample`.
+const MAX_OPEN_MIX_PLAYBACK_S: f64 = MAX_DECODE_OUTPUT_S;
+
 /// Arguments for playing the absolute audio stream indices `tracks` of `path` from `from_s`,
 /// stopping at `end_s`.
+#[allow(clippy::too_many_arguments)]
 fn ffplay_args(
     path: &Path,
     tracks: &[usize],
     from_s: f64,
     end_s: Option<f64>,
+    duration_s: Option<f64>,
+    start_time_s: Option<f64>,
     rate: f32,
     verified_cache: bool,
 ) -> Vec<std::ffi::OsString> {
@@ -277,10 +317,29 @@ fn ffplay_args(
         }
     } else {
         let file = escape_filter_value(&path.to_string_lossy());
+        // `amovie`'s `sp` seeks relative to container `start_time` (coarse to the
+        // preceding cluster/keyframe), while decoded frames retain container PTS.
+        // Always cap each branch with a finite `atrim:end` before `aresample`
+        // (clip end, plausible `duration_s + 1 s`, or `MAX_OPEN_MIX_PLAYBACK_S`
+        // when both are absent/implausible) so corrupt trailing timestamp jumps
+        // cannot expand unboundedly, rebase every branch to the shared seek
+        // origin, and fill gaps > 100 ms / late starts with silence so `amix`
+        // keeps alignment without hard-trimming small container jitter.
+        let base_s = start_time_s.filter(|t| t.is_finite()).unwrap_or(0.0);
+        let origin_s = base_s + from_s;
+        let max_open_end_s = origin_s + MAX_OPEN_MIX_PLAYBACK_S;
+        let origin_end_s = duration
+            .map(|d| origin_s + d)
+            .or_else(|| {
+                duration_s
+                    .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
+                    .map(|d| (base_s + d + 1.0).clamp(origin_s, max_open_end_s))
+            })
+            .unwrap_or(max_open_end_s);
         let mut graph = String::new();
         for (i, stream_index) in tracks.iter().enumerate() {
             graph.push_str(&format!(
-                "amovie={file}:si={stream_index}:sp={from_s:.3}[a{i}];"
+                "amovie={file}:si={stream_index}:sp={from_s:.3},atrim=start={origin_s:.3}:end={origin_end_s:.3},asetpts=PTS-({origin_s:.3})/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a{i}];"
             ));
         }
         for i in 0..tracks.len() {
@@ -481,14 +540,26 @@ impl AudioPlayer for FfplayPlayer {
             .as_ref()
             .map(|cache| cache.clone_if_current().ok_or_else(playback_cache_changed))
             .transpose()?;
-        let child = self.spawn(prepared.path(), &tracks, cache_file, start_s, end_s, rate)?;
+        let duration_s = prepared.duration_s();
+        let start_time_s = prepared.start_time_s();
+        let child = self.spawn(
+            prepared.path(),
+            &tracks,
+            cache_file,
+            start_s,
+            end_s,
+            duration_s,
+            start_time_s,
+            rate,
+        )?;
         self.end_current();
         self.current = Some(Current {
             path: prepared.path().to_path_buf(),
             cache,
             tracks,
             end_s,
-            duration_s: prepared.duration_s(),
+            duration_s,
+            start_time_s,
             rate,
             state: Playback::Running {
                 child,
@@ -519,6 +590,8 @@ impl AudioPlayer for FfplayPlayer {
                     current.restart_file()?,
                     from_s,
                     None,
+                    current.duration_s,
+                    current.start_time_s,
                     rate,
                 )?;
                 let current = self.current.as_mut().expect("current playback");
@@ -570,6 +643,8 @@ impl AudioPlayer for FfplayPlayer {
             current.restart_file()?,
             at_s,
             current.end_s,
+            current.duration_s,
+            current.start_time_s,
             current.rate,
         )?;
         if let Some(current) = &mut self.current {
@@ -748,6 +823,7 @@ mod tests {
             Ok(ProbedPlayback {
                 tracks: vec![0],
                 duration_s: Some(2.0),
+                ..Default::default()
             })
         });
         let prepare = player.requests.begin(&path, PREPARE_TIMEOUT, probe);
@@ -774,6 +850,8 @@ mod tests {
             &[0],
             2.5,
             Some(4.0),
+            None,
+            None,
             1.0,
             false,
         ));
@@ -790,21 +868,272 @@ mod tests {
             &[1, 2],
             1.0,
             None,
+            None,
+            None,
             1.0,
             false,
         ));
         let graph = args.last().unwrap();
         assert!(args.contains(&"lavfi".to_string()));
-        assert!(graph.contains(":si=1:sp=1.000[a0];"));
-        assert!(graph.contains(":si=2:sp=1.000[a1];"));
+        assert!(graph.contains(
+            ":si=1:sp=1.000,atrim=start=1.000:end=86401.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
+        ));
+        assert!(graph.contains(
+            ":si=2:sp=1.000,atrim=start=1.000:end=86401.000,asetpts=PTS-(1.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a1];"
+        ));
         assert!(graph.ends_with("[a0][a1]amix=inputs=2:normalize=0[out0]"));
-        let args = ffplay_args(Path::new("/a.m4a"), &[1, 2], 1.0, Some(1.3), 1.0, false);
+        // Implausible container duration also falls back to the finite open-ended bound.
+        let implausible = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(1e40),
+            None,
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(implausible.contains(":si=1:sp=1.000,atrim=start=1.000:end=86401.000,"));
+        // Multi-day plausible duration (7 days) is also clamped to 24 hours from
+        // the seek origin so `aresample` stays bounded.
+        let seven_day = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(MAX_PLAUSIBLE_DURATION_S),
+            Some(5.0),
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(seven_day.contains(":si=1:sp=1.000,atrim=start=6.000:end=86406.000,"));
+        // Unbounded playback with known container duration caps `atrim:end` before
+        // `aresample` so trailing corrupt jumps cannot expand unboundedly.
+        let unbounded_known = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(10.0),
+            Some(5.0),
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(unbounded_known.contains(
+            ":si=1:sp=1.000,atrim=start=6.000:end=16.000,asetpts=PTS-(6.000)/TB,aresample=async=1:min_hard_comp=0.1:first_pts=0[a0];"
+        ));
+        let args = ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            Some(1.3),
+            Some(10.0),
+            Some(5.0),
+            1.0,
+            false,
+        );
         let graph = strings(args).pop().unwrap();
+        assert!(
+            graph.contains(":si=1:sp=1.000,atrim=start=6.000:end=6.300,asetpts=PTS-(6.000)/TB")
+        );
         assert!(graph.ends_with("normalize=0,atrim=duration=0.300,apad=pad_dur=0.25[out0]"));
         // `\` → `\\` (option) → `\\\\` (graph); `'` → `\'` → `\\\'`; `:` → `\:` → `\\:`.
         assert_eq!(
             escape_filter_value("C:\\x,[a]'"),
             "C\\\\:\\\\\\\\x\\,\\[a\\]\\\\\\'"
+        );
+    }
+
+    /// Runs the actual lavfi graph produced by `ffplay_args` through `ffmpeg`
+    /// to inspect the rendered PCM samples.
+    #[test]
+    fn mixed_mkv_nonzero_seek_offset_rate_and_internal_gaps_align_samples() {
+        let Some(ffmpeg) = find_binary("ffmpeg") else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let Some(ffprobe) = find_binary("ffprobe") else {
+            eprintln!("skipping: ffprobe not found");
+            return;
+        };
+        let render_graph = |path: &Path,
+                            tracks: &[usize],
+                            from_s: f64,
+                            end_s: Option<f64>,
+                            duration_s: Option<f64>,
+                            start_time_s: Option<f64>,
+                            rate: f32|
+         -> Vec<f32> {
+            let args = strings(ffplay_args(
+                path,
+                tracks,
+                from_s,
+                end_s,
+                duration_s,
+                start_time_s,
+                rate,
+                false,
+            ));
+            let graph = args.last().expect("lavfi graph");
+            let out = Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", graph])
+                .args(["-ar", "48000", "-ac", "1", "-f", "f32le", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "ffmpeg graph failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        };
+        let first_tone_s = |samples: &[f32]| -> Option<f64> {
+            samples
+                .iter()
+                .position(|s| s.abs() > 0.05)
+                .map(|i| i as f64 / 48_000.0)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Two-track 15 s FLAC MKV with non-zero container start_time (5.0 s)
+        //    and a 440 Hz tone on track 1 at 12.5..13.5 s (recording-relative).
+        let mkv = dir.path().join("two-offset.mkv");
+        let made = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=15"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='if(between(t,12.5,13.5),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=15",
+            ])
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+                "-output_ts_offset",
+                "5.0",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let cancel = AtomicBool::new(false);
+        let probed = probe_tracks(&ffprobe, &mkv, &cancel).unwrap();
+        assert_eq!(probed.tracks, [0, 1]);
+        assert!(
+            probed
+                .start_time_s
+                .is_some_and(|st| (st - 5.0).abs() < 0.01),
+            "expected container start_time ~5.0, got {:?}",
+            probed.start_time_s
+        );
+
+        // Bounded clip 12.4..14.4 s: tone at 12.5 s must appear at ~0.10 s, never omitted.
+        let clip = render_graph(
+            &mkv,
+            &probed.tracks,
+            12.4,
+            Some(14.4),
+            probed.duration_s,
+            probed.start_time_s,
+            1.0,
+        );
+        let onset = first_tone_s(&clip).expect("speaker tone must be present in bounded MKV clip");
+        assert!(
+            (onset - 0.10).abs() < 0.03,
+            "expected tone near 0.10 s after seek, got {onset:.4} s"
+        );
+
+        // Resume at 12.4 s and rate change to 1.5x (unbounded) must also align cleanly.
+        let fast = render_graph(
+            &mkv,
+            &probed.tracks,
+            12.4,
+            None,
+            probed.duration_s,
+            probed.start_time_s,
+            1.5,
+        );
+        let fast_onset = first_tone_s(&fast).expect("tone must be present after rate change");
+        assert!(
+            (fast_onset - (0.10 / 1.5)).abs() < 0.03,
+            "expected tone near 0.067 s at 1.5x, got {fast_onset:.4} s"
+        );
+
+        // 2. Two-track MKV where track 1 has a 1.0..2.0 s packet gap and tone at 2.5 s.
+        let gapped = dir.path().join("gapped.mkv");
+        let made = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=5"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='if(between(t,2.5,3.0),0.5*sin(2*PI*440*t),0)':s=48000:c=mono:d=5",
+            ])
+            .args([
+                "-filter_complex",
+                "[1:a]aselect='lt(t,1.0)+gte(t,2.0)'[a1]",
+                "-map",
+                "0:a",
+                "-map",
+                "[a1]",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&gapped)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let probed_gap = probe_tracks(&ffprobe, &gapped, &cancel).unwrap();
+        // From 0.0 s: tone stays at 2.5 s (internal gap preserved).
+        let from_zero = render_graph(
+            &gapped,
+            &probed_gap.tracks,
+            0.0,
+            Some(4.0),
+            probed_gap.duration_s,
+            probed_gap.start_time_s,
+            1.0,
+        );
+        let onset0 = first_tone_s(&from_zero).expect("tone present from 0.0 s");
+        assert!(
+            (onset0 - 2.50).abs() < 0.03,
+            "expected tone near 2.50 s with gap preserved, got {onset0:.4} s"
+        );
+
+        // Seeking inside the gap (1.5..3.5 s): tone lands at 1.0 s (shared origin preserved).
+        let mid_gap = render_graph(
+            &gapped,
+            &probed_gap.tracks,
+            1.5,
+            Some(3.5),
+            probed_gap.duration_s,
+            probed_gap.start_time_s,
+            1.0,
+        );
+        let onset_mid = first_tone_s(&mid_gap).expect("tone present when seeking inside gap");
+        assert!(
+            (onset_mid - 1.00).abs() < 0.03,
+            "expected tone near 1.00 s when seeking to 1.5 s inside gap, got {onset_mid:.4} s"
         );
     }
 
@@ -896,6 +1225,7 @@ mod tests {
                 Ok(ProbedPlayback {
                     tracks: vec![0],
                     duration_s: Some(2.0),
+                    ..Default::default()
                 })
             }),
         );
@@ -923,6 +1253,7 @@ mod tests {
                     Ok(ProbedPlayback {
                         tracks: vec![0],
                         duration_s: None,
+                        ..Default::default()
                     })
                 }),
             )
@@ -947,6 +1278,7 @@ mod tests {
             tracks: vec![0],
             end_s: None,
             duration_s: Some(2.0),
+            start_time_s: None,
             rate: 1.0,
             state: Playback::Paused { at_s: 2.4 },
         };
@@ -972,6 +1304,7 @@ mod tests {
                 tracks: vec![0],
                 end_s: Some(1.3),
                 duration_s: None,
+                start_time_s: None,
                 rate: 1.0,
                 state: Playback::Running {
                     child,
@@ -1065,7 +1398,16 @@ mod tests {
             for _ in 0..2 {
                 player.prepare(&wav).unwrap().run().unwrap();
             }
-            let played = player.spawn(&wav, &[0], Some(File::open(&wav).unwrap()), 0., None, 1.);
+            let played = player.spawn(
+                &wav,
+                &[0],
+                Some(File::open(&wav).unwrap()),
+                0.,
+                None,
+                None,
+                None,
+                1.,
+            );
             if supported {
                 assert!(played.unwrap().wait().unwrap().success());
             } else {

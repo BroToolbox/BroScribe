@@ -442,16 +442,27 @@ fn media_info(format: &mut dyn FormatReader, track: &Track, path: &Path) -> Resu
     };
     // Symphonia 0.6 reads mdhd language and hdlr names internally, but does not
     // expose them on its public MP4 Track. Read just those small metadata boxes
-    // (and per-track title tags), never audio payloads, to retain recorder labels.
+    // (and per-track title tags), never audio payloads, as best effort so valid
+    // QuickTime or truncated faststart files still probe and decode cleanly.
     if container == "mp4" {
-        for metadata in mp4_track_metadata(path)? {
-            if let Some((_, info)) = tracks.iter_mut().find(|(id, _)| *id == metadata.id) {
-                if info.language.is_none() {
-                    info.language = metadata.language;
+        match mp4_track_metadata(path) {
+            Ok(entries) => {
+                for metadata in entries {
+                    if let Some((_, info)) = tracks.iter_mut().find(|(id, _)| *id == metadata.id) {
+                        if info.language.is_none() {
+                            info.language = metadata.language;
+                        }
+                        if info.title.is_none() {
+                            info.title = metadata.title;
+                        }
+                    }
                 }
-                if info.title.is_none() {
-                    info.title = metadata.title;
-                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    code = error.code(),
+                    "ignoring unreadable MP4 track metadata"
+                );
             }
         }
     }
@@ -486,38 +497,50 @@ fn invalid_mp4() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid MP4 metadata box")
 }
 
+/// Reads one ISO BMFF box starting at `at` within `..end`. Size zero means
+/// the remainder of the enclosing box.
+fn mp4_next_box(file: &mut File, at: u64, end: u64) -> std::io::Result<Option<Mp4Box>> {
+    if end.saturating_sub(at) < 8 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(at))?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+    let (size, header_size) = match size {
+        0 => (end - at, 8),
+        1 => {
+            if end.saturating_sub(at) < 16 {
+                return Err(invalid_mp4());
+            }
+            let mut extended = [0u8; 8];
+            file.read_exact(&mut extended)?;
+            (u64::from_be_bytes(extended), 16)
+        }
+        size => (u64::from(size), 8),
+    };
+    let next = at
+        .checked_add(size)
+        .filter(|next| *next <= end)
+        .ok_or_else(invalid_mp4)?;
+    if size < header_size {
+        return Err(invalid_mp4());
+    }
+    Ok(Some(Mp4Box {
+        kind: header[4..].try_into().unwrap(),
+        payload: at + header_size,
+        end: next,
+    }))
+}
+
 /// ISO BMFF boxes have an 8-byte header, optionally followed by a 64-bit
 /// extended size. Size zero means the remainder of the enclosing box.
 fn mp4_children(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<Mp4Box>> {
     let mut boxes = Vec::new();
     let mut at = start;
-    while end.saturating_sub(at) >= 8 {
-        file.seek(SeekFrom::Start(at))?;
-        let mut header = [0u8; 8];
-        file.read_exact(&mut header)?;
-        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
-        let (size, header_size) = match size {
-            0 => (end - at, 8),
-            1 => {
-                let mut extended = [0u8; 8];
-                file.read_exact(&mut extended)?;
-                (u64::from_be_bytes(extended), 16)
-            }
-            size => (u64::from(size), 8),
-        };
-        let next = at
-            .checked_add(size)
-            .filter(|next| *next <= end)
-            .ok_or_else(invalid_mp4)?;
-        if size < header_size {
-            return Err(invalid_mp4());
-        }
-        boxes.push(Mp4Box {
-            kind: header[4..].try_into().unwrap(),
-            payload: at + header_size,
-            end: next,
-        });
-        at = next;
+    while let Some(atom) = mp4_next_box(file, at, end)? {
+        at = atom.end;
+        boxes.push(atom);
     }
     Ok(boxes)
 }
@@ -555,18 +578,40 @@ fn mp4_string(file: &mut File, atom: Mp4Box, offset: u64) -> std::io::Result<Opt
         .map(str::to_owned))
 }
 
+/// QuickTime `meta` atoms omit the 4-byte ISO FullBox version/flags header and
+/// begin directly with a child `hdlr` box.
+fn mp4_meta_payload_offset(file: &mut File, meta: Mp4Box) -> std::io::Result<u64> {
+    let payload_len = meta.end.saturating_sub(meta.payload);
+    if let Ok(header) = mp4_fixed::<8>(file, meta, 0) {
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        if &header[4..8] == b"hdlr" && size >= 8 && u64::from(size) <= payload_len {
+            return Ok(0);
+        }
+    }
+    if payload_len < 4 {
+        return Err(invalid_mp4());
+    }
+    Ok(4)
+}
+
 fn mp4_title(file: &mut File, parent: Mp4Box, depth: u8) -> std::io::Result<Option<String>> {
     if depth > 6 {
         return Err(invalid_mp4());
     }
-    let skip = if parent.kind == *b"meta" { 4 } else { 0 };
+    let skip = if parent.kind == *b"meta" {
+        mp4_meta_payload_offset(file, parent)?
+    } else {
+        0
+    };
     for atom in mp4_children(file, parent.payload + skip, parent.end)? {
         if parent.kind == *b"\xa9nam" && atom.kind == *b"data" {
             return mp4_string(file, atom, 8); // data type/locale, then UTF-8
         }
-        if matches!(&atom.kind, b"udta" | b"meta" | b"ilst" | b"\xa9nam")
-            && let Some(title) = mp4_title(file, atom, depth + 1)?
-        {
+        // Only descend into `©nam` under `ilst`; under `udta` it is a
+        // QuickTime international text atom, not a container of child boxes.
+        let descend = matches!(&atom.kind, b"udta" | b"meta" | b"ilst")
+            || (parent.kind == *b"ilst" && atom.kind == *b"\xa9nam");
+        if descend && let Some(title) = mp4_title(file, atom, depth + 1)? {
             return Ok(Some(title));
         }
     }
@@ -578,13 +623,15 @@ fn mp4_track_metadata(path: &Path) -> Result<Vec<Mp4TrackMetadata>> {
         let mut file = File::open(path)?;
         let length = file.metadata()?.len();
         let mut result = Vec::new();
-        for moov in mp4_children(&mut file, 0, length)?
-            .into_iter()
-            .filter(|atom| atom.kind == *b"moov")
-        {
-            for trak in mp4_children(&mut file, moov.payload, moov.end)?
+        let mut at = 0u64;
+        while let Some(atom) = mp4_next_box(&mut file, at, length)? {
+            at = atom.end;
+            if atom.kind != *b"moov" {
+                continue;
+            }
+            for trak in mp4_children(&mut file, atom.payload, atom.end)?
                 .into_iter()
-                .filter(|atom| atom.kind == *b"trak")
+                .filter(|child| child.kind == *b"trak")
             {
                 let children = mp4_children(&mut file, trak.payload, trak.end)?;
                 let Some(tkhd) = children.iter().find(|atom| atom.kind == *b"tkhd").copied() else {
@@ -623,6 +670,9 @@ fn mp4_track_metadata(path: &Path) -> Result<Vec<Mp4TrackMetadata>> {
                 }
                 result.push(info);
             }
+            // Stop once `moov` is parsed so a truncated trailing `mdat` or
+            // trailing junk does not fail metadata extraction.
+            break;
         }
         Ok(result)
     };
@@ -1086,5 +1136,174 @@ mod tests {
             let mut sink = CollectSink::default();
             assert!(decoder.decode_track(&m4a, 2, &mut sink).is_err());
         }
+    }
+
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Appends `extra_box` inside the first `trak` of `moov` in a faststart
+    /// MP4, adjusting `moov`, `trak`, and `stco` chunk offsets so Symphonia
+    /// still decodes the file cleanly.
+    fn inject_into_first_trak(mp4: &[u8], extra_box: &[u8]) -> Vec<u8> {
+        let find_box = |slice: &[u8], start: usize, target: &[u8; 4]| -> (usize, usize) {
+            let mut at = start;
+            while at + 8 <= slice.len() {
+                let sz = u32::from_be_bytes(slice[at..at + 4].try_into().unwrap()) as usize;
+                assert!(sz >= 8 && at + sz <= slice.len());
+                if &slice[at + 4..at + 8] == target {
+                    return (at, at + sz);
+                }
+                at += sz;
+            }
+            panic!("box {target:?} not found");
+        };
+        let (moov_start, moov_end) = find_box(mp4, 0, b"moov");
+        let (trak_start, trak_end) = find_box(&mp4[..moov_end], moov_start + 8, b"trak");
+        let delta = extra_box.len() as u32;
+        let mut out = Vec::with_capacity(mp4.len() + extra_box.len());
+        out.extend_from_slice(&mp4[..trak_end]);
+        out.extend_from_slice(extra_box);
+        out.extend_from_slice(&mp4[trak_end..]);
+        // Grow `trak` and `moov` sizes.
+        let grow = |buf: &mut [u8], pos: usize| {
+            let cur = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap());
+            buf[pos..pos + 4].copy_from_slice(&(cur + delta).to_be_bytes());
+        };
+        grow(&mut out, trak_start);
+        grow(&mut out, moov_start);
+        // Shift `stco` entries inside `moov` (since `mdat` moved after `moov`).
+        let new_moov_end = moov_end + extra_box.len();
+        let mut i = moov_start + 8;
+        while i + 16 <= new_moov_end {
+            if &out[i + 4..i + 8] == b"stco" {
+                let count = u32::from_be_bytes(out[i + 12..i + 16].try_into().unwrap()) as usize;
+                for entry in 0..count {
+                    let off = i + 16 + entry * 4;
+                    let val = u32::from_be_bytes(out[off..off + 4].try_into().unwrap());
+                    out[off..off + 4].copy_from_slice(&(val + delta).to_be_bytes());
+                }
+                break;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn mp4_metadata_handles_truncated_faststart_quicktime_meta_and_udta_name() {
+        let ff = crate::ffmpeg_decoder::FfmpegDecoder::locate();
+        let Some(ffmpeg) = ff.ffmpeg_path() else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("tone.wav");
+        let base_m4a = dir.path().join("faststart.m4a");
+        write_sine_wav(&wav, 48_000, 1, 48_000, 440.0, 0.5);
+        let status = std::process::Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:0",
+                "handler_name=mic",
+            ])
+            .arg(&base_m4a)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let base_bytes = std::fs::read(&base_m4a).unwrap();
+
+        // 1a. Faststart MP4 with a truncated `mdat` (header size past EOF):
+        //     `moov` metadata is still recovered without scanning past `moov`.
+        let truncated_path = dir.path().join("truncated.m4a");
+        std::fs::write(&truncated_path, &base_bytes[..base_bytes.len() - 64]).unwrap();
+        let info = SymphoniaDecoder.probe(&truncated_path).unwrap();
+        assert_eq!(info.tracks[0].language.as_deref(), Some("eng"));
+        assert_eq!(info.tracks[0].title.as_deref(), Some("mic"));
+
+        // 1b. Faststart MP4 with a truncated trailing atom / trailing junk after
+        //     `mdat`: both `probe` and `decode` succeed and keep `moov` labels.
+        let mut trailing_junk = base_bytes.clone();
+        trailing_junk.extend_from_slice(&999_999u32.to_be_bytes());
+        trailing_junk.extend_from_slice(b"mdat");
+        trailing_junk.extend_from_slice(&[0u8; 16]);
+        let trailing_path = dir.path().join("trailing-truncated.m4a");
+        std::fs::write(&trailing_path, &trailing_junk).unwrap();
+        let info = SymphoniaDecoder.probe(&trailing_path).unwrap();
+        assert_eq!(info.tracks[0].language.as_deref(), Some("eng"));
+        assert_eq!(info.tracks[0].title.as_deref(), Some("mic"));
+        let mut sink = CollectSink::default();
+        SymphoniaDecoder.decode(&trailing_path, &mut sink).unwrap();
+        assert!(!sink.samples.is_empty());
+
+        // 2. QuickTime `trak/udta/©nam` legacy international text atom (length +
+        //    language + raw text, NOT nested child boxes).
+        let mut qt_text = Vec::new();
+        qt_text.extend_from_slice(&5u16.to_be_bytes());
+        qt_text.extend_from_slice(&0u16.to_be_bytes());
+        qt_text.extend_from_slice(b"hello");
+        let udta_qt_nam = mp4_box(b"udta", &mp4_box(b"\xa9nam", &qt_text));
+        let qt_nam_path = dir.path().join("qt-udta-nam.m4a");
+        std::fs::write(
+            &qt_nam_path,
+            inject_into_first_trak(&base_bytes, &udta_qt_nam),
+        )
+        .unwrap();
+        let info = SymphoniaDecoder.probe(&qt_nam_path).unwrap();
+        assert_eq!(info.tracks[0].title.as_deref(), Some("mic"));
+        let mut sink = CollectSink::default();
+        SymphoniaDecoder.decode(&qt_nam_path, &mut sink).unwrap();
+        assert!(!sink.samples.is_empty());
+
+        // 3. QuickTime headerless `trak/meta` (no 4-byte ISO FullBox header;
+        //    starts directly with `hdlr` + `ilst/©nam/data`).
+        let hdlr = mp4_box(b"hdlr", &[0u8; 24]);
+        let mut data_payload = vec![0u8; 8];
+        data_payload.extend_from_slice(b"room");
+        let ilst = mp4_box(
+            b"ilst",
+            &mp4_box(b"\xa9nam", &mp4_box(b"data", &data_payload)),
+        );
+        let mut meta_payload = Vec::new();
+        meta_payload.extend_from_slice(&hdlr);
+        meta_payload.extend_from_slice(&ilst);
+        let qt_meta = mp4_box(b"meta", &meta_payload);
+        let qt_meta_path = dir.path().join("qt-meta.m4a");
+        std::fs::write(&qt_meta_path, inject_into_first_trak(&base_bytes, &qt_meta)).unwrap();
+        let info = SymphoniaDecoder.probe(&qt_meta_path).unwrap();
+        assert_eq!(info.tracks[0].title.as_deref(), Some("room"));
+        let mut sink = CollectSink::default();
+        SymphoniaDecoder.decode(&qt_meta_path, &mut sink).unwrap();
+        assert!(!sink.samples.is_empty());
+
+        // 4. Corrupt optional `trak/meta` payload: `mp4_track_metadata` keeps
+        //    strict bounds (returns Err), while `SymphoniaDecoder` treats labels
+        //    as best effort so probe/decode still succeed.
+        let bad_meta = mp4_box(b"meta", &[0u8; 2]);
+        let bad_meta_path = dir.path().join("bad-meta.m4a");
+        std::fs::write(
+            &bad_meta_path,
+            inject_into_first_trak(&base_bytes, &bad_meta),
+        )
+        .unwrap();
+        assert!(mp4_track_metadata(&bad_meta_path).is_err());
+        let info = SymphoniaDecoder.probe(&bad_meta_path).unwrap();
+        assert_eq!(info.sample_rate, 48_000);
+        let mut sink = CollectSink::default();
+        SymphoniaDecoder.decode(&bad_meta_path, &mut sink).unwrap();
+        assert!(!sink.samples.is_empty());
     }
 }

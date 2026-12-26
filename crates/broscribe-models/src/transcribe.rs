@@ -23,7 +23,9 @@ struct Launch {
 
 impl Launch {
     fn start(&self, cpu_only: bool) -> Result<Worker> {
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        broscribe_platform::bounded::hide_console_window(&mut command);
+        let mut child = command
             .arg(&self.model)
             .arg(self.threads.to_string())
             .arg(if cpu_only { "cpu" } else { "auto" })
