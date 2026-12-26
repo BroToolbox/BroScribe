@@ -810,7 +810,6 @@ impl EventEmitter<LibraryEvent> for LibraryView {}
 
 enum IndexRepair {
     Pending,
-    Done,
     Failed(CliError),
 }
 
@@ -821,10 +820,6 @@ impl IndexRepair {
             Self::Pending => (
                 kit::StatusKind::Pending,
                 words(Key::LibraryIndexRebuilding).into(),
-            ),
-            Self::Done => (
-                kit::StatusKind::Done,
-                words(Key::LibraryIndexRebuilt).into(),
             ),
             Self::Failed(error) => (
                 kit::StatusKind::Failed,
@@ -1727,6 +1722,7 @@ impl LibraryView {
             search.transcript_error(),
             search.has_more(),
         );
+        let index_healthy = loading.is_none() && error.is_none() && !search.index_missing();
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
         let locale = i18n::locale(cx);
         let locale_changed = self
@@ -1920,8 +1916,15 @@ impl LibraryView {
                 self.sync_dirty = true;
             }
         }
+        let mut repair_cleared = false;
+        if matches!(self.index_repair, Some(IndexRepair::Failed(_))) && index_healthy {
+            self.index_repair = None;
+            repair_cleared = true;
+        }
         if let Some(shown) = shown {
             self.shown = Some(shown);
+            cx.notify();
+        } else if repair_cleared {
             cx.notify();
         }
     }
@@ -2391,13 +2394,13 @@ impl LibraryView {
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                view.index_repair = Some(match result {
+                view.index_repair = match result {
                     Ok(_) => {
                         view.state.update(cx, |state, cx| state.refresh_all(cx));
-                        IndexRepair::Done
+                        None
                     }
-                    Err(error) => IndexRepair::Failed(error),
-                });
+                    Err(error) => Some(IndexRepair::Failed(error)),
+                };
                 cx.notify();
             });
         })
@@ -4110,6 +4113,118 @@ mod tests {
         view.read_with(visual, |view, _| assert_eq!(view.filters.date, None));
     }
 
+    #[gpui::test]
+    fn filter_date_preset_and_clear_reset_custom_date_picker(cx: &mut gpui::TestAppContext) {
+        use crate::ui::kit;
+
+        let (_dir, _lib, state, _, _, _) = setup_library_test(cx, &["Synthetic sync"]);
+        let (view, visual) = kit::root_window(cx, 1280., 800., |window, cx| {
+            cx.new(|cx| LibraryView::new(state.clone(), window, cx))
+        });
+        let choose_date_option = |visual: &mut gpui::VisualTestContext, option: &str| {
+            let trigger = visual.update(|window, cx| {
+                let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|n| {
+                        n.path()
+                            .iter()
+                            .any(|part| part.to_string() == "filter-date")
+                            && n.role() == Some(Role::ComboBox)
+                    })
+                    .expect("filter-date combobox")
+                    .bounds()
+            });
+            visual.simulate_click(trigger.center(), gpui::Modifiers::none());
+            visual.run_until_parked();
+            let item = visual.update(|window, cx| {
+                let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|n| n.role() == Some(Role::ListItem) && n.label() == Some(option))
+                    .unwrap_or_else(|| panic!("date option {option:?}"))
+                    .bounds()
+            });
+            visual.simulate_click(item.center(), gpui::Modifiers::none());
+            visual.run_until_parked();
+        };
+
+        let start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let apply_custom = |visual: &mut gpui::VisualTestContext| {
+            view.update_in(visual, |view, window, cx| {
+                view.custom_date_open = true;
+                view.filters.date = Some(DateFilter::Custom(start, end));
+                view.date_picker.update(cx, |picker, cx| {
+                    picker.set_date(kit::DateSelection::Range(Some((start, end))), window, cx);
+                });
+                view.search_now(cx);
+            });
+            visual.run_until_parked();
+        };
+
+        // 1. Custom -> preset ("Today") clears the stored custom range.
+        apply_custom(visual);
+        choose_date_option(visual, "Today");
+        view.read_with(visual, |view, cx| {
+            assert_eq!(view.filters.date, Some(DateFilter::Today));
+            assert!(!view.custom_date_open);
+            assert_eq!(
+                view.date_picker.read(cx).date(cx),
+                kit::DateSelection::Range(None),
+                "switching from Custom to a preset must reset date_picker"
+            );
+        });
+        // Reopening Custom shows an empty range instead of the stale custom dates.
+        choose_date_option(visual, "Custom range…");
+        view.read_with(visual, |view, cx| {
+            assert!(view.custom_date_open);
+            assert_eq!(view.filters.date, Some(DateFilter::Today));
+            assert_eq!(
+                view.date_picker.read(cx).date(cx),
+                kit::DateSelection::Range(None),
+                "reopening Custom after a preset must not display stale custom dates"
+            );
+        });
+
+        // 2. Custom -> clearing the filter-date picker (Any time) clears both
+        // filters.date and date_picker.
+        apply_custom(visual);
+        let clear_bounds = visual.update(|window, cx| {
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|n| {
+                    n.path()
+                        .iter()
+                        .any(|part| part.to_string() == "filter-date")
+                        && n.role() == Some(Role::Button)
+                })
+                .expect("filter-date clear button")
+                .bounds()
+        });
+        visual.simulate_click(clear_bounds.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        view.read_with(visual, |view, cx| {
+            assert_eq!(view.filters.date, None);
+            assert!(!view.custom_date_open);
+            assert_eq!(
+                view.date_picker.read(cx).date(cx),
+                kit::DateSelection::Range(None),
+                "clearing to Any time must reset date_picker"
+            );
+        });
+        choose_date_option(visual, "Custom range…");
+        view.read_with(visual, |view, cx| {
+            assert!(view.custom_date_open);
+            assert_eq!(view.filters.date, None);
+            assert_eq!(
+                view.date_picker.read(cx).date(cx),
+                kit::DateSelection::Range(None)
+            );
+        });
+    }
+
     /// Round 15, council (Fable #1): the R14B-1 reveal ran whenever the
     /// list box took focus, and a press on a row gives it focus too. With
     /// focus outside and the selected meeting wheeled out of view, the
@@ -4679,6 +4794,83 @@ mod tests {
                 "{status}"
             );
             assert!(!status.contains("no-such-cli"));
+        });
+    }
+
+    #[gpui::test]
+    fn index_repair_clears_banner_on_success_and_on_external_recovery(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // 1. Successful repair clears index_repair to None so no "Index rebuilt"
+        // banner stays pinned across pages.
+        let (_dir, lib, state, window, view, _) =
+            setup_library_test_with_init(cx, &["Synthetic orbit"], |_, paths, config, lib, _| {
+                let repair_lib = lib.clone();
+                crate::test_support::app_init_fake(paths, config, lib, move |_, _| {
+                    repair_lib.write(|tx| Index::rebuild(tx)).unwrap();
+                    crate::test_support::cli_result_json(serde_json::json!({"repaired": true}))
+                })
+            });
+        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        state.update(cx, |state, cx| state.rerun_search(cx));
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|_, cx| {
+            assert!(state.read(cx).search().index_missing());
+            view.update(cx, |view, cx| view.repair_index(cx));
+            assert!(matches!(
+                view.read(cx).index_repair,
+                Some(IndexRepair::Pending)
+            ));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(
+                view.read(cx).index_repair.is_none(),
+                "successful repair must clear index_repair"
+            );
+            assert!(
+                !view.read(cx).index_banner_state(cx).is_shown(),
+                "no index banner should remain after a successful repair"
+            );
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("library-index-status").is_empty());
+            assert!(tree.all("library-index-attention").is_empty());
+        });
+
+        // 2. A failed repair stays visible while the index is broken, then clears
+        // automatically once the index is repaired elsewhere and search settles.
+        let (_dir2, lib2, state2, window2, view2, _) =
+            setup_library_test(cx, &["Synthetic recovery"]);
+        std::fs::remove_file(Index::path(lib2.root())).unwrap();
+        state2.update(cx, |state, cx| state.rerun_search(cx));
+        cx.run_until_parked();
+        let mut visual2 = gpui::VisualTestContext::from_window(window2.into(), cx);
+        visual2.update(|_, cx| {
+            view2.update(cx, |view, cx| view.repair_index(cx));
+        });
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            assert!(matches!(
+                view2.read(cx).index_repair,
+                Some(IndexRepair::Failed(_))
+            ));
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("library-index-status");
+        });
+        // Repair externally (simulating Today, Settings, or CLI) and refresh.
+        lib2.write(|tx| Index::rebuild(tx)).unwrap();
+        state2.update(&mut visual2, |state, cx| state.refresh_all(cx));
+        visual2.run_until_parked();
+        visual2.update(|window, cx| {
+            assert!(
+                view2.read(cx).index_repair.is_none(),
+                "settled healthy search must clear an obsolete repair failure"
+            );
+            assert!(!view2.read(cx).index_banner_state(cx).is_shown());
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("library-index-status").is_empty());
+            assert!(tree.all("library-index-attention").is_empty());
         });
     }
 

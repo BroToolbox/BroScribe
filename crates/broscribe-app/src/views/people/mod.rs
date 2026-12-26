@@ -2372,47 +2372,56 @@ impl PeopleView {
             ),
             // Retained while another route shows: a change only marks the
             // list stale; it reloads (once) on People.
-            cx.observe_in(&state, window, |this: &mut Self, state, window, cx| {
-                let now = revisions(&state, cx);
-                if now != this.seen_revisions {
-                    this.seen_revisions = now;
-                    this.stale = true;
-                }
-                if matches!(state.read(cx).route(), Route::People { .. }) {
-                    if this.stale {
-                        this.reload(cx);
+            {
+                let mut on_people = matches!(state.read(cx).route(), Route::People { .. });
+                cx.observe_in(&state, window, move |this: &mut Self, state, window, cx| {
+                    let now = revisions(&state, cx);
+                    if now != this.seen_revisions {
+                        this.seen_revisions = now;
+                        this.stale = true;
                     }
-                    if this.forget_recheck.is_some() {
-                        cx.notify();
+                    let in_people = matches!(state.read(cx).route(), Route::People { .. });
+                    let leaving = on_people && !in_people;
+                    on_people = in_people;
+                    if in_people {
+                        if this.stale {
+                            this.reload(cx);
+                        }
+                        if this.forget_recheck.is_some() {
+                            cx.notify();
+                        }
+                    } else if this.embedded {
+                        // The window owns any remaining history once we leave People.
+                        this.single_forward = false;
+                        if this.unnamed_draft(cx) {
+                            this.editor = None;
+                            this.pending_selection = None;
+                            this.single_detail = false;
+                        }
+                        this.row_popup = None;
+                        if this.more.is_open(cx) {
+                            this.more.dismiss(window, cx);
+                        }
+                        this.merge_picker = None;
+                        if this.own_voice.is_some() && this.cancel_own_voice(cx) {
+                            window.close_dialog(cx);
+                        }
+                        if leaving && matches!(this.identity_undo, Some(IdentityUndo::Ready { .. }))
+                        {
+                            this.identity_undo = None;
+                        }
+                        this.action_outcome = None;
+                        if this.undo.take().is_some()
+                            && matches!(this.message, Some(PeopleMessage::Saved(_)))
+                        {
+                            this.message = None;
+                        }
+                        if this.playback.active().is_some() {
+                            this.playback.stop(&state, cx);
+                        }
                     }
-                } else if this.embedded {
-                    // The window owns any remaining history once we leave People.
-                    this.single_forward = false;
-                    if this.unnamed_draft(cx) {
-                        this.editor = None;
-                        this.pending_selection = None;
-                        this.single_detail = false;
-                    }
-                    this.row_popup = None;
-                    if this.more.is_open(cx) {
-                        this.more.dismiss(window, cx);
-                    }
-                    this.merge_picker = None;
-                    if this.own_voice.is_some() && this.cancel_own_voice(cx) {
-                        window.close_dialog(cx);
-                    }
-                    this.identity_undo = None;
-                    this.action_outcome = None;
-                    if this.undo.take().is_some()
-                        && matches!(this.message, Some(PeopleMessage::Saved(_)))
-                    {
-                        this.message = None;
-                    }
-                    if this.playback.active().is_some() {
-                        this.playback.stop(&state, cx);
-                    }
-                }
-            }),
+                })
+            },
             cx.subscribe_in(
                 &directory_input,
                 window,
@@ -3908,6 +3917,11 @@ impl PeopleView {
                 }
                 if !matches!(view.identity_undo, Some(IdentityUndo::Replaying(id)) if id == request)
                 {
+                    return;
+                }
+                if view.selected.as_ref() != Some(&person) {
+                    view.identity_undo = None;
+                    cx.notify();
                     return;
                 }
                 match result {

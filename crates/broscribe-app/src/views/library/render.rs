@@ -444,11 +444,12 @@ impl LibraryView {
                         .collect(),
                     selected_date,
                     cx,
-                    |this, value, _, cx| {
-                        this.custom_date_open = value == "custom";
-                        if this.custom_date_open {
+                    |this, value, window, cx| {
+                        if value == "custom" {
+                            this.custom_date_open = true;
                             cx.notify();
                         } else {
+                            this.clear_custom_date(window, cx);
                             this.filters.date = DateFilter::PRESETS
                                 .iter()
                                 .find(|(_, key, _)| *key == value)
