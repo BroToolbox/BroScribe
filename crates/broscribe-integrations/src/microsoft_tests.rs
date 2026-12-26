@@ -8,7 +8,9 @@ pub(super) struct Cloud {
     grants: Mutex<String>,
     oauth_error: Mutex<Option<Value>>,
     denied: Mutex<Vec<String>>,
+    not_found: Mutex<Vec<String>>,
     transient: Mutex<Vec<String>>,
+    calendar_next_link: Mutex<Option<(String, String)>>,
     events: Mutex<Vec<Value>>,
     pagination: Mutex<Option<String>>,
     identity_missing: AtomicBool,
@@ -113,6 +115,15 @@ impl Accounts {
                 return reply(403, json!({}));
             }
             if state
+                .not_found
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| r.target.starts_with(path))
+            {
+                return reply(404, json!({"error": {"code": "ErrorItemNotFound"}}));
+            }
+            if state
                 .transient
                 .lock()
                 .unwrap()
@@ -143,6 +154,14 @@ impl Accounts {
                 if let Some((entered, release)) = state.pause.lock().unwrap().take() {
                     entered.send(()).unwrap();
                     release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                if let Some((prefix, next)) = state.calendar_next_link.lock().unwrap().clone()
+                    && r.target.starts_with(&prefix)
+                {
+                    return reply(
+                        200,
+                        json!({"value": state.events.lock().unwrap().clone(), "@odata.nextLink": next}),
+                    );
                 }
                 return reply(200, json!({"value":state.events.lock().unwrap().clone()}));
             }
@@ -1796,4 +1815,342 @@ fn an_unreadable_trust_store_fails_microsoft_reads_closed_and_keeps_removal_loca
         .unwrap();
     assert!(broken.list_accounts(None).unwrap().is_empty());
     assert_eq!(h.server.requests.lock().unwrap().len(), before);
+}
+
+#[test]
+fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals() {
+    let h = Accounts::new();
+    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
+    *h.cloud.grants.lock().unwrap() = format!("{BASE_GRANTS} Calendars.Read.Shared");
+    let a = h.add("a");
+    let a = h
+        .service
+        .grant_account_permission(
+            &a.account,
+            a.generation,
+            AccountPermission::SharedCalendars,
+            &LoginAttemptId::generate(),
+        )
+        .unwrap();
+    let shared = CalendarTarget::RecipientShared {
+        calendar_id: "shared-copy".into(),
+    };
+    let a = h.select(&a, &[own(), shared.clone()]);
+    let initial = h.sync(&a.account);
+    assert_eq!(initial.outcome, AccountSyncOutcome::Available);
+    assert_eq!(initial.cache.events.len(), 2);
+    let initial_sel_gen = initial.selection_generation;
+
+    // A 404 on a paging @odata.nextLink (page 2+) is a paging failure, NOT a deleted calendar:
+    // the previously synced events must be retained.
+    let next_url = format!(
+        "{}/api/me/calendars/shared-copy/next-page-404",
+        h.server.base
+    );
+    *h.cloud.calendar_next_link.lock().unwrap() = Some((
+        "/api/me/calendars/shared-copy/calendarView".into(),
+        next_url,
+    ));
+    *h.cloud.not_found.lock().unwrap() = vec!["/api/me/calendars/shared-copy/next-page-404".into()];
+    let paged_err = h.sync(&a.account);
+    assert_eq!(paged_err.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(
+        paged_err
+            .targets
+            .iter()
+            .find(|t| t.target == shared)
+            .unwrap()
+            .outcome,
+        CalendarTargetOutcome::Error {
+            code: "service".into()
+        }
+    );
+    assert_eq!(paged_err.cache.events.len(), 2);
+    assert_eq!(
+        paged_err
+            .routes
+            .iter()
+            .find(|r| r.target == shared)
+            .unwrap()
+            .copy,
+        RouteCopy::Retained
+    );
+    *h.cloud.calendar_next_link.lock().unwrap() = None;
+
+    // Now the shared calendar itself is deleted/unshared and returns 404 on page 1.
+    *h.cloud.not_found.lock().unwrap() = vec!["/api/me/calendars/shared-copy/calendarView".into()];
+
+    // First, simulate a failed cache rename after the early registry save: valid old JSON
+    // remains on disk, withdrawn `shared` loses its freshness immediately, `shared` is
+    // removed from authority, AND `cached_account_calendar` fails closed (`superseded`)
+    // instead of returning an empty `Ok` that could hide `own()`'s Don't record policy!
+    #[cfg(debug_assertions)]
+    {
+        let cache_path = account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph)
+            .join("accounts")
+            .join(a.account.account_id.as_str())
+            .join(CALENDAR_FILE);
+        broscribe_core::fsutil::fail_next_rename_for(Some("calendar.json"));
+        let (from, to) = (Utc::now() - Delta::days(1), Utc::now() + Delta::days(1));
+        assert!(h.service.sync_account(&a.account, from, to).is_err());
+        // Valid old JSON (carrying the prior selection generation) is still on disk.
+        let stale_on_disk: CalendarCache = broscribe_core::fsutil::read_json(&cache_path).unwrap();
+        assert_eq!(stale_on_disk.events.len(), 2);
+        assert!(
+            stale_on_disk
+                .events
+                .iter()
+                .all(|e| { e.remote.as_ref().unwrap().selection_generation == initial_sel_gen })
+        );
+        // Withdrawn route's freshness was cleared at the first save.
+        let after_fail = h.service.list_accounts(None).unwrap().remove(0);
+        let withdrawn_route = after_fail
+            .route_reads
+            .iter()
+            .find(|r| r.target == shared)
+            .unwrap();
+        assert_eq!(withdrawn_route.copy, RouteCopy::Empty);
+        assert_eq!(withdrawn_route.cached_events, 0);
+        assert_eq!(withdrawn_route.last_success, None);
+        // Authority dropped `shared` and advanced selection_generation while keeping `own()`.
+        let authority = h.service.account_authority(&a.account).unwrap().unwrap();
+        assert!(authority.selection_generation > initial_sel_gen);
+        assert_eq!(authority.selected_calendars, vec![own()]);
+        // Cached read fails closed so sibling `own()` policies cannot be bypassed by Auto.
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+
+        // Consecutive transient failure (503 on sibling `own()` while `shared` still 404s):
+        // the retry cannot carry `own()`'s older-generation event forward, so it writes an
+        // empty copy while keeping `copy_stale` set — `shared` stays hidden and `cached_account_calendar`
+        // MUST stay fail-closed (`superseded`) until `own()` actually recovers!
+        h.cloud
+            .transient
+            .lock()
+            .unwrap()
+            .push("/api/me/calendars/same-calendar/calendarView".into());
+        let retry_err = h.service.sync_account(&a.account, from, to).unwrap();
+        assert_eq!(retry_err.outcome, AccountSyncOutcome::Error);
+        assert_eq!(retry_err.event_count, 0);
+        assert_eq!(
+            h.service
+                .account_authority(&a.account)
+                .unwrap()
+                .unwrap()
+                .selected_calendars,
+            vec![own()]
+        );
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+        h.cloud.transient.lock().unwrap().clear();
+    }
+
+    let missing = h.sync(&a.account);
+    assert_eq!(missing.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(
+        missing
+            .targets
+            .iter()
+            .find(|t| t.target == shared)
+            .unwrap()
+            .outcome,
+        CalendarTargetOutcome::Error {
+            code: "not_found".into()
+        }
+    );
+    // Selection is preserved, stale route is fenced and dropped, other route stays healthy.
+    assert!(missing.selection_generation > initial_sel_gen);
+    assert_eq!(missing.cache.events.len(), 1);
+    assert_eq!(
+        missing.cache.events[0].remote.as_ref().unwrap().target,
+        own()
+    );
+    let shared_route = missing.routes.iter().find(|r| r.target == shared).unwrap();
+    assert_eq!(shared_route.copy, RouteCopy::Empty);
+    assert_eq!(shared_route.cached_events, 0);
+    assert_eq!(shared_route.last_success, None);
+    let listed = h.service.list_accounts(None).unwrap().remove(0);
+    assert_eq!(listed.selected_calendars, vec![own(), shared.clone()]);
+    assert_eq!(
+        h.service
+            .account_authority(&a.account)
+            .unwrap()
+            .unwrap()
+            .selected_calendars,
+        vec![own()]
+    );
+
+    // If the calendar reappears (temporary 404), the preserved selection heals on the next sync.
+    h.cloud.not_found.lock().unwrap().clear();
+    let healed = h.sync(&a.account);
+    assert_eq!(healed.outcome, AccountSyncOutcome::Available);
+    assert_eq!(healed.cache.events.len(), 2);
+    let shared_route = healed.routes.iter().find(|r| r.target == shared).unwrap();
+    assert_eq!(shared_route.copy, RouteCopy::Fresh);
+    assert!(shared_route.last_success.is_some());
+}
+
+#[test]
+fn microsoft_calendar_authority_fails_closed_on_malformed_settings_and_skips_credential_locks() {
+    let h = Accounts::new();
+    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
+    let a = h.add("a");
+    let a = h.select(&a, &[own()]);
+    let synced = h.sync(&a.account);
+    assert_eq!(synced.cache.events.len(), 1);
+    let expected_authority = h.service.account_authority(&a.account).unwrap().unwrap();
+
+    // 1. Lock-free authority reads do not block behind a SecretStore::get() holding registry locks.
+    let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let blocking_secrets = Arc::new(super::BlockingGetStore {
+        inner: h.secrets.clone(),
+        pause: Mutex::new(Some((enter_tx, rel_rx))),
+    });
+    let blocking_service = Arc::new(facade(
+        h.tmp.path(),
+        IntegrationId::MicrosoftGraph,
+        &h.server,
+        blocking_secrets,
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    ));
+    let bg = blocking_service.clone();
+    let acc_ref = a.account.clone();
+    let t = std::thread::spawn(move || bg.account_directory(&acc_ref, "Example"));
+    enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(blocking_service.calendar_accounts(None).unwrap().len(), 1);
+    assert_eq!(
+        blocking_service.account_authority(&a.account).unwrap(),
+        Some(expected_authority)
+    );
+    assert_eq!(
+        blocking_service
+            .cached_account_calendar(&a.account)
+            .unwrap()
+            .events
+            .len(),
+        1
+    );
+    rel_tx.send(()).unwrap();
+    t.join().unwrap().unwrap();
+
+    // 2. Malformed [integration.microsoft-graph] table keeps list_accounts forgiving for
+    //    Settings UI, while calendar_accounts/account_authority/cached_account_calendar fail closed.
+    let cfg_path = broscribe_core::config::Config::path(h.tmp.path());
+    let original_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = 42\n",
+    )
+    .unwrap();
+    let listed = h.service.list_accounts(None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, AccountStatus::ReauthRequired);
+    assert_eq!(
+        h.service.calendar_accounts(None).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service.account_authority(&a.account).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "not_configured"
+    );
+
+    // 2b. Invalid string tenant syntax edited on disk before reload also fails closed.
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = \"bad tenant!\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        h.service.calendar_accounts(None).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service.account_authority(&a.account).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "not_configured"
+    );
+
+    // 2c. A stale facade (e.g. built after a broken reload with empty Microsoft settings)
+    //     whose config.toml was later repaired on disk without reloading must fail closed
+    //     with `superseded` rather than returning empty / Ok(None).
+    std::fs::write(&cfg_path, &original_cfg).unwrap();
+    let stale_facade = Integrations::new(
+        h.tmp.path(),
+        IntegrationsConfig::default(),
+        h.secrets.clone(),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert_eq!(
+        stale_facade.calendar_accounts(None).unwrap_err().code(),
+        "superseded"
+    );
+    assert_eq!(
+        stale_facade
+            .account_authority(&a.account)
+            .unwrap_err()
+            .code(),
+        "superseded"
+    );
+    assert_eq!(
+        stale_facade
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "superseded"
+    );
+
+    // 3. Confirmed changed client_id in valid TOML returns empty / Ok(None) (not an error).
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"other-client\"\n",
+    )
+    .unwrap();
+    assert!(h.service.calendar_accounts(None).unwrap().is_empty());
+    assert_eq!(h.service.account_authority(&a.account).unwrap(), None);
+    assert!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    // 4. Confirmed removed account contributes nothing even if settings are later malformed.
+    std::fs::write(&cfg_path, &original_cfg).unwrap();
+    h.service.remove_account(&a.account, a.generation).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = 42\n",
+    )
+    .unwrap();
+    assert!(h.service.calendar_accounts(None).unwrap().is_empty());
+    assert_eq!(h.service.account_authority(&a.account).unwrap(), None);
 }

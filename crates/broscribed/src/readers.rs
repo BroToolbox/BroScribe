@@ -17,7 +17,19 @@ use broscribe_ipc::{Event, IpcError, ReaderDegraded, ReaderStatus, RecordingStat
 use broscribe_readers::{IncompleteReason, ReaderBatch, ReaderEvent};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use std::{fs::OpenOptions, io::Write};
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static BEFORE_CAPTIONS_PROOF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn on_next_captions_proof(hook: Option<Box<dyn FnOnce()>>) {
+    BEFORE_CAPTIONS_PROOF.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
+}
 
 /// A reader sends a batch (its heartbeat at least) every two seconds; one
 /// silent for this long, or with no batch this long after its incarnation
@@ -188,38 +200,66 @@ pub(crate) fn resolve(
 }
 
 /// Looks again for the reader of a linked call that had none on the
-/// microphone when it was looked for (the list could not be read, say), at
+/// microphone when it was looked for (the list could not be read, say), or
+/// whose cached process exited while the reader was silent or failed, at
 /// most once per [`READER_SILENT`]. The rest of [`tick_at`] opens the app
 /// and publishes the state.
 fn recover(s: &Shared, now: Instant) {
     let wanted = lock(&s.session).as_mut().and_then(|a| {
-        if a.reader.is_some()
-            || a.handle.status().status == RecordingStatus::Paused
+        if a.handle.status().status == RecordingStatus::Paused
             || now.saturating_duration_since(a.reader_announced) <= READER_SILENT
         {
             return None;
         }
-        let app = a.auto_stop.app()?.app_id.clone();
-        a.reader_announced = now;
-        Some((app, a.auto_stop.reader_generation()))
+        let old_reader = a.reader.clone();
+        if old_reader.is_some() && !recovery_may_be_needed(a, now) {
+            return None;
+        }
+        let app = a
+            .auto_stop
+            .app()
+            .map(|app| app.app_id.clone())
+            .or_else(|| old_reader.as_ref().and(a.app.clone()))?;
+        if old_reader.is_none() {
+            // Only advance the announcement stamp here when no reader exists; with an
+            // existing reader, `announce_again` keeps the cadence if the old PID lives.
+            a.reader_announced = now;
+        }
+        Some((
+            a.handle.session_id().to_owned(),
+            app,
+            a.auto_stop.reader_generation(),
+            old_reader,
+        ))
     });
-    let Some((app, generation)) = wanted else {
+    let Some((session_id, app, generation, old_reader)) = wanted else {
         return;
     };
-    // Outside the session lock: a slow microphone list never holds capture.
+    // Outside the session lock: a slow process probe or microphone list never holds capture.
+    if let Some((_, old_pid)) = &old_reader
+        && s.probe.is_alive(*old_pid)
+    {
+        return;
+    }
     let Some(reader) = resolve_for(s, Some(&app), true) else {
         return;
     };
+    if old_reader.as_ref() == Some(&reader) {
+        return;
+    }
     let mut session = lock(&s.session);
     // A pause, resume, relink or another recording issued a newer one.
-    let Some(active) = session
-        .as_mut()
-        .filter(|a| a.auto_stop.reader_generation() == generation)
-    else {
+    let Some(active) = session.as_mut().filter(|a| {
+        a.handle.session_id() == session_id
+            && a.handle.status().status != RecordingStatus::Paused
+            && a.auto_stop.reader_generation() == generation
+            && a.reader == old_reader
+    }) else {
         return;
     };
     active.reader = Some(reader);
     new_incarnation(s, active);
+    active.reader_announced = now;
     if let Some(start) = event(active) {
         s.bus.publish(start);
     }
@@ -436,9 +476,9 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
         let path = dir.join("captions.jsonl");
         broscribe_core::cleanup::check_journal_metadata_proof(&path, active.captions_mark.as_ref())
             .map_err(IpcError::from)?;
-        let mut options = OpenOptions::new();
-        options.read(true).append(true);
-        let mut file = if active.captions_mark.is_none() {
+        let mut options = broscribe_core::fsutil::open_options_append_rollback();
+        let created = active.captions_mark.is_none();
+        let mut file = if created {
             options.create_new(true).open(&path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     IpcError::new(
@@ -457,16 +497,59 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                 .open(&path)
                 .map_err(|_| IpcError::new("io", "opening reader journal"))?
         };
+        let created_id = created
+            .then(|| broscribe_core::cleanup::FileIdentity::from_file(&file).ok())
+            .flatten();
         // Process now (a worker process) reads under a shared lock
         // so it sees the append and its proof as one revision.
-        file.lock()
-            .map_err(|error| IpcError::from(broscribe_core::Error::io_at(&path, error)))?;
+        if let Err(error) = file.lock() {
+            if let Some(id) = created_id {
+                drop(file);
+                let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                    &path,
+                    id,
+                    &broscribe_core::ledger::full_bytes_mark(&[]),
+                );
+            }
+            return Err(IpcError::from(broscribe_core::Error::io_at(&path, error)));
+        }
         let mark = match &active.captions_mark {
             None => {
-                file.write_all(&appended_captions)
-                    .map_err(|_| IpcError::new("io", "writing reader event"))?;
-                broscribe_core::fsutil::sync_file_data(&file)
-                    .map_err(|_| IpcError::new("io", "syncing reader journal"))?;
+                let (written, write_res) =
+                    broscribe_core::ledger::write_all_counting(&mut file, &appended_captions);
+                if let Err(error) =
+                    write_res.and_then(|()| broscribe_core::fsutil::sync_file_data(&file))
+                {
+                    if let Some(id) = created_id
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
+                    {
+                        let empty_mark = broscribe_core::ledger::full_bytes_mark(&[]);
+                        if let broscribe_core::ledger::Mark::FullFile { sha256, .. } = &empty_mark
+                            && broscribe_core::ledger::rollback_verified_append(
+                                &mut file,
+                                0,
+                                sha256,
+                                &appended_captions,
+                                written,
+                            )
+                        {
+                            drop(file);
+                            let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                                &path,
+                                id,
+                                &empty_mark,
+                            );
+                        }
+                    }
+                    return Err(IpcError::from(broscribe_core::Error::io_at(&path, error)));
+                }
+                let actual_len = file
+                    .metadata()
+                    .map_err(|e| IpcError::from(broscribe_core::Error::io_at(&path, e)))?
+                    .len();
+                if actual_len != appended_captions.len() as u64 {
+                    return Err(IpcError::new("io", "reader journal changed"));
+                }
                 broscribe_core::ledger::full_bytes_mark(&appended_captions)
             }
             Some(prev) => broscribe_core::ledger::verify_and_append_full_mark(
@@ -478,13 +561,66 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
             .map_err(IpcError::from)?
             .ok_or_else(|| IpcError::new("io", "reader journal changed"))?,
         };
-        broscribe_core::cleanup::record_journal_metadata_mark_checked(
+        #[cfg(all(test, unix))]
+        if let Some(hook) = BEFORE_CAPTIONS_PROOF.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        match broscribe_core::cleanup::record_journal_metadata_mark_checked(
             &path,
             active.captions_mark.as_ref(),
             &mark,
-        )
-        .map_err(IpcError::from)?;
-        active.captions_mark = Some(mark);
+        ) {
+            Ok(()) => {
+                active.captions_mark = Some(mark);
+            }
+            Err(error) => {
+                // Verify the proof file separately without reopening `captions.jsonl`
+                // (Windows mandatory LockFileEx denies a second-handle read while locked).
+                let proof_committed =
+                    broscribe_core::cleanup::proof_file_matches_mark(&path, &mark)
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
+                        && mark.matches_handle(&path, &mut file).unwrap_or(false);
+                if proof_committed {
+                    if let Err(sync_err) = broscribe_core::fsutil::sync_dir(&dir) {
+                        tracing::warn!(
+                            code = sync_err.code(),
+                            "retrying captions proof directory sync failed"
+                        );
+                    }
+                    active.captions_mark = Some(mark);
+                } else {
+                    let owned_partial = broscribe_core::cleanup::check_journal_metadata_proof(
+                        &path,
+                        active.captions_mark.as_ref(),
+                    )
+                    .is_ok()
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
+                        && mark.matches_handle(&path, &mut file).unwrap_or(false);
+                    if owned_partial {
+                        match &active.captions_mark {
+                            None => {
+                                let rollback_id =
+                                    broscribe_core::cleanup::FileIdentity::from_file(&file)
+                                        .ok()
+                                        .or(created_id);
+                                drop(file);
+                                if let Some(id) = rollback_id {
+                                    let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                                        &path, id, &mark,
+                                    );
+                                }
+                            }
+                            Some(broscribe_core::ledger::Mark::FullFile { len, .. }) => {
+                                let _ = file.set_len(*len);
+                                let _ = broscribe_core::fsutil::sync_file_data(&file);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    return Err(IpcError::from(error));
+                }
+            }
+        }
     }
     drop(session);
     // Quiet heartbeats and journal-only caption/activity writes change nothing

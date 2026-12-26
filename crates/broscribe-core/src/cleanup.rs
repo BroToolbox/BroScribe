@@ -68,6 +68,58 @@ pub fn journal_metadata_mark(path: &Path) -> Option<crate::ledger::Mark> {
         .map(|proof| proof.mark)
 }
 
+/// Returns `true` only when `path`'s `.mark` proof file is present, regular,
+/// and holds the exact canonical capture-bound proof bytes for `mark`, without
+/// opening or reading `path` itself (safe while `path` holds an exclusive lock
+/// on Windows).
+pub fn proof_file_matches_mark(path: &Path, mark: &crate::ledger::Mark) -> bool {
+    if !mark.is_full_content() {
+        return false;
+    }
+    let proof = journal_proof_path(path);
+    if !regular_file(&proof).unwrap_or(false) {
+        return false;
+    }
+    let Ok(expected_proof) = journal_proof_mark(&proof, mark) else {
+        return false;
+    };
+    journal_metadata_mark(path).as_ref() == Some(mark)
+        && expected_proof.matches_file(&proof).unwrap_or(false)
+}
+
+/// Returns `true` only when `path` is a regular file in its parent directory
+/// with the same physical identity as `file` (never following symlinks, without
+/// reading `path`'s data so it works under a Windows mandatory lock).
+pub fn path_identifies_file(path: &Path, file: &fs::File) -> bool {
+    removal::path_identifies_file(path, file)
+}
+
+/// Removes `path` only when it is still an ordinary file in its parent folder
+/// with physical identity `identity` and content mark `expected`. Never follows
+/// symlinks and never unlinks a concurrent replacement at the same pathname.
+pub fn remove_owned_journal_file(
+    path: &Path,
+    identity: FileIdentity,
+    expected: &crate::ledger::Mark,
+) -> Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Some(store) = StoreRoot::open(parent)? else {
+        return Ok(false);
+    };
+    let removed = store.remove_owned_file(path, expected, identity)?;
+    if removed {
+        let _ = crate::fsutil::sync_dir(parent);
+    }
+    Ok(removed)
+}
+
 /// Returns `path`'s recorded proof mark only when `proof` holds its canonical
 /// serialized bytes and `path` still matches that mark.
 pub fn verified_journal_metadata_mark(path: &Path) -> Option<crate::ledger::Mark> {
@@ -133,10 +185,61 @@ pub fn write_journal_metadata_checked(
     let bytes = crate::fsutil::json_bytes(path, value)?;
     let next = crate::ledger::full_bytes_mark(&bytes);
     check_journal_metadata_proof(path, expected)?;
-    crate::fsutil::write_atomic_checked_with_mode(path, &bytes, Some(0o600), || {
-        crate::ledger::check_file_write(path, expected)
-    })?;
-    record_journal_metadata_mark_checked(path, expected, &next)?;
+    let previous_bytes = match expected {
+        Some(prev) => removal::read_regular_matching_mark(path, prev)?,
+        None => None,
+    };
+    let rollback = |created_id: Option<FileIdentity>| {
+        if expected == Some(&next)
+            || check_journal_metadata_proof(path, expected).is_err()
+            || !next.matches_file(path).unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(prev_bytes) = previous_bytes.as_deref() {
+            let _ = crate::fsutil::write_atomic_checked_with_mode(
+                path,
+                prev_bytes,
+                Some(0o600),
+                || crate::ledger::check_file_write(path, Some(&next)),
+            );
+        } else if let Some(id) = created_id {
+            let _ = remove_owned_journal_file(path, id, &next);
+        }
+    };
+    let mut published = None;
+    if let Err(error) = crate::fsutil::write_atomic_checked_tracked_with_mode(
+        path,
+        &bytes,
+        Some(0o600),
+        &mut published,
+        || crate::ledger::check_file_write(path, expected),
+    ) {
+        if let Some(created_id) = published {
+            rollback(created_id);
+        }
+        return Err(error);
+    }
+    let created_id = published.flatten();
+    if let Err(error) = record_journal_metadata_mark_checked(path, expected, &next) {
+        // Post-rename directory sync failed on `.mark`: `verified_journal_metadata_mark`
+        // already verifies both `.mark` and `path` match `next`. Retry durability and recheck.
+        if verified_journal_metadata_mark(path).as_ref() == Some(&next) {
+            if let Some(dir) = path.parent()
+                && let Err(sync_err) = crate::fsutil::sync_dir(dir)
+            {
+                tracing::warn!(
+                    code = sync_err.code(),
+                    "retrying journal proof directory sync failed"
+                );
+            }
+            if verified_journal_metadata_mark(path).as_ref() == Some(&next) {
+                return Ok(next);
+            }
+        }
+        rollback(created_id);
+        return Err(error);
+    }
     Ok(next)
 }
 
@@ -1518,6 +1621,7 @@ mod tests {
             "record_journal_metadata_mark",
             "write_atomic_checked(",
             "write_atomic_checked_with_mode(",
+            "write_atomic_checked_tracked_with_mode(",
             "publish_new_file(",
             "save_meeting_keeping_templates(",
             "save_meeting_for_template(",
@@ -1564,6 +1668,10 @@ mod tests {
             (
                 "broscribe-core/src/fsutil.rs",
                 "pub fn write_atomic_checked_with_mode(",
+            ),
+            (
+                "broscribe-core/src/fsutil.rs",
+                "pub(crate) fn write_atomic_checked_tracked_with_mode(",
             ),
             ("broscribe-core/src/fsutil.rs", "fn replace("),
             ("broscribe-core/src/fsutil.rs", "pub fn publish_new_file("),
@@ -1781,5 +1889,121 @@ mod tests {
             damaged_meeting_owner_fields(br#"{"x":["ok \u0041 \uD83D\uDE00"],"source":"import"}"#),
             DamagedMeetingOwner::Other
         );
+    }
+
+    #[test]
+    fn write_journal_metadata_checked_recovers_failed_proof_and_refuses_foreign_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Seed a minimal session.json so journal proofs can bind to the capture.
+        fs::write(
+            dir.join("session.json"),
+            b"{\"version\":1,\"session_id\":\"s1\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{}}\n",
+        )
+        .unwrap();
+        let path = dir.join("roster.json");
+        let proof = journal_proof_path(&path);
+
+        // 1. Pre-rename proof failure on first creation unlinks the new data file so a retry succeeds.
+        crate::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(write_journal_metadata_checked(&path, &serde_json::json!({"v": 1}), None).is_err());
+        assert!(
+            !path.exists(),
+            "newly created data file must be rolled back"
+        );
+        assert!(!proof.exists());
+
+        let m1 = write_journal_metadata_checked(&path, &serde_json::json!({"v": 1}), None).unwrap();
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+        let v1_bytes = fs::read(&path).unwrap();
+
+        // 2. Pre-rename proof failure on update restores previous bytes so the next write succeeds.
+        crate::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), v1_bytes);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+
+        // 3. Post-rename dir-sync failure on data file rolls back data to v1.
+        crate::fsutil::fail_next_dir_sync_for(Some("roster.json"));
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), v1_bytes);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m1));
+
+        // 4. Post-rename dir-sync failure on `.mark` adopts the committed new mark after retrying sync.
+        crate::fsutil::fail_next_dir_sync_for(Some(".roster.json.mark"));
+        let m2 =
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).unwrap();
+        assert_ne!(m2, m1);
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m2));
+
+        // 5. Subsequent write under adopted m2 succeeds cleanly.
+        let m3 =
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 3}), Some(&m2)).unwrap();
+        assert_eq!(verified_journal_metadata_mark(&path).as_ref(), Some(&m3));
+
+        // 6. Foreign modification is still refused and never overwritten.
+        fs::write(&path, b"foreign-edit").unwrap();
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 4}), Some(&m3)).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"foreign-edit");
+
+        // 7. Identity-bound new-file rollback refuses to unlink a foreign replacement at the path,
+        //    even if the replacement has identical bytes (different inode/file identity).
+        let owned = dir.join("owned.jsonl");
+        let original_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&owned)
+            .unwrap();
+        let original_id = crate::cleanup::FileIdentity::from_file(&original_file).unwrap();
+        let replacement = dir.join("replacement.jsonl");
+        fs::write(&replacement, b"").unwrap();
+        let replacement_id =
+            crate::cleanup::FileIdentity::from_file(&fs::File::open(&replacement).unwrap())
+                .unwrap();
+        assert_ne!(replacement_id, original_id);
+        drop(original_file);
+        fs::rename(&replacement, &owned).unwrap();
+        assert!(
+            !remove_owned_journal_file(&owned, original_id, &crate::ledger::full_bytes_mark(b""))
+                .unwrap()
+        );
+        assert!(owned.exists());
+        fs::write(&owned, b"replacement-file").unwrap();
+        assert!(
+            !remove_owned_journal_file(&owned, original_id, &crate::ledger::full_bytes_mark(b""))
+                .unwrap()
+        );
+        assert_eq!(fs::read(&owned).unwrap(), b"replacement-file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_journal_metadata_checked_refuses_fifo_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("session.json"),
+            b"{\"version\":1,\"session_id\":\"s-fifo\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{}}\n",
+        )
+        .unwrap();
+        let path = dir.join("roster.json");
+        let m1 = write_journal_metadata_checked(&path, &serde_json::json!({"v": 1}), None).unwrap();
+        fs::remove_file(&path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        // Must reject the FIFO non-blockingly and leave it in place.
+        assert!(
+            write_journal_metadata_checked(&path, &serde_json::json!({"v": 2}), Some(&m1)).is_err()
+        );
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_file());
     }
 }

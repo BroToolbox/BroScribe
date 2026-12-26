@@ -111,9 +111,11 @@ impl Detector {
     }
 
     /// Replaces the rules (e.g. after the user edited `detect.toml`); state
-    /// of apps that remain is kept.
-    pub fn set_rules(&mut self, rules: DetectRules) {
+    /// of apps that remain is kept, and removed `Asking` states expire.
+    #[must_use]
+    pub fn set_rules(&mut self, rules: DetectRules) -> Vec<DetectEvent> {
         self.rules = rules;
+        self.machine.prune_removed(&self.rules)
     }
 
     /// Per-app policies from settings (`broscribe detect policy`). Open
@@ -1066,5 +1068,47 @@ mod tests {
             let later = browser_call(&mut calls, 1, &[FIREFOX], &on_firefox);
             assert_eq!(later.is_none(), told, "{held:?} {recording} {on}");
         }
+    }
+
+    #[test]
+    fn removing_custom_rule_expires_its_asking_state() {
+        let custom_toml = r#"
+[[apps]]
+id = "custom-call"
+name = "Custom Call"
+bundle_ids = ["com.example.customcall"]
+policy = "ask"
+"#;
+        let mut with_custom = DetectRules::builtin().unwrap();
+        with_custom
+            .apply_override(custom_toml, "detect.toml")
+            .unwrap();
+        let clock = FakeClock::new();
+        let mut detector = Detector::new(
+            with_custom,
+            Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                pid: 77,
+                bundle_id: Some("com.example.customcall".into()),
+                responsible_pid: Some(77),
+                responsible_bundle_id: Some("com.example.customcall".into()),
+            }])),
+            Box::new(FakeWindowInspector::default()),
+            Box::new(clock),
+        );
+        let events = detector.poll().unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [DetectEvent::AskUser { app_id, .. }] if app_id == "custom-call"
+        ));
+        assert_eq!(detector.state("custom-call"), DetectState::Asking);
+
+        let expired = detector.set_rules(DetectRules::builtin().unwrap());
+        assert_eq!(
+            expired,
+            vec![DetectEvent::AskExpired {
+                app_id: "custom-call".into()
+            }]
+        );
+        assert_eq!(detector.state("custom-call"), DetectState::Idle);
     }
 }

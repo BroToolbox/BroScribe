@@ -404,6 +404,24 @@ impl Integrations {
         self.registry_access(id, true, f)
     }
 
+    /// Reads the atomically replaced `accounts.json` without acquiring the
+    /// credential-bearing provider/registry locks or running pending-secret recovery.
+    fn read_registry_readonly(&self, id: IntegrationId) -> Result<Registry> {
+        remote_integration(id)?;
+        let dir = account_dir(&self.data_dir, id);
+        check_profile_directories(&self.data_dir, &dir)?;
+        let mut registry: Registry =
+            read_json_opt(&dir.join(persistence::REGISTRY_FILE))?.unwrap_or_default();
+        if registry.version > 1 {
+            return Err(service_error(
+                "account_registry_version",
+                "account registry version is unsupported",
+            ));
+        }
+        registry.version = 1;
+        Ok(registry)
+    }
+
     fn registry_read<T>(
         &self,
         id: IntegrationId,
@@ -465,6 +483,37 @@ impl Integrations {
         Ok(())
     }
 
+    /// Whether `stored` is authorized for calendar reads under authoritative `config.toml`
+    /// settings `current`.
+    /// - `Ok(true)`: confirmed active and matching both disk config and this facade.
+    /// - `Ok(false)`: confirmed client ID or authority-host mismatch (disconnected; omit
+    ///   without marking calendar reads incomplete).
+    /// - `Err(_)`: invalid tenant syntax or stale loaded facade (e.g. `config.toml` was
+    ///   edited or repaired without reloading); callers propagate this so calendar reads
+    ///   fail closed and mark `incomplete = true` until reload.
+    fn calendar_account_current(
+        &self,
+        stored: &StoredAccount,
+        current: &IntegrationSettings,
+    ) -> Result<bool> {
+        let id = integration_id(stored.view.account.integration);
+        if current.effective_client_id(id) != Some(stored.view.identity.client_id.as_str()) {
+            return Ok(false);
+        }
+        // Validate tenant syntax on disk even before reload (inspects only `current.tenant`,
+        // preserving `with_endpoints` loopback fixtures).
+        Endpoints::for_integration(id, current)?;
+        if self.effective_client_id(id).as_deref() != Some(stored.view.identity.client_id.as_str())
+            || configured_tenant(current) != configured_tenant(&self.config.settings(id))
+        {
+            return Err(IntegrationError::Superseded(id.to_string()));
+        }
+        if authority_host(self.endpoints(id)?)? != stored.view.identity.authority_host {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn require_account_current(&self, stored: &StoredAccount) -> Result<()> {
         self.account_current_in(
             stored,
@@ -502,6 +551,40 @@ impl Integrations {
             ));
         }
         Ok(())
+    }
+
+    /// Read-only enumeration of active Microsoft accounts for calendar reads.
+    /// Reads atomically replaced `accounts.json` without taking credential-bearing locks or
+    /// running pending-secret recovery. Unlike [`Self::list_accounts`], an authoritative
+    /// settings load failure for a stored active account propagates as an error so callers
+    /// fail closed and mark reads incomplete, while confirmed inactive or superseded accounts
+    /// are omitted.
+    pub fn calendar_accounts(
+        &self,
+        selected: Option<IntegrationId>,
+    ) -> Result<Vec<MicrosoftAccount>> {
+        let mut accounts = Vec::new();
+        for id in [IntegrationId::MicrosoftGraph] {
+            if selected.is_some_and(|selected| selected != id) {
+                continue;
+            }
+            let registry = self.read_registry_readonly(id)?;
+            let active: Vec<&StoredAccount> = registry
+                .accounts
+                .iter()
+                .filter(|a| a.view.status == AccountStatus::Active && a.view.access_error.is_none())
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            let current = self.authoritative(id)?;
+            for stored in active {
+                if self.calendar_account_current(stored, &current)? {
+                    accounts.push(stored.view.clone());
+                }
+            }
+        }
+        Ok(accounts)
     }
 
     pub fn list_accounts(&self, selected: Option<IntegrationId>) -> Result<Vec<MicrosoftAccount>> {
@@ -812,6 +895,7 @@ impl Integrations {
                     groups_enabled: false,
                     authorized_scopes: Vec::new(),
                     denial_fence: 0,
+                    copy_stale: false,
                     view: MicrosoftAccount {
                         account: AccountRef {
                             integration: provider,
@@ -843,6 +927,7 @@ impl Integrations {
                 stored.shared_enabled = false;
                 stored.groups_enabled = false;
                 stored.readable_targets.clear();
+                stored.copy_stale = false;
                 stored.view.target_results.clear();
                 stored.view.route_reads.clear();
                 stored.view.calendar = Capability::Unknown;

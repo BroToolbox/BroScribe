@@ -6,10 +6,12 @@
 //! [`Library::write`]s on blocking threads, never while waiting on a child
 //! process; the session mutex is never held across a library write it did
 //! not find already held. Complete lock order is strictly:
-//! `s.journal_ops → LibraryLock → s.session → s.pending → s.stopped → s.saved / s.rebuilt_stopped`.
-//! Never acquire `s.pending` while holding `s.stopped` (matching `Shared::notify`
-//! and `Shared::notify_failed_batch`), and never acquire `LibraryLock` under
-//! `s.session` or `s.stopped`.
+//! `s.journal_ops → s.state_publish → LibraryLock → s.session → s.pending → s.stopped → s.saved / s.rebuilt_stopped`.
+//! `s.state_publish` wraps `Shared::state()` and `bus.publish(...)` and is never
+//! acquired while holding any lock taken by `Shared::state()` (`s.session`,
+//! `s.detector`, `s.pending`, `s.stopped`, etc.). Never acquire `s.pending` while
+//! holding `s.stopped` (matching `Shared::notify` and `Shared::notify_failed_batch`),
+//! and never acquire `LibraryLock` under `s.session` or `s.stopped`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -459,6 +461,12 @@ pub(crate) struct Shared {
     journal_sweep_at: Mutex<Option<Instant>>,
     /// `None` when idle, otherwise whether another sweep was requested.
     journal_retry_running: Mutex<Option<bool>>,
+    /// Serializes `publish_state` across sampling [`Self::state`] and enqueuing on `bus`
+    /// so an older snapshot stalled on queue I/O cannot overwrite a newer recording status.
+    state_publish: Mutex<()>,
+    /// Holds `state()` in tests after sampling `recording` and before queue I/O.
+    #[cfg(test)]
+    state_gate: Gate,
     /// Holds a stop between its capture closing and its handover to the
     /// pending-save row.
     #[cfg(test)]
@@ -651,6 +659,8 @@ impl Shared {
                 )
             })
             .unzip();
+        #[cfg(test)]
+        self.state_gate.pass();
         // Load startup_pending before reading stopped / journal_issues so a
         // concurrent finish_startup() cannot produce an empty inventory paired
         // with startup_pending: false.
@@ -852,6 +862,10 @@ impl Shared {
         if self.bus.subscriber_count() == 0 {
             return;
         }
+        let _publish = lock(&self.state_publish);
+        if self.bus.subscriber_count() == 0 {
+            return;
+        }
         self.bus.publish(Event::State(Box::new(self.state())));
     }
 
@@ -959,9 +973,10 @@ impl Shared {
         {
             return;
         }
-        let accounts = lock(&self.integrations)
-            .clone()
-            .and_then(|service| service.list_accounts().ok());
+        // Clone into a local statement so the `self.integrations` mutex guard drops
+        // BEFORE invoking `list_accounts()`, which may block behind SecretStore calls.
+        let service = lock(&self.integrations).clone();
+        let accounts = service.and_then(|service| service.list_accounts().ok());
         let mut pending = lock(&self.pending);
         pending.retain(|id, p| {
             let Pending::OpenIntegration(_, integration) = p else {
@@ -1365,6 +1380,9 @@ impl Daemon {
                 waiting: Mutex::new(HashMap::new()),
                 journal_sweep_at: Mutex::new(None),
                 journal_retry_running: Mutex::new(None),
+                state_publish: Mutex::new(()),
+                #[cfg(test)]
+                state_gate: Gate::default(),
                 #[cfg(test)]
                 stop_handover: Gate::default(),
                 #[cfg(test)]
@@ -5296,15 +5314,25 @@ fn stop_selected(
     s.bus.publish(Event::StopReader {
         session_id: session_id.clone(),
     });
-    if let Some(d) = lock(&s.detector).as_mut() {
+    let dismissed = if let Some(d) = lock(&s.detector).as_mut() {
         dismiss_covered(
             d,
             active.app.as_deref(),
             active.auto_stop.app().map(|a| a.app_id.as_str()),
-        );
-    }
+        )
+    } else {
+        Vec::new()
+    };
     active.live_queue.close();
     let stopped = active.handle.stop();
+    if !dismissed.is_empty() {
+        let daemon = Daemon {
+            shared: Arc::clone(s),
+        };
+        for app in dismissed {
+            daemon.expire_prompt_if_not_asking(&app);
+        }
+    }
     if entry.stop_reason.is_none()
         && let Ok(stopped) = &stopped
         && let Ok(manifest) = broscribe_capture::journal::load_manifest(&stopped.journal_dir)
@@ -5394,21 +5422,24 @@ fn dismiss_covered(
     detector: &mut broscribe_detect::Detector,
     started_by: Option<&str>,
     bound: Option<&str>,
-) {
+) -> Vec<String> {
     if started_by.is_none() && bound.is_none() {
         for open in detector.open_detections() {
             if open.state == broscribe_detect::DetectState::Active {
                 detector.dismiss(&open.app_id);
             }
         }
-        return;
+        return Vec::new();
     }
+    let mut dismissed = Vec::new();
     for app in started_by
         .into_iter()
         .chain(bound.filter(|b| Some(*b) != started_by))
     {
         detector.dismiss(app);
+        dismissed.push(app.to_owned());
     }
+    dismissed
 }
 
 /// After a stop: starts every other meeting app detected while recording
@@ -7838,6 +7869,11 @@ pub(crate) mod tests {
             })
         }
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+            Ok(Vec::new())
+        }
+        fn calendar_accounts(
+            &self,
+        ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
             Ok(Vec::new())
         }
     }
@@ -16034,6 +16070,821 @@ pub(crate) mod tests {
         assert!(d.state().pending_notifications.is_empty());
         assert!(!d.shared.is_recording());
         assert!(lock(&engine.started).is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn removing_custom_rule_and_stopping_relinked_recording_expire_asks_for_reminders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine.clone());
+
+        let custom_detect = r#"
+[[apps]]
+id = "custom-call"
+name = "Custom Call"
+bundle_ids = ["com.example.customcall"]
+policy = "ask"
+"#;
+        std::fs::write(d.shared.cfg.data_dir.join("detect.toml"), custom_detect).unwrap();
+        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+
+        let mic = Arc::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+            broscribe_platform::MicUser {
+                pid: 42,
+                bundle_id: Some("com.example.customcall".into()),
+                responsible_pid: Some(42),
+                responsible_bundle_id: Some("com.example.customcall".into()),
+            },
+        ]));
+        struct SharedMic(Arc<broscribe_platform::fakes::FakeMicUsageMonitor>);
+        impl broscribe_platform::MicUsageMonitor for SharedMic {
+            fn mic_users(&self) -> broscribe_platform::Result<Vec<broscribe_platform::MicUser>> {
+                self.0.mic_users()
+            }
+        }
+        d.start_detection(
+            Box::new(SharedMic(mic.clone())),
+            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
+            Box::new(broscribe_detect::FakeClock::default()),
+        )
+        .unwrap();
+
+        let post_reminder = |id: &str| {
+            let now = chrono::Utc::now();
+            d.shared.remind_calendar(
+                NotificationRequest {
+                    id: id.into(),
+                    title: "Upcoming meeting".into(),
+                    body: "Starts soon".into(),
+                    notice: None,
+                    actions: Vec::new(),
+                    meeting_id: None,
+                },
+                None,
+                crate::reminders::CalendarReminder {
+                    data_dir: d.shared.cfg.data_dir.clone(),
+                    library: d.shared.lib.root().to_owned(),
+                    event_id: format!("evt-{id}"),
+                    title: Some("Synthetic Reminder".into()),
+                    app: None,
+                    start: now + chrono::TimeDelta::minutes(2),
+                    expires_at: now + chrono::TimeDelta::minutes(15),
+                },
+            );
+        };
+
+        // Part A: Removing a custom app from detect.toml while its Ask is unanswered must
+        // withdraw the Ask prompt so unrelated calendar reminders can deliver afterward.
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let params =
+            crate::detection::detected_start("custom-call".into(), Some("Custom Call".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(params).as_deref(),
+            Some("ask-custom-call")
+        );
+        assert!(d.shared.has_detection_ask());
+        std::fs::remove_file(d.shared.cfg.data_dir.join("detect.toml")).unwrap();
+        d.handle(Request::new(Call::DetectReload))
+            .await
+            .outcome
+            .unwrap();
+        assert!(!d.shared.has_detection_ask());
+        post_reminder("cal-after-reload");
+        assert!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .any(|n| n.id == "cal-after-reload")
+        );
+
+        // Part B: Manual recording linked to an already-Asking app must expire its Ask prompt
+        // on stop so unrelated calendar reminders can deliver afterward.
+        mic.set(vec![broscribe_platform::MicUser {
+            pid: 99,
+            bundle_id: Some("us.zoom.xos".into()),
+            responsible_pid: Some(99),
+            responsible_bundle_id: Some("us.zoom.xos".into()),
+        }]);
+        let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
+        let zoom_params =
+            crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
+        assert_eq!(
+            d.ask_to_record_if_asking(zoom_params).as_deref(),
+            Some("ask-zoom")
+        );
+        assert!(d.shared.has_detection_ask());
+
+        let started = d
+            .handle(Request::new(
+                Call::RecordStart(RecordStartParams::default()),
+            ))
+            .await
+            .outcome
+            .unwrap();
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let binding_gen = d.state().recording.unwrap().auto_stop.generation;
+        d.handle(Request::new(Call::RecordAutoStop(RecordAutoStopParams {
+            session_id: session_id.clone(),
+            expected_generation: binding_gen,
+            enabled: true,
+            app_id: Some("zoom".into()),
+            request_id: broscribe_ipc::RequestId::random(),
+        })))
+        .await
+        .outcome
+        .unwrap();
+        d.handle(Request::new(Call::RecordStop { session_id }))
+            .await
+            .outcome
+            .unwrap();
+
+        assert!(
+            !d.shared.has_detection_ask(),
+            "dismissed ask prompt must not survive stop"
+        );
+        post_reminder("cal-after-relink-stop");
+        assert!(
+            d.state()
+                .pending_notifications
+                .iter()
+                .any(|n| n.id == "cal-after-relink-stop")
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_publish_state_cannot_regress_paused_status_and_lagged_resync_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let d = daemon(tmp.path(), engine);
+        let started = d
+            .handle(Request::new(
+                Call::RecordStart(RecordStartParams::default()),
+            ))
+            .await
+            .outcome
+            .unwrap();
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+        let rx = d.shared.bus.subscribe();
+        let slow_rx = d.shared.bus.subscribe();
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *lock(&d.shared.state_gate.0) = Some((enter_tx, rel_rx));
+
+        // Publisher 1 samples Running, then pauses before finishing state()/bus.publish().
+        let s1 = Arc::clone(&d.shared);
+        let t1 = std::thread::spawn(move || s1.publish_state());
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Publisher 2 pauses the recording and attempts to publish Paused.
+        let s2 = Arc::clone(&d.shared);
+        let sid = session_id.clone();
+        let t2 = std::thread::spawn(move || {
+            with_active_session(&s2, &sid, |active| {
+                active.handle.pause()?;
+                Ok(json!({"paused": true}))
+            })
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            lock(&d.shared.session)
+                .as_ref()
+                .map(|a| a.handle.status().status),
+            Some(RecordingStatus::Paused)
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for active session to pause"
+            );
+            std::thread::yield_now();
+        }
+
+        // Release publisher 1; publisher 2 must enqueue Paused strictly after Running.
+        rel_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let mut statuses = Vec::new();
+        while let Some(event) = rx.try_next() {
+            if let Event::State(state) = event
+                && let Some(rec) = state.recording
+            {
+                statuses.push(rec.status);
+            }
+        }
+        assert_eq!(
+            statuses,
+            vec![RecordingStatus::Recording, RecordingStatus::Paused]
+        );
+
+        // Overflow a slow subscriber's bounded queue so it genuinely receives Event::Lagged
+        // and confirm resync_after restores Paused.
+        for i in 0..=crate::bus::DEFAULT_CAPACITY {
+            d.shared.bus.publish(Event::NotificationDismissed {
+                id: format!("overflow-{i}"),
+            });
+        }
+        let lagged = slow_rx.try_next().expect("slow subscriber must lag");
+        assert!(matches!(lagged, Event::Lagged { .. }), "got {lagged:?}");
+        let resync = d.resync_after(&lagged);
+        let resync_status = resync.into_iter().find_map(|event| match event {
+            Event::State(state) => state.recording.map(|r| r.status),
+            _ => None,
+        });
+        assert_eq!(resync_status, Some(RecordingStatus::Paused));
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_integration_prompts_drops_integrations_lock_before_listing_accounts() {
+        struct ParkedAccounts {
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl crate::integrations::IntegrationMaintenance for ParkedAccounts {
+            fn reload(&self) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn keep_alive(&self) -> Result<Vec<NotificationRequest>, IpcError> {
+                Ok(Vec::new())
+            }
+            fn sync(
+                &self,
+                _: Option<&str>,
+                _: bool,
+            ) -> Result<Vec<broscribe_integrations::SyncRow>, IpcError> {
+                Ok(Vec::new())
+            }
+            fn native_calendar(
+                &self,
+                _: broscribe_platform::CalendarProvider,
+                _: broscribe_ipc::SystemCalendarAction,
+            ) -> Result<broscribe_integrations::IntegrationStatus, IpcError> {
+                Err(IpcError::new("not_configured", "unused"))
+            }
+            fn native_generation(
+                &self,
+                _: broscribe_platform::CalendarProvider,
+            ) -> Result<Option<u64>, IpcError> {
+                Ok(None)
+            }
+            fn calendar_generation(
+                &self,
+                _: broscribe_integrations::IntegrationId,
+            ) -> Result<Option<u64>, IpcError> {
+                Ok(None)
+            }
+            fn google_authority(
+                &self,
+            ) -> Result<Option<broscribe_integrations::GoogleCalendarStamp>, IpcError> {
+                Ok(None)
+            }
+            fn remote_authority(
+                &self,
+                _: &broscribe_core::calendar::AccountRef,
+            ) -> Result<Option<broscribe_integrations::AccountAuthority>, IpcError> {
+                Ok(None)
+            }
+            fn remote_calendar_events(
+                &self,
+            ) -> Result<crate::integrations::CalendarRead, IpcError> {
+                Ok(Default::default())
+            }
+            fn list_accounts(
+                &self,
+            ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+                let entered = lock(&self.entered).take();
+                let release = lock(&self.release).take();
+                if let Some(tx) = entered {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = release {
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(Vec::new())
+            }
+            fn calendar_accounts(
+                &self,
+            ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        d.set_integrations(Arc::new(ParkedAccounts {
+            entered: Mutex::new(Some(enter_tx)),
+            release: Mutex::new(Some(rel_rx)),
+        }));
+        lock(&d.shared.pending).insert(
+            "reauth-1".into(),
+            Pending::OpenIntegration(
+                NotificationRequest {
+                    id: "reauth-1".into(),
+                    notice: None,
+                    title: "Sign in".into(),
+                    body: "Reconnect account".into(),
+                    actions: Vec::new(),
+                    meeting_id: None,
+                },
+                "microsoft-graph/11111111111111111111111111111111".into(),
+            ),
+        );
+
+        let s = Arc::clone(&d.shared);
+        let t = std::thread::spawn(move || s.reconcile_integration_prompts());
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While list_accounts() is parked (simulating SecretStore::get), `self.integrations`
+        // must NOT be held so detection calendar reads and Stop proceed immediately.
+        assert!(
+            d.shared.integrations.try_lock().is_ok(),
+            "self.integrations lock must be dropped before list_accounts()"
+        );
+        let (read, _) = crate::integrations::cached_calendars(&d.shared, false).unwrap();
+        assert!(!read.incomplete);
+
+        rel_tx.send(()).unwrap();
+        t.join().unwrap();
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reader_recovery_re_resolves_pid_only_after_confirmed_exit() {
+        use broscribe_readers::{
+            CallObservation, CallState, IncompleteReason, ReaderBatch, ReaderHealth,
+        };
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+            std::process::id(),
+        ));
+        probe.set_alive(700, true);
+        let mut cfg = DaemonConfig::new(
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            WorkerCommand::new("/bin/false"),
+        );
+        cfg.data_dir_overridden = true;
+        let d = Daemon::new(
+            cfg,
+            Arc::new(Engine::default()),
+            probe.clone(),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        d.finish_startup();
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((app, pid), gen1) = current_reader(&d);
+        assert_eq!((app.as_str(), pid), ("zoom", 700));
+        while sub.try_next().is_some() {}
+
+        // Mark reader as having reported a failed snapshot (as when the host drops it).
+        d.handle(Request::new(Call::ReaderEvents {
+            session_id: session_id.clone(),
+            batch: ReaderBatch {
+                session_id: session_id.clone(),
+                app: "zoom".into(),
+                pid: 700,
+                reader_generation: gen1,
+                call_observation: CallObservation {
+                    sequence: 1,
+                    snapshot_started_at_ms: 1_000,
+                    state: CallState::Unknown,
+                    complete: false,
+                },
+                health: ReaderHealth {
+                    incomplete: Some(IncompleteReason::Failed),
+                    ..Default::default()
+                },
+                events: Vec::new(),
+            },
+        }))
+        .await
+        .outcome
+        .unwrap();
+
+        let mut now = Instant::now();
+        // 1. Old PID 700 is still alive -> must NOT swap to 701 even if 701 is on mic.
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
+        assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
+        while sub.try_next().is_some() {}
+
+        // 2. Old PID 700 exits, but two Zoom PIDs hold the mic (ambiguous) -> do NOT swap.
+        probe.set_alive(700, false);
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM), (702, ZOOM)]);
+        assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
+        while sub.try_next().is_some() {}
+
+        // 3. Single restarted Zoom PID 701 holds the mic -> re-resolve, new incarnation, publish StartReader.
+        probe.set_alive(701, true);
+        let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
+        let ((new_app, new_pid), gen2) = current_reader(&d);
+        assert_eq!((new_app.as_str(), new_pid), ("zoom", 701));
+        assert!(gen2 > gen1);
+        let mut starts = Vec::new();
+        while let Some(ev) = sub.try_next() {
+            if let Event::StartReader {
+                pid,
+                reader_generation,
+                ..
+            } = ev
+            {
+                starts.push((pid, reader_generation));
+            }
+        }
+        assert_eq!(starts, vec![(701, gen2)]);
+
+        // A batch from the restarted PID at the new generation succeeds.
+        d.handle(Request::new(Call::ReaderEvents {
+            session_id: session_id.clone(),
+            batch: ReaderBatch {
+                session_id,
+                app: "zoom".into(),
+                pid: 701,
+                reader_generation: gen2,
+                call_observation: CallObservation {
+                    sequence: 1,
+                    snapshot_started_at_ms: 20_000,
+                    state: CallState::Active,
+                    complete: true,
+                },
+                health: ReaderHealth::default(),
+                events: Vec::new(),
+            },
+        }))
+        .await
+        .outcome
+        .unwrap();
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_mark_writes_recover_for_captions_and_roster_while_refusing_foreign_edits() {
+        use broscribe_readers::{
+            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
+            RosterEvent, RosterMember,
+        };
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((_, pid), gen1) = current_reader(&d);
+        let journal_dir = d.shared.cfg.journal_root().join(&session_id);
+        let captions_path = journal_dir.join("captions.jsonl");
+        let roster_path = journal_dir.join("roster.json");
+        // Seed a minimal session.json so owned_journal_file and proof bindings work.
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        if !journal_dir.join("session.json").exists() {
+            std::fs::write(
+                journal_dir.join("session.json"),
+                format!(
+                    "{{\"version\":1,\"session_id\":\"{session_id}\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{{}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let make_batch = |seq: u64, events: Vec<ReaderEvent>| ReaderBatch {
+            session_id: session_id.clone(),
+            app: "zoom".into(),
+            pid,
+            reader_generation: gen1,
+            call_observation: CallObservation {
+                sequence: seq,
+                snapshot_started_at_ms: seq * 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            health: ReaderHealth::default(),
+            events,
+        };
+        let caption = |text: &str| {
+            ReaderEvent::Caption(CaptionEvent {
+                caption_id: format!("cap-{text}"),
+                revision: 1,
+                speaker_name: "Alice Example".into(),
+                is_self: false,
+                text: text.into(),
+                observed_s: 1.0,
+                start_s: 0.5,
+                end_s: 1.0,
+            })
+        };
+        let roster = |name: &str| {
+            ReaderEvent::Roster(RosterEvent {
+                observed_s: 1.0,
+                members: vec![RosterMember {
+                    name: name.into(),
+                    email: None,
+                    is_self: false,
+                }],
+            })
+        };
+
+        // 1. Captions: pre-rename proof failure on first creation unlinks captions.jsonl.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(1, vec![caption("first")])
+            )
+            .is_err()
+        );
+        assert!(
+            !captions_path.exists(),
+            "first-creation captions.jsonl must be removed when proof fails"
+        );
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(2, vec![caption("first")]),
+        )
+        .unwrap();
+        let after_first = std::fs::read(&captions_path).unwrap();
+
+        // 2. Captions: pre-rename proof failure on append truncates back to previous length.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(3, vec![caption("second")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), after_first);
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(4, vec![caption("second")]),
+        )
+        .unwrap();
+
+        // 3. Captions: post-rename dir-sync failure on `.mark` adopts the new mark cleanly.
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(".captions.jsonl.mark"));
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(5, vec![caption("third")]),
+        )
+        .unwrap();
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(6, vec![caption("fourth")]),
+        )
+        .unwrap();
+        assert!(
+            broscribe_core::lifecycle::owned_journal_file(&journal_dir, "captions.jsonl")
+                .unwrap()
+                .is_some()
+        );
+
+        // 4. Roster: pre-rename proof failure rolls back creation & updates; post-rename sync adopts.
+        broscribe_core::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(7, vec![roster("Alice Example")])
+            )
+            .is_err()
+        );
+        assert!(!roster_path.exists());
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(8, vec![roster("Alice Example")]),
+        )
+        .unwrap();
+        let roster_v1 = std::fs::read(&roster_path).unwrap();
+
+        broscribe_core::fsutil::fail_next_rename_for(Some(".roster.json.mark"));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(9, vec![roster("Bob Example")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&roster_path).unwrap(), roster_v1);
+
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(".roster.json.mark"));
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(10, vec![roster("Bob Example")]),
+        )
+        .unwrap();
+        crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(11, vec![roster("Carol Example")]),
+        )
+        .unwrap();
+        assert!(
+            broscribe_core::lifecycle::owned_journal_file(&journal_dir, "roster.json")
+                .unwrap()
+                .is_some()
+        );
+
+        // 5. Foreign tampering on captions.jsonl is still refused and never truncated.
+        let mut tampered = std::fs::read(&captions_path).unwrap();
+        tampered.extend_from_slice(b"foreign-line\n");
+        std::fs::write(&captions_path, &tampered).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(12, vec![caption("fifth")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), tampered);
+        d.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unix_captions_append_preserves_concurrent_sentinel_on_normal_and_failed_proof() {
+        use broscribe_readers::{
+            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
+        };
+        use std::io::Write as _;
+        const ZOOM: &str = "us.zoom.xos";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let calls = Calls::install(&d);
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
+                broscribe_platform::MicUser {
+                    pid: 700,
+                    bundle_id: Some(ZOOM.into()),
+                    ..Default::default()
+                },
+            ]),
+        ));
+        let session_id = detected_zoom(&d, &calls).await;
+        let ((_, pid), gen1) = current_reader(&d);
+        let journal_dir = d.shared.cfg.journal_root().join(&session_id);
+        let captions_path = journal_dir.join("captions.jsonl");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        if !journal_dir.join("session.json").exists() {
+            std::fs::write(
+                journal_dir.join("session.json"),
+                format!(
+                    "{{\"version\":1,\"session_id\":\"{session_id}\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{{}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let make_batch = |seq: u64, text: &str| ReaderBatch {
+            session_id: session_id.clone(),
+            app: "zoom".into(),
+            pid,
+            reader_generation: gen1,
+            call_observation: CallObservation {
+                sequence: seq,
+                snapshot_started_at_ms: seq * 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            health: ReaderHealth::default(),
+            events: vec![ReaderEvent::Caption(CaptionEvent {
+                caption_id: format!("cap-{seq}"),
+                revision: 1,
+                speaker_name: "Pat Example".into(),
+                is_self: false,
+                text: text.into(),
+                observed_s: seq as f64,
+                start_s: seq as f64 - 0.5,
+                end_s: seq as f64,
+            })],
+        };
+
+        // Baseline caption creates `captions.jsonl` and its proof.
+        crate::readers::append(&d.shared, &session_id, make_batch(1, "baseline")).unwrap();
+        let baseline_mark =
+            broscribe_core::cleanup::verified_journal_metadata_mark(&captions_path).unwrap();
+
+        // Case 1: Normal completion — pause after seek, append a sentinel through another
+        // handle. O_APPEND writes the daemon's caption after the sentinel, length drift
+        // refuses publication, and the sentinel survives intact.
+        let sentinel_a = b"{\"sentinel\":\"after-seek-normal\"}\n";
+        let hook_path = captions_path.clone();
+        broscribe_core::ledger::on_next_append_after_seek(Some(Box::new(move || {
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            other.write_all(sentinel_a).unwrap();
+        })));
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session_id,
+                make_batch(2, "caption-longer-than-sentinel-normal")
+            )
+            .is_err()
+        );
+        let bytes_a = std::fs::read(&captions_path).unwrap();
+        assert!(
+            bytes_a.windows(sentinel_a.len()).any(|w| w == sentinel_a),
+            "concurrent sentinel must survive normal append attempt"
+        );
+        assert_eq!(
+            broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),
+            Some(&baseline_mark)
+        );
+
+        // Reset captions.jsonl to baseline mark so Case 2 starts from a clean verified file.
+        let baseline_end = match &baseline_mark {
+            broscribe_core::ledger::Mark::FullFile { len, .. } => *len as usize,
+            _ => unreachable!(),
+        };
+        std::fs::write(&captions_path, &bytes_a[..baseline_end]).unwrap();
+
+        // Case 2: Forced proof failure — inject a competing write AFTER successful length
+        // validation and immediately BEFORE proof publication so the rename fault is genuinely
+        // consumed, rollback's `mark.matches_handle` detects the concurrent write, and all
+        // bytes (baseline, daemon caption, and sentinel) plus the baseline proof stay intact.
+        let sentinel_b = b"{\"sentinel\":\"before-forced-proof-fail\"}\n";
+        let hook_path = captions_path.clone();
+        broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
+        crate::readers::on_next_captions_proof(Some(Box::new(move || {
+            let mut other = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            other.write_all(sentinel_b).unwrap();
+        })));
+        let proof_err = crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(3, "caption-longer-than-sentinel-forced-proof"),
+        )
+        .unwrap_err();
+        assert!(
+            proof_err
+                .message
+                .contains("injected pre-rename publication error"),
+            "rename fault must actually be consumed by proof write, got: {proof_err:?}"
+        );
+        let bytes_b = std::fs::read(&captions_path).unwrap();
+        assert!(
+            bytes_b
+                .windows(b"caption-longer-than-sentinel-forced-proof".len())
+                .any(|w| w == b"caption-longer-than-sentinel-forced-proof"),
+            "daemon caption must not be truncated when concurrent sentinel is present"
+        );
+        assert!(
+            bytes_b.windows(sentinel_b.len()).any(|w| w == sentinel_b),
+            "concurrent sentinel must survive forced proof failure rollback"
+        );
+        assert_eq!(
+            broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),
+            Some(&baseline_mark)
+        );
         d.finish().await;
     }
 }

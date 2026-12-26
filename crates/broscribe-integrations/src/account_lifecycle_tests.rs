@@ -1224,6 +1224,67 @@ fn a_removal_whose_copy_cannot_be_carried_over_is_still_reported_as_committed() 
     assert_eq!(read.outcome, AccountSyncOutcome::Available);
     assert_eq!(read.routes[0].copy, RouteCopy::Fresh);
     assert_eq!(read.event_count, 1);
+
+    // Interrupted removal save (post-rename dir-sync failure on `accounts.json`):
+    // N+1 is already visible while the old calendar holds N. `copy_stale` must already
+    // be persisted so `cached_account_calendar` stays `superseded` both immediately AND
+    // after a subsequent 503 on the remaining personal route, until recovery succeeds.
+    #[cfg(debug_assertions)]
+    {
+        let a = h.select(&current(&h, &a.account), &[own(), group()]);
+        let synced = h.sync(&a.account);
+        assert_eq!(synced.event_count, 2);
+        let before = current(&h, &a.account);
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some("accounts.json"));
+        assert!(
+            h.service
+                .remove_calendar_target(
+                    &a.account,
+                    before.generation,
+                    before.selection_generation,
+                    &group(),
+                )
+                .is_err()
+        );
+        // The bumped selection is already visible on disk with `own()` still readable.
+        let authority = h.service.account_authority(&a.account).unwrap().unwrap();
+        assert!(authority.selection_generation > before.selection_generation);
+        assert_eq!(authority.selected_calendars, vec![own()]);
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+        // A 503 on `own()` cannot carry the older-generation copy forward and must keep
+        // `cached_account_calendar` fail-closed (`superseded`).
+        h.cloud
+            .transient
+            .lock()
+            .unwrap()
+            .push("/api/me/calendars/same-calendar/calendarView".into());
+        let (from, to) = (Utc::now() - Delta::days(1), Utc::now() + Delta::days(1));
+        let failed = h.service.sync_account(&a.account, from, to).unwrap();
+        assert_eq!(failed.outcome, AccountSyncOutcome::Error);
+        assert_eq!(failed.event_count, 0);
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+        // Once `own()` recovers, `cached_account_calendar` serves its fresh event again.
+        h.cloud.transient.lock().unwrap().clear();
+        let recovered = h.sync(&a.account);
+        assert_eq!(recovered.outcome, AccountSyncOutcome::Available);
+        assert_eq!(recovered.cache.events.len(), 1);
+        assert_eq!(
+            recovered.cache.events[0].remote.as_ref().unwrap().target,
+            own()
+        );
+    }
 }
 
 #[test]

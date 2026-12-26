@@ -224,8 +224,15 @@ enum RefreshMode {
     Forced,
 }
 
+/// Minor skew tolerance before a persisted future timestamp counts as a clock rollback.
+const FUTURE_CLOCK_SKEW_SECS: i64 = 5;
+
 fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
+    last_refresh_at.is_none_or(|at| {
+        let elapsed = now.signed_duration_since(at);
+        !(-chrono::Duration::seconds(FUTURE_CLOCK_SKEW_SECS)..chrono::Duration::seconds(DAY))
+            .contains(&elapsed)
+    })
 }
 
 /// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus
@@ -557,6 +564,14 @@ impl Integrations {
         let result = f(&mut tx)?;
         tx.persist()?;
         Ok(result)
+    }
+
+    /// Reads the atomically replaced `state.json` without acquiring the
+    /// credential-bearing state lock or running pending-secret recovery.
+    fn read_state_readonly(&self, id: IntegrationId) -> Result<AccountState> {
+        let dir = account_dir(&self.data_dir, id);
+        check_profile_directories(&self.data_dir, &dir)?;
+        Ok(read_json_opt(&dir.join(STATE_FILE))?.unwrap_or_default())
     }
 
     fn state<T>(
@@ -1283,7 +1298,10 @@ impl Integrations {
     /// Observed revocation durably fences the generation and drops its copy. Never prompts.
     pub fn native_generation(&self, provider: CalendarProvider) -> Result<Option<u64>> {
         let id = IntegrationId::of_provider(provider);
-        let read = || self.state(id, |_, s| Ok((s.generation, s.status)));
+        let read = || -> Result<(u64, AccountStatus)> {
+            let s = self.read_state_readonly(id)?;
+            Ok((s.generation, s.status))
+        };
         let (generation, status) = read()?;
         // Without an opt-in the answer is known without asking macOS.
         if status != AccountStatus::Active {
@@ -1323,15 +1341,14 @@ impl Integrations {
     pub fn google_authority(&self) -> Result<Option<GoogleCalendarStamp>> {
         let id = IntegrationId::Google;
         let expected = self.effective_client_id(id);
-        self.state(id, |_, s| {
-            Ok(
-                (s.status == AccountStatus::Active && Self::client_matches(s, expected.as_deref()))
-                    .then_some(GoogleCalendarStamp {
-                        generation: s.generation,
-                        selection_generation: s.selection_generation,
-                    }),
-            )
-        })
+        let s = self.read_state_readonly(id)?;
+        Ok(
+            (s.status == AccountStatus::Active && Self::client_matches(&s, expected.as_deref()))
+                .then_some(GoogleCalendarStamp {
+                    generation: s.generation,
+                    selection_generation: s.selection_generation,
+                }),
+        )
     }
 
     /// A native provider's permission was observed revoked or limited at `generation`:
@@ -2040,6 +2057,11 @@ impl Integrations {
             .retain(|calendar| !lost.contains(calendar));
         tx.s.selection_generation = bump(grant.selection_generation)?;
         tx.s.last_sync = None;
+        if !tx.s.native_calendar_ids.is_empty() {
+            // While still-selected calendars await the updated cache file, mark calendar
+            // capability as Error so readers treat the copy as incomplete until rewrite.
+            tx.s.capabilities.calendar = Capability::Error;
+        }
         tx.persist()?;
         Ok(GoogleCalendarStamp {
             generation: grant.generation,

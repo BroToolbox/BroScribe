@@ -443,3 +443,110 @@ fn opened_file_mark_matches_bytes_mark_and_rejects_short_read() {
     let err = opened_file_mark(&path, &mut file).unwrap_err();
     assert_eq!(err.code(), "io");
 }
+
+#[test]
+fn rollback_verified_append_truncates_only_exact_prefix_and_written_suffix() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("captions.jsonl");
+    let prefix = b"{\"line\":1}\n";
+    let appended = b"{\"line\":2}\n";
+    fs::write(&path, prefix).unwrap();
+    let Mark::FullFile {
+        len: old_len,
+        sha256: prev_sha,
+    } = full_file_mark(&path).unwrap()
+    else {
+        panic!("expected FullFile mark");
+    };
+
+    // Exact prefix + exact suffix -> truncated cleanly back to prefix.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let (written, res) = write_all_counting(&mut file, appended);
+    res.unwrap();
+    assert_eq!(written, appended.len());
+    assert!(rollback_verified_append(
+        &mut file, old_len, &prev_sha, appended, written
+    ));
+    assert_eq!(fs::read(&path).unwrap(), prefix);
+
+    // Foreign extra bytes appended -> refused, nothing truncated.
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(appended).unwrap();
+    file.write_all(b"{\"foreign\":true}\n").unwrap();
+    assert!(!rollback_verified_append(
+        &mut file,
+        old_len,
+        &prev_sha,
+        appended,
+        appended.len()
+    ));
+    assert!(fs::read(&path).unwrap().ends_with(b"{\"foreign\":true}\n"));
+
+    // Foreign bytes of the same length as `appended` -> refused, nothing truncated.
+    let foreign_same_len = b"{\"line\":9}\n";
+    assert_eq!(foreign_same_len.len(), appended.len());
+    let mut combined = prefix.to_vec();
+    combined.extend_from_slice(foreign_same_len);
+    fs::write(&path, &combined).unwrap();
+    assert!(!rollback_verified_append(
+        &mut file,
+        old_len,
+        &prev_sha,
+        appended,
+        appended.len()
+    ));
+    assert_eq!(fs::read(&path).unwrap(), combined);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_append_mode_preserves_concurrent_sentinel_and_refuses_length_drift() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("captions.jsonl");
+    let prefix = b"{\"line\":1}\n";
+    let sentinel = b"{\"sentinel\":true}\n";
+    let appended = b"{\"line\":2,\"longer_than_sentinel\":true}\n";
+
+    // Test both FullFile and legacy sampled File marks.
+    for use_full in [true, false] {
+        fs::write(&path, prefix).unwrap();
+        let prev = if use_full {
+            full_file_mark(&path).unwrap()
+        } else {
+            file_mark(&path).unwrap()
+        };
+        let mut file = crate::fsutil::open_options_append_rollback()
+            .open(&path)
+            .unwrap();
+        let hook_path = path.clone();
+        on_next_append_after_seek(Some(Box::new(move || {
+            let mut other = fs::OpenOptions::new()
+                .append(true)
+                .open(&hook_path)
+                .unwrap();
+            other.write_all(sentinel).unwrap();
+        })));
+        let res = verify_and_append_full_mark(&path, &mut file, &prev, appended).unwrap();
+        assert!(
+            res.is_none(),
+            "concurrent append after seek must refuse publication (use_full={use_full})"
+        );
+        let on_disk = fs::read(&path).unwrap();
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(sentinel);
+        expected.extend_from_slice(appended);
+        assert_eq!(
+            on_disk, expected,
+            "O_APPEND must preserve concurrent sentinel without overwriting it"
+        );
+    }
+}
