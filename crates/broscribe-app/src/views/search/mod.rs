@@ -30,6 +30,7 @@ pub(crate) enum SearchEvent {
     FocusToolbar,
     Clear,
     OpenTag(String),
+    OpenActions(String),
     /// A summary (Overview), a template result (Templates), or a note.
     OpenGenerated(MeetingId, MeetingTab),
 }

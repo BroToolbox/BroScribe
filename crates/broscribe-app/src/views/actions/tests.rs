@@ -1381,17 +1381,19 @@ fn undo_focuses_the_visible_list_after_resizing(cx: &mut TestAppContext) {
 fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
-    let (first, _, _) = seed(&lib, 0);
+    let (first, second, _) = seed(&lib, 0);
+    // Give the second meeting a distinct action word so prior meeting filters
+    // targeting `first` would hide it if Search did not reset constraints.
+    ops::with_index(&lib, |tx, index| {
+        let mut m2 = tx.load_meeting(&second)?;
+        m2.enrichment.as_mut().unwrap().actions[0].text = "Check sextant".into();
+        tx.save_meeting(&m2)?;
+        index.upsert_meeting(tx, &m2)
+    })
+    .unwrap();
+    let lib_root = lib.root().to_path_buf();
     let app = state(cx, dir.path(), lib);
     cx.update(crate::ui::theme::init);
-    app.update(cx, |state, cx| {
-        state.navigate(
-            Route::Search {
-                query: "compass".into(),
-            },
-            cx,
-        )
-    });
     let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
     let (_, visual) = cx.add_window_view({
         let slot = slot.clone();
@@ -1414,6 +1416,60 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
     });
     let main = slot.borrow_mut().take().unwrap();
     visual.run_until_parked();
+
+    // First arrive at Actions linked to meeting `first`.
+    app.update(visual, |_, cx| {
+        cx.emit(AppEvent::OpenLinkedActions {
+            meeting: Some(first.clone()),
+            owner: None,
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("action-item-text-0")),
+            ("Label", "Calibrate compass")
+        );
+    });
+
+    // Go to global Search with words matching only `second`.
+    app.update(visual, |state, cx| {
+        state.navigate(
+            Route::Search {
+                query: "sextant".into(),
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
+
+    // Ordinary navigation back to Actions (without clicking "All action items")
+    // must keep the existing Actions meeting filter instead of copying Search words.
+    app.update(visual, |state, cx| {
+        state.navigate(Route::Actions, cx);
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("action-item-text-0")),
+            ("Label", "Calibrate compass")
+        );
+    });
+
+    // Return to Search and click the explicit "All action items" link:
+    // prior meeting filter must clear so `second`'s match is shown.
+    app.update(visual, |state, cx| {
+        state.navigate(
+            Route::Search {
+                query: "sextant".into(),
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert_eq!(
@@ -1428,16 +1484,55 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
         let tree = draw_and_read(window, cx);
         assert_eq!(
             tree.read(tree.find("action-item-text-0")),
-            ("Label", "Calibrate compass")
+            ("Label", "Check sextant")
         );
     });
     crate::ui::kit::dialog_gate::click(visual, "action-item-meeting-0", gpui::Role::Button);
     visual.run_until_parked();
     visual.update(|_, cx: &mut App| {
-        assert_eq!(app.read(cx).route(), &Route::meeting(first));
+        assert_eq!(app.read(cx).route(), &Route::meeting(second));
         assert_eq!(
             main.read(cx).meeting_view().unwrap().read(cx).tab(),
             crate::views::meeting::MeetingTab::Transcript
+        );
+    });
+
+    // On a failed read when arriving from Search's "All action items", previous
+    // Actions rows from `first` must be cleared immediately rather than shown under
+    // the new search words.
+    app.update(visual, |_, cx| {
+        cx.emit(AppEvent::OpenLinkedActions {
+            meeting: Some(first.clone()),
+            owner: None,
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("action-item-text-0")),
+            ("Label", "Calibrate compass")
+        );
+    });
+    app.update(visual, |state, cx| {
+        state.navigate(
+            Route::Search {
+                query: "sextant".into(),
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    std::fs::remove_dir_all(lib_root.join(".index")).unwrap();
+    crate::ui::kit::dialog_gate::click(visual, "search-all-action-items", gpui::Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        let tree = draw_and_read(window, cx);
+        tree.find("actions-read-error");
+        assert!(
+            tree.all("action-item-text-0").is_empty(),
+            "stale rows from prior meeting filter must not show on failed read"
         );
     });
 }
@@ -2762,4 +2857,145 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
         Some("SENTINEL_FAILED_READ_CLIPBOARD".into()),
         "copy_list must not overwrite clipboard after a failed filter read"
     );
+}
+
+#[gpui::test]
+fn f27_copy_list_localizes_unnamed_self_and_preserves_fallbacks_across_tabs(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, named_id) = seed(&lib, 0);
+    let self_id = PersonId::parse("p-0000f1").unwrap();
+    let blank_other_id = PersonId::parse("p-0000b2").unwrap();
+    ops::with_index(&lib, |tx, index| {
+        let mut me = Person::new(self_id.clone(), "");
+        me.is_self = true;
+        let blank_other = Person::new(blank_other_id.clone(), "   ");
+        tx.save_person(&me)?;
+        index.upsert_person(tx, &me)?;
+        tx.save_person(&blank_other)?;
+        index.upsert_person(tx, &blank_other)?;
+
+        let mut m1 = tx.load_meeting(&first)?;
+        m1.enrichment = Some(
+            serde_json::from_value(json!({
+                "provider": "synthetic",
+                "created_at": m1.started_at,
+                "summary": "Synthetic summary",
+                "topics": ["Navigation"],
+                "line_people": {
+                    "P1": self_id.as_str(),
+                    "P2": named_id.as_str(),
+                    "P3": blank_other_id.as_str(),
+                },
+                "actions": [
+                    {"id": "a-self", "text": "Self task", "at_s": 8., "owner_name": "P1"},
+                    {"id": "a-named", "text": "Named task", "at_s": 8., "owner_name": "P2"},
+                    {"id": "a-blank", "text": "Fallback task", "at_s": 8., "owner_name": "P3"},
+                    {"id": "a-none", "text": "Unassigned task", "at_s": 8.},
+                ],
+                "decisions": [
+                    {"id": "d-self", "text": "Self decision", "at_s": 8., "by_name": "P1"},
+                    {"id": "d-named", "text": "Named decision", "at_s": 8., "by_name": "P2"},
+                    {"id": "d-blank", "text": "Fallback decision", "at_s": 8., "by_name": "P3"},
+                    {"id": "d-none", "text": "Unassigned decision", "at_s": 8.},
+                ],
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&m1)?;
+        index.upsert_meeting(tx, &m1)
+    })
+    .unwrap();
+
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    visual.simulate_resize(size(px(1280.), px(800.)));
+    visual.update(|_, cx| i18n::apply_locale(i18n::Locale::PtBr, cx));
+    visual.run_until_parked();
+
+    // Verify blank non-self catalog entry falls back to item label while unnamed
+    // self uses localized ActionsMe.
+    view.read_with(visual, |view, _| {
+        let catalog = &view.results.as_ref().unwrap().catalog;
+        assert_eq!(
+            person_label(i18n::Locale::PtBr, catalog, Some(&self_id), None).as_deref(),
+            Some("Eu")
+        );
+        assert_eq!(
+            person_label(
+                i18n::Locale::PtBr,
+                catalog,
+                Some(&blank_other_id),
+                Some("Fallback Voice")
+            )
+            .as_deref(),
+            Some("Fallback Voice")
+        );
+        assert_eq!(
+            person_label(i18n::Locale::PtBr, catalog, Some(&blank_other_id), None),
+            None
+        );
+    });
+
+    // Limit to `first` and copy Actions in pt-BR.
+    view.update(visual, |view, cx| {
+        view.filters.meeting = Some(first.clone());
+        view.filter_changed(false, cx);
+    });
+    visual.run_until_parked();
+    view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
+    let actions_pt = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied actions in pt-BR");
+    assert!(
+        actions_pt.contains("- [ ] Self task (Eu) — Synthetic trial"),
+        "unnamed self must copy localized ActionsMe in Actions: {actions_pt}"
+    );
+    assert!(
+        actions_pt.contains("- [ ] Named task (Rivo Example) — Synthetic trial"),
+        "named person must keep actual name: {actions_pt}"
+    );
+    assert!(
+        actions_pt.contains("- [ ] Fallback task (Unknown) — Synthetic trial"),
+        "blank non-self catalog name must fall back to item owner label: {actions_pt}"
+    );
+    assert!(
+        actions_pt.contains("- [ ] Unassigned task — Synthetic trial"),
+        "genuinely unassigned action must omit owner: {actions_pt}"
+    );
+
+    // Switch to Decisions tab and copy in pt-BR.
+    view.update(visual, |view, cx| {
+        view.set_pane(Pane::Decisions);
+        cx.notify();
+    });
+    visual.run_until_parked();
+    view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
+    let decisions_pt = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied decisions in pt-BR");
+    assert!(
+        decisions_pt.contains("- Self decision (Eu)"),
+        "unnamed self must copy localized ActionsMe in Decisions: {decisions_pt}"
+    );
+    assert!(
+        decisions_pt.contains("- Named decision (Rivo Example)"),
+        "{decisions_pt}"
+    );
+    assert!(
+        decisions_pt.contains("- Fallback decision (Unknown)"),
+        "blank non-self catalog name must fall back to item author label: {decisions_pt}"
+    );
+    assert!(
+        decisions_pt
+            .lines()
+            .any(|line| line == "- Unassigned decision"),
+        "genuinely unassigned decision must omit author: {decisions_pt}"
+    );
+
+    visual.update(|_, cx| i18n::apply_locale(i18n::Locale::EnUs, cx));
 }
