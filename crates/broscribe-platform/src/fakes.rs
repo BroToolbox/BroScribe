@@ -1497,6 +1497,7 @@ type FakeHotkeyState = Mutex<(HotkeyBindings, bool, HotkeyCallback)>;
 
 #[derive(Default)]
 pub struct FakeGlobalHotkeyMonitor {
+    pub desktop_shortcuts: Arc<Mutex<Option<crate::DesktopShortcuts>>>,
     pub permissions: HotkeyPermissions,
     pub registration_issues: Mutex<Vec<HotkeyRegistrationIssue>>,
     /// While set, starting or changing registrations fails as a whole.
@@ -1522,6 +1523,7 @@ impl FakeGlobalHotkeyMonitor {
                 HotkeyAction::Toggle => bindings.toggle.is_some(),
                 HotkeyAction::AiToggle => bindings.ai.is_some(),
                 HotkeyAction::Cancel => *cancel,
+                HotkeyAction::Interrupted(_) | HotkeyAction::RegistrationChanged => true,
             };
             enabled.then(|| callback.clone())
         };
@@ -1548,6 +1550,7 @@ fn effective_bindings(
 }
 
 struct FakeHotkeySubscription {
+    desktop_shortcuts: Arc<Mutex<Option<crate::DesktopShortcuts>>>,
     state: Arc<FakeHotkeyState>,
     calls: Arc<Mutex<Vec<HotkeyCall>>>,
     issues: Vec<HotkeyRegistrationIssue>,
@@ -1555,6 +1558,10 @@ struct FakeHotkeySubscription {
 }
 
 impl HotkeySubscription for FakeHotkeySubscription {
+    fn desktop_shortcuts(&self) -> Option<crate::DesktopShortcuts> {
+        lock(&self.desktop_shortcuts).clone()
+    }
+
     fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
         if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::InvalidInput(
@@ -1620,6 +1627,7 @@ impl GlobalHotkeyMonitor for FakeGlobalHotkeyMonitor {
         lock(&self.calls).push(HotkeyCall::Started(bindings));
         Ok((
             Box::new(FakeHotkeySubscription {
+                desktop_shortcuts: self.desktop_shortcuts.clone(),
                 state,
                 calls: self.calls.clone(),
                 issues: issues.clone(),

@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broscribe_platform::{
-    Error, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyKind, HotkeyRegistrationReport,
-    HotkeySubscription, Result,
+    DesktopShortcuts, Error, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyKind,
+    HotkeyRegistrationReport, HotkeySubscription, Result,
 };
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use futures::{FutureExt, StreamExt as _};
@@ -65,16 +65,30 @@ fn token() -> Result<String> {
     Ok(format!("broscribe_{hex}"))
 }
 
+fn disconnected() -> Error {
+    Error::Service {
+        code: "shortcut_portal_disconnected",
+        message: "Lost contact with the Wayland shortcut portal".into(),
+    }
+}
+
 fn error(e: zbus::Error) -> Error {
-    if matches!(&e, zbus::Error::MethodError(name, _, _) if matches!(
-        name.as_str(),
-        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.UnknownMethod"
-            | "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.NameHasNoOwner"
-            | "org.freedesktop.portal.Error.NotImplemented"
-    )) {
-        unsupported("Wayland GlobalShortcuts portal is unavailable")
-    } else {
-        crate::platform_error("accessing Wayland GlobalShortcuts", e)
+    match &e {
+        zbus::Error::InputOutput(_) => disconnected(),
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Disconnected"
+                    | "org.freedesktop.DBus.Error.TimedOut"
+                    | "org.freedesktop.DBus.Error.Timeout"
+            ) =>
+        {
+            disconnected()
+        }
+        _ => unsupported("Wayland GlobalShortcuts portal request failed"),
     }
 }
 
@@ -112,7 +126,7 @@ async fn request(
     futures::pin_mut!(response, timeout);
     futures::select! {
         reply = response => reply
-            .ok_or_else(|| unsupported("Wayland portal closed before answering"))?
+            .ok_or_else(disconnected)?
             .body().deserialize().map_err(error),
         _ = timeout => {
             proxy.call::<_, _, ()>("Close", &()).await.ok();
@@ -124,9 +138,11 @@ async fn request(
 struct ShortcutSession {
     path: OwnedObjectPath,
     closed: SignalStream<'static>,
+    registered: Vec<(HotkeyKind, Option<String>)>,
 }
 
 struct Shortcut {
+    kind: HotkeyKind,
     id: &'static str,
     label: &'static str,
     trigger: String,
@@ -159,7 +175,12 @@ fn validate(bindings: HotkeyBindings) -> (Vec<Shortcut>, HotkeyRegistrationRepor
             failed.push(issue(kind, "Duplicate Wayland portal shortcut"));
             continue;
         }
-        shortcuts.push(Shortcut { id, label, trigger });
+        shortcuts.push(Shortcut {
+            kind,
+            id,
+            label,
+            trigger,
+        });
     }
     (shortcuts, HotkeyRegistrationReport { failed })
 }
@@ -167,7 +188,7 @@ fn validate(bindings: HotkeyBindings) -> (Vec<Shortcut>, HotkeyRegistrationRepor
 async fn bind(
     connection: &Connection,
     proxy: &Proxy<'_>,
-    requested: Vec<Shortcut>,
+    requested: &[Shortcut],
 ) -> Result<ShortcutSession> {
     let shortcuts: Vec<_> = requested
         .iter()
@@ -234,53 +255,81 @@ async fn bind(
         let closed = closed.next().fuse();
         futures::pin_mut!(bind_request, closed);
         futures::select_biased! {
-            _ = closed => Err(unsupported("Wayland shortcut session closed during binding")),
+            reply = closed => Err(if reply.is_some() {
+                unsupported("Wayland shortcut session closed during binding")
+            } else { disconnected() }),
             result = bind_request => result,
         }
     }?;
-    let registered = values
-        .remove("shortcuts")
-        .and_then(|value| Vec::<(String, Options)>::try_from(value).ok())
-        .unwrap_or_default();
-    if status != 0 || registered.is_empty() {
+    if status != 0 {
         return Err(unsupported(
             "Wayland portal did not bind the requested shortcuts",
         ));
     }
-    for shortcut in &requested {
-        if !registered
-            .iter()
-            .any(|(registered, _)| shortcut.id == registered)
-        {
-            eprintln!("Wayland portal did not bind the {} shortcut", shortcut.id);
-        }
-    }
+    let registered = values
+        .remove("shortcuts")
+        .and_then(|value| Vec::<(String, Options)>::try_from(value).ok())
+        .ok_or_else(|| unsupported("Wayland portal returned no shortcut list"))?;
+    let registered = accepted(requested, registered);
     Ok(ShortcutSession {
         path: session,
         closed,
+        registered,
     })
 }
 
-struct Held<'a> {
-    active: bool,
-    callback: &'a HotkeyCallback,
+// Keep the requested order and ignore unsolicited IDs. A preferred trigger
+// is never evidence of what the compositor actually assigned.
+fn accepted(
+    requested: &[Shortcut],
+    mut reported: Vec<(String, Options)>,
+) -> Vec<(HotkeyKind, Option<String>)> {
+    requested
+        .iter()
+        .filter_map(|shortcut| {
+            let (_, options) = reported.iter_mut().find(|(id, _)| id == shortcut.id)?;
+            let label = options
+                .remove("trigger_description")
+                .and_then(|value| String::try_from(value).ok())
+                .filter(|s| {
+                    !s.trim().is_empty() && s.chars().count() <= 80 && !s.contains(char::is_control)
+                });
+            Some((shortcut.kind, label))
+        })
+        .collect()
 }
 
-impl Held<'_> {
-    fn cancel(&mut self) {
-        if std::mem::take(&mut self.active) {
-            (self.callback)(HotkeyAction::Cancel);
+struct Events {
+    status: Arc<Mutex<DesktopShortcuts>>,
+    callback: HotkeyCallback,
+}
+
+impl Events {
+    fn publish(&self, next: DesktopShortcuts) {
+        let previous = {
+            let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if *status == next {
+                return;
+            }
+            std::mem::replace(&mut *status, next.clone())
+        };
+        if let DesktopShortcuts::Active(before) = previous {
+            if let DesktopShortcuts::Active(after) = next {
+                for binding in before {
+                    if !after.contains(&binding) {
+                        (self.callback)(HotkeyAction::Interrupted(Some(binding.0)));
+                    }
+                }
+            } else {
+                (self.callback)(HotkeyAction::Interrupted(None));
+            }
         }
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        self.cancel();
+        (self.callback)(HotkeyAction::RegistrationChanged);
     }
 }
 
 struct Subscription {
+    status: Arc<Mutex<DesktopShortcuts>>,
     commands: async_mpsc::UnboundedSender<Vec<Shortcut>>,
     shutdown: Option<oneshot::Sender<()>>,
     stopped: Arc<AtomicBool>,
@@ -298,6 +347,15 @@ impl Drop for Subscription {
 }
 
 impl HotkeySubscription for Subscription {
+    fn desktop_shortcuts(&self) -> Option<DesktopShortcuts> {
+        Some(
+            self.status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        )
+    }
+
     fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport> {
         let (shortcuts, report) = validate(bindings);
         self.commands
@@ -331,11 +389,17 @@ pub(super) fn start(
             callback(action);
         }
     });
+    let status = Arc::default();
+    let events = Events {
+        status: Arc::clone(&status),
+        callback,
+    };
     thread::Builder::new()
         .name("dictation-hotkeys".into())
-        .spawn(move || futures::executor::block_on(run(receiver, ready, callback, shutdown)))
+        .spawn(move || futures::executor::block_on(run(receiver, ready, events, shutdown, portal)))
         .map_err(|e| Error::io("starting Wayland dictation shortcuts", e))?;
     let subscription = Subscription {
+        status,
         commands,
         shutdown: Some(stop),
         stopped,
@@ -374,10 +438,11 @@ async fn interruptible<T>(
 async fn run(
     mut commands: async_mpsc::UnboundedReceiver<Vec<Shortcut>>,
     ready: mpsc::SyncSender<Result<()>>,
-    callback: HotkeyCallback,
+    events: Events,
     mut shutdown: oneshot::Receiver<()>,
+    connect: impl AsyncFn() -> Result<(Connection, Proxy<'static>)>,
 ) {
-    let initial = match portal().await {
+    let initial = match connect().await {
         Ok(initial) => initial,
         Err(error) => {
             ready.send(Err(error)).ok();
@@ -401,38 +466,67 @@ async fn run(
             },
         };
         if shortcuts.is_empty() {
+            events.publish(DesktopShortcuts::Unavailable);
             continue;
         }
-        let (connection, proxy) = match first_connection.take() {
-            Some(initial) => initial,
-            None => match interruptible(portal(), &mut commands, &mut shutdown).await {
-                Next::Finished(Ok(portal)) => portal,
-                Next::Finished(Err(error)) => {
-                    eprintln!("{error}");
+        events.publish(DesktopShortcuts::Pending);
+        let mut retry = Duration::ZERO;
+        loop {
+            let open = async {
+                if let Some(initial) = first_connection.take() {
+                    return initial;
+                }
+                loop {
+                    if !retry.is_zero() {
+                        async_io::Timer::after(retry).await;
+                    }
+                    retry = (retry * 2).clamp(Duration::from_millis(500), Duration::from_secs(30));
+                    if let Ok(connection) = connect().await {
+                        return connection;
+                    }
+                    events.publish(DesktopShortcuts::Unavailable);
+                }
+            };
+            let (connection, proxy) = match interruptible(open, &mut commands, &mut shutdown).await
+            {
+                Next::Finished(portal) => portal,
+                Next::Stop => return,
+                Next::Bind(next) => {
+                    update = Some(next);
+                    break;
+                }
+            };
+            events.publish(DesktopShortcuts::Pending);
+            let result = interruptible(
+                serve(&connection, &proxy, &shortcuts, &events, &mut retry),
+                &mut commands,
+                &mut shutdown,
+            )
+            .await;
+            let lost = connection.is_closed();
+            events.publish(if matches!(result, Next::Bind(_)) {
+                DesktopShortcuts::Pending
+            } else {
+                DesktopShortcuts::Unavailable
+            });
+            drop(proxy);
+            // Dropping a pending request may leave a compositor prompt. Close
+            // this bus identity even if CreateSession never returned a path.
+            connection.close().await.ok();
+            match result {
+                Next::Bind(next) => update = Some(next),
+                Next::Stop => return,
+                // Reopen after transport loss. Never retry a refused prompt
+                // or an explicitly closed session without a user action.
+                Next::Finished(Err(error))
+                    if lost || error.code() == "shortcut_portal_disconnected" =>
+                {
                     continue;
                 }
-                Next::Bind(shortcuts) => {
-                    update = Some(shortcuts);
-                    continue;
-                }
-                Next::Stop => break,
-            },
-        };
-        let result = interruptible(
-            serve(&connection, &proxy, shortcuts, &callback),
-            &mut commands,
-            &mut shutdown,
-        )
-        .await;
-        drop(proxy);
-        // Requests and sessions belong to this bus identity. Disconnect even
-        // if CreateSession was cancelled before it returned a session handle.
-        connection.close().await.ok();
-        match result {
-            Next::Bind(shortcuts) => update = Some(shortcuts),
-            Next::Finished(Err(error)) => eprintln!("{error}"),
-            Next::Finished(Ok(())) => {}
-            Next::Stop => break,
+                Next::Finished(Err(error)) => eprintln!("{error}"),
+                Next::Finished(Ok(())) => {}
+            }
+            break;
         }
     }
     if let Some((connection, proxy)) = first_connection {
@@ -441,47 +535,79 @@ async fn run(
     }
 }
 
+// A release rearms immediately. If it is lost, each repeat extends the
+// window. Measure arrival gaps on one monotonic clock, even across a
+// compositor timestamp reset or a change of input device.
+fn key_edge(
+    pressed: &mut HashMap<HotkeyKind, Instant>,
+    kind: HotkeyKind,
+    down: bool,
+    now: Instant,
+) -> bool {
+    if !down {
+        return pressed.remove(&kind).is_some();
+    }
+    pressed
+        .insert(kind, now)
+        .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2))
+}
+
 async fn serve(
     connection: &Connection,
     proxy: &Proxy<'_>,
-    shortcuts: Vec<Shortcut>,
-    callback: &HotkeyCallback,
+    shortcuts: &[Shortcut],
+    events: &Events,
+    retry: &mut Duration,
 ) -> Result<()> {
+    *retry = (*retry).max(Duration::from_millis(500));
     let mut owners = proxy.receive_owner_changed().await.map_err(error)?.fuse();
     let mut signals = proxy.receive_all_signals().await.map_err(error)?.fuse();
     let mut session = {
         let bind = bind(connection, proxy, shortcuts).fuse();
         futures::pin_mut!(bind);
         futures::select_biased! {
-            _ = owners.next() => return Ok(()),
+            _ = owners.next() => return Err(disconnected()),
             result = bind => result?,
         }
     };
-    let mut held = Held {
-        active: false,
-        callback,
-    };
+    *retry = Duration::from_millis(500);
+    events.publish(DesktopShortcuts::Active(session.registered.clone()));
+    let mut pressed = HashMap::new();
     loop {
         futures::select_biased! {
-            _ = session.closed.next().fuse() => break,
-            _ = owners.next() => break,
+            _ = owners.next() => return Err(disconnected()),
+            closed = session.closed.next().fuse() => {
+                return closed.map(|_| ()).ok_or_else(disconnected);
+            }
             signal = signals.next() => {
-                let Some(signal) = signal else { break };
+                let Some(signal) = signal else { return Err(disconnected()) };
                 let header = signal.header();
+                let body = signal.body();
                 let down = match header.member().map(|name| name.as_str()) {
                     Some("Activated") => true,
                     Some("Deactivated") => false,
+                    Some("ShortcutsChanged") => {
+                        let Ok((owner, reported)) = body.deserialize::<(OwnedObjectPath, Vec<(String, Options)>)>() else { continue };
+                        if owner == session.path {
+                            let next = accepted(shortcuts, reported);
+                            pressed.retain(|kind, _| session.registered.iter().any(|b| b.0 == *kind && next.contains(b)));
+                            events.publish(DesktopShortcuts::Active(next.clone()));
+                            session.registered = next;
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
-                let body = signal.body();
                 let Ok((owner, id, _, _)) = body.deserialize::<(OwnedObjectPath, &str, u64, Options)>() else { continue };
                 if session.path != owner { continue; }
-                if id == "hold" && std::mem::replace(&mut held.active, down) == down { continue; }
-                if let Some(action) = portal_action(id, down) { callback(action); }
+                let Some(shortcut) = shortcuts.iter().find(|s| s.id == id) else { continue };
+                let kind = shortcut.kind;
+                if !session.registered.iter().any(|b| b.0 == kind) { continue; }
+                if !key_edge(&mut pressed, kind, down, Instant::now()) { continue; }
+                if let Some(action) = portal_action(id, down) { (events.callback)(action); }
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -499,6 +625,7 @@ mod tests {
         let (send, mut commands) = async_mpsc::unbounded();
         let (shutdown, mut stopped) = oneshot::channel();
         let subscription = Subscription {
+            status: Arc::default(),
             commands: send,
             shutdown: Some(shutdown),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -562,3 +689,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "portal_tests.rs"]
+mod portal_tests;

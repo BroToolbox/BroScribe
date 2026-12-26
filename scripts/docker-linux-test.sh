@@ -88,7 +88,7 @@ shipping="-p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p
 
 # Packages: PipeWire and ALSA (capture, cpal), clang (bindgen for pipewire-sys),
 # cmake (whisper.cpp), and the X11/Wayland/font/Vulkan headers GPUI's Linux
-# backend builds against.
+# backend builds against. dbus-daemon runs the isolated Wayland portal test.
 read -r -d '' inner <<EOF || true
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -105,7 +105,7 @@ for attempt in 1 2 3; do
       libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
       libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
       libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
-      build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
+      build-essential git bzip2 ca-certificates curl ffmpeg python3 dbus-daemon >/dev/null
   ); then
     break
   fi

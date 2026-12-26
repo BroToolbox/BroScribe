@@ -7,7 +7,7 @@ pub mod popup;
 use std::time::Duration;
 
 use broscribe_core::dictation::{DictationDeliveryRecord, DictationEntry, DictationId};
-use broscribe_platform::{SettingsPane, SystemSettingsOpener};
+use broscribe_platform::{DesktopShortcuts, HotkeyKind, SettingsPane, SystemSettingsOpener};
 use broscribe_platform_native::NativePlatform;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, IconName, IconNamed as _, Sizable as _};
@@ -54,6 +54,29 @@ pub(crate) fn shortcut_name(shortcut: Shortcut) -> Key {
     }
 }
 
+/// A desktop assignment supersedes the preferred key in both views.
+pub(crate) fn desktop_key(
+    shortcuts: &DesktopShortcuts,
+    shortcut: Shortcut,
+    locale: Locale,
+) -> SharedString {
+    let kind = match shortcut {
+        Shortcut::Hold => HotkeyKind::Hold,
+        Shortcut::Toggle => HotkeyKind::Toggle,
+        Shortcut::Ai => HotkeyKind::AiToggle,
+    };
+    let key = match shortcuts {
+        DesktopShortcuts::Active(bindings) => match bindings.iter().find(|b| b.0 == kind) {
+            Some((_, Some(label))) => return label.clone().into(),
+            Some((_, None)) => Key::DictationDesktopAssigned,
+            None => Key::DictationDesktopUnassigned,
+        },
+        DesktopShortcuts::Pending => Key::DictationDesktopPending,
+        DesktopShortcuts::Unavailable => Key::DictationDesktopUnassigned,
+    };
+    i18n::t_in(locale, key).into()
+}
+
 /// The words before each active shortcut, as in "hold Fn or press ⌥ Space".
 fn shortcut_lead(shortcut: Shortcut, first: bool) -> Key {
     match (shortcut, first) {
@@ -71,6 +94,7 @@ pub(crate) fn notice_key(notice: Notice) -> Key {
         Notice::Accessibility => Key::DictationNoticeAccessibility,
         Notice::Microphone => Key::DictationNoticeMicrophone,
         Notice::ShortcutsUnavailable => Key::DictationNoticeShortcutsUnavailable,
+        Notice::ShortcutInterrupted => Key::DictationShortcutInterrupted,
         Notice::ShortcutTaken(_) => Key::DictationNoticeShortcutTaken,
     }
 }
@@ -325,6 +349,12 @@ impl DictationView {
         let controller = self.controller(cx);
         let config = self.state.read(cx).config().dictation.clone();
         let any = shortcuts::any_enabled(&config);
+        let desktop = controller
+            .as_ref()
+            .and_then(|ctl| ctl.read(cx).desktop_shortcuts());
+        let stop_id = controller
+            .as_ref()
+            .and_then(|ctl| ctl.read(cx).desktop_stop_id());
         let (host, session) = match &controller {
             Some(ctl) => {
                 let ctl = ctl.read(cx);
@@ -347,17 +377,24 @@ impl DictationView {
             };
             kit::status_line("dictation-live-state", kind, i18n::t_in(locale, key), cx)
         });
+        let unavailable = matches!(&desktop, Some(DesktopShortcuts::Unavailable))
+            || matches!(&desktop, Some(DesktopShortcuts::Active(keys)) if keys.is_empty());
         let face = match session {
             Some((Phase::Arming | Phase::Listening, ..)) => Face::Dictating,
             Some((Phase::Writing, ..)) => Face::Working,
             Some((Phase::Done(_), ..)) => Face::Saved,
             Some((Phase::Failed(_), ..)) => Face::Attention,
             None if !any => Face::Sleep,
-            None if needs_permission => Face::Attention,
+            None if needs_permission || unavailable => Face::Attention,
+            None if desktop == Some(DesktopShortcuts::Pending) => Face::Working,
             None => Face::Ready,
         };
         let heading_key = if !any {
             Key::DictationOffHeading
+        } else if desktop == Some(DesktopShortcuts::Pending) {
+            Key::DictationDesktopPending
+        } else if unavailable {
+            Key::DictationDesktopUnavailable
         } else if needs_permission {
             Key::DictationPermissionHeading
         } else {
@@ -375,9 +412,18 @@ impl DictationView {
             .text_color(cx.theme().muted_foreground);
         let mut first = true;
         for shortcut in Shortcut::ALL.into_iter().filter(|s| s.enabled(&config)) {
-            let lead = i18n::t_in(locale, shortcut_lead(shortcut, first));
-            let key: SharedString =
-                shortcuts::display(&shortcut.binding(&config, host), host).into();
+            let (lead, key) = if let Some(desktop) = &desktop {
+                (
+                    shortcut_name(shortcut),
+                    desktop_key(desktop, shortcut, locale),
+                )
+            } else {
+                (
+                    shortcut_lead(shortcut, first),
+                    shortcuts::display(&shortcut.binding(&config, host), host).into(),
+                )
+            };
+            let lead = i18n::t_in(locale, lead);
             first = false;
             keys = keys.child(
                 div()
@@ -406,7 +452,9 @@ impl DictationView {
             origin == Origin::Test && matches!(phase, Phase::Arming | Phase::Listening)
         });
         let writing = session.is_some_and(|(phase, _, _)| phase == Phase::Writing);
-        let try_label = if testing {
+        let try_label = if stop_id.is_some() {
+            Key::DictationStop
+        } else if testing {
             Key::DictationTryFinish
         } else {
             Key::DictationTry
@@ -416,16 +464,16 @@ impl DictationView {
             i18n::t_in(locale, try_label),
             ActionStyle {
                 variant: ActionVariant::Outline,
-                disabled_reason: (busy || writing || controller.is_none())
+                disabled_reason: ((busy && stop_id.is_none()) || writing || controller.is_none())
                     .then(|| i18n::t_in(locale, Key::DictationTryBusy).into()),
                 ..ActionStyle::default()
             },
             cx,
-            |this, window, cx| {
+            move |this, window, cx| {
                 if let Some(controller) = this.controller(cx) {
                     // Keep the keyboard here so Esc reaches the test.
                     this.focus.focus(window, cx);
-                    controller.update(cx, |ctl, cx| ctl.try_it(cx));
+                    controller.update(cx, |ctl, cx| ctl.try_or_stop(stop_id, cx));
                 }
             },
         );
@@ -521,6 +569,7 @@ impl DictationView {
             DictationDeliveryRecord::SavedOnly { reason } => match reason.as_deref() {
                 Some("secure_field") => Key::DictationProtected,
                 Some("delivery_failed") => Key::DictationDeliveryFailed,
+                Some("shortcut_interrupted") => Key::DictationShortcutSaved,
                 _ => return None,
             },
             DictationDeliveryRecord::Pasted => return None,

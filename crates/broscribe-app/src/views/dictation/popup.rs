@@ -773,6 +773,8 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::NoSound => Key::DictationPopupNoSound,
         Failure::Microphone => Key::DictationPopupMicrophone,
         Failure::Agent => Key::DictationPopupAgent,
+        Failure::ShortcutInterrupted => Key::DictationShortcutInterrupted,
+        Failure::ShortcutSaved => Key::DictationShortcutSaved,
         Failure::Meeting => Key::DictationPopupMeeting,
         Failure::MeetingStopped => Key::DictationPopupMeetingStopped,
         Failure::Delivery => Key::DictationDeliveryFailed,

@@ -17,7 +17,7 @@ use crate::i18n::{self, Key, Locale};
 use crate::ui::kit::ChoiceGroup;
 use crate::ui::select::{OptionItem, Picker};
 use crate::views::dictation::popup::{self, Palette};
-use crate::views::dictation::{keycap, notice_rows, shortcut_name};
+use crate::views::dictation::{desktop_key, keycap, notice_rows, shortcut_name};
 
 use super::render::{settings_card, settings_card_row, settings_section, switch_setting};
 use super::*;
@@ -268,13 +268,17 @@ impl SettingsView {
         let busy = controller
             .as_ref()
             .and_then(|ctl| ctl.read(cx).session().map(|s| (s.is_test(), s.phase)));
+        let stop_id = controller
+            .as_ref()
+            .and_then(|ctl| ctl.read(cx).desktop_stop_id());
         let label = match busy {
+            _ if stop_id.is_some() => Key::DictationStop,
             Some((true, Phase::Arming | Phase::Listening)) => Key::DictationTryFinish,
             _ => Key::SettingsDictationTryNow,
         };
         let disabled = controller.is_none()
             || busy.is_some_and(|(test, phase)| {
-                (!test && matches!(phase, Phase::Arming | Phase::Listening))
+                (!test && stop_id.is_none() && matches!(phase, Phase::Arming | Phase::Listening))
                     || phase == Phase::Writing
             });
         div()
@@ -311,10 +315,10 @@ impl SettingsView {
                     ..kit::ActionStyle::default()
                 },
                 cx,
-                |this, window, cx| {
+                move |this, window, cx| {
                     if let Some(controller) = this.dictation_controller(cx) {
                         this.dictation.try_focus.focus(window, cx);
-                        controller.update(cx, |ctl, cx| ctl.try_it(cx));
+                        controller.update(cx, |ctl, cx| ctl.try_or_stop(stop_id, cx));
                     }
                 },
             ))
@@ -334,7 +338,12 @@ impl SettingsView {
         let saving = self.saving.contains(SHORTCUTS);
         let name = i18n::t_in(locale, shortcut_name(shortcut));
         let recording = self.dictation.recording == Some(shortcut);
-        let key: SharedString = shortcuts::display(&shortcut.binding(&config, host), host).into();
+        let key = self
+            .dictation_controller(cx)
+            .filter(|_| enabled)
+            .and_then(|ctl| ctl.read(cx).desktop_shortcuts())
+            .map(|desktop| desktop_key(&desktop, shortcut, locale))
+            .unwrap_or_else(|| shortcuts::display(&shortcut.binding(&config, host), host).into());
         let keys = if recording {
             div()
                 .id("settings-dictation-recorder")

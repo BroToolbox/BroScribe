@@ -85,6 +85,10 @@ impl HotkeySubscription for Subscription {
 }
 
 impl GlobalHotkeyMonitor for LinuxGlobalHotkeyMonitor {
+    fn desktop_managed(&self) -> bool {
+        is_wayland()
+    }
+
     fn capabilities(&self) -> HotkeyCapabilities {
         static CAPABILITIES: OnceLock<HotkeyCapabilities> = OnceLock::new();
         CAPABILITIES
