@@ -2197,6 +2197,8 @@ impl Queue {
             || job.state != observed.state
             || job.attempts != observed.attempts
             || job.input != observed.input
+            || job.error != observed.error
+            || job.started_at != observed.started_at
             || job.updated_at != observed.updated_at
             || job.generation_run != observed.generation_run
             || job.lease != observed.lease

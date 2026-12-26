@@ -2059,6 +2059,7 @@ mod tests {
         failed: AtomicBool,
         refuse: AtomicUsize,
         restart_held: Mutex<bool>,
+        in_restart_wait: AtomicBool,
         final_packets: AtomicUsize,
         fail_stop: AtomicBool,
         restart_ready: Condvar,
@@ -2075,6 +2076,7 @@ mod tests {
     }
     impl Flaky {
         fn hold_restarts(self: &Arc<Self>) -> RestartHold {
+            self.in_restart_wait.store(false, Ordering::Release);
             *lock(&self.restart_held) = true;
             RestartHold(self.clone())
         }
@@ -2102,10 +2104,15 @@ mod tests {
             {
                 return Err(Error::NotFound("synthetic device is gone".into()));
             }
+            let held = lock(&self.restart_held);
+            if *held {
+                self.in_restart_wait.store(true, Ordering::Release);
+            }
             let held = self
                 .restart_ready
-                .wait_while(lock(&self.restart_held), |held| *held)
+                .wait_while(held, |held| *held)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.in_restart_wait.store(false, Ordering::Release);
             drop(held);
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             self.failed.store(false, Ordering::SeqCst);
@@ -2955,8 +2962,8 @@ mod tests {
             flaky.push_at(Instant::now(), vec![0.9; 1600]);
         }));
         mic.fail();
-        wait_until("mic restart blocked", || {
-            session.health().tracks[0].state == TrackState::Restarting
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
         });
         system.fail();
         wait_until("system restart queued behind mic", || {
@@ -3022,7 +3029,7 @@ mod tests {
         .with_timings(fast_timings())
         .with_explicit_stop_drain_hook(move || {
             let _ = entered_tx.send(());
-            let _ = lock(&proceed_rx).recv();
+            let _ = lock(&proceed_rx).recv_timeout(Duration::from_secs(5));
         })
         .start_session(
             config(root.path(), None),
@@ -3035,8 +3042,8 @@ mod tests {
 
         let restart = mic.hold_restarts();
         mic.fail();
-        wait_until("mic restart blocked", || {
-            session.health().tracks[0].state == TrackState::Restarting
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
         });
         system.fail();
         wait_until("system restart queued behind mic", || {
@@ -3106,8 +3113,8 @@ mod tests {
             flaky.fail_stop.store(true, Ordering::SeqCst);
         }));
         mic.fail();
-        wait_until("mic restart blocked", || {
-            session.health().tracks[0].state == TrackState::Restarting
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
         });
 
         let ended = session.ended.clone();

@@ -949,8 +949,8 @@ pub fn resume_batches(
 ) -> Result<BatchSummary> {
     let queue = Queue::open(env.lib.root())?;
     let mut summary = BatchSummary::default();
-    let mut unavailable: BTreeMap<JobId, UnavailableVerdict> = BTreeMap::new();
-    let mut stale_only_batches: BTreeMap<String, BTreeMap<JobId, String>> = BTreeMap::new();
+    let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
+    let mut stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>> = BTreeMap::new();
     for batch in list_batches(&queue)? {
         let batch_id = batch.id.clone();
         let mut run = Run {
@@ -967,20 +967,14 @@ pub fn resume_batches(
             redact_decode_errors: false,
         };
         let outcome = run.finish_batch(&mut summary, embedder, true)?;
-        if let Some(fingerprints) = outcome.stale_only_fingerprints {
-            stale_only_batches.insert(batch_id.clone(), fingerprints);
+        if !outcome.stale_only_members.is_empty() {
+            stale_only_batches.insert(batch_id.clone(), outcome.stale_only_members);
         }
         for (id, candidate) in outcome.unavailable {
             unavailable
                 .entry(id)
-                .and_modify(|verdict| {
-                    verdict.agreed_batches.insert(batch_id.clone());
-                    verdict.candidate = candidate.clone();
-                })
-                .or_insert_with(|| UnavailableVerdict {
-                    agreed_batches: BTreeSet::from([batch_id.clone()]),
-                    candidate,
-                });
+                .or_default()
+                .insert(batch_id.clone(), candidate);
         }
     }
     #[cfg(test)]
@@ -991,70 +985,148 @@ pub fn resume_batches(
     Ok(summary)
 }
 
+fn same_job_revision(a: &Job, b: &Job) -> bool {
+    a.state == b.state
+        && a.attempts == b.attempts
+        && a.input == b.input
+        && a.error == b.error
+        && a.started_at == b.started_at
+        && a.updated_at == b.updated_at
+        && a.generation_run == b.generation_run
+        && a.lease == b.lease
+}
+
+/// Re-verifies under the charging locks that a stale-only peer batch still has
+/// at least one currently relevant, unheld member whose live verified
+/// `hints.json` checkpoint mismatches the batch's expected fingerprint.
+fn peer_still_stale_only(
+    queue: &Queue,
+    probe: &dyn ProcessProbe,
+    batch: &BatchFile,
+    observed_stale: &[StaleCheckpoint],
+) -> Result<bool> {
+    for member in observed_stale {
+        if !batch.jobs.contains(&member.job_id) || batch.failed_jobs.contains(&member.job_id) {
+            continue;
+        }
+        let Some(expected) = batch.fingerprints.get(&member.job_id) else {
+            continue;
+        };
+        let live_job = match queue.get(&member.job_id) {
+            Ok(j) => j,
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if queue.is_held(&live_job, probe) {
+            continue;
+        }
+        let (bytes, live_mark) = match queue.read_metadata(&member.job_id, HINTS_JSON) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if expected == &member.expected_fingerprint && live_mark == member.checkpoint_mark {
+            return Ok(true);
+        }
+        let path = queue.job_dir(&member.job_id).join(HINTS_JSON);
+        if let Ok(hints) = HintsFile::from_bytes(&path, &bytes)
+            && stale_checkpoint(&batch.fingerprints, &member.job_id, &hints)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Counts one bounded failure attempt per checkpointed job whose meeting hit
 /// `ReembedUnavailable` during a worker resume, stopping endless worker loops
 /// after `MAX_ATTEMPTS` while keeping checkpoints and batch records for
-/// explicit reruns. Revalidates batch membership, live ownership, per-batch
-/// agreement, observed job state/input/attempts, and verified checkpoint mark
-/// atomically inside the library write transaction that records the failure.
+/// explicit reruns. Revalidates batch membership, live ownership, coherent
+/// per-batch agreement on one job revision and verified checkpoint mark, and
+/// live stale-peer evidence atomically inside the charging library write.
 fn fail_unavailable_reembeds(
     env: &Env<'_>,
     queue: &Queue,
-    unavailable: &BTreeMap<JobId, UnavailableVerdict>,
-    stale_only_batches: &BTreeMap<String, BTreeMap<JobId, String>>,
+    unavailable: &BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>>,
+    stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
     summary: &mut BatchSummary,
 ) -> Result<()> {
     if unavailable.is_empty() {
         return Ok(());
     }
     let lib = env.lib;
-    for (id, verdict) in unavailable {
-        let error = Error::InvalidInput(verdict.candidate.job_error.clone());
+    for (id, votes) in unavailable {
+        let Some(first) = votes.values().next() else {
+            continue;
+        };
+        // Never combine votes cast across two different revisions or
+        // checkpoints of the same job ID.
+        if !votes.values().all(|vote| {
+            vote.checkpoint_mark == first.checkpoint_mark
+                && same_job_revision(&vote.job, &first.job)
+        }) {
+            continue;
+        }
+        let error = Error::InvalidInput(first.job_error.clone());
         let recorded = lib.write(|tx| {
-            queue.fail_if_unchanged(
-                tx,
-                &verdict.candidate.job,
-                env.probe,
-                &error.to_string(),
-                |_| {
-                    let batches = list_batches(queue)?;
-                    if batches
-                        .iter()
-                        .any(|b| b.jobs.contains(id) && owned(b, env.probe))
+            queue.fail_if_unchanged(tx, &first.job, env.probe, &error.to_string(), |current| {
+                let batches = list_batches(queue)?;
+                if batches
+                    .iter()
+                    .any(|b| b.jobs.contains(id) && owned(b, env.probe))
+                {
+                    return Ok(false);
+                }
+                let live_mark = match queue.read_metadata(id, HINTS_JSON) {
+                    Ok(Some((_, mark))) => mark,
+                    Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                };
+                if live_mark != first.checkpoint_mark {
+                    return Ok(false);
+                }
+                let mut agreed_eligible = false;
+                for b in &batches {
+                    if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
+                        continue;
+                    }
+                    if !b.sealed || !b.phase1_complete {
+                        continue;
+                    }
+                    let mut foreign_profile = false;
+                    for member in &b.jobs {
+                        match queue.get(member) {
+                            Ok(job) if !lib.can_run_job(&job) => {
+                                foreign_profile = true;
+                                break;
+                            }
+                            Ok(_) | Err(Error::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if foreign_profile {
+                        continue;
+                    }
+                    if let Some(observed_stale) = stale_only_batches.get(&b.id)
+                        && peer_still_stale_only(queue, env.probe, b, observed_stale)?
                     {
+                        continue;
+                    }
+                    let Some(vote) = votes.get(&b.id) else {
+                        return Ok(false);
+                    };
+                    if vote.checkpoint_mark != live_mark || !same_job_revision(&vote.job, current) {
                         return Ok(false);
                     }
-                    let mut agreed_eligible = false;
-                    for b in &batches {
-                        if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
-                            continue;
-                        }
-                        if !b.sealed || !b.phase1_complete {
-                            continue;
-                        }
-                        if stale_only_batches.get(&b.id) == Some(&b.fingerprints) {
-                            continue;
-                        }
-                        if !verdict.agreed_batches.contains(&b.id) {
-                            return Ok(false);
-                        }
-                        agreed_eligible = true;
-                    }
-                    if !agreed_eligible {
-                        return Ok(false);
-                    }
-                    match queue.read_metadata(id, HINTS_JSON) {
-                        Ok(Some((_, mark))) => Ok(mark == verdict.candidate.checkpoint_mark),
-                        Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => Ok(false),
-                        Err(e) => Err(e),
-                    }
-                },
-            )
+                    agreed_eligible = true;
+                }
+                Ok(agreed_eligible)
+            })
         })?;
         if recorded {
-            summary
-                .failed
-                .push(job_failure(&verdict.candidate.job, &error));
+            summary.failed.push(job_failure(&first.job, &error));
         }
     }
     Ok(())
@@ -1067,16 +1139,18 @@ struct UnavailableCandidate {
     job_error: String,
 }
 
-struct UnavailableVerdict {
-    agreed_batches: BTreeSet<String>,
-    candidate: UnavailableCandidate,
+#[derive(Clone)]
+struct StaleCheckpoint {
+    job_id: JobId,
+    expected_fingerprint: String,
+    checkpoint_mark: broscribe_core::ledger::Mark,
 }
 
 #[derive(Default)]
 struct Phase3Outcome {
     foreign: BTreeSet<MeetingId>,
     unavailable: BTreeMap<JobId, UnavailableCandidate>,
-    stale_only_fingerprints: Option<BTreeMap<JobId, String>>,
+    stale_only_members: Vec<StaleCheckpoint>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -1775,7 +1849,7 @@ impl Run<'_, '_> {
         }
         let mut ready = Vec::new();
         let mut analyzing = 0;
-        let mut stale_checkpoint_found = false;
+        let mut stale_checkpoints = Vec::new();
         let mut interrupted = Vec::new();
         for id in &batch.jobs {
             let job = match self.queue.get(id) {
@@ -1789,9 +1863,17 @@ impl Run<'_, '_> {
                 continue;
             } else {
                 match self.read_verified_hints(id) {
-                    Ok(Some((hints, _))) if stale_checkpoint(&batch.fingerprints, id, &hints) => {
+                    Ok(Some((hints, mark)))
+                        if stale_checkpoint(&batch.fingerprints, id, &hints) =>
+                    {
                         summary.notes.push(stale_note(id));
-                        stale_checkpoint_found = true;
+                        if let Some(expected) = batch.fingerprints.get(id) {
+                            stale_checkpoints.push(StaleCheckpoint {
+                                job_id: id.clone(),
+                                expected_fingerprint: expected.clone(),
+                                checkpoint_mark: mark,
+                            });
+                        }
                     }
                     Ok(Some((hints, _))) if self.env.lib.meeting_exists(&hints.meeting_id)? => {
                         ready.push(job)
@@ -1814,7 +1896,7 @@ impl Run<'_, '_> {
                 analyzing += 1;
             }
         }
-        summary.rerun_requested |= stale_checkpoint_found;
+        summary.rerun_requested |= !stale_checkpoints.is_empty();
         if analyzing > 0 {
             summary.busy = summary.busy.max(analyzing);
             summary.notes.push(format!(
@@ -1823,9 +1905,9 @@ impl Run<'_, '_> {
             ));
             return Ok(Phase3Outcome::default());
         }
-        if stale_checkpoint_found {
+        if !stale_checkpoints.is_empty() {
             return Ok(Phase3Outcome {
-                stale_only_fingerprints: Some(batch.fingerprints),
+                stale_only_members: stale_checkpoints,
                 ..Phase3Outcome::default()
             });
         }
@@ -2253,7 +2335,7 @@ impl Run<'_, '_> {
     /// A meeting with centroids of another model is re-embedded first when
     /// the previous run asked for it (`reembed`, the batch record), else it
     /// is named for the next run. Returns the meetings to re-embed then, plus
-    /// per-job unavailable and first-request classifications.
+    /// per-job unavailable classifications.
     fn phase3(
         &self,
         jobs: &[Job],

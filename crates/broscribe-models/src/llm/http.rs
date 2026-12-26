@@ -1158,15 +1158,22 @@ pub(crate) mod tests {
                     .unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0usize;
+                let mut eof = false;
                 loop {
                     let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        eof = true;
+                        break;
+                    }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         len = v.trim().parse().unwrap();
                     }
                     if line == "\r\n" {
                         break;
                     }
+                }
+                if eof {
+                    continue;
                 }
                 let mut req_body = vec![0u8; len];
                 reader.read_exact(&mut req_body).unwrap();

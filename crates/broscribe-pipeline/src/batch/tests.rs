@@ -3002,3 +3002,296 @@ fn reembed_unavailable_does_not_charge_checkpoint_replaced_before_accounting() {
         mark_before_case2
     );
 }
+
+#[test]
+fn reembed_unavailable_rechecks_stale_peer_sibling_checkpoint_under_lock() {
+    use broscribe_core::queue::MAX_ATTEMPTS;
+
+    // (a) A stale-only peer B(J, K) whose sibling K is repaired via a verified
+    // metadata write before accounting must defer charging J so B keeps its
+    // budget, registers its first ReembedMeetings request on the next scan, and
+    // charges J once when both eligible batches later agree.
+    let fx = Fixture::new();
+    let shared_wav = fx.wav("shared.wav", &[(Some(0), 4.0)]);
+    let sibling_wav = fx.wav("sibling.wav", &[(Some(1), 4.0)]);
+
+    let mut man_a = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
+    man_a.id = "batch-a".into();
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx.env(), &mut models(), &man_a, &BatchOptions::default()).unwrap_err();
+
+    let mut man_b = manifest(
+        Vec::new(),
+        vec![
+            entry(0, &shared_wav, 1, Vec::new()),
+            entry(1, &sibling_wav, 1, Vec::new()),
+        ],
+    );
+    man_b.id = "batch-b".into();
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
+
+    let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
+    fx.lib
+        .write(|tx| {
+            tx.update_meeting(&mid_j, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                m.segments.clear();
+                Ok(())
+            })
+        })
+        .unwrap();
+
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+    let job_k = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+
+    // Batch A already asked to re-embed M_J; Batch B has not yet.
+    let mut batch_a = load_batch(&queue, &man_a.id).unwrap().unwrap();
+    batch_a.reembed.insert(mid_j.clone());
+    fsutil::write_json_atomic(&batch_path(&queue, &batch_a.id), &batch_a).unwrap();
+
+    // Save K's matching checkpoint bytes, then replace K with a stale
+    // checkpoint belonging to another manifest entry so B skips as stale-only.
+    let k_path = queue.job_dir(&job_k).join(HINTS_JSON);
+    let original_k_bytes = std::fs::read(&k_path).unwrap();
+    let stale_k_bytes = {
+        let mut stale_hints = HintsFile::read(&k_path).unwrap();
+        stale_hints.entry_fingerprint = "other-manifest-entry-fp".into();
+        serde_json::to_vec_pretty(&stale_hints).unwrap()
+    };
+    queue
+        .write_metadata(&job_k, HINTS_JSON, &stale_k_bytes)
+        .unwrap();
+
+    // Restore ONLY K via a verified metadata write between classification and
+    // accounting (leaving J and B's expected fingerprints unchanged).
+    let q_hook = Queue::open(fx.lib.root()).unwrap();
+    let job_k_hook = job_k.clone();
+    BEFORE_FAIL_UNAVAILABLE.set(Some(Box::new(move || {
+        q_hook
+            .write_metadata(&job_k_hook, HINTS_JSON, &original_k_bytes)
+            .unwrap();
+    })));
+    let s1 = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert!(BEFORE_FAIL_UNAVAILABLE.take().is_none(), "barrier hook ran");
+    assert!(
+        s1.failed.is_empty(),
+        "repaired stale peer must defer charging J: {s1:?}"
+    );
+    assert_eq!(queue.get(&job_j).unwrap().attempts, 0);
+
+    // Next scan: B is now eligible, resolves K, and registers its first
+    // ReembedMeetings request for M_J while J still keeps 0 attempts spent.
+    let s2 = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert_eq!(s2.resolved, 1, "repaired sibling K resolves");
+    assert!(
+        s2.failed.is_empty(),
+        "peer B's first ReembedMeetings request must still defer charging: {s2:?}"
+    );
+    assert_eq!(queue.get(&job_j).unwrap().attempts, 0);
+    assert!(
+        load_batch(&queue, &man_b.id)
+            .unwrap()
+            .unwrap()
+            .reembed
+            .contains(&mid_j)
+    );
+
+    // Subsequent unanimous scan: both eligible batches agree on unavailability,
+    // charging J exactly once.
+    let s3 = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert_eq!(s3.failed.len(), 1, "unanimous scan charges once: {s3:?}");
+    let job = queue.get(&job_j).unwrap();
+    assert_eq!((job.state, job.attempts), (JobState::Failed, 1));
+
+    // (b) A persistently stale peer remains excluded so it cannot block
+    // bounded retries indefinitely.
+    let fx2 = Fixture::new();
+    let shared2 = fx2.wav("shared2.wav", &[(Some(0), 4.0)]);
+    let sibling2 = fx2.wav("sibling2.wav", &[(Some(1), 4.0)]);
+
+    let mut man_a2 = manifest(Vec::new(), vec![entry(0, &shared2, 1, Vec::new())]);
+    man_a2.id = "batch-a2".into();
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx2.env(), &mut models(), &man_a2, &BatchOptions::default()).unwrap_err();
+
+    let mut man_b2 = manifest(
+        Vec::new(),
+        vec![
+            entry(0, &shared2, 1, Vec::new()),
+            entry(1, &sibling2, 1, Vec::new()),
+        ],
+    );
+    man_b2.id = "batch-b2".into();
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx2.env(), &mut models(), &man_b2, &BatchOptions::default()).unwrap_err();
+
+    let mid_j2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
+    fx2.lib
+        .write(|tx| {
+            tx.update_meeting(&mid_j2, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                m.segments.clear();
+                Ok(())
+            })
+        })
+        .unwrap();
+
+    let q2 = Queue::open(fx2.lib.root()).unwrap();
+    let job_j2 = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+    let job_k2 = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    let mut batch_a2 = load_batch(&q2, &man_a2.id).unwrap().unwrap();
+    batch_a2.reembed.insert(mid_j2);
+    fsutil::write_json_atomic(&batch_path(&q2, &batch_a2.id), &batch_a2).unwrap();
+
+    let k2_path = q2.job_dir(&job_k2).join(HINTS_JSON);
+    let stale_k2_bytes = {
+        let mut stale_hints = HintsFile::read(&k2_path).unwrap();
+        stale_hints.entry_fingerprint = "persistently-stale-fp".into();
+        serde_json::to_vec_pretty(&stale_hints).unwrap()
+    };
+    q2.write_metadata(&job_k2, HINTS_JSON, &stale_k2_bytes)
+        .unwrap();
+
+    for round in 1..=MAX_ATTEMPTS {
+        let s = resume_batches(&fx2.env(), models().embedder.as_ref()).unwrap();
+        assert_eq!(
+            s.failed.len(),
+            1,
+            "persistently stale peer must stay excluded on round {round}: {s:?}"
+        );
+        let j = q2.get(&job_j2).unwrap();
+        assert_eq!((j.state, j.attempts), (JobState::Failed, round));
+    }
+    assert!(!q2.get(&job_j2).unwrap().is_claimable());
+}
+
+#[test]
+fn reembed_unavailable_defers_when_job_restarts_between_agreeing_batches() {
+    use broscribe_platform::fakes::FakeProcessProbe;
+
+    for changed_hints in [false, true] {
+        let fx = Fixture::new();
+        let shared_wav = fx.wav("shared.wav", &[(Some(0), 4.0)]);
+
+        let mut man_a = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
+        man_a.id = "batch-a".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_a, &BatchOptions::default()).unwrap_err();
+
+        let mut man_b = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
+        man_b.id = "batch-b".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
+
+        let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&mid_j, |m| {
+                    for speaker in &mut m.speakers {
+                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                    }
+                    m.segments.clear();
+                    Ok(())
+                })
+            })
+            .unwrap();
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+        // Ensure batch-a runs strictly before batch-b and both already have M_J
+        // in `reembed`.
+        let mut batch_a = load_batch(&queue, &man_a.id).unwrap().unwrap();
+        let mut batch_b = load_batch(&queue, &man_b.id).unwrap().unwrap();
+        batch_b.created_at = batch_a.created_at + chrono::TimeDelta::seconds(1);
+        batch_a.reembed.insert(mid_j.clone());
+        batch_b.reembed.insert(mid_j.clone());
+        fsutil::write_json_atomic(&batch_path(&queue, &batch_a.id), &batch_a).unwrap();
+        fsutil::write_json_atomic(&batch_path(&queue, &batch_b.id), &batch_b).unwrap();
+
+        // First coherent resume records 1 attempt so J is `(Failed, 1)`.
+        let initial = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+        assert_eq!(initial.failed.len(), 1);
+        assert_eq!(
+            (
+                queue.get(&job_j).unwrap().state,
+                queue.get(&job_j).unwrap().attempts
+            ),
+            (JobState::Failed, 1)
+        );
+        let (_, mark_before) = queue.read_metadata(&job_j, HINTS_JSON).unwrap().unwrap();
+
+        // Restart J via BEFORE_CLEANUP right after batch-a finishes phase 3 and
+        // before batch-b runs, testing both identical and changed hint bytes.
+        let lib_hook = fx.lib.clone();
+        let q_hook = Queue::open(fx.lib.root()).unwrap();
+        let id_hook = job_j.clone();
+        let pid = fx.probe.current;
+        BEFORE_CLEANUP.set(Some(Box::new(move || {
+            let probe = FakeProcessProbe::new(pid);
+            let lease = q_hook.claim(&lib_hook, &id_hook, &probe).unwrap().unwrap();
+            let mut fresh_input = q_hook.get(&id_hook).unwrap().input;
+            fresh_input["restarted_between_batches"] = serde_json::json!(true);
+            lease.restart(&lib_hook, fresh_input).unwrap();
+            if changed_hints {
+                let path = q_hook.job_dir(&id_hook).join(HINTS_JSON);
+                let mut hints = HintsFile::read(&path).unwrap();
+                hints.analysis_started_at = Some(schema::now() + chrono::TimeDelta::seconds(5));
+                let updated = serde_json::to_vec_pretty(&hints).unwrap();
+                q_hook
+                    .write_metadata(&id_hook, HINTS_JSON, &updated)
+                    .unwrap();
+            }
+            lease
+                .commit(&lib_hook, JobState::Analyzed, |_, _| Ok(()))
+                .unwrap();
+            lease.release(&lib_hook).unwrap();
+        })));
+
+        let incoherent = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+        assert!(
+            BEFORE_CLEANUP.take().is_none(),
+            "hook must fire between batch-a and batch-b (changed_hints={changed_hints})"
+        );
+        assert_eq!(
+            incoherent.reembed_unavailable.len(),
+            2,
+            "both batches must have classified J in this scan (changed_hints={changed_hints})"
+        );
+        assert!(
+            incoherent.failed.is_empty(),
+            "votes from two revisions of J must never be combined (changed_hints={changed_hints}): {incoherent:?}"
+        );
+        let after_restart = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (after_restart.state, after_restart.attempts),
+            (JobState::Analyzed, 0),
+            "restarted job must keep 0 attempts (changed_hints={changed_hints})"
+        );
+        let (_, mark_after) = queue.read_metadata(&job_j, HINTS_JSON).unwrap().unwrap();
+        if changed_hints {
+            assert_ne!(mark_after, mark_before);
+        } else {
+            assert_eq!(mark_after, mark_before);
+        }
+
+        // A subsequent coherent pass where both batches observe the restarted
+        // revision charges J exactly once.
+        let coherent = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+        assert_eq!(
+            coherent.failed.len(),
+            1,
+            "coherent pass must charge restarted job once (changed_hints={changed_hints}): {coherent:?}"
+        );
+        let after_coherent = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (after_coherent.state, after_coherent.attempts),
+            (JobState::Failed, 1)
+        );
+    }
+}
