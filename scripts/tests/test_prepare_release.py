@@ -553,9 +553,6 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("scripts/release-auth.py revoke", wf)
         self.assertIn("workflow_run:", wf)
         self.assertIn('workflows: ["ci"]', wf)
-        self.assertIn("actions/workflows/ci.yml/runs?head_sha=", wf)
-        self.assertIn("--require-bump-from-parent", wf)
-        self.assertIn("--fail-on-invalid-bump", wf)
         self.assertIn("group: tag-release-write", wf)
         self.assertIn("Refusing to push out-of-order tag", wf)
         # Check job must stay read-only and never touch release-automation secrets.
@@ -563,6 +560,44 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertNotIn("secrets.", check_job)
         self.assertNotIn("release-automation", check_job)
         self.assertIn("git tag -a", tag_job)
+
+    def test_tag_check_requires_full_ci_even_during_manual_recovery(self):
+        wf = (REPO / ".github/workflows/tag-release.yml").read_text(encoding="utf-8")
+        check = wf.split("\n  check:\n", 1)[1].split("\n  tag:\n", 1)[0]
+        # Run the workflow's argument assembly and invocation, capturing the
+        # actual argv before passing it to the release CLI's own parser.
+        invocation = check[check.index("check_args=("):check.index('echo "target_sha=')]
+        capture = r"""python3() { printf '%s\0' "$@"; }"""
+        for allow in ("false", "true"):
+            with self.subTest(allow_non_bump=allow), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tags, releases, output = root / "remote tags", root / "releases.json", root / "out"
+                tags.write_text("", encoding="utf-8")
+                releases.write_text("[]", encoding="utf-8")
+                run = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", capture + "\n" + invocation],
+                    cwd=root, capture_output=True, text=True, check=True,
+                    env={"RUNNER_TEMP": tmp, "ALLOW_NON_BUMP": allow, "GH_REPO": "example/project",
+                         "tags_file": str(tags), "releases_json": str(releases), "GITHUB_OUTPUT": str(output)},
+                )
+                argv = run.stdout.removesuffix("\0").split("\0")
+                self.assertEqual(argv[:2], ["scripts/prepare-release.py", "check-tag"])
+                args = prepare.build_parser().parse_args(argv[1:])
+                self.assertEqual(args.require_bump_from_parent, allow == "false")
+                self.assertTrue(args.fail_on_invalid_bump)
+                self.assertEqual(args.require_full_ci, "example/project")
+                self.assertEqual(args.github_output, str(output))
+                with (
+                    patch.object(prepare, "check_tag_readiness", return_value={"should_tag": True}),
+                    patch.object(prepare, "run_git") as git,
+                    patch.object(prepare, "verified_run", return_value=None) as verify,
+                ):
+                    git.return_value.stdout = "a" * 40 + "\n"
+                    with self.assertRaisesRegex(ValueError, "without a complete CI run"):
+                        args.func(args)
+                    git.assert_called_once_with(REPO, ["rev-parse", "HEAD"])
+                    verify.assert_called_once_with("example/project", "a" * 40)
+                    self.assertFalse(output.exists())
 
     def test_link_definition_only_changelog_section_is_rejected(self):
         md = (

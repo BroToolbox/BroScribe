@@ -27,6 +27,8 @@ import subprocess
 import sys
 import tomllib
 
+from ci_plan import verified_run
+
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_REPO_URL = "https://github.com/BroToolbox/BroScribe"
 SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
@@ -1372,6 +1374,8 @@ def cmd_check_tag(args: argparse.Namespace) -> int:
         releases_data=releases_data,
         require_bump_from_parent=args.require_bump_from_parent,
     )
+    if status["should_tag"] and args.require_full_ci:
+        _verify_github_ci_passed(args.require_full_ci, run_git(repo, ["rev-parse", "HEAD"]).stdout.strip())
     if args.github_output:
         write_github_outputs(
             Path(args.github_output),
@@ -1402,40 +1406,11 @@ def _parse_github_slug(remote_url: str) -> str | None:
     return m.group(1) if m else None
 
 
-def _verify_github_ci_passed(repo: Path, slug: str, sha: str, *, branch: str = "main") -> None:
-    """Require a completed successful push/dispatch `ci.yml` run for `sha` on `branch`."""
-    res = subprocess.run(
-        [
-            "gh",
-            "api",
-            "--paginate",
-            "--slurp",
-            f"repos/{slug}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=20",
-        ],
-        cwd=repo,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=True,
-    )
-    pages = json.loads(res.stdout or "[]")
-    runs: list[dict] = []
-    for page in pages:
-        if isinstance(page, dict):
-            runs.extend(page.get("workflow_runs", []))
-    passed = [
-        r
-        for r in runs
-        if r.get("head_sha") == sha
-        and r.get("head_branch") == branch
-        and r.get("event") in ("push", "workflow_dispatch")
-        and r.get("status") == "completed"
-        and r.get("conclusion") == "success"
-    ]
-    if not passed:
+def _verify_github_ci_passed(slug: str, sha: str) -> None:
+    if not verified_run(slug, sha):
         raise ValueError(
-            f"Refusing to push release tag on {sha}: no completed successful push/dispatch "
-            f"'BroScribe CI' run found on {branch} for this exact SHA."
+            f"Refusing to tag {sha} without a complete CI run. Run the ci workflow on main "
+            "with all native jobs, including the Windows release build."
         )
 
 
@@ -1469,10 +1444,14 @@ def cmd_tag(args: argparse.Namespace) -> int:
     tag = str(status["tag"])
     version = str(status["version"])
     head_sha = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
-    if has_origin and not args.no_push:
+    if not args.no_push:
         slug = _parse_github_slug(origin_url)
-        if slug:
-            _verify_github_ci_passed(repo, slug, head_sha)
+        if not slug:
+            raise ValueError("Tag publication requires a GitHub origin with a verifiable CI run.")
+        push_urls = run_git(repo, ["remote", "get-url", "--push", "--all", "origin"]).stdout.splitlines()
+        if len(push_urls) != 1 or (_parse_github_slug(push_urls[0]) or "").casefold() != slug.casefold():
+            raise ValueError("Tag publication requires a single push destination matching the GitHub origin.")
+        _verify_github_ci_passed(slug, head_sha)
     local_tag_ref = f"refs/tags/{tag}"
     existing_local = run_git(repo, ["rev-parse", "--verify", "--quiet", local_tag_ref], check=False)
     if existing_local.returncode == 0:
@@ -1483,7 +1462,7 @@ def cmd_tag(args: argparse.Namespace) -> int:
                 f"Local tag {tag} already exists and does not match an annotated tag on HEAD ({head_sha})."
             )
     else:
-        run_git(repo, ["tag", "-a", tag, "-m", f"BroScribe {version}", "HEAD"])
+        run_git(repo, ["tag", "-a", tag, "-m", f"BroScribe {version}", head_sha])
     if not args.no_push:
         run_git(repo, ["push", "origin", local_tag_ref])
 
@@ -1645,6 +1624,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_check = sub.add_parser("check-tag", help="Check whether HEAD is an untagged, ready release commit.")
     p_check.add_argument("--repo", default=str(REPO), help="Path to repository root.")
+    p_check.add_argument("--require-full-ci", metavar="OWNER/REPO",
+                         help="Before approving a tag, verify the full main CI run for HEAD on GitHub.")
     p_check.add_argument("--tags-file", default="", help="File listing remote tags (plain or git ls-remote format).")
     p_check.add_argument("--releases-json", default="", help="File with GitHub Releases JSON response.")
     p_check.add_argument(

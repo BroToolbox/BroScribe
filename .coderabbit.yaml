@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+  auto_approvals:
+    enabled: false
+  high_level_summary: false
+  collapse_walkthrough: true
+  poem: false
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        Focus on concrete cross-platform regressions and data loss. OS access
+        belongs behind broscribe-platform traits. Keep capture independent of
+        UI and processing failures, preserve separate tracks and keep the
+        library rebuildable from files. Check CLI, JSON and MCP parity.
+        Check cancellation, crash recovery and update rollback. Flag missing
+        provider consent, secrets stored outside SecretStore, sensitive logs
+        and transcript text in process arguments. Audio and voice embeddings
+        must never reach LLM providers.
+    - path: ".github/workflows/**"
+      instructions: |
+        Check that every required job actually ran or has explicit evidence
+        for its skip. Watch for untrusted PR data reaching tokens, caches or
+        signing jobs. Only pinned official actions/* are allowed.

@@ -503,7 +503,9 @@ class Workflow(unittest.TestCase):
     def test_checkout_matches_ci_and_token_stays_out_of_argv(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         marker = "      - name: Check out the exact commit\n"
-        ci_checkout = ci.split(marker, 2)[1].split("      - name:", 1)[0]
+        # The supply-chain job fetches the parent for planning. Compare the
+        # single-commit checkout used by the platform jobs.
+        ci_checkout = ci.split(marker, 3)[2].split("      - name:", 1)[0]
         for job in ("capture", "comment", "publish"):
             self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
         for section in (

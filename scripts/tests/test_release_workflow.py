@@ -263,23 +263,13 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_ci_workflow_invariants_and_merge_gate(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", ci)
-        # supply-chain checks & saves the shared cross-OS registry cache on main pushes (2),
-        # and 4 build jobs (macos, linux, windows, windows-release) each restore shared
-        # registry + target caches and save their target cache on main pushes (4 * 3 = 12).
-        self.assertEqual(14, len(actions))
-        restore_refs = set()
-        save_refs = set()
+        # Restore/save use the same immutable official release.
+        pins = set()
         for action in actions:
-            match = re.fullmatch(r"actions/cache/(restore|save)@(v[0-9]+(?:\.[0-9]+\.[0-9]+)?|[0-9a-f]{40})", action)
+            match = re.fullmatch(r"actions/cache/(?:restore|save)@([0-9a-f]{40})", action)
             self.assertIsNotNone(match, f"unexpected CI action: {action}")
-            if match.group(1) == "restore":
-                restore_refs.add(match.group(2))
-            else:
-                save_refs.add(match.group(2))
-        self.assertEqual(1, len(restore_refs))
-        self.assertEqual(restore_refs, save_refs)
-        self.assertEqual(9, sum(1 for a in actions if a.startswith("actions/cache/restore@")))
-        self.assertEqual(5, sum(1 for a in actions if a.startswith("actions/cache/save@")))
+            pins.add(match.group(1))
+        self.assertEqual(1, len(pins))
         self.assertEqual(
             1,
             ci.count(
@@ -316,7 +306,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("name: BroScribe CI", ci)
         self.assertIn("needs: [supply-chain, macos, linux, windows, windows-release]", ci)
         self.assertEqual(4, ci.count("    needs: supply-chain\n"))
-        self.assertIn("    if: success() && github.event_name != 'pull_request'\n", ci)
+        self.assertIn("if: github.event_name != 'pull_request' && needs.supply-chain.outputs.plan == 'full'", ci)
+        self.assertIn("if: needs.supply-chain.outputs.plan != 'docs'", ci)
+        self.assertEqual(2, ci.count("    if: needs.supply-chain.outputs.plan == 'full'\n"))
         for target, lanes in (("aarch64-apple-darwin", 1), ("x86_64-pc-windows-msvc", 2)):
             self.assertEqual(lanes, ci.count(f"run: scripts/check-shipping-features.sh {target}\n"))
         self.assertIn('scripts/check-shipping-features.sh "$RELEASE_TARGET"\n', self.jobs["verify"])
@@ -344,25 +336,30 @@ class ReleaseWorkflow(unittest.TestCase):
         # Exercise the merge-gate Python snippet directly across PR, push, and failure states.
         gate_section = ci.split("\n  merge-gate:\n", 1)[1]
         gate_py = textwrap.dedent(gate_section.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
-        def run_gate(event: str, results: dict[str, str]) -> int:
-            needs_json = json.dumps({k: {"result": v} for k, v in results.items()})
+        def passes(event, plan, **overrides):
+            results = {"supply-chain": "success", "macos": "success", "linux": "success",
+                       "windows": "success", "windows-release": "skipped" if event == "pull_request" else "success"}
+            needs = {k: {"result": v} for k, v in (results | overrides).items()}
+            needs["supply-chain"]["outputs"] = {"plan": plan}
             return subprocess.run(
                 [sys.executable, "-c", gate_py],
-                env={**os.environ, "EVENT_NAME": event, "NEEDS_JSON": needs_json},
+                env={**os.environ, "EVENT_NAME": event, "NEEDS_JSON": json.dumps(needs)},
                 capture_output=True,
-                check=False,
-            ).returncode
+            ).returncode == 0
 
-        base_ok = {"supply-chain": "success", "macos": "success", "linux": "success", "windows": "success"}
-        self.assertEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "skipped"}))
-        self.assertEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "success"}))
-        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "failure"}))
-        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "windows": "failure", "windows-release": "skipped"}))
-        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "macos": "skipped", "windows-release": "skipped"}))
-        self.assertEqual(0, run_gate("push", {**base_ok, "windows-release": "success"}))
-        self.assertNotEqual(0, run_gate("push", {**base_ok, "windows-release": "skipped"}))
-        self.assertEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "success"}))
-        self.assertNotEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "skipped"}))
+        native_skips = {"macos": "skipped", "windows": "skipped", "windows-release": "skipped"}
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            self.assertTrue(passes(event, "full"))
+            self.assertFalse(passes(event, "full", macos="skipped"))
+            self.assertFalse(passes(event, "full", windows="cancelled"))
+            self.assertFalse(passes(event, "full", **{"windows-release": "failure"}))
+            self.assertFalse(passes(event, "", **native_skips))
+            self.assertEqual(event == "push", passes(event, "reuse", **native_skips))
+            self.assertEqual(event != "workflow_dispatch", passes(event, "linux", **native_skips))
+            self.assertEqual(event != "workflow_dispatch", passes(event, "docs", linux="skipped", **native_skips))
+        self.assertFalse(passes("push", "full", **{"windows-release": "skipped"}))
+        self.assertFalse(passes("push", "reuse", linux="skipped", **native_skips))
+        self.assertFalse(passes("pull_request", "docs", linux="skipped", **native_skips, **{"supply-chain": "failure"}))
 
     def test_parallel_script_tests_run_every_file_that_discovery_would(self):
         tests = REPO / "scripts/tests"

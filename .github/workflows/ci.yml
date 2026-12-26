@@ -36,7 +36,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  # A retry of an older run must never cancel a newer revision of the PR.
+  group: ci-${{ github.event_name }}-${{ github.run_attempt > 1 && github.run_id || github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -57,8 +58,14 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      tree: ${{ steps.plan.outputs.tree }}
     steps:
       - name: Check out the exact commit
+        id: checkout
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
         run: |
@@ -72,7 +79,7 @@ jobs:
             if GIT_CONFIG_COUNT=1 \
               GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              git fetch --quiet --no-tags --depth=2 origin "${GITHUB_SHA}"; then
               break
             fi
             [[ "$attempt" -lt 3 ]] || exit 1
@@ -80,6 +87,21 @@ jobs:
           done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
+          # Compare against the actual first parent even if main moved since
+          # the event. Never classify only the last commit of a multi-commit PR.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git rev-parse --verify HEAD^2 >/dev/null
+            base="$(git rev-parse --verify HEAD^1)"
+            echo "pr_base=$base" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Never pass the checkout credential to the PR's planning or metadata code.
+      - name: Select CI jobs and record the checked-out tree
+        id: plan
+        env:
+          BASE_SHA: ${{ steps.checkout.outputs.pr_base || github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 scripts/ci_plan.py
 
       - name: Repository privacy and secret hygiene
         run: python3 scripts/check-repo-hygiene.py
@@ -99,25 +121,13 @@ jobs:
 
       - name: Localized release notes
         env:
-          CHECKOUT_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.checkout.outputs.pr_base }}
         run: |
           set -euo pipefail
           args=(release-notes --root release-notes)
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
-            auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-            echo "::add-mask::${auth}"
-            for attempt in 1 2 3; do
-              if GIT_CONFIG_COUNT=1 \
-                GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-                git fetch --quiet --no-tags --depth=1 origin "${BASE_SHA}"; then
-                break
-              fi
-              [[ "$attempt" -lt 3 ]] || exit 1
-              sleep $((attempt * 5))
-            done
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            : "${BASE_SHA:?missing PR merge parent}"
             head_ver="$(python3 -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
             base_ver="$(git show "${BASE_SHA}:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
             if [[ "$head_ver" != "$base_ver" ]]; then
@@ -143,7 +153,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
@@ -174,15 +184,16 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true' && steps.populate-registry-cache.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: ${{ steps.registry-cache.outputs.cache-primary-key }}
           enableCrossOsArchive: true
 
   macos:
-    name: macOS arm64 (clippy, tests)
+    name: macOS arm64 (clippy, tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
     needs: supply-chain
+    if: needs.supply-chain.outputs.plan == 'full'
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
@@ -238,7 +249,7 @@ jobs:
 
       - name: Restore shared Cargo registry cache
         id: registry-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
@@ -251,7 +262,7 @@ jobs:
 
       - name: Restore Cargo cache
         id: cargo-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
@@ -304,7 +315,7 @@ jobs:
 
       - name: Save Cargo cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
@@ -312,6 +323,7 @@ jobs:
   linux:
     name: Linux ${{ matrix.arch }} container (no Metal, build, tests)
     needs: supply-chain
+    if: needs.supply-chain.outputs.plan != 'docs'
     strategy:
       fail-fast: false
       matrix:
@@ -362,7 +374,7 @@ jobs:
 
       - name: Restore shared Cargo registry cache
         id: registry-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
@@ -375,7 +387,7 @@ jobs:
 
       - name: Restore Cargo cache
         id: cargo-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/linux-cargo-cache/target
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
@@ -421,17 +433,18 @@ jobs:
 
       - name: Save Cargo cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/linux-cargo-cache/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Primary Windows lane (runs on PRs, pushes to main, and manual dispatches):
+  # Primary Windows lane on full runs:
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
   # shipping package check, and third-party licence inventory.
   windows:
-    name: Windows x86-64 MSVC (clippy and tests)
+    name: Windows x86-64 MSVC (clippy and tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
     needs: supply-chain
+    if: needs.supply-chain.outputs.plan == 'full'
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
@@ -497,7 +510,7 @@ jobs:
 
       - name: Restore shared Cargo registry cache
         id: registry-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
@@ -510,7 +523,7 @@ jobs:
 
       - name: Restore Cargo cache
         id: cargo-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bs
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
@@ -569,17 +582,16 @@ jobs:
 
       - name: Save Cargo cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bs
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Windows release build runs on pushes to main and manual dispatches (plus
-  # release.yml), not on every pull request.
+  # Release links run on full pushes and manual dispatches, never on PRs.
   windows-release:
     name: Windows x86-64 MSVC (release build)
     needs: supply-chain
-    if: success() && github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.supply-chain.outputs.plan == 'full'
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
@@ -637,7 +649,7 @@ jobs:
 
       - name: Restore shared Cargo registry cache
         id: registry-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
@@ -650,7 +662,7 @@ jobs:
 
       - name: Restore Cargo cache
         id: cargo-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bs
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
@@ -687,7 +699,7 @@ jobs:
 
       - name: Save Cargo cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bs
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
@@ -709,14 +721,17 @@ jobs:
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
           event = os.environ["EVENT_NAME"]
-          required = ("supply-chain", "macos", "linux", "windows")
-          optional_on_pr = ("windows-release",)
-          summary = {name: info.get("result") for name, info in needs.items()}
-          print(json.dumps(summary, sort_keys=True))
-          ok = all(summary.get(name) == "success" for name in required)
-          if event == "pull_request":
-              ok = ok and all(summary.get(name) in ("success", "skipped") for name in optional_on_pr)
-          else:
-              ok = ok and all(summary.get(name) == "success" for name in optional_on_pr)
-          sys.exit(0 if ok else 1)
+          plan = needs["supply-chain"]["outputs"]["plan"]
+          allowed = {"pull_request": {"docs", "linux", "full"},
+                     "push": {"docs", "linux", "reuse", "full"}, "workflow_dispatch": {"full"}}
+          expected = {
+              "supply-chain": "success",
+              "linux": "skipped" if plan == "docs" else "success",
+              "macos": "success" if plan == "full" else "skipped",
+              "windows": "success" if plan == "full" else "skipped",
+              "windows-release": "success" if plan == "full" and event != "pull_request" else "skipped",
+          }
+          actual = {name: info["result"] for name, info in needs.items()}
+          print(json.dumps({"plan": plan, "expected": expected, "actual": actual}, sort_keys=True))
+          sys.exit(0 if plan in allowed[event] and actual == expected else 1)
           PY

@@ -55,3 +55,14 @@ merge after CI passes.
 Other authors need a current approval from one of those maintainers. A new head
 commit needs a new review. Maintainers merge through the workflow described in
 the [release checklist](docs/release.md#merge-policy).
+
+### Optional CodeRabbit reviews
+
+CodeRabbit reviews platform regressions, data loss, privacy, recovery and CI.
+If its PR comment offers **Trigger review**, select that checkbox for a manual review.
+After further changes, comment `@coderabbitai review` for another pass.
+The [repository configuration](.coderabbit.yaml) requests incremental
+reviews on ready PRs where the service enables automatic reviews.
+
+CodeRabbit feedback is advisory. Maintainer approval rules and the required
+**BroScribe CI** check still apply.

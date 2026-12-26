@@ -98,40 +98,6 @@ jobs:
             exit 1
           fi
 
-          # Require a green push/dispatch BroScribe CI workflow run on the exact main SHA.
-          ci_runs_json="$RUNNER_TEMP/ci-runs.json"
-          for attempt in 1 2 3; do
-            if gh api --paginate --slurp "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&status=completed&per_page=20" > "$ci_runs_json"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 3))
-          done
-          python3 - "$ci_runs_json" "$TARGET_SHA" "$DEFAULT_BRANCH" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          pages = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          sha, default_branch = sys.argv[2], sys.argv[3]
-          runs = []
-          for page in pages:
-              if isinstance(page, dict):
-                  runs.extend(page.get("workflow_runs", []))
-          passed = [
-              r for r in runs
-              if r.get("head_sha") == sha
-              and r.get("head_branch") == default_branch
-              and r.get("event") in ("push", "workflow_dispatch")
-              and r.get("status") == "completed"
-              and r.get("conclusion") == "success"
-          ]
-          if not passed:
-              raise SystemExit(
-                  f"Refusing to tag {sha}: no completed successful push/dispatch 'ci' workflow run found on {default_branch} for this exact SHA."
-              )
-          PY
-
           tags_file="$RUNNER_TEMP/remote-tags.txt"
           releases_json="$RUNNER_TEMP/existing-releases.json"
           for attempt in 1 2 3; do
@@ -157,6 +123,7 @@ jobs:
             --releases-json "$releases_json"
             --github-output "$GITHUB_OUTPUT"
             --fail-on-invalid-bump
+            --require-full-ci "$GH_REPO"
           )
           if [[ "$ALLOW_NON_BUMP" != "true" ]]; then
             check_args+=(--require-bump-from-parent)
