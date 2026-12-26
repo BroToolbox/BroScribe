@@ -475,6 +475,7 @@ fn stale_me_error() -> Error {
 /// person matching one of the e-mails or the name, else a new one. A name
 /// [`admit_me_name`] refuses changes nothing, nor does a misplaced voice file
 /// when the caller goes on to `enroll`.
+#[cfg(test)]
 pub(super) fn upsert_me(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -485,8 +486,9 @@ pub(super) fn upsert_me(
     upsert_me_checked(tx, index, name, emails, None, enroll)
 }
 
-/// [`upsert_me`] with optional baseline expectations on the existing self
-/// person, fencing conflicting Setup edits against concurrent People edits.
+/// Creates or updates the Me person with optional baseline expectations on the
+/// existing self person, fencing conflicting Setup edits against concurrent
+/// People edits.
 pub(super) fn upsert_me_checked(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -497,10 +499,16 @@ pub(super) fn upsert_me_checked(
 ) -> Result<(Person, bool)> {
     let name = admit_me_name(name)?;
     let lib = tx.library().clone();
-    let mut found = lib.self_person()?;
+    let (people, skipped) = lib.list_people_with_skipped()?;
+    let mut found = people.into_iter().find(|p| p.is_self);
     if let Some(expect) = expect {
-        if expect.absent && found.is_some() {
-            return Err(stale_me_error());
+        if expect.absent {
+            if found.is_some() {
+                return Err(stale_me_error());
+            }
+            if !skipped.is_empty() {
+                return Err(Error::Schema("person profile could not be read".into()));
+            }
         }
         if let Some(expected_id) = expect.self_id
             && found.as_ref().is_none_or(|p| p.id.as_str() != expected_id)
@@ -712,6 +720,10 @@ fn read_word_list(path: &Path) -> Result<Vec<String>> {
 
 /// `--enroll-me <meeting|file> --range a-b`: embeds the range outside the
 /// lock, then stores enrollment voiceprints on the Me person.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI enrollment coordinates checked identity, source range and context"
+)]
 fn enroll_me(
     ctx: &mut Ctx<'_>,
     lib: &Library,
@@ -720,6 +732,8 @@ fn enroll_me(
     range: (f64, f64),
     name: Option<&str>,
     emails: &[String],
+    enrolled_me_id: Option<&broscribe_core::PersonId>,
+    expect: Option<MeExpectation<'_>>,
 ) -> Result<Value> {
     let deps = ctx.deps;
     let model = config.profile.speaker_embedding.clone();
@@ -777,7 +791,21 @@ fn enroll_me(
     // Enrollment always has its audio: key by the recording.
     let origin = VoiceprintOrigin::Recording { sha256: &sha };
     let (me, created) = ops::with_index(lib, |tx, index| {
-        let (me, created) = upsert_me(tx, index, name, emails, true)?;
+        let (me, created) = if let Some(expected_id) = enrolled_me_id {
+            upsert_me_checked(
+                tx,
+                index,
+                None,
+                &[],
+                Some(MeExpectation {
+                    self_id: Some(expected_id.as_str()),
+                    ..Default::default()
+                }),
+                true,
+            )?
+        } else {
+            upsert_me_checked(tx, index, name, emails, expect, true)?
+        };
         let prints: Vec<Voiceprint> = samples
             .iter()
             .map(|s| {
@@ -1190,8 +1218,26 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
 
     // 4. Your voice: the Me person.
     let mut self_present = false;
-    if name.is_some() || !a.emails.is_empty() || a.expected.is_some() {
-        let expect = a.expected.as_deref().map(MeExpectation::from_args);
+    let mut enrolled_me_id = None;
+    let expect = a.expected.as_deref().map(MeExpectation::from_args);
+    let blank_absent_check =
+        name.is_none() && a.emails.is_empty() && expect.is_some_and(|e| e.absent);
+    if blank_absent_check {
+        ops::with_index_checked(
+            &lib,
+            || ctx.check_request_cancelled(),
+            |tx, _| {
+                let (people, skipped) = tx.library().list_people_with_skipped()?;
+                if people.iter().any(|p| p.is_self) {
+                    return Err(stale_me_error());
+                }
+                if !skipped.is_empty() {
+                    return Err(Error::Schema("person profile could not be read".into()));
+                }
+                Ok(())
+            },
+        )?;
+    } else if name.is_some() || !a.emails.is_empty() || expect.is_some() {
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
@@ -1200,6 +1246,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             },
         )?;
         self_present = true;
+        enrolled_me_id = Some(me.id.clone());
         config = Config::update(&data_dir, |c| {
             remember_me(c, name, &a.emails);
             mark(c, "me");
@@ -1232,7 +1279,17 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     }
     // 4. Your voice: enrollment.
     if let (Some(source), Some(range)) = (a.enroll_me.as_deref(), range) {
-        let enrolled = enroll_me(ctx, &lib, &config, source, range, name, &a.emails)?;
+        let enrolled = enroll_me(
+            ctx,
+            &lib,
+            &config,
+            source,
+            range,
+            name,
+            &a.emails,
+            enrolled_me_id.as_ref(),
+            expect,
+        )?;
         self_present = true;
         config = Config::update(&data_dir, |c| {
             mark(c, "voice");
@@ -1771,5 +1828,31 @@ mod seed_tests {
             updated.emails,
             ["current@example.test", "added@example.test"]
         );
+
+        // Expected absence fails closed when any person profile file is unreadable.
+        let lib_unreadable = Library::open(dir.path().join("lib-unreadable")).unwrap();
+        let corrupt_dir = lib_unreadable.person_dir(&lib_unreadable.new_person_id());
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(
+            corrupt_dir.join(broscribe_core::paths::PERSON_MD),
+            "---\nbad: [yaml\n---\n",
+        )
+        .unwrap();
+        let err = ops::with_index(&lib_unreadable, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                Some("First User"),
+                &[],
+                Some(MeExpectation {
+                    absent: true,
+                    ..Default::default()
+                }),
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "schema");
+        assert!(lib_unreadable.self_person().unwrap().is_none());
     }
 }

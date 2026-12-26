@@ -345,6 +345,7 @@
   "settings_models.library_canceling": "Canceling the library switch. You can quit when it finishes.",
   "settings_models.library_edits": "Save or discard your edits in Notes, Transcript, People, Settings or Recording controls to finish switching to “{name}”. Keep Settings open.",
   "settings_models.library_opening": "Opening the selected library. You can quit when it finishes.",
+  "settings_models.library_preparing": "Preparing to switch to “{name}”. Keep Settings open.",
   "settings_models.library_switching": "Switching to “{name}”. You can quit when it finishes.",
   "settings_models.library_waiting": "Switches to “{name}” when recording, dictation, downloads and background jobs finish. Keep Settings open.",
   "settings_models.license": "License · {license}",

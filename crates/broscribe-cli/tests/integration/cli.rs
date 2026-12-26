@@ -16626,3 +16626,223 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     server.join().unwrap();
 }
+
+#[test]
+fn setup_spec_blank_expected_absent_validates_fence_without_creating_empty_me() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (ok, reply) = in_process_stdin(
+        root,
+        &["setup", "--non-interactive", "--spec-stdin"],
+        r#"{"emails":[],"expected_absent":true}"#,
+    );
+    assert!(ok, "{reply}");
+    assert!(reply.get("me").is_none(), "{reply}");
+    let lib = Library::open(root.join("lib")).unwrap();
+    assert!(
+        lib.list_people().unwrap().is_empty(),
+        "blank expected_absent must never create a nameless Me person"
+    );
+
+    // Once a Me person exists, the same blank expected_absent spec fails with stale_person.
+    let mut me = broscribe_core::schema::Person::new(lib.new_person_id(), "Existing Me");
+    me.is_self = true;
+    lib.write(|tx| tx.save_person(&me)).unwrap();
+    let (ok, reply) = in_process_stdin(
+        root,
+        &["setup", "--non-interactive", "--spec-stdin"],
+        r#"{"emails":[],"expected_absent":true}"#,
+    );
+    assert!(!ok, "{reply}");
+    assert_eq!(reply["error"]["code"], "stale_person", "{reply}");
+}
+
+#[test]
+fn setup_enroll_me_preserves_people_edits_during_embedding_and_fences_self_replacement() {
+    use broscribe_core::config::Profile;
+    use broscribe_core::schema::Person;
+    use broscribe_models::{Asr, ModelProvider, ModelSet, SpeakerEmbedder, Vad};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct HookEmbedder {
+        inner: Box<dyn SpeakerEmbedder + Send>,
+        on_embed: Arc<dyn Fn() + Send + Sync>,
+        fired: Arc<AtomicBool>,
+    }
+
+    impl SpeakerEmbedder for HookEmbedder {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+        fn max_input_samples(&self) -> Option<usize> {
+            self.inner.max_input_samples()
+        }
+        fn embed(&self, samples_16k: &[f32]) -> broscribe_core::Result<Option<Vec<f32>>> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                (self.on_embed)();
+            }
+            self.inner.embed(samples_16k)
+        }
+    }
+
+    struct HookModels {
+        inner: Box<dyn ModelProvider>,
+        on_embed: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl ModelProvider for HookModels {
+        fn load(&self, profile: &Profile) -> broscribe_core::Result<ModelSet> {
+            self.inner.load(profile)
+        }
+        fn load_vad(&self, model_id: &str) -> broscribe_core::Result<Box<dyn Vad + Send>> {
+            self.inner.load_vad(model_id)
+        }
+        fn load_asr(&self, model_id: &str) -> broscribe_core::Result<Box<dyn Asr + Send>> {
+            self.inner.load_asr(model_id)
+        }
+        fn load_embedder(
+            &self,
+            model_id: &str,
+        ) -> broscribe_core::Result<Box<dyn SpeakerEmbedder + Send>> {
+            Ok(Box::new(HookEmbedder {
+                inner: self.inner.load_embedder(model_id)?,
+                on_embed: Arc::clone(&self.on_embed),
+                fired: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+    }
+
+    let run_enroll = |root: &Path,
+                      wav: &Path,
+                      spec: Value,
+                      on_embed: Arc<dyn Fn() + Send + Sync>| {
+        let mut deps = stdin_deps(root);
+        let inner = std::mem::replace(
+            &mut deps.models,
+            Box::new(FakeModelProvider {
+                asr_words: vec![],
+                schedule: vec![],
+                embed_dim: 16,
+            }),
+        );
+        deps.models = Box::new(HookModels { inner, on_embed });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv: Vec<OsString> = vec![
+            "broscribe".into(),
+            "--json".into(),
+            "--library".into(),
+            root.join("lib").into_os_string(),
+            "setup".into(),
+            "--non-interactive".into(),
+            "--spec-stdin".into(),
+            "--enroll-me".into(),
+            wav.as_os_str().to_os_string(),
+            "--range".into(),
+            "0.5-4.5".into(),
+        ];
+        let code =
+            broscribe_cli::run_with_input(argv, &deps, Some(spec.to_string()), &mut out, &mut err);
+        let value: Value = serde_json::from_slice(&out).unwrap_or_else(|_| {
+            panic!(
+                "non-json output (code {code}): out={} err={}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            )
+        });
+        (code, value)
+    };
+
+    // Case 1: People renames Me and removes an email while embedding runs —
+    // enrollment must NOT undo those edits in the final transaction.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let wav1 = tmp1.path().join("voice.wav");
+    write_wav(&wav1, &sine(440.0, 5.0, 0.5));
+    let lib1 = Library::open(tmp1.path().join("lib")).unwrap();
+    let mut me1 = Person::new(lib1.new_person_id(), "Original Name");
+    me1.is_self = true;
+    me1.emails = vec!["keep@example.test".into()];
+    lib1.write(|tx| tx.save_person(&me1)).unwrap();
+
+    let lib1_bg = lib1.clone();
+    let (code1, reply1) = run_enroll(
+        tmp1.path(),
+        &wav1,
+        serde_json::json!({
+            "name": "Setup Name",
+            "emails": ["added@example.test"],
+            "expected_self_id": me1.id.as_str(),
+            "expected_name": "Original Name",
+            "expected_emails": ["keep@example.test"],
+        }),
+        Arc::new(move || {
+            let mut edited = lib1_bg.self_person().unwrap().unwrap();
+            assert_eq!(edited.name, "Setup Name");
+            edited.name = "People Renamed".into();
+            edited.emails.retain(|e| e != "added@example.test");
+            lib1_bg.write(|tx| tx.save_person(&edited)).unwrap();
+        }),
+    );
+    assert_eq!(code1, 0, "{reply1}");
+    let after1 = lib1.self_person().unwrap().unwrap();
+    assert_eq!(after1.id, me1.id);
+    assert_eq!(after1.name, "People Renamed");
+    assert_eq!(after1.emails, vec!["keep@example.test".to_owned()]);
+    assert!(
+        !lib1
+            .load_own_voiceprints(&me1.id)
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "voiceprints must still be saved on the verified Me person"
+    );
+
+    // Case 2: Me is replaced by a different self person during embedding —
+    // enrollment rejects with stale_person and saves ZERO voiceprints on the new person.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let wav2 = tmp2.path().join("voice.wav");
+    write_wav(&wav2, &sine(440.0, 5.0, 0.5));
+    let lib2 = Library::open(tmp2.path().join("lib")).unwrap();
+    let mut me2 = Person::new(lib2.new_person_id(), "First Me");
+    me2.is_self = true;
+    lib2.write(|tx| tx.save_person(&me2)).unwrap();
+    let replacement_id = lib2.new_person_id();
+
+    let lib2_bg = lib2.clone();
+    let rep_id_bg = replacement_id.clone();
+    let (code2, reply2) = run_enroll(
+        tmp2.path(),
+        &wav2,
+        serde_json::json!({
+            "name": "Updated First Me",
+            "emails": [],
+            "expected_self_id": me2.id.as_str(),
+            "expected_name": "First Me",
+        }),
+        Arc::new(move || {
+            let mut old_me = lib2_bg.self_person().unwrap().unwrap();
+            old_me.is_self = false;
+            let mut replacement = Person::new(rep_id_bg.clone(), "Different Self");
+            replacement.is_self = true;
+            lib2_bg
+                .write(|tx| {
+                    tx.save_person(&old_me)?;
+                    tx.save_person(&replacement)
+                })
+                .unwrap();
+        }),
+    );
+    assert_ne!(code2, 0, "{reply2}");
+    assert_eq!(reply2["error"]["code"], "stale_person", "{reply2}");
+    assert!(
+        lib2.load_own_voiceprints(&replacement_id)
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "voiceprints must never land on a replaced Me person"
+    );
+}

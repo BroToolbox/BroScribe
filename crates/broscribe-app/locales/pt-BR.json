@@ -345,6 +345,7 @@
   "settings_models.library_canceling": "Cancelando a troca de biblioteca. Você pode sair quando o cancelamento terminar.",
   "settings_models.library_edits": "Salve ou descarte suas alterações em Notas, Transcrição, Pessoas, Configurações ou Controles de gravação para concluir a troca para “{name}”. Mantenha as Configurações abertas.",
   "settings_models.library_opening": "Abrindo a biblioteca selecionada. Você pode sair quando a abertura terminar.",
+  "settings_models.library_preparing": "Preparando a troca para “{name}”. Mantenha as Configurações abertas.",
   "settings_models.library_switching": "Trocando para “{name}”. Você pode sair quando terminar.",
   "settings_models.library_waiting": "A troca para “{name}” ocorrerá quando a gravação, o ditado, os downloads e as tarefas em segundo plano terminarem. Mantenha as Configurações abertas.",
   "settings_models.license": "Licença · {license}",

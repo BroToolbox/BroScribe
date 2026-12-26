@@ -1193,10 +1193,6 @@ impl DaemonClient {
         })
     }
 
-    pub(crate) fn install_held(&self) -> bool {
-        self.install.is_some()
-    }
-
     /// [`Self::request`] whose failures that `report` accepts become the
     /// agent-level error, as with [`Self::send`] (a notification action:
     /// every failure but a notification the agent no longer has).

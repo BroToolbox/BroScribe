@@ -157,6 +157,11 @@ pub struct SwitchRequest<'a> {
     /// Optional atomic phase gate shared with the UI to fence pre-commit
     /// cancel/withdrawal against commit entry.
     pub phase_gate: Option<SwitchPhaseGate>,
+    /// Optional UI readiness handshake run right before acquiring the config
+    /// lock (never under the lock). Returning `false` withdraws pre-commit so
+    /// unobserved window-local drafts (Meeting Notes, People) cannot race the
+    /// poll interval.
+    pub confirm_ready_before_commit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Result of a completed library switch (before any UI relaunch/handoff).
@@ -306,15 +311,32 @@ pub fn switch_library(
             (None, false)
         };
 
-        let mut held = connect_daemon(data, remaining().min(Duration::from_secs(2)))
-            .map_err(SwitchError::refused)?;
+        let mut held = match connect_daemon(data, remaining().min(Duration::from_secs(2))) {
+            Ok(client) => client,
+            Err(err) if is_retryable_io(&err) => {
+                if remaining().is_zero() {
+                    return Err(SwitchError::retryable_busy(wait_error()));
+                }
+                std::thread::sleep(POLL.min(remaining()));
+                continue;
+            }
+            Err(err) => return Err(SwitchError::refused(err)),
+        };
         let mut held_pid = None;
         let mut startup = None;
         if let Some(client) = &mut held {
-            let state = client
-                .call(Call::Status)
-                .map_err(call_error)
-                .map_err(SwitchError::refused)?;
+            let state = match client.call(Call::Status) {
+                Ok(state) => state,
+                Err(err) if is_retryable_call_timeout(&err) => {
+                    drop(held);
+                    if remaining().is_zero() {
+                        return Err(SwitchError::retryable_busy(wait_error()));
+                    }
+                    std::thread::sleep(POLL.min(remaining()));
+                    continue;
+                }
+                Err(err) => return Err(SwitchError::refused(call_error(err))),
+            };
             let busy = library_switch_busy(&state);
             let service = deps
                 .autostart
@@ -393,10 +415,18 @@ pub fn switch_library(
                 return Err(SwitchError::retryable_busy(wait_error()));
             }
             client.set_timeout(status_budget.min(ANSWER_TIMEOUT));
-            let after = client
-                .call(Call::Status)
-                .map_err(call_error)
-                .map_err(SwitchError::refused)?;
+            let after = match client.call(Call::Status) {
+                Ok(after) => after,
+                Err(err) if is_retryable_call_timeout(&err) => {
+                    drop(held);
+                    if remaining().is_zero() {
+                        return Err(SwitchError::retryable_busy(wait_error()));
+                    }
+                    std::thread::sleep(POLL.min(remaining()));
+                    continue;
+                }
+                Err(err) => return Err(SwitchError::refused(call_error(err))),
+            };
             if jobs_busy(&after) {
                 drop(held);
                 std::thread::sleep(POLL.min(remaining()));
@@ -407,7 +437,23 @@ pub fn switch_library(
                 return Err(SwitchError::retryable_busy(wait_error()));
             }
             client.set_timeout(ping_budget.min(ANSWER_TIMEOUT));
-            held_pid = Some(ping_pid(client).map_err(SwitchError::refused)?);
+            held_pid = Some(match client.call(Call::Ping) {
+                Ok(value) => {
+                    AgentPing::from_value(value)
+                        .map_err(IpcError::into_core)
+                        .map_err(SwitchError::refused)?
+                        .pid
+                }
+                Err(err) if is_retryable_call_timeout(&err) => {
+                    drop(held);
+                    if remaining().is_zero() {
+                        return Err(SwitchError::retryable_busy(wait_error()));
+                    }
+                    std::thread::sleep(POLL.min(remaining()));
+                    continue;
+                }
+                Err(err) => return Err(SwitchError::refused(call_error(err))),
+            });
         } else {
             startup = Some(loop {
                 gate.check_pre_commit()?;
@@ -467,6 +513,23 @@ pub fn switch_library(
         .map_err(|e| Error::io_at(new.root(), e))
         .map_err(SwitchError::refused)?;
     let saved_path = plain_verbatim(&new_path);
+
+    gate.check_pre_commit()?;
+    check_external_cancel(check_cancelled)?;
+    if let Some(confirm_ready) = &request.confirm_ready_before_commit
+        && !confirm_ready()
+    {
+        gate.check_pre_commit()?;
+        let _ = gate.try_withdraw();
+        return Err(SwitchError::withdrawn(Error::LibraryBusy(
+            "library switch paused while local work finishes".into(),
+        )));
+    }
+    gate.check_pre_commit()?;
+    check_external_cancel(check_cancelled)?;
+    if remaining().is_zero() {
+        return Err(SwitchError::retryable_busy(wait_error()));
+    }
 
     let mut gate_error = None;
     let update_result = Config::update_tracked(data, |fresh| {
@@ -571,15 +634,25 @@ pub fn switch_library(
     })
 }
 
+fn is_retryable_io(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io { source, .. }
+            if matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+    )
+}
+
+fn is_retryable_call_timeout(err: &CallError) -> bool {
+    matches!(
+        err,
+        CallError::NotSent(io)
+            if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+    ) || matches!(err, CallError::Uncertain { .. })
+}
+
 fn connect_daemon(data_dir: &Path, timeout: Duration) -> Result<Option<Client>> {
     Client::connect_daemon(&Endpoint::new(data_dir), timeout)
         .map_err(|e| Error::io("connecting to daemon", e))
-}
-
-fn ping_pid(client: &mut Client) -> Result<u32> {
-    let ping = AgentPing::from_value(client.call(Call::Ping).map_err(call_error)?)
-        .map_err(IpcError::into_core)?;
-    Ok(ping.pid)
 }
 
 fn optional_status(data_dir: &Path, timeout: Duration) -> Result<Option<Value>> {
@@ -697,6 +770,20 @@ pub mod test_support {
         )
     }
 
+    /// Controls for [`spawn_fake_switch_agent_controlled`].
+    #[derive(Clone, Default)]
+    pub struct FakeSwitchAgentControls {
+        /// Number of `LibrarySwitchAcquire` calls that return `BUSY` before succeeding.
+        pub remaining_busy: Arc<AtomicUsize>,
+        /// When `true`, `Status` reports a durable external installer hold and
+        /// `LibrarySwitchAcquire` returns `update_installing`.
+        pub external_install: Arc<AtomicBool>,
+        /// Optional `(acquired, release)` pair: sets `acquired = true` inside
+        /// a granted `LibrarySwitchAcquire` and waits for `release == true`
+        /// before sending the grant reply (mirroring real daemon state timing).
+        pub hold_after_acquire: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    }
+
     /// Like [`spawn_fake_switch_agent`], with a shared atomic counter of how
     /// many `LibrarySwitchAcquire` calls return `BUSY` before succeeding.
     pub fn spawn_fake_switch_agent_with_busy(
@@ -704,6 +791,29 @@ pub mod test_support {
         library: PathBuf,
         pid: u32,
         remaining_busy: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+        alive: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        spawn_fake_switch_agent_controlled(
+            data_dir,
+            library,
+            pid,
+            FakeSwitchAgentControls {
+                remaining_busy,
+                ..Default::default()
+            },
+            calls,
+            alive,
+        )
+    }
+
+    /// Spawns a local IPC fake agent with configurable busy/install/acquire
+    /// hold controls for deterministic UI and switch-lifecycle tests.
+    pub fn spawn_fake_switch_agent_controlled(
+        data_dir: PathBuf,
+        library: PathBuf,
+        pid: u32,
+        controls: FakeSwitchAgentControls,
         calls: Arc<Mutex<Vec<String>>>,
         alive: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
@@ -732,7 +842,7 @@ pub mod test_support {
                         };
                     let lib = library.clone();
                     let calls = Arc::clone(&calls);
-                    let remaining_busy = Arc::clone(&remaining_busy);
+                    let controls = controls.clone();
                     let stopping = Arc::clone(&stopping);
                     tokio::spawn(async move {
                         let (mut reader, mut writer) = conn.into_split();
@@ -746,17 +856,34 @@ pub mod test_support {
                                     ping.pid = pid;
                                     Response::ok(req.id, serde_json::to_value(ping).unwrap())
                                 }
-                                Call::Status => Response::ok(
-                                    req.id,
-                                    json!({
-                                        "library": lib,
-                                        "recording": null,
-                                        "install": null,
-                                        "jobs": { "running": null, "waiting": 0, "deferred": 0 }
-                                    }),
-                                ),
+                                Call::Status => {
+                                    let install =
+                                        if controls.external_install.load(Ordering::Acquire) {
+                                            json!({ "fence": 9, "durable": true })
+                                        } else {
+                                            serde_json::Value::Null
+                                        };
+                                    Response::ok(
+                                        req.id,
+                                        json!({
+                                            "library": lib,
+                                            "recording": null,
+                                            "install": install,
+                                            "jobs": { "running": null, "waiting": 0, "deferred": 0 }
+                                        }),
+                                    )
+                                }
                                 Call::LibrarySwitchAcquire => {
-                                    if remaining_busy
+                                    if controls.external_install.load(Ordering::Acquire) {
+                                        Response::err(
+                                            req.id,
+                                            IpcError::new(
+                                                IpcError::INSTALLING,
+                                                "update installing".to_owned(),
+                                            ),
+                                        )
+                                    } else if controls
+                                        .remaining_busy
                                         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                             n.checked_sub(1)
                                         })
@@ -767,6 +894,17 @@ pub mod test_support {
                                             IpcError::new(IpcError::BUSY, "busy once".to_owned()),
                                         )
                                     } else {
+                                        if let Some((acquired, release)) =
+                                            &controls.hold_after_acquire
+                                        {
+                                            acquired.store(true, Ordering::Release);
+                                            let deadline = Instant::now() + Duration::from_secs(15);
+                                            while !release.load(Ordering::Acquire)
+                                                && Instant::now() < deadline
+                                            {
+                                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                            }
+                                        }
                                         Response::ok(req.id, json!({ "fence": 1 }))
                                     }
                                 }
@@ -797,7 +935,7 @@ pub mod test_support {
                 alive.store(false, Ordering::Release);
             });
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !ready.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -914,6 +1052,7 @@ mod tests {
                 timeout: Duration::from_secs(15),
                 coordinate_app: None,
                 phase_gate: None,
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -986,6 +1125,7 @@ mod tests {
                 timeout: Duration::from_secs(15),
                 coordinate_app: None,
                 phase_gate: None,
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -1072,6 +1212,7 @@ mod tests {
                 timeout: Duration::from_secs(15),
                 coordinate_app: None,
                 phase_gate: Some(gate),
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -1129,6 +1270,7 @@ mod tests {
                 timeout: Duration::from_secs(15),
                 coordinate_app: None,
                 phase_gate: None,
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -1192,9 +1334,10 @@ mod tests {
                 old_library: old.root(),
                 expected_saved_library: Some(old.root()),
                 target: &new_dir,
-                timeout: Duration::from_millis(350),
+                timeout: Duration::from_millis(900),
                 coordinate_app: None,
                 phase_gate: None,
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -1225,6 +1368,7 @@ mod tests {
                 timeout: Duration::from_secs(15),
                 coordinate_app: None,
                 phase_gate: None,
+                confirm_ready_before_commit: None,
             },
             SwitchDeps {
                 autostart: &FakeAutostart::default(),

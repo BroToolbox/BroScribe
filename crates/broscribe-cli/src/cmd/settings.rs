@@ -885,6 +885,7 @@ pub(super) fn switch_library(
             timeout: total,
             coordinate_app: Some(channel.as_ref()),
             phase_gate: None,
+            confirm_ready_before_commit: None,
         },
         SwitchDeps {
             autostart: ctx.deps.autostart.as_ref(),
@@ -909,7 +910,12 @@ pub(super) fn switch_library(
                 .request(
                     HandoffRequest::ReloadLibrary,
                     remaining().min(Duration::from_secs(2)),
-                )?
+                )
+                .map_err(|err| {
+                    cli_switch_error(
+                        broscribe_platform_native::library_switch::SwitchError::after_commit(err),
+                    )
+                })?
                 .as_str()
             {
                 HANDOFF_DONE => break,

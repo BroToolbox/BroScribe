@@ -163,6 +163,21 @@ pub(super) struct Notes {
     revision: String,
 }
 
+#[cfg(test)]
+impl MeetingView {
+    pub(crate) fn set_notes_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notes
+            .input
+            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        cx.notify();
+    }
+}
+
 impl Notes {
     pub(super) fn new(window: &mut Window, cx: &mut Context<MeetingView>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx));

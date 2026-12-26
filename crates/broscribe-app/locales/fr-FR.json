@@ -345,6 +345,7 @@
   "settings_models.library_canceling": "Annulation du changement de bibliothèque. Vous pourrez quitter l’application une fois l’annulation terminée.",
   "settings_models.library_edits": "Enregistrez ou abandonnez vos modifications dans Notes, Transcription, Personnes, Réglages ou Contrôles d’enregistrement pour passer à « {name} ». Gardez les Réglages ouverts.",
   "settings_models.library_opening": "Ouverture de la bibliothèque sélectionnée. Vous pourrez quitter l’application une fois l’ouverture terminée.",
+  "settings_models.library_preparing": "Préparation du passage à « {name} ». Gardez les Réglages ouverts.",
   "settings_models.library_switching": "Passage à « {name} ». Vous pourrez quitter l’application une fois le changement terminé.",
   "settings_models.library_waiting": "BroScribe passera à « {name} » à la fin de l’enregistrement, de la dictée, des téléchargements et des tâches en arrière-plan. Gardez les Réglages ouverts.",
   "settings_models.license": "Licence · {license}",

@@ -5909,7 +5909,11 @@ impl SetupAssistant {
     /// are valid again: they may have been edited while reading. Otherwise
     /// shows the field error and keeps both recordings until it is fixed.
     fn submit_recordings(&mut self, confirmation: Option<Clip>, cx: &mut Context<Self>) {
-        if self.me_refreshing || !self.first_recording_ready() {
+        if self.me_refreshing {
+            self.confirmation_clip = confirmation;
+            return;
+        }
+        if !self.first_recording_ready() {
             return;
         }
         match self.voice_identity(cx) {

@@ -298,7 +298,6 @@ fn library_activity_busy(state: &AppState, imports: &ImportRuns, cx: &App) -> bo
                 .stopped
                 .iter()
                 .any(|r| r.state.is_pending_save())
-            || daemon.install_held()
     }) || state
         .dictation()
         .is_some_and(|dictation| dictation.read(cx).is_active())
@@ -1607,11 +1606,11 @@ impl PartialEq for LibrarySwitch {
     }
 }
 
-struct OwnedSwitchDeps {
-    autostart: Box<dyn broscribe_platform::Autostart>,
-    agent_instance: Box<dyn broscribe_platform::AgentInstanceProbe>,
-    process: Box<dyn broscribe_platform::ProcessProbe>,
-    timeout: std::time::Duration,
+pub(crate) struct OwnedSwitchDeps {
+    pub(crate) autostart: Box<dyn broscribe_platform::Autostart>,
+    pub(crate) agent_instance: Box<dyn broscribe_platform::AgentInstanceProbe>,
+    pub(crate) process: Box<dyn broscribe_platform::ProcessProbe>,
+    pub(crate) timeout: std::time::Duration,
 }
 
 impl OwnedSwitchDeps {
@@ -1632,7 +1631,7 @@ impl OwnedSwitchDeps {
 }
 
 #[cfg(test)]
-type LibrarySwitchDepsFactory = Arc<dyn Fn() -> OwnedSwitchDeps + Send + Sync>;
+pub(crate) type LibrarySwitchDepsFactory = Arc<dyn Fn() -> OwnedSwitchDeps + Send + Sync>;
 
 pub(crate) type SettingsExit = fn(&mut Window, &mut App);
 
@@ -1741,6 +1740,7 @@ pub struct SettingsView {
     library_switch_quit_prompt: bool,
     library_switch_retry_waiting: bool,
     library_switch_watch: Option<gpui::Task<()>>,
+    library_switch_watch_generation: u64,
     library_change_focus: FocusHandle,
     #[cfg(test)]
     library_switch_deps: Option<LibrarySwitchDepsFactory>,
@@ -2070,6 +2070,7 @@ impl SettingsView {
             library_switch_quit_prompt: false,
             library_switch_retry_waiting: false,
             library_switch_watch: None,
+            library_switch_watch_generation: 0,
             library_change_focus: cx.focus_handle(),
             #[cfg(test)]
             library_switch_deps: None,
@@ -2744,6 +2745,21 @@ impl SettingsView {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_library_switch_deps_for_test(&mut self, factory: LibrarySwitchDepsFactory) {
+        self.library_switch_deps = Some(factory);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_library_for_test(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.select_library(path, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn library_switch_is_idle_for_test(&self) -> bool {
+        self.library_switch == LibrarySwitch::Idle
+    }
+
+    #[cfg(test)]
     pub(crate) fn calendar_target_for_test(&self, cx: &App) -> Option<String> {
         self.integrations
             .read(cx)
@@ -3400,10 +3416,13 @@ impl SettingsView {
     }
 
     fn start_library_switch_watcher(&mut self, cx: &mut Context<Self>) {
+        self.library_switch_watch_generation = self.library_switch_watch_generation.wrapping_add(1);
+        let generation = self.library_switch_watch_generation;
         self.library_switch_watch = Some(cx.spawn(async move |this, cx| {
             let mut saw_pre_commit = false;
+            let mut notify_commit = false;
             loop {
-                let (interval, notify_commit) = this
+                let (interval, committing_now) = this
                     .read_with(cx, |this, cx| match &this.library_switch {
                         LibrarySwitch::Switching { gate, .. } if !gate.is_committing() => {
                             (Some(std::time::Duration::from_millis(100)), false)
@@ -3423,8 +3442,8 @@ impl SettingsView {
                         _ => (None, false),
                     })
                     .unwrap_or((None, false));
-                if notify_commit {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                if committing_now {
+                    notify_commit = true;
                     break;
                 }
                 let Some(interval) = interval else {
@@ -3441,6 +3460,14 @@ impl SettingsView {
                     break;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.library_switch_watch_generation == generation {
+                    this.library_switch_watch = None;
+                }
+                if notify_commit {
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -3500,6 +3527,37 @@ impl SettingsView {
         let test_deps = self.library_switch_deps.clone();
         let target_for_finish = target.clone();
         let admission = state.cli().admission();
+        // Synchronous pre-commit readiness handshake on the UI thread (run
+        // before taking the config lock) so unobserved window-local drafts
+        // (Meeting Notes, People) cannot slip between poll ticks.
+        let (ready_req_tx, ready_req_rx) =
+            futures::channel::oneshot::channel::<std::sync::mpsc::SyncSender<bool>>();
+        let ready_guard = cx.spawn(async move |this, cx| {
+            let Ok(reply_tx) = ready_req_rx.await else {
+                return;
+            };
+            let ready = this
+                .read_with(cx, |this, cx| {
+                    matches!(this.library_switch, LibrarySwitch::Switching { .. })
+                        && !this.library_switch_quit_prompt
+                        && !this.library_switch_local_busy(cx)
+                })
+                .unwrap_or(false);
+            let _ = reply_tx.send(ready);
+        });
+        let ready_req_tx = std::sync::Mutex::new(Some(ready_req_tx));
+        let confirm_ready: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            let Some(req_tx) = ready_req_tx.lock().unwrap().take() else {
+                return false;
+            };
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            if req_tx.send(reply_tx).is_err() {
+                return false;
+            }
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or(false)
+        });
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawn_err = std::thread::Builder::new()
             .name("library-switch".into())
@@ -3532,6 +3590,7 @@ impl SettingsView {
                             timeout: deps.timeout,
                             coordinate_app: None,
                             phase_gate: Some(gate),
+                            confirm_ready_before_commit: Some(confirm_ready),
                         },
                         SwitchDeps {
                             autostart: deps.autostart.as_ref(),
@@ -3550,6 +3609,7 @@ impl SettingsView {
             })
             .err();
         cx.spawn(async move |this, cx| {
+            let _ready_guard = ready_guard;
             let result = if let Some(err) = spawn_err {
                 Err(
                     broscribe_platform_native::library_switch::SwitchError::refused(
@@ -3698,11 +3758,13 @@ impl SettingsView {
                     cx,
                 );
             }
-            LibrarySwitch::Switching { gate, .. } if gate.try_cancel() => {
-                self.library_switch_quit_prompt = false;
-                self.library_switch_retry_waiting = false;
-                self.library_switch_watch = None;
-                self.library_switch = LibrarySwitch::Cancelling;
+            LibrarySwitch::Switching { gate, .. } => {
+                if gate.try_cancel() {
+                    self.library_switch_quit_prompt = false;
+                    self.library_switch_retry_waiting = false;
+                    self.library_switch_watch = None;
+                    self.library_switch = LibrarySwitch::Cancelling;
+                }
                 cx.notify();
             }
             _ => {}
@@ -10133,10 +10195,18 @@ mod tests {
     }
 
     fn wait_until_test(cx: &mut TestAppContext, label: &str, mut done: impl FnMut() -> bool) {
+        wait_until_cx(cx, label, |_| done());
+    }
+
+    fn wait_until_cx(
+        cx: &mut TestAppContext,
+        label: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             cx.run_until_parked();
-            if done() {
+            if done(cx) {
                 return;
             }
             assert!(
@@ -10675,7 +10745,7 @@ mod tests {
                         alive: Arc::clone(&alive_a),
                     }),
                     timeout: if n == 0 {
-                        Duration::from_millis(350)
+                        Duration::from_millis(900)
                     } else {
                         Duration::from_secs(15)
                     },
@@ -11220,6 +11290,521 @@ mod tests {
                 assert!(!text.contains("Couldn't open that folder"), "{text}");
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn library_switch_ignores_own_install_hold_and_waits_for_external_install_hold(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        use broscribe_ipc::Call;
+        use broscribe_platform::fakes::FakeAgentInstanceProbe;
+        use broscribe_platform::{AgentServiceStatus, Autostart};
+        use broscribe_platform_native::ipc::Endpoint;
+        use broscribe_platform_native::library_switch::test_support::{
+            FakeSwitchAgentControls, spawn_fake_switch_agent, spawn_fake_switch_agent_controlled,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
+        impl Autostart for ScriptedAutostart {
+            fn is_enabled(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn set_enabled(&self, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn agent_status(&self) -> Result<AgentServiceStatus> {
+                Ok(AgentServiceStatus::Running)
+            }
+            fn start(&self) -> Result<()> {
+                (self.0)()
+            }
+        }
+        struct AliveFlag {
+            pid: u32,
+            alive: Arc<AtomicBool>,
+        }
+        impl broscribe_platform::ProcessProbe for AliveFlag {
+            fn current_pid(&self) -> u32 {
+                1
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                pid == self.pid && self.alive.load(Ordering::Acquire)
+            }
+        }
+
+        // Part 1: Real daemon publishes `install: Some(InstallHold { fence: 1, durable: false })`
+        // for our own LibrarySwitchAcquire lease before replying. Settings must NOT withdraw
+        // its own switch: assert exactly 1 acquire, 1 commit, and 1 restart.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let transport =
+            crate::test_support::FakeTransport::with_handler(|_| Ok(serde_json::json!({})));
+        let daemon = cx.update(|cx| crate::daemon::DaemonClient::detached(transport, cx));
+        state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+        cx.run_until_parked();
+
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let old_lib = state.read_with(cx, |s, _| s.library().root().to_path_buf());
+        Config::update(&data, |c| {
+            c.library = Some(old_lib.clone());
+            Ok(())
+        })
+        .unwrap();
+        let target = dir.path().join("lib-b");
+        std::fs::create_dir(&target).unwrap();
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive_a = Arc::new(AtomicBool::new(true));
+        let acquired = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let agent_a = spawn_fake_switch_agent_controlled(
+            data.clone(),
+            old_lib.clone(),
+            56_001,
+            FakeSwitchAgentControls {
+                hold_after_acquire: Some((Arc::clone(&acquired), Arc::clone(&release))),
+                ..Default::default()
+            },
+            Arc::clone(&calls),
+            Arc::clone(&alive_a),
+        );
+        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let alive_b = Arc::new(AtomicBool::new(true));
+        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
+            let data = data.clone();
+            let calls = Arc::clone(&calls);
+            let alive_a = Arc::clone(&alive_a);
+            let alive_b = Arc::clone(&alive_b);
+            let agent_b_slot = Arc::clone(&agent_b_slot);
+            move || {
+                let data = data.clone();
+                let calls = Arc::clone(&calls);
+                let alive_b = Arc::clone(&alive_b);
+                let agent_b_slot = Arc::clone(&agent_b_slot);
+                OwnedSwitchDeps {
+                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
+                        let saved = Config::load(&data)?.library.unwrap();
+                        *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
+                            data.clone(),
+                            saved,
+                            56_002,
+                            false,
+                            Arc::clone(&calls),
+                            Arc::clone(&alive_b),
+                        ));
+                        Ok(())
+                    }))),
+                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                    process: Box::new(AliveFlag {
+                        pid: 56_001,
+                        alive: Arc::clone(&alive_a),
+                    }),
+                    timeout: Duration::from_secs(15),
+                }
+            }
+        });
+        let restarts = std::rc::Rc::new(Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        window
+            .update(cx, |this, _, cx| {
+                this.library_switch_deps = Some(deps_factory);
+                this.select_library(target.clone(), cx);
+            })
+            .unwrap();
+
+        wait_until_test(cx, "agent entered granted acquire hold", || {
+            acquired.load(Ordering::Acquire)
+        });
+        let own_hold_state: broscribe_ipc::DaemonState =
+            serde_json::from_value(serde_json::json!({
+                "pid": 56_001,
+                "version": "0.6.0",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": old_lib,
+                "recording": null,
+                "preview": { "state": "off" },
+                "stopped": [],
+                "saved": [],
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "index": { "state": "current" },
+                "install": { "fence": 1, "durable": false },
+                "journal_issues": [],
+                "pending_notifications": []
+            }))
+            .unwrap();
+        daemon.update(cx, |d, cx| {
+            d.received(broscribe_ipc::Event::State(Box::new(own_hold_state)), cx);
+        });
+        cx.run_until_parked();
+        release.store(true, Ordering::Release);
+
+        wait_until_test(cx, "switch completes without self-withdrawal", || {
+            restarts.get() == 1
+        });
+        let acquire_count = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == "library.switch_acquire")
+            .count();
+        assert_eq!(
+            acquire_count,
+            1,
+            "switch must acquire once without withdrawing its own lease: {:?}",
+            calls.lock().unwrap()
+        );
+        assert_eq!(restarts.get(), 1);
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(broscribe_platform::plain_verbatim(
+                &target.canonicalize().unwrap()
+            ))
+        );
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(&data),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent_a.join().unwrap();
+        if let Some(h) = agent_b_slot.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+
+        // Part 2: An external installer hold refuses/delays switch admission (RetryableBusy ->
+        // Waiting) and completes cleanly once the external hold clears.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (state2, window2) =
+            settings_window(cx, dir2.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let transport2 =
+            crate::test_support::FakeTransport::with_handler(|_| Ok(serde_json::json!({})));
+        let daemon2 = cx.update(|cx| crate::daemon::DaemonClient::detached(transport2, cx));
+        state2.update(cx, |s, cx| s.attach_daemon(daemon2.clone(), cx));
+        cx.run_until_parked();
+        let data2 = state2.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let old2 = state2.read_with(cx, |s, _| s.library().root().to_path_buf());
+        Config::update(&data2, |c| {
+            c.library = Some(old2.clone());
+            Ok(())
+        })
+        .unwrap();
+        let target2 = dir2.path().join("lib-b");
+        std::fs::create_dir(&target2).unwrap();
+
+        let calls2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive2_a = Arc::new(AtomicBool::new(true));
+        let external_install = Arc::new(AtomicBool::new(true));
+        let agent2_a = spawn_fake_switch_agent_controlled(
+            data2.clone(),
+            old2.clone(),
+            56_101,
+            FakeSwitchAgentControls {
+                external_install: Arc::clone(&external_install),
+                ..Default::default()
+            },
+            Arc::clone(&calls2),
+            Arc::clone(&alive2_a),
+        );
+        let agent2_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let alive2_b = Arc::new(AtomicBool::new(true));
+        let attempt2 = Arc::new(AtomicUsize::new(0));
+        let deps2: LibrarySwitchDepsFactory = Arc::new({
+            let data2 = data2.clone();
+            let calls2 = Arc::clone(&calls2);
+            let alive2_a = Arc::clone(&alive2_a);
+            let alive2_b = Arc::clone(&alive2_b);
+            let agent2_b_slot = Arc::clone(&agent2_b_slot);
+            let attempt2 = Arc::clone(&attempt2);
+            move || {
+                let n = attempt2.fetch_add(1, Ordering::SeqCst);
+                let data2 = data2.clone();
+                let calls2 = Arc::clone(&calls2);
+                let alive2_b = Arc::clone(&alive2_b);
+                let agent2_b_slot = Arc::clone(&agent2_b_slot);
+                OwnedSwitchDeps {
+                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
+                        let saved = Config::load(&data2)?.library.unwrap();
+                        *agent2_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
+                            data2.clone(),
+                            saved,
+                            56_102,
+                            false,
+                            Arc::clone(&calls2),
+                            Arc::clone(&alive2_b),
+                        ));
+                        Ok(())
+                    }))),
+                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                    process: Box::new(AliveFlag {
+                        pid: 56_101,
+                        alive: Arc::clone(&alive2_a),
+                    }),
+                    timeout: if n == 0 {
+                        Duration::from_millis(900)
+                    } else {
+                        Duration::from_secs(15)
+                    },
+                }
+            }
+        });
+        let restarts2 = std::rc::Rc::new(Cell::new(0));
+        let seen2 = restarts2.clone();
+        let _watch2 = cx.update(|cx| cx.on_app_restart(move |_| seen2.set(seen2.get() + 1)));
+
+        window2
+            .update(cx, |this, _, cx| {
+                this.library_switch_deps = Some(deps2);
+                this.select_library(target2.clone(), cx);
+            })
+            .unwrap();
+        wait_until_cx(cx, "external install delays into Waiting", |cx| {
+            window2
+                .update(cx, |this, _, _| {
+                    attempt2.load(Ordering::SeqCst) >= 1
+                        && this.library_switch == LibrarySwitch::Waiting(target2.clone())
+                        && this.library_switch_retry_waiting
+                })
+                .unwrap()
+        });
+        assert_eq!(restarts2.get(), 0);
+        assert_eq!(Config::load(&data2).unwrap().library, Some(old2));
+
+        external_install.store(false, Ordering::Release);
+        daemon2.update(cx, |_, cx| cx.notify());
+        wait_until_test(cx, "switch completes after external install clears", || {
+            restarts2.get() == 1
+        });
+        assert_eq!(
+            Config::load(&data2).unwrap().library,
+            Some(broscribe_platform::plain_verbatim(
+                &target2.canonicalize().unwrap()
+            ))
+        );
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(&data2),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent2_a.join().unwrap();
+        if let Some(h) = agent2_b_slot.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn library_switch_withdraws_on_unobserved_meeting_notes_draft_before_commit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        use broscribe_ipc::Call;
+        use broscribe_platform::fakes::FakeAgentInstanceProbe;
+        use broscribe_platform::{AgentServiceStatus, Autostart};
+        use broscribe_platform_native::ipc::Endpoint;
+        use broscribe_platform_native::library_switch::test_support::{
+            FakeSwitchAgentControls, spawn_fake_switch_agent, spawn_fake_switch_agent_controlled,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct ScriptedAutostart(Arc<dyn Fn() -> Result<()> + Send + Sync>);
+        impl Autostart for ScriptedAutostart {
+            fn is_enabled(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn set_enabled(&self, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn agent_status(&self) -> Result<AgentServiceStatus> {
+                Ok(AgentServiceStatus::Running)
+            }
+            fn start(&self) -> Result<()> {
+                (self.0)()
+            }
+        }
+        struct AliveFlag {
+            pid: u32,
+            alive: Arc<AtomicBool>,
+        }
+        impl broscribe_platform::ProcessProbe for AliveFlag {
+            fn current_pid(&self) -> u32 {
+                1
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                pid == self.pid && self.alive.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, window) =
+            settings_window(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)));
+        let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let old_lib = lib.root().to_path_buf();
+        Config::update(&data, |c| {
+            c.library = Some(old_lib.clone());
+            Ok(())
+        })
+        .unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let meeting_id = meeting.id.clone();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let meeting_win = cx.add_window(|window, cx| {
+            crate::views::meeting::MeetingView::new(state.clone(), meeting_id.clone(), window, cx)
+        });
+        wait_until_cx(cx, "meeting view loaded", |cx| {
+            meeting_win
+                .update(cx, |view, _, _| view.data().is_some())
+                .unwrap()
+        });
+
+        let target = dir.path().join("lib-b");
+        std::fs::create_dir(&target).unwrap();
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive_a = Arc::new(AtomicBool::new(true));
+        let acquired = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let agent_a = spawn_fake_switch_agent_controlled(
+            data.clone(),
+            old_lib.clone(),
+            57_001,
+            FakeSwitchAgentControls {
+                hold_after_acquire: Some((Arc::clone(&acquired), Arc::clone(&release))),
+                ..Default::default()
+            },
+            Arc::clone(&calls),
+            Arc::clone(&alive_a),
+        );
+        let agent_b_slot: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let alive_b = Arc::new(AtomicBool::new(true));
+        let deps_factory: LibrarySwitchDepsFactory = Arc::new({
+            let data = data.clone();
+            let calls = Arc::clone(&calls);
+            let alive_a = Arc::clone(&alive_a);
+            let alive_b = Arc::clone(&alive_b);
+            let agent_b_slot = Arc::clone(&agent_b_slot);
+            move || {
+                let data = data.clone();
+                let calls = Arc::clone(&calls);
+                let alive_b = Arc::clone(&alive_b);
+                let agent_b_slot = Arc::clone(&agent_b_slot);
+                OwnedSwitchDeps {
+                    autostart: Box::new(ScriptedAutostart(Arc::new(move || {
+                        let saved = Config::load(&data)?.library.unwrap();
+                        *agent_b_slot.lock().unwrap() = Some(spawn_fake_switch_agent(
+                            data.clone(),
+                            saved,
+                            57_002,
+                            false,
+                            Arc::clone(&calls),
+                            Arc::clone(&alive_b),
+                        ));
+                        Ok(())
+                    }))),
+                    agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                    process: Box::new(AliveFlag {
+                        pid: 57_001,
+                        alive: Arc::clone(&alive_a),
+                    }),
+                    timeout: Duration::from_secs(15),
+                }
+            }
+        });
+        let restarts = std::rc::Rc::new(Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        window
+            .update(cx, |this, _, cx| {
+                this.library_switch_deps = Some(deps_factory);
+                this.select_library(target.clone(), cx);
+            })
+            .unwrap();
+        wait_until_test(cx, "worker paused pre-commit", || {
+            acquired.load(Ordering::Acquire)
+        });
+
+        // Dirty Meeting Notes WITHOUT advancing the 100 ms watcher clock and
+        // WITHOUT notifying SettingsView directly: the pre-commit handshake must withdraw.
+        meeting_win
+            .update(cx, |view, window, cx| {
+                view.set_notes_for_test("Unsaved meeting notes", window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| crate::views::meeting::pending_notes(cx).is_some()));
+        release.store(true, Ordering::Release);
+
+        wait_until_cx(
+            cx,
+            "unobserved meeting notes draft withdraws before commit",
+            |cx| {
+                window
+                    .update(cx, |this, _, _| {
+                        this.library_switch == LibrarySwitch::Waiting(target.clone())
+                    })
+                    .unwrap()
+            },
+        );
+        assert_eq!(restarts.get(), 0);
+        assert_eq!(Config::load(&data).unwrap().library, Some(old_lib));
+        assert!(!calls.lock().unwrap().iter().any(|m| m == "daemon.stop"));
+
+        // Resolve the Meeting Notes draft and advance the 200 ms draft watcher:
+        // switch resumes, commits, and restarts cleanly.
+        meeting_win
+            .update(cx, |view, window, cx| {
+                view.set_notes_for_test("", window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(250));
+        wait_until_test(
+            cx,
+            "switch completes once meeting notes draft resolves",
+            || restarts.get() == 1,
+        );
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(broscribe_platform::plain_verbatim(
+                &target.canonicalize().unwrap()
+            ))
+        );
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(&data),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent_a.join().unwrap();
+        if let Some(h) = agent_b_slot.lock().unwrap().take() {
+            h.join().unwrap();
+        }
     }
 
     #[gpui::test]

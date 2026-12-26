@@ -21,14 +21,18 @@ impl SettingsView {
                 i18n::t(Key::SettingsModelsLibraryOpening, cx).to_owned(),
                 false,
             ),
-            LibrarySwitch::Switching { path, gate } => (
-                i18n::fmt(
-                    Key::SettingsModelsLibrarySwitching,
-                    &[("name", &folder_name(path))],
-                    cx,
-                ),
-                !gate.is_committing(),
-            ),
+            LibrarySwitch::Switching { path, gate } => {
+                let committing = gate.is_committing();
+                let key = if committing {
+                    Key::SettingsModelsLibrarySwitching
+                } else {
+                    Key::SettingsModelsLibraryPreparing
+                };
+                (
+                    i18n::fmt(key, &[("name", &folder_name(path))], cx),
+                    !committing,
+                )
+            }
             LibrarySwitch::Cancelling => (
                 i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned(),
                 false,
