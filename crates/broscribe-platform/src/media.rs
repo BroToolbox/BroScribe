@@ -146,30 +146,37 @@ impl DecodeTimeline {
         }
     }
 
-    /// Frames of silence for a confirmed internal hole before `pts`; `0` before
-    /// the first audio sample, for overlaps, for sub-millisecond container
-    /// rounding jitter, or when `pts` is unknown.
-    pub fn gap_before(&self, pts: Option<i128>) -> Result<u64> {
-        if self.emitted_frames > self.hard_limit {
-            return Err(Error::Decode(
-                "decoded audio exceeds safe output frame bound".into(),
-            ));
-        }
-        let (Some(next), Some(pts)) = (self.next, pts) else {
-            return Ok(0);
+    /// Frames of silence for a confirmed internal hole before a block of
+    /// `incoming_frames` at `pts`; `0` before the first audio sample, for
+    /// overlaps, for sub-millisecond container rounding jitter, or when `pts`
+    /// is unknown. Rejects discontinuities exceeding the silence budget and
+    /// any block whose `emitted + gap + incoming_frames` would exceed
+    /// [`MAX_DECODE_OUTPUT_S`] before silence or PCM reaches the sink.
+    pub fn gap_before(&self, pts: Option<i128>, incoming_frames: u64) -> Result<u64> {
+        let gap = match (self.next, pts) {
+            (Some(next), Some(pts)) => {
+                let delta = pts.saturating_sub(next);
+                if delta <= self.min_gap_frames {
+                    0
+                } else {
+                    let gap = u64::try_from(delta)
+                        .map_err(|_| Error::Decode("decoded audio jumps too far".into()))?;
+                    if self.injected_frames.saturating_add(gap) > self.silence_budget {
+                        return Err(Error::Decode(format!(
+                            "decoded audio discontinuity ({gap} frames) exceeds silence budget"
+                        )));
+                    }
+                    gap
+                }
+            }
+            _ => 0,
         };
-        let delta = pts.saturating_sub(next);
-        if delta <= self.min_gap_frames {
-            return Ok(0);
-        }
-        let gap = u64::try_from(delta)
-            .map_err(|_| Error::Decode("decoded audio jumps too far".into()))?;
-        if self.injected_frames.saturating_add(gap) > self.silence_budget {
-            return Err(Error::Decode(format!(
-                "decoded audio discontinuity ({gap} frames) exceeds silence budget"
-            )));
-        }
-        if self.emitted_frames.saturating_add(gap) > self.hard_limit {
+        if self
+            .emitted_frames
+            .saturating_add(gap)
+            .saturating_add(incoming_frames)
+            > self.hard_limit
+        {
             return Err(Error::Decode(
                 "decoded audio exceeds safe output frame bound".into(),
             ));
@@ -184,13 +191,13 @@ impl DecodeTimeline {
     /// suppressed (`gap == 0` with `pts > next`), `next` advances by `frames`
     /// only so genuine cumulative sub-1 ms gaps accumulate until they cross
     /// `min_gap_frames` and get padded cleanly.
-    pub fn advance(&mut self, pts: Option<i128>, gap: u64, frames: usize) {
+    pub fn advance(&mut self, pts: Option<i128>, gap: u64, frames: u64) {
         self.injected_frames = self.injected_frames.saturating_add(gap);
         self.emitted_frames = self
             .emitted_frames
             .saturating_add(gap)
-            .saturating_add(frames as u64);
-        let frames = frames as i128;
+            .saturating_add(frames);
+        let frames = i128::from(frames);
         self.next = match (pts, self.next) {
             (Some(pts), Some(_)) if gap > 0 => Some(pts.saturating_add(frames)),
             (Some(pts), Some(next)) if pts > next => Some(next.saturating_add(frames)),
@@ -539,7 +546,7 @@ mod tests {
         for packet in 0..10i64 {
             let hns = (packet * 1024 * i64::from(HNS)) / i64::from(RATE);
             let pts = frame_position_rounded(hns, HNS, RATE);
-            let gap = normal.gap_before(pts).unwrap();
+            let gap = normal.gap_before(pts, 1024).unwrap();
             assert_eq!(gap, 0, "packet {packet}");
             normal.advance(pts, gap, 1024);
         }
@@ -548,22 +555,25 @@ mod tests {
         // overlaps are ignored; corrupt jump past track end is rejected.
         let mut gapped = DecodeTimeline::new(Some(4.0), RATE);
         let t0 = frame_position_rounded(50_000_000, HNS, RATE); // 5.0 s
-        let g0 = gapped.gap_before(t0).unwrap();
+        let g0 = gapped.gap_before(t0, u64::from(RATE)).unwrap();
         assert_eq!(g0, 0);
-        gapped.advance(t0, g0, RATE as usize); // covers 5.0..6.0 s
+        gapped.advance(t0, g0, u64::from(RATE)); // covers 5.0..6.0 s
 
         let overlap = frame_position_rounded(55_000_000, HNS, RATE); // 5.5 s
-        let go = gapped.gap_before(overlap).unwrap();
+        let go = gapped.gap_before(overlap, 1024).unwrap();
         assert_eq!(go, 0);
 
         let after_hole = frame_position_rounded(70_000_000, HNS, RATE); // 7.0 s (1 s gap)
-        let gh = gapped.gap_before(after_hole).unwrap();
+        let gh = gapped.gap_before(after_hole, u64::from(RATE)).unwrap();
         assert_eq!(gh, u64::from(RATE));
-        gapped.advance(after_hole, gh, RATE as usize); // covers 7.0..8.0 s
+        gapped.advance(after_hole, gh, u64::from(RATE)); // covers 7.0..8.0 s
 
         // Jump to 20.0 s (> 5.0 + 4.0 + 1.0 = 10.0 s) is rejected.
         let corrupt = frame_position_rounded(200_000_000, HNS, RATE);
-        assert_eq!(gapped.gap_before(corrupt).unwrap_err().code(), "decode");
+        assert_eq!(
+            gapped.gap_before(corrupt, 1024).unwrap_err().code(),
+            "decode"
+        );
 
         // Cumulative sub-1 ms positive gaps (+20 frames/packet at 48 kHz where
         // min_gap_frames = 48) must accumulate until they cross 1 ms and get
@@ -573,7 +583,7 @@ mod tests {
         let mut padded = 0u64;
         for packet in 0..4i128 {
             let pts = Some(packet * (1024 + 20));
-            let gap = drifting.gap_before(pts).unwrap();
+            let gap = drifting.gap_before(pts, 1024).unwrap();
             padded += gap;
             emitted += gap + 1024;
             drifting.advance(pts, gap, 1024);
@@ -586,38 +596,40 @@ mod tests {
         // under the unified silence-budget policy, while a 12 s jump exceeds
         // the 11 s budget and is rejected.
         let mut short_early = DecodeTimeline::new(Some(10.0), RATE);
-        short_early.advance(Some(0), 0, RATE as usize); // 0..1 s
-        let early_gap = short_early.gap_before(Some(i128::from(RATE) * 2)).unwrap(); // 1..2 s gap
+        short_early.advance(Some(0), 0, u64::from(RATE)); // 0..1 s
+        let early_gap = short_early
+            .gap_before(Some(i128::from(RATE) * 2), (u64::from(RATE) * 19) / 2)
+            .unwrap(); // 1..2 s gap
         assert_eq!(early_gap, u64::from(RATE));
         short_early.advance(
             Some(i128::from(RATE) * 2),
             early_gap,
-            (RATE as usize * 19) / 2, // 9.5 s -> 10.5 s audio, 11.5 s total
+            (u64::from(RATE) * 19) / 2, // 9.5 s -> 10.5 s audio, 11.5 s total
         );
         assert_eq!(
             short_early
-                .gap_before(Some(i128::from(RATE) * 23 / 2))
+                .gap_before(Some(i128::from(RATE) * 23 / 2), 0)
                 .unwrap(),
             0
         );
 
         let mut short_trailing = DecodeTimeline::new(Some(10.0), RATE);
-        short_trailing.advance(Some(0), 0, (RATE as usize * 19) / 2); // 0..9.5 s
+        short_trailing.advance(Some(0), 0, (u64::from(RATE) * 19) / 2); // 0..9.5 s
         let trailing_gap = short_trailing
-            .gap_before(Some(i128::from(RATE) * 21 / 2))
+            .gap_before(Some(i128::from(RATE) * 21 / 2), u64::from(RATE))
             .unwrap(); // 9.5..10.5 s gap
         assert_eq!(trailing_gap, u64::from(RATE));
         short_trailing.advance(
             Some(i128::from(RATE) * 21 / 2),
             trailing_gap,
-            RATE as usize, // 10.5..11.5 s -> 10.5 s audio, 11.5 s total
+            u64::from(RATE), // 10.5..11.5 s -> 10.5 s audio, 11.5 s total
         );
 
         let mut short_corrupt = DecodeTimeline::new(Some(10.0), RATE);
-        short_corrupt.advance(Some(0), 0, RATE as usize);
+        short_corrupt.advance(Some(0), 0, u64::from(RATE));
         assert_eq!(
             short_corrupt
-                .gap_before(Some(i128::from(RATE) * 13))
+                .gap_before(Some(i128::from(RATE) * 13), 1024)
                 .unwrap_err()
                 .code(),
             "decode"
@@ -626,24 +638,29 @@ mod tests {
         // A real 6-minute muted gap inside a 1-hour declared recording must be
         // allowed, while a jump exceeding the 3601 s silence budget is rejected.
         let mut long_call = DecodeTimeline::new(Some(3600.0), RATE);
-        long_call.advance(Some(0), 0, RATE as usize);
+        long_call.advance(Some(0), 0, u64::from(RATE));
         let six_min_gap_pts = Some(i128::from(RATE) * (1 + 360));
-        let six_min_gap = long_call.gap_before(six_min_gap_pts).unwrap();
+        let six_min_gap = long_call
+            .gap_before(six_min_gap_pts, u64::from(RATE))
+            .unwrap();
         assert_eq!(six_min_gap, u64::from(RATE) * 360);
-        long_call.advance(six_min_gap_pts, six_min_gap, RATE as usize);
+        long_call.advance(six_min_gap_pts, six_min_gap, u64::from(RATE));
         let past_hour = Some(i128::from(RATE) * 3700);
         assert_eq!(
-            long_call.gap_before(past_hour).unwrap_err().code(),
+            long_call.gap_before(past_hour, 1024).unwrap_err().code(),
             "decode"
         );
 
         // Multi-day plausible header (7 days) still clamps its silence budget
         // to the 24-hour output ceiling.
         let mut seven_day = DecodeTimeline::new(Some(MAX_PLAUSIBLE_DURATION_S), RATE);
-        seven_day.advance(Some(0), 0, RATE as usize);
+        seven_day.advance(Some(0), 0, u64::from(RATE));
         let twenty_five_hours = Some(i128::from(RATE) * (1 + 25 * 3600));
         assert_eq!(
-            seven_day.gap_before(twenty_five_hours).unwrap_err().code(),
+            seven_day
+                .gap_before(twenty_five_hours, 1024)
+                .unwrap_err()
+                .code(),
             "decode"
         );
 
@@ -654,14 +671,17 @@ mod tests {
             let mut bounded = DecodeTimeline::new(bad_duration, RATE);
             bounded.advance(Some(0), 0, 1024);
             let one_day = Some(i128::from(RATE) * 86_400);
-            assert_eq!(bounded.gap_before(one_day).unwrap_err().code(), "decode");
+            assert_eq!(
+                bounded.gap_before(one_day, 1024).unwrap_err().code(),
+                "decode"
+            );
 
             // Continuous long stream (> MAX_INJECTED_SILENCE_S) stays valid.
             let mut continuous = DecodeTimeline::new(bad_duration, RATE);
             let ten_min_packets = (600 * usize::try_from(RATE).unwrap()) / 1024;
             for i in 0..ten_min_packets {
                 let pts = Some((i * 1024) as i128);
-                let gap = continuous.gap_before(pts).unwrap();
+                let gap = continuous.gap_before(pts, 1024).unwrap();
                 assert_eq!(gap, 0);
                 continuous.advance(pts, gap, 1024);
             }
@@ -681,5 +701,136 @@ mod tests {
         assert_eq!(sink.samples.len(), RATE as usize);
         assert!(sink.samples.iter().all(|s| *s == 0.0));
         assert!(scratch.len() <= 8_192);
+    }
+
+    #[test]
+    fn decode_timeline_enforces_24h_output_ceiling_before_emission() {
+        const RATE: u32 = 48_000;
+        const LIMIT: u64 = 86_400 * RATE as u64; // 4_147_200_000
+
+        #[derive(Default)]
+        struct CountingSink {
+            samples: u64,
+            lost: u64,
+        }
+        impl PcmSink for CountingSink {
+            fn format(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn lost(&mut self, frames: u64) {
+                self.lost += frames;
+            }
+            fn samples(&mut self, mono: &[f32]) -> Result<()> {
+                self.samples += mono.len() as u64;
+                Ok(())
+            }
+        }
+
+        let deliver = |timeline: &mut DecodeTimeline,
+                       sink: &mut CountingSink,
+                       pts: Option<i128>,
+                       incoming: usize|
+         -> Result<()> {
+            let gap = timeline.gap_before(pts, incoming as u64)?;
+            let mut scratch = Vec::new();
+            emit_silence(sink, gap, &mut scratch)?;
+            if incoming > 0 {
+                let pcm = vec![0.25f32; incoming];
+                sink.samples(&pcm)?;
+            }
+            timeline.advance(pts, gap, incoming as u64);
+            Ok(())
+        };
+
+        // 1. Exact 24 h fit succeeds cleanly and reaches EOF at LIMIT.
+        let mut exact = DecodeTimeline::new(Some(86_400.0), RATE);
+        exact.advance(Some(0), 0, LIMIT - 1_024);
+        let mut exact_sink = CountingSink::default();
+        deliver(
+            &mut exact,
+            &mut exact_sink,
+            Some(i128::from(LIMIT - 1_024)),
+            1_024,
+        )
+        .unwrap();
+        assert_eq!(exact_sink.samples, 1_024);
+        assert_eq!(exact_sink.lost, 0);
+
+        // 2. A one-frame overrun on the final contiguous block before EOF is
+        //    rejected BEFORE any sample reaches the sink (both at LIMIT+1 via
+        //    a 1-frame tail and via a 1,024-frame block crossing LIMIT by 1).
+        let mut overrun_one = DecodeTimeline::new(Some(86_400.0), RATE);
+        overrun_one.advance(Some(0), 0, LIMIT);
+        let mut overrun_one_sink = CountingSink::default();
+        let err = deliver(
+            &mut overrun_one,
+            &mut overrun_one_sink,
+            Some(i128::from(LIMIT)),
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "decode");
+        assert!(err.to_string().contains("safe output frame bound"), "{err}");
+        assert_eq!(overrun_one_sink.samples, 0);
+        assert_eq!(overrun_one_sink.lost, 0);
+
+        let mut overrun_block = DecodeTimeline::new(Some(86_400.0), RATE);
+        overrun_block.advance(Some(0), 0, LIMIT - 1_023);
+        let mut overrun_block_sink = CountingSink::default();
+        let err = deliver(
+            &mut overrun_block,
+            &mut overrun_block_sink,
+            Some(i128::from(LIMIT - 1_023)),
+            1_024,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "decode");
+        assert_eq!(overrun_block_sink.samples, 0);
+        assert_eq!(overrun_block_sink.lost, 0);
+
+        // 3. A 1 s gap that fits alone (`LIMIT - RATE + RATE == LIMIT`) but
+        //    leaves too little room for its 1,024-frame incoming block is
+        //    rejected BEFORE emitting either the silence or the PCM block.
+        let mut gap_plus_block = DecodeTimeline::new(Some(86_400.0), RATE);
+        gap_plus_block.advance(Some(0), 0, LIMIT - u64::from(RATE));
+        let mut gap_sink = CountingSink::default();
+        let err = deliver(
+            &mut gap_plus_block,
+            &mut gap_sink,
+            Some(i128::from(LIMIT)),
+            1_024,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "decode");
+        assert!(err.to_string().contains("safe output frame bound"), "{err}");
+        assert_eq!(gap_sink.samples, 0, "no silence or PCM may reach sink");
+        assert_eq!(
+            gap_sink.lost, 0,
+            "no lost count may be reported on rejection"
+        );
+
+        // The same 1 s gap as a zero-frame stream tick fits exactly at LIMIT,
+        // and any subsequent 1-frame block is rejected before emission.
+        deliver(
+            &mut gap_plus_block,
+            &mut gap_sink,
+            Some(i128::from(LIMIT)),
+            0,
+        )
+        .unwrap();
+        assert_eq!(gap_sink.lost, u64::from(RATE));
+        assert_eq!(gap_sink.samples, u64::from(RATE));
+        assert_eq!(
+            deliver(
+                &mut gap_plus_block,
+                &mut gap_sink,
+                Some(i128::from(LIMIT)),
+                1
+            )
+            .unwrap_err()
+            .code(),
+            "decode"
+        );
+        assert_eq!(gap_sink.samples, u64::from(RATE));
     }
 }

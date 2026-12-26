@@ -201,7 +201,7 @@ impl MediaDecoder for WinMediaDecoder {
                         .and_then(|hns| {
                             frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
                         });
-                    let gap = timeline.gap_before(pts)?;
+                    let gap = timeline.gap_before(pts, 0)?;
                     emit_silence(sink, gap, &mut mono)?;
                     timeline.advance(pts, gap, 0);
                 }
@@ -214,8 +214,6 @@ impl MediaDecoder for WinMediaDecoder {
                         .and_then(|hns| {
                             frame_position_rounded(hns, HNS_PER_SECOND, source.info.sample_rate)
                         });
-                    let gap = timeline.gap_before(pts)?;
-                    emit_silence(sink, gap, &mut mono)?;
                     let buffer = sample
                         .ConvertToContiguousBuffer()
                         .map_err(|e| crate::error("decoded audio buffer", e))?;
@@ -224,15 +222,18 @@ impl MediaDecoder for WinMediaDecoder {
                     buffer
                         .Lock(&mut ptr, None, Some(&mut len))
                         .map_err(|e| crate::error("locking decoded audio", e))?;
-                    let result = (|| {
+                    let result = (|| -> Result<(u64, u64)> {
                         if !(len as usize).is_multiple_of(channels * 4) {
                             return Err(Error::Decode("misaligned float PCM buffer".into()));
                         }
+                        let frame_count = (len as usize / (channels * 4)) as u64;
+                        let gap = timeline.gap_before(pts, frame_count)?;
                         let bytes = if len == 0 {
                             &[][..]
                         } else {
                             std::slice::from_raw_parts(ptr, len as usize)
                         };
+                        emit_silence(sink, gap, &mut mono)?;
                         mono.clear();
                         mono.extend(bytes.chunks_exact(channels * 4).map(|frame| {
                             frame
@@ -243,14 +244,15 @@ impl MediaDecoder for WinMediaDecoder {
                                 .sum::<f32>()
                                 / channels as f32
                         }));
-                        sink.samples(&mono)
+                        sink.samples(&mono)?;
+                        Ok((gap, frame_count))
                     })();
                     let unlock = buffer
                         .Unlock()
                         .map_err(|e| crate::error("unlocking decoded audio", e));
-                    result?;
+                    let (gap, frame_count) = result?;
                     unlock?;
-                    timeline.advance(pts, gap, mono.len());
+                    timeline.advance(pts, gap, frame_count);
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     break;

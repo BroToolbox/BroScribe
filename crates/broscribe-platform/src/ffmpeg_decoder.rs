@@ -1061,11 +1061,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(got, eleven_half_s_frames as u64);
-            let lost = if early_stderr {
-                counters.silence.load(Ordering::Acquire)
-            } else {
-                48_000
-            };
+            if !early_stderr {
+                // Simulate stderr draining after stdout EOF.
+                counters.silence.store(48_000, Ordering::Release);
+            }
+            let lost = counters.silence.load(Ordering::Acquire);
             assert_eq!(lost, 48_000);
             assert!(short_bounds.check_final(got, lost).is_ok());
         }
