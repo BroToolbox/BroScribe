@@ -3619,6 +3619,12 @@ pub(crate) struct VoiceArgs {
     /// [`IdentitySpec`], so they never appear in argv (the app's path).
     #[arg(long, conflicts_with_all = ["name", "emails"])]
     pub spec_stdin: bool,
+    /// Expected current name of an existing Me person when updating via stdin.
+    #[arg(skip)]
+    pub expected_name: Option<String>,
+    /// Expected current e-mail addresses of an existing Me person when updating via stdin.
+    #[arg(skip)]
+    pub expected_emails: Option<Vec<String>>,
 }
 
 /// `setup voice --spec-stdin` input: who "Me" is.
@@ -3631,6 +3637,12 @@ pub(crate) struct IdentitySpec {
     /// As `--email`, one entry each.
     #[serde(default)]
     pub emails: Vec<String>,
+    /// Expected current name of an existing Me person before overwriting it.
+    #[serde(default)]
+    pub expected_name: Option<String>,
+    /// Expected current e-mails of an existing Me person before adding to them.
+    #[serde(default)]
+    pub expected_emails: Option<Vec<String>>,
 }
 
 /// `setup --spec-stdin` input: who "Me" is and the contacts file to seed
@@ -3646,6 +3658,12 @@ pub(crate) struct SetupSpec {
     /// As `--email`, one entry each.
     #[serde(default)]
     pub emails: Vec<String>,
+    /// Expected current name of an existing Me person before overwriting it.
+    #[serde(default)]
+    pub expected_name: Option<String>,
+    /// Expected current e-mails of an existing Me person before adding to them.
+    #[serde(default)]
+    pub expected_emails: Option<Vec<String>>,
     /// As `--people-file`.
     #[serde(default)]
     pub people_file: Option<PathBuf>,
@@ -3720,6 +3738,12 @@ pub(crate) struct SetupArgs {
         requires = "non_interactive"
     )]
     pub spec_stdin: bool,
+    /// Expected current name of an existing Me person when updating via stdin.
+    #[arg(skip)]
+    pub expected_name: Option<String>,
+    /// Expected current e-mails of an existing Me person when updating via stdin.
+    #[arg(skip)]
+    pub expected_emails: Option<Vec<String>>,
     /// Model profile.
     #[arg(long)]
     pub profile: Option<String>,

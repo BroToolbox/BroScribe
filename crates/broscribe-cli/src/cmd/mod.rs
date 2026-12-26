@@ -402,8 +402,19 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 let mut args = args;
                 if args.spec_stdin {
                     let spec: SetupSpec = ctx.input_json("setup")?;
-                    (args.name, args.emails, args.people_file) =
-                        (spec.name, spec.emails, spec.people_file);
+                    (
+                        args.name,
+                        args.emails,
+                        args.expected_name,
+                        args.expected_emails,
+                        args.people_file,
+                    ) = (
+                        spec.name,
+                        spec.emails,
+                        spec.expected_name,
+                        spec.expected_emails,
+                        spec.people_file,
+                    );
                 }
                 setup::setup(ctx, args)
             }
@@ -423,7 +434,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(SetupCmd::Voice(mut a)) => {
                 if a.spec_stdin {
                     let spec: IdentitySpec = ctx.input_json("setup voice")?;
-                    (a.name, a.emails) = (spec.name, spec.emails);
+                    (a.name, a.emails, a.expected_name, a.expected_emails) = (
+                        spec.name,
+                        spec.emails,
+                        spec.expected_name,
+                        spec.expected_emails,
+                    );
                 }
                 voice::setup_voice(ctx, a)
             }

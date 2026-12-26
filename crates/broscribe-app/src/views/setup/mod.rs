@@ -1557,6 +1557,8 @@ struct PreparedVoice {
     reading: Clip,
     /// The input device recording 1 was made on (`--device`).
     device: Option<String>,
+    /// Whether a self person already exists on disk right before commit.
+    me_on_disk: bool,
 }
 
 /// A `PhraseCheck` as `setup voice` reports it; a field missing from the
@@ -2074,9 +2076,26 @@ pub fn voice_args(
 /// The `--spec-stdin` identity of `setup` and `setup voice`: the name
 /// (omitted when empty, so a saved one stays) and the email addresses.
 pub fn identity_spec(name: &str, emails: &[String]) -> Vec<u8> {
+    identity_spec_with_expected((!name.is_empty()).then_some(name), emails, None, None)
+}
+
+/// The `--spec-stdin` identity payload with optional expected baseline fields
+/// so edits to an existing Me fail closed if People changed Me meanwhile.
+pub(crate) fn identity_spec_with_expected(
+    name: Option<&str>,
+    emails: &[String],
+    expected_name: Option<&str>,
+    expected_emails: Option<&[String]>,
+) -> Vec<u8> {
     let mut spec = serde_json::json!({ "emails": emails });
-    if !name.is_empty() {
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
         spec["name"] = name.into();
+    }
+    if let Some(expected_name) = expected_name {
+        spec["expected_name"] = expected_name.into();
+    }
+    if let Some(expected_emails) = expected_emails {
+        spec["expected_emails"] = serde_json::json!(expected_emails);
     }
     spec.to_string().into_bytes()
 }
@@ -2217,13 +2236,54 @@ enum HelperRoute {
     Stopped,
 }
 
-/// Reads the active library's `Me` person and whether they have at least one
-/// saved voiceprint embedding owned by `Me` (even if the original reading audio
-/// was removed). If no readable `Me` exists while some profiles could not be
-/// read, returns an error so callers show unavailable instead of "not set up".
-pub(crate) fn read_me_voice_state(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MeProfileState {
+    id: broscribe_core::PersonId,
+    name: String,
+    emails: Vec<String>,
+    voice_saved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MeIdentityBaseline {
+    name: String,
+    emails: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdentitySubmission {
+    full_name: String,
+    full_emails: Vec<String>,
+    edited_name: Option<String>,
+    added_emails: Vec<String>,
+    expected_name: Option<String>,
+    expected_emails: Option<Vec<String>>,
+    me_exists: Option<bool>,
+}
+
+impl IdentitySubmission {
+    fn spec_bytes(&self, existing_me_on_disk: Option<bool>) -> Vec<u8> {
+        let existing = self.me_exists == Some(true) || existing_me_on_disk == Some(true);
+        if existing {
+            identity_spec_with_expected(
+                self.edited_name.as_deref(),
+                &self.added_emails,
+                self.expected_name.as_deref(),
+                self.expected_emails.as_deref(),
+            )
+        } else {
+            identity_spec(&self.full_name, &self.full_emails)
+        }
+    }
+}
+
+/// Reads the active library's `Me` person (identity + whether they have at
+/// least one saved voiceprint embedding owned by `Me`). If no readable `Me`
+/// exists while some profiles could not be read, returns an error so callers
+/// show unavailable instead of "not set up".
+fn read_me_profile_state(
     library: &broscribe_core::Library,
-) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+) -> broscribe_core::Result<Option<MeProfileState>> {
     let (people, skipped) = library.list_people_with_skipped()?;
     let Some(me) = people.into_iter().find(|person| person.is_self) else {
         if !skipped.is_empty() {
@@ -2234,7 +2294,22 @@ pub(crate) fn read_me_voice_state(
         return Ok(None);
     };
     let (owner, count, _) = library.voiceprint_summary(&me.id)?;
-    Ok(Some((me.id.clone(), owner == me.id && count > 0)))
+    Ok(Some(MeProfileState {
+        id: me.id.clone(),
+        name: me.name,
+        emails: me.emails,
+        voice_saved: owner == me.id && count > 0,
+    }))
+}
+
+/// Reads the active library's `Me` person and whether they have at least one
+/// saved voiceprint embedding owned by `Me` (even if the original reading audio
+/// was removed). If no readable `Me` exists while some profiles could not be
+/// read, returns an error so callers show unavailable instead of "not set up".
+pub(crate) fn read_me_voice_state(
+    library: &broscribe_core::Library,
+) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+    read_me_profile_state(library).map(|opt| opt.map(|me| (me.id, me.voice_saved)))
 }
 
 fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
@@ -2846,9 +2921,11 @@ pub struct SetupAssistant {
     profile_notice: Option<Outcome>,
 
     // Your voice
+    window: gpui::AnyWindowHandle,
     name: Entity<InputState>,
     emails: Entity<InputState>,
     saved_identity: (String, String),
+    me_identity: Option<MeIdentityBaseline>,
     identity_error: Option<IdentityError>,
     identity_save_error: Option<Outcome>,
     voice_saved: Option<bool>,
@@ -3195,12 +3272,14 @@ impl SetupAssistant {
             machine: None,
             models_expanded: false,
             profile_notice: None,
+            window: window.window_handle(),
             name,
             emails,
             saved_identity: (
                 config.setup.name.unwrap_or_default(),
                 config.setup.emails.join(", "),
             ),
+            me_identity: None,
             identity_error: None,
             identity_save_error: None,
             voice_saved: None,
@@ -5044,13 +5123,22 @@ impl SetupAssistant {
         }
         let task = cx
             .background_executor()
-            .spawn(async move { read_me_voice_state(&library) });
+            .spawn(async move { read_me_profile_state(&library) });
+        let window = self.window;
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.apply_me_exists_result(generation, result, cx);
-            })
-            .ok();
+            let mut result = Some(task.await);
+            let _ = window.update(cx, |_, window, cx| {
+                if let Some(res) = result.take() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_me_exists_result(generation, res, Some(window), cx);
+                    });
+                }
+            });
+            if let Some(res) = result.take() {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_me_exists_result(generation, res, None, cx);
+                });
+            }
         })
         .detach();
     }
@@ -5058,22 +5146,63 @@ impl SetupAssistant {
     fn apply_me_exists_result(
         &mut self,
         generation: u64,
-        result: broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>>,
+        result: broscribe_core::Result<Option<MeProfileState>>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if self.voice_generation != generation {
             return;
         }
         match result {
-            Ok(Some((_, saved))) => {
+            Ok(Some(profile)) => {
                 self.me_exists = Some(true);
-                self.voice_saved = Some(saved);
+                self.voice_saved = Some(profile.voice_saved);
                 self.voice_read_failed = false;
+                let name_clean =
+                    self.name.read(cx).value().as_ref() == self.saved_identity.0.as_str();
+                let emails_clean =
+                    self.emails.read(cx).value().as_ref() == self.saved_identity.1.as_str();
+                let next_emails_text = profile.emails.join(", ");
+                if let Some(window) = window {
+                    if name_clean {
+                        if self.saved_identity.0 != profile.name {
+                            let next = profile.name.clone();
+                            self.name
+                                .update(cx, |input, cx| input.set_value(next, window, cx));
+                        }
+                        self.saved_identity.0 = profile.name.clone();
+                    }
+                    if emails_clean {
+                        if self.saved_identity.1 != next_emails_text {
+                            let next = next_emails_text.clone();
+                            self.emails
+                                .update(cx, |input, cx| input.set_value(next, window, cx));
+                        }
+                        self.saved_identity.1 = next_emails_text;
+                    }
+                }
+                match &mut self.me_identity {
+                    Some(baseline) => {
+                        if name_clean {
+                            baseline.name = profile.name;
+                        }
+                        if emails_clean {
+                            baseline.emails = profile.emails;
+                        }
+                    }
+                    None => {
+                        self.me_identity = Some(MeIdentityBaseline {
+                            name: profile.name,
+                            emails: profile.emails,
+                        });
+                    }
+                }
             }
             Ok(None) => {
                 self.me_exists = Some(false);
                 self.voice_saved = Some(false);
                 self.voice_read_failed = false;
+                self.me_identity = None;
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "checking for Me");
@@ -5096,6 +5225,54 @@ impl SetupAssistant {
         self.identity_inputs(cx) != self.saved_identity
     }
 
+    fn identity_submission(
+        &self,
+        full_name: String,
+        full_emails: Vec<String>,
+        cx: &App,
+    ) -> IdentitySubmission {
+        let name_clean = self.name.read(cx).value().as_ref() == self.saved_identity.0.as_str();
+        let emails_clean = self.emails.read(cx).value().as_ref() == self.saved_identity.1.as_str();
+        let edited_name = (!name_clean && !full_name.is_empty()).then(|| full_name.clone());
+        let added_emails = if emails_clean {
+            Vec::new()
+        } else {
+            let fallback_baseline: Vec<String> = self
+                .saved_identity
+                .1
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let baseline_emails = self
+                .me_identity
+                .as_ref()
+                .map(|b| b.emails.as_slice())
+                .unwrap_or(&fallback_baseline);
+            full_emails
+                .iter()
+                .filter(|addr| !baseline_emails.iter().any(|b| b.eq_ignore_ascii_case(addr)))
+                .cloned()
+                .collect()
+        };
+        let expected_name = edited_name
+            .as_ref()
+            .and_then(|_| self.me_identity.as_ref().map(|b| b.name.clone()));
+        let expected_emails = (!added_emails.is_empty())
+            .then(|| self.me_identity.as_ref().map(|b| b.emails.clone()))
+            .flatten();
+        IdentitySubmission {
+            full_name,
+            full_emails,
+            edited_name,
+            added_emails,
+            expected_name,
+            expected_emails,
+            me_exists: self.me_exists,
+        }
+    }
+
     fn save_me(&mut self, cx: &mut Context<Self>) {
         let (name, emails) = match self.me_fields(cx) {
             Ok(fields) => fields,
@@ -5106,6 +5283,18 @@ impl SetupAssistant {
             }
         };
         let inputs = self.identity_inputs(cx);
+        let submission = self.identity_submission(name, emails, cx);
+        if self.me_exists == Some(true)
+            && submission.edited_name.is_none()
+            && submission.added_emails.is_empty()
+        {
+            self.identity_error = None;
+            self.identity_save_error = None;
+            self.saved_identity = inputs;
+            self.refresh_me_exists(false, cx);
+            self.skip(cx);
+            return;
+        }
         self.identity_error = None;
         self.identity_save_error = None;
         self.advancing = true;
@@ -5115,7 +5304,7 @@ impl SetupAssistant {
         let task = self.state.read(cx).cli().run_with_stdin(
             args(["setup", "--non-interactive", "--spec-stdin"]),
             ChildKind::Command,
-            identity_spec(&name, &emails),
+            submission.spec_bytes(None),
             cx.background_executor(),
         );
         cx.spawn(async move |this, cx| {
@@ -5132,9 +5321,15 @@ impl SetupAssistant {
                 match result {
                     Ok(_) => {
                         this.saved_identity = inputs;
+                        this.me_identity = None;
+                        this.refresh_me_exists(false, cx);
                         this.skip(cx);
                     }
                     Err(e) => {
+                        if e.code == "stale_person" {
+                            this.me_identity = None;
+                            this.refresh_me_exists(false, cx);
+                        }
                         this.identity_save_error = Some(Outcome::Failure(
                             Key::FeedbackAgentSaveDetails,
                             SetupCause::Command(e),
@@ -5393,6 +5588,7 @@ impl SetupAssistant {
         self.reading_feedback = None;
         self.identity_error = None;
         self.capture_error = None;
+        let submission = self.identity_submission(me.0, me.1, cx);
         // Recording 1's own device, whatever the picker shows now.
         let device = self.passage_device.clone();
         let prep = async move {
@@ -5413,6 +5609,7 @@ impl SetupAssistant {
             }
             let prepared = library.write(|_| {
                 let before = enrollment_ids(&library)?;
+                let me_on_disk = library.self_person()?.is_some();
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
@@ -5420,20 +5617,21 @@ impl SetupAssistant {
                     config.setup.voice_session = Some(token.clone());
                     Ok(())
                 })?;
-                Ok(Some(before))
+                Ok(Some((before, me_on_disk)))
             });
             match prepared {
                 Ok(None) => {
                     remove_dir(&dir);
                     Err(SetupCause::Label(Key::SetupCanceled))
                 }
-                Ok(Some(before)) => Ok(PreparedVoice {
+                Ok(Some((before, me_on_disk))) => Ok(PreparedVoice {
                     dir,
                     passage: passage_path,
                     confirm: confirmation.is_some().then_some(confirm_path),
                     before,
                     reading: passage,
                     device,
+                    me_on_disk,
                 }),
                 Err(e) => {
                     remove_dir(&dir);
@@ -5463,7 +5661,7 @@ impl SetupAssistant {
             let abandoned_dir = prepared.as_ref().ok().map(|p| p.dir.clone());
             if this
                 .update(cx, |this, cx| {
-                    this.voice_prepared(generation, session, me, prepared, cx)
+                    this.voice_prepared(generation, session, submission, prepared, cx)
                 })
                 .is_err()
                 && let Some(dir) = abandoned_dir
@@ -5479,7 +5677,7 @@ impl SetupAssistant {
         &mut self,
         generation: u64,
         session: String,
-        me: (String, Vec<String>),
+        submission: IdentitySubmission,
         prepared: Result<PreparedVoice, SetupCause>,
         cx: &mut Context<Self>,
     ) {
@@ -5494,6 +5692,7 @@ impl SetupAssistant {
             before,
             reading,
             device,
+            me_on_disk,
         } = match prepared {
             Ok(p) => p,
             Err(e) => {
@@ -5531,12 +5730,11 @@ impl SetupAssistant {
             // Only a submission with the phrase can come back inconclusive.
             job.reading = confirm.is_some().then_some(reading);
         }
-        // The Name / Email validated at submission, saved or not: the child
-        // upserts Me under its commit lock, so a first enrollment never
-        // fails for lack of it.
-        let (name, emails) = me;
+        // The Name / Email validated at submission, saved or not: for first
+        // enrollment the child receives the full identity; for an existing Me
+        // untouched fields are omitted and edits carry their baseline fence.
         let a = voice_args(&passage, confirm.as_deref(), &session, device);
-        let spec = identity_spec(&name, &emails);
+        let spec = submission.spec_bytes(Some(me_on_disk));
         let (over, ended) = run_end();
         let job = self.voice_job.as_mut().expect("prepared voice job");
         job.ended = Some(ended);
@@ -5591,9 +5789,16 @@ impl SetupAssistant {
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
             self.state.update(cx, crate::state::AppState::kick_jobs);
             self.saved_identity = self.identity_inputs(cx);
+            self.me_identity = None;
             let task = mark_step(&self.state, Step::Voice.id(), cx);
             self.report(task, cx);
             self.load_me_exists(cx);
+        } else if matches!(
+            &outcome,
+            VoiceOutcome::Failed(_, SetupCause::Command(e)) if e.code == "stale_person"
+        ) {
+            self.me_identity = None;
+            self.refresh_me_exists(false, cx);
         }
         self.voice_outcome = Some(outcome);
         self.sync_passage_language_from_config(cx);
@@ -15233,7 +15438,7 @@ mod tests {
         // Out-of-order generation reply is ignored.
         view.update(visual, |this, cx| {
             let stale_gen = this.voice_generation.wrapping_sub(1);
-            this.apply_me_exists_result(stale_gen, Ok(None), cx);
+            this.apply_me_exists_result(stale_gen, Ok(None), None, cx);
             assert_eq!(this.voice_saved, Some(true));
         });
 
@@ -15266,5 +15471,244 @@ mod tests {
                 i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
             );
         });
+    }
+
+    #[gpui::test]
+    fn re_enrollment_seeds_clean_fields_from_self_person_and_fences_conflicting_edits(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::Person;
+
+        let dir = tempfile::tempdir().unwrap();
+        type SpecRecord = (Vec<String>, Value);
+        let seen_specs: Arc<Mutex<Vec<SpecRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_specs);
+        let mut config = Config::default();
+        config.setup.name = Some("Old Setup Name".into());
+        config.setup.emails = vec!["old@example.org".into()];
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let mut me = Person::new(lib.new_person_id(), "People Renamed");
+        me.is_self = true;
+        me.emails = vec!["new@example.org".into()];
+        lib.write(|tx| tx.save_person(&me)).unwrap();
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, config, lib.clone(), move |req, _| {
+                    let args: Vec<String> = req
+                        .args
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    if args.iter().any(|a| a == "--spec-stdin") {
+                        let parsed: Value = serde_json::from_slice(req.stdin.unwrap_or_default())
+                            .unwrap_or(Value::Null);
+                        seen_bg.lock().unwrap().push((args.clone(), parsed));
+                        if args.iter().any(|a| a == "voice") {
+                            return Ok(serde_json::json!({
+                                "committed": true,
+                                "person_id": "p-me",
+                                "model": "synthetic",
+                                "voiceprints": 3,
+                                "checks": { "warnings": [] }
+                            }));
+                        }
+                        return Ok(serde_json::json!({}));
+                    }
+                    if args.iter().any(|a| a == "--show-passage") {
+                        return Ok(serde_json::json!({
+                            "lang": "en",
+                            "passage": "Synthetic passage",
+                            "confirmation_phrase": "Synthetic phrase"
+                        }));
+                    }
+                    Ok(serde_json::json!({}))
+                }),
+                cx,
+            )
+        });
+        cx.update(crate::ui::theme::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // Clean fields must show the current self person from People, not stale config.setup.
+        window
+            .read_with(visual, |this, cx| {
+                assert_eq!(this.name.read(cx).value().as_ref(), "People Renamed");
+                assert_eq!(this.emails.read(cx).value().as_ref(), "new@example.org");
+                assert!(!this.identity_dirty(cx));
+            })
+            .unwrap();
+
+        // Redoing voice reading without touching Name/Emails omits untouched fields.
+        let clip = Clip {
+            samples: vec![0.1; 16_000 * 12],
+            sample_rate: 16_000,
+            clipped: 0,
+        };
+        window
+            .update(visual, |this, _, cx| {
+                this.submit_voice(
+                    clip.clone(),
+                    None,
+                    ("People Renamed".into(), vec!["new@example.org".into()]),
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (args, spec) = specs.last().expect("voice spec sent");
+            assert!(args.iter().any(|a| a == "voice"));
+            assert!(
+                spec.get("name").is_none(),
+                "untouched name must be omitted: {spec}"
+            );
+            assert_eq!(
+                spec["emails"],
+                serde_json::json!([]),
+                "untouched emails must be omitted: {spec}"
+            );
+            assert!(spec.get("expected_name").is_none());
+            assert!(spec.get("expected_emails").is_none());
+        }
+
+        // Adding a new email without touching Name sends only the addition + expected_emails.
+        window
+            .update(visual, |this, window, cx| {
+                this.emails.update(cx, |input, cx| {
+                    input.set_value("new@example.org, work@example.org", window, cx)
+                });
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (_, spec) = specs.last().expect("save_me spec sent");
+            assert!(
+                spec.get("name").is_none(),
+                "clean name must stay omitted: {spec}"
+            );
+            assert_eq!(spec["emails"], serde_json::json!(["work@example.org"]));
+            assert_eq!(
+                spec["expected_emails"],
+                serde_json::json!(["new@example.org"])
+            );
+        }
+
+        // Editing Name sends expected_name so a concurrent People rename is fenced at commit.
+        window
+            .update(visual, |this, window, cx| {
+                this.go_to(Step::Voice, cx);
+                this.name
+                    .update(cx, |input, cx| input.set_value("Setup Edited", window, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |this, _, cx| {
+                // Dirty name survives a People refresh while clean emails refresh.
+                let mut edited = lib.self_person().unwrap().unwrap();
+                edited.name = "Concurrent People Name".into();
+                edited.emails = vec!["concurrent@example.org".into()];
+                lib.write(|tx| tx.save_person(&edited)).unwrap();
+                this.refresh_me_exists(false, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, cx| {
+                assert_eq!(this.name.read(cx).value().as_ref(), "Setup Edited");
+                assert_eq!(
+                    this.emails.read(cx).value().as_ref(),
+                    "concurrent@example.org"
+                );
+            })
+            .unwrap();
+        window
+            .update(visual, |this, _, cx| this.save_me(cx))
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (_, spec) = specs.last().expect("fenced name spec sent");
+            assert_eq!(spec["name"], serde_json::json!("Setup Edited"));
+            assert_eq!(spec["expected_name"], serde_json::json!("People Renamed"));
+            assert_eq!(spec["emails"], serde_json::json!([]));
+        }
+
+        // First enrollment (no Me person exists) sends the full identity without expected_* fences.
+        let dir2 = tempfile::tempdir().unwrap();
+        let first_specs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let first_bg = Arc::clone(&first_specs);
+        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let lib2 = Library::open(dir2.path().join("lib")).unwrap();
+        let state2 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths2,
+                    Config::default(),
+                    lib2,
+                    move |req, _| {
+                        if req.args.iter().any(|a| a == "--spec-stdin") {
+                            first_bg.lock().unwrap().push(
+                                serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap(),
+                            );
+                            return Ok(serde_json::json!({
+                                "committed": true,
+                                "person_id": "p-new",
+                                "model": "synthetic",
+                                "voiceprints": 3,
+                                "checks": { "warnings": [] }
+                            }));
+                        }
+                        Ok(serde_json::json!({}))
+                    },
+                ),
+                cx,
+            )
+        });
+        let window2 = cx
+            .add_window(|window, cx| SetupAssistant::new(state2.clone(), fake_deps(), window, cx));
+        let visual2 = &mut gpui::VisualTestContext::from_window(window2.into(), cx);
+        window2
+            .update(visual2, |this, window, cx| {
+                this.go_to(Step::Voice, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+                this.name
+                    .update(cx, |i, cx| i.set_value("First User", window, cx));
+                this.emails
+                    .update(cx, |i, cx| i.set_value("first@example.org", window, cx));
+            })
+            .unwrap();
+        visual2.run_until_parked();
+        window2
+            .update(visual2, |this, _, cx| {
+                this.submit_voice(
+                    clip,
+                    None,
+                    ("First User".into(), vec!["first@example.org".into()]),
+                    cx,
+                );
+            })
+            .unwrap();
+        visual2.run_until_parked();
+        let sent = first_specs.lock().unwrap();
+        let spec = sent.last().expect("first enrollment spec");
+        assert_eq!(spec["name"], serde_json::json!("First User"));
+        assert_eq!(spec["emails"], serde_json::json!(["first@example.org"]));
+        assert!(spec.get("expected_name").is_none());
+        assert!(spec.get("expected_emails").is_none());
     }
 }

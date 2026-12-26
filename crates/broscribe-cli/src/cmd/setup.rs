@@ -435,6 +435,29 @@ fn add_emails(person: &mut Person, emails: &[String]) -> bool {
     changed
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MeExpectation<'a> {
+    pub name: Option<&'a str>,
+    pub emails: Option<&'a [String]>,
+}
+
+fn emails_match(current: &[String], expected: &[String]) -> bool {
+    let fold_set = |list: &[String]| {
+        list.iter()
+            .map(|e| fold(e))
+            .filter(|e| !e.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    fold_set(current) == fold_set(expected)
+}
+
+fn stale_me_error() -> Error {
+    Error::Service {
+        code: "stale_person",
+        message: "your profile changed in People while Setup was open; review the updated details and try again".into(),
+    }
+}
+
 /// Creates or updates the Me person: the existing self person, else the
 /// person matching one of the e-mails or the name, else a new one. A name
 /// [`admit_me_name`] refuses changes nothing, nor does a misplaced voice file
@@ -446,9 +469,38 @@ pub(super) fn upsert_me(
     emails: &[String],
     enroll: bool,
 ) -> Result<(Person, bool)> {
+    upsert_me_checked(tx, index, name, emails, None, enroll)
+}
+
+/// [`upsert_me`] with optional baseline expectations on the existing self
+/// person, fencing conflicting Setup edits against concurrent People edits.
+pub(super) fn upsert_me_checked(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    name: Option<&str>,
+    emails: &[String],
+    expect: Option<MeExpectation<'_>>,
+    enroll: bool,
+) -> Result<(Person, bool)> {
     let name = admit_me_name(name)?;
     let lib = tx.library().clone();
     let mut found = lib.self_person()?;
+    if let Some(expect) = expect {
+        if name.is_some()
+            && let Some(expected_name) = expect.name
+            && found.as_ref().is_none_or(|p| p.name != expected_name)
+        {
+            return Err(stale_me_error());
+        }
+        if !emails.is_empty()
+            && let Some(expected_emails) = expect.emails
+            && found
+                .as_ref()
+                .is_none_or(|p| !emails_match(&p.emails, expected_emails))
+        {
+            return Err(stale_me_error());
+        }
+    }
     if found.is_none() {
         for e in emails {
             if let Some(p) = lib.find_person_by_email(e)? {
@@ -1118,10 +1170,17 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // 4. Your voice: the Me person.
     let mut self_present = false;
     if name.is_some() || !a.emails.is_empty() {
+        let expect =
+            (a.expected_name.is_some() || a.expected_emails.is_some()).then_some(MeExpectation {
+                name: a.expected_name.as_deref(),
+                emails: a.expected_emails.as_deref(),
+            });
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
-            |tx, index| upsert_me(tx, index, name, &a.emails, a.enroll_me.is_some()),
+            |tx, index| {
+                upsert_me_checked(tx, index, name, &a.emails, expect, a.enroll_me.is_some())
+            },
         )?;
         self_present = true;
         config = Config::update(&data_dir, |c| {
@@ -1574,5 +1633,88 @@ mod seed_tests {
             lib.write(|tx| Index::repair_pending(tx).map(drop)).unwrap();
             assert!(shows(new));
         }
+    }
+
+    #[test]
+    fn upsert_me_checked_fences_conflicting_edits_and_preserves_untouched_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let mut me = Person::new(lib.new_person_id(), "Jordan Current");
+        me.is_self = true;
+        me.emails = vec!["current@example.test".into()];
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&me)?;
+            index.upsert_person(tx, &me)
+        })
+        .unwrap();
+
+        // Untouched name & emails leave the existing self person untouched.
+        let (unchanged, created) = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(tx, index, None, &[], None, false)
+        })
+        .unwrap();
+        assert!(!created);
+        assert_eq!(unchanged.name, "Jordan Current");
+        assert_eq!(unchanged.emails, ["current@example.test"]);
+
+        // Conflicting name edit is rejected with stale_person without overwriting.
+        let err = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                Some("Jordan Setup"),
+                &[],
+                Some(MeExpectation {
+                    name: Some("Jordan Stale"),
+                    emails: None,
+                }),
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "stale_person");
+        assert_eq!(lib.self_person().unwrap().unwrap().name, "Jordan Current");
+
+        // Conflicting email addition is rejected when baseline emails changed.
+        let err = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                None,
+                &["added@example.test".into()],
+                Some(MeExpectation {
+                    name: None,
+                    emails: Some(&["old@example.test".into()]),
+                }),
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "stale_person");
+        assert_eq!(
+            lib.self_person().unwrap().unwrap().emails,
+            ["current@example.test"]
+        );
+
+        // Matching baseline allows an explicit email addition without changing name.
+        let (updated, _) = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                None,
+                &["added@example.test".into()],
+                Some(MeExpectation {
+                    name: None,
+                    emails: Some(&["current@example.test".into()]),
+                }),
+                false,
+            )
+        })
+        .unwrap();
+        assert_eq!(updated.name, "Jordan Current");
+        assert_eq!(
+            updated.emails,
+            ["current@example.test", "added@example.test"]
+        );
     }
 }

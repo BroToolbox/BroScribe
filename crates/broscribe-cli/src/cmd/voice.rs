@@ -81,7 +81,7 @@ use broscribe_platform::ProcessProbe;
 use broscribe_platform_native::ipc::CancelToken;
 use serde_json::{Value, json};
 
-use super::setup::{admit_me_name, mark, remember_me, upsert_me};
+use super::setup::{MeExpectation, admit_me_name, mark, remember_me, upsert_me_checked};
 use super::{meeting_id, speaker_id};
 use crate::Ctx;
 use crate::args::parse_range;
@@ -690,8 +690,24 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
     let lib = ctx.create_library(&config)?;
     let name = me_name(&lib, &config, a.name.as_deref())?;
     let name = name.as_deref();
+    let expect =
+        (a.expected_name.is_some() || a.expected_emails.is_some()).then_some(MeExpectation {
+            name: a.expected_name.as_deref(),
+            emails: a.expected_emails.as_deref(),
+        });
     if let (Some(from), Some(speaker)) = (a.from.as_deref(), a.speaker.as_deref()) {
-        return voice_from_meeting(ctx, &lib, &config, from, speaker, name, &a.emails);
+        return voice_from_meeting(
+            ctx,
+            &lib,
+            &config,
+            from,
+            speaker,
+            MeIdentityPatch {
+                name,
+                emails: &a.emails,
+                expect,
+            },
+        );
     }
 
     let seconds = check_seconds(a.seconds, MAX_PASSAGE_S)?;
@@ -776,6 +792,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
             session: a.session.as_deref(),
             name,
             emails: &a.emails,
+            expect,
         },
     )?;
     drop(private);
@@ -1019,6 +1036,7 @@ struct EnrollInput<'a> {
     session: Option<&'a str>,
     name: Option<&'a str>,
     emails: &'a [String],
+    expect: Option<MeExpectation<'a>>,
 }
 
 /// The confirmation's audio checks without `short_speech`, which judges a
@@ -1208,7 +1226,7 @@ fn enroll_passage(
         {
             return Ok(None);
         }
-        let (me, _) = upsert_me(tx, index, input.name, input.emails, true)?;
+        let (me, _) = upsert_me_checked(tx, index, input.name, input.emails, input.expect, true)?;
         let person_dir = tx.library().person_dir(&me.id);
         // Redo: earlier passage enrollments and kept passages go.
         let before = tx.library().load_own_voiceprints(&me.id)?;
@@ -1355,6 +1373,12 @@ pub(crate) fn remove_enrollment_files(person_dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+struct MeIdentityPatch<'a> {
+    name: Option<&'a str>,
+    emails: &'a [String],
+    expect: Option<MeExpectation<'a>>,
+}
+
 /// `--from <meeting> --speaker S#`: names that speaker as Me (confirmation
 /// samples from the recording, else the centroid), like `speakers name`.
 fn voice_from_meeting(
@@ -1363,8 +1387,7 @@ fn voice_from_meeting(
     config: &Config,
     meeting: &str,
     speaker: &str,
-    name: Option<&str>,
-    emails: &[String],
+    me_patch: MeIdentityPatch<'_>,
 ) -> Result<()> {
     let mid = meeting_id(meeting)?;
     let sid = speaker_id(speaker)?;
@@ -1382,10 +1405,17 @@ fn voice_from_meeting(
         }
         ops::check_confirmation_samples(&saved, kept, &samples)?;
         ops::check_replaced_owners(tx.library(), &saved, sid)?;
-        let (me, _) = upsert_me(tx, index, name, emails, true)?;
+        let (me, _) = upsert_me_checked(
+            tx,
+            index,
+            me_patch.name,
+            me_patch.emails,
+            me_patch.expect,
+            true,
+        )?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {
-            remember_me(config, name, emails);
+            remember_me(config, me_patch.name, me_patch.emails);
             mark(config, "voice");
             Ok(())
         })?;
