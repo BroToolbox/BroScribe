@@ -10,7 +10,7 @@ use broscribe_core::config::Config;
 use broscribe_core::export::{self, ExportDoc, ExportFormat, ExportSection};
 use broscribe_core::index::{
     ActionItem, ActionQuery, ActionSource, CursorRequest, DecisionQuery, GeneratedHit,
-    GeneratedKind, Index, MAX_PAGE_SIZE, Page, PageCursor, SearchQuery,
+    GeneratedKind, Index, IndexRevision, MAX_PAGE_SIZE, Page, PageCursor, SearchQuery,
 };
 use broscribe_core::ops;
 use broscribe_core::render;
@@ -91,13 +91,30 @@ pub(crate) fn page_value<T>(
         .into_iter()
         .map(row)
         .collect::<Result<Vec<_>>>()?;
+    Ok(rows_value(
+        key,
+        rows,
+        Some(&page.revision),
+        page.next_cursor.as_ref(),
+    ))
+}
+
+/// Unpaged reads omit both paging fields, even when the list is empty.
+pub(crate) fn rows_value(
+    key: &str,
+    rows: Vec<Value>,
+    revision: Option<&IndexRevision>,
+    next_cursor: Option<&PageCursor>,
+) -> Value {
     let mut value = serde_json::Map::new();
     value.insert(key.to_owned(), Value::Array(rows));
-    value.insert("revision".into(), json!(page.revision));
-    if let Some(cursor) = page.next_cursor {
+    if let Some(revision) = revision {
+        value.insert("revision".into(), json!(revision));
+    }
+    if let Some(cursor) = next_cursor {
         value.insert("next_cursor".into(), json!(cursor));
     }
-    Ok(Value::Object(value))
+    Value::Object(value)
 }
 
 /// The slice of a transcript's segments the CLI or MCP asked for.
