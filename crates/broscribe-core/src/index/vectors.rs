@@ -202,17 +202,75 @@ impl VectorCache {
         }
     }
 
-    /// Checks which of `hashes` are already present for `model` without
-    /// creating or initializing an absent, zero-byte, empty, or corrupt cache.
-    pub fn present_if_initialized<'a>(
+    /// Checks which of `hashes` are already present for `model` using a short
+    /// read-only connection without taking `<library>/.lock`, creating files,
+    /// migrating schema versions, or replaying rollback journals. Returns an
+    /// empty set when the cache is absent, empty, corrupt, incomplete, or needs
+    /// recovery, leaving repair to the locked write path.
+    pub fn present_readonly<'a>(
         lib_root: &Path,
         model: &str,
         hashes: impl IntoIterator<Item = &'a str>,
     ) -> Result<HashSet<String>> {
-        match Self::open_if_initialized(lib_root)? {
-            Some(cache) => cache.present(model, hashes),
-            None => Ok(HashSet::new()),
+        let mut hashes = hashes.into_iter().peekable();
+        if hashes.peek().is_none() {
+            return Ok(HashSet::new());
         }
+        let path = Self::path(lib_root);
+        let len = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => return Ok(HashSet::new()),
+        };
+        if len == 0 {
+            return Ok(HashSet::new());
+        }
+        let conn = match Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(conn) => conn,
+            Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => {
+                return Ok(HashSet::new());
+            }
+            Err(e) => return Err(db(e)),
+        };
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+        let version = match meta_get(&conn, "schema_version") {
+            Ok(v) => v,
+            Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => {
+                return Ok(HashSet::new());
+            }
+            Err(e) => return Err(db(e)),
+        };
+        let compatible = matches!(
+            version.as_deref().and_then(|v| v.parse::<u32>().ok()),
+            Some(CACHE_SCHEMA_VERSION | LEGACY_F32_SCHEMA_VERSION)
+        );
+        if !compatible {
+            return Ok(HashSet::new());
+        }
+        let mut stmt =
+            match conn.prepare("SELECT 1 FROM vectors WHERE model = ?1 AND text_sha256 = ?2") {
+                Ok(stmt) => stmt,
+                Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => {
+                    return Ok(HashSet::new());
+                }
+                Err(e) => return Err(db(e)),
+            };
+        let mut out = HashSet::new();
+        for h in hashes {
+            match stmt.exists(params![model, h]) {
+                Ok(true) => {
+                    out.insert(h.to_owned());
+                }
+                Ok(false) => {}
+                Err(e) if is_readonly_recovery(&e) || is_ignorable_readonly_error(&e) => {
+                    return Ok(HashSet::new());
+                }
+                Err(e) => return Err(db(e)),
+            }
+        }
+        Ok(out)
     }
 
     /// Which of `hashes` have a vector for `model`.
@@ -3443,5 +3501,143 @@ mod tests {
                 "non-Windows errno {code} must never trigger Windows rename deferral"
             );
         }
+    }
+
+    #[test]
+    fn present_readonly_never_creates_migrates_or_deletes_cache() {
+        // 1. Absent cache: returns empty and creates neither `.index/` nor file.
+        let bare = tempfile::tempdir().unwrap();
+        assert!(
+            VectorCache::present_readonly(bare.path(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!VectorCache::path(bare.path()).exists());
+        assert!(!bare.path().join(paths::INDEX_DIR).exists());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let path = VectorCache::path(lib.root());
+        assert!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!path.exists());
+
+        // 2. Zero-byte file: returns empty and stays zero bytes.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        // 3. Corrupt database + rollback journal: returns empty and leaves both untouched.
+        let journal = journal_path_for(&path);
+        fs::write(&path, b"corrupt vectors bytes").unwrap();
+        fs::write(&journal, b"journal bytes").unwrap();
+        assert!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"corrupt vectors bytes");
+        assert_eq!(fs::read(&journal).unwrap(), b"journal bytes");
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&journal).unwrap();
+
+        // 4. Incompatible schema version: returns empty and never drops tables.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(DDL).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '99')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', 'h1', 2, X'0000803F00000000')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let conn =
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(
+                meta_get(&conn, "schema_version").unwrap().as_deref(),
+                Some("99")
+            );
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM vectors", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        fs::remove_file(&path).unwrap();
+
+        // 5. Legacy v1 cache: reads present hashes without migrating schema_version to 2.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(DDL).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vectors(model, text_sha256, dim, vector) VALUES ('m', 'h1', 2, X'0000803F00000000')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1", "h2"]).unwrap(),
+            HashSet::from(["h1".to_owned()])
+        );
+        {
+            let conn =
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(
+                meta_get(&conn, "schema_version").unwrap().as_deref(),
+                Some("1")
+            );
+        }
+        fs::remove_file(&path).unwrap();
+
+        // 6. Legacy v1 cache missing `vectors` table: returns empty conservatively.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '1');",
+            )
+            .unwrap();
+        }
+        assert!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1"])
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_file(&path).unwrap();
+
+        // 7. Current v2 cache: returns exact present hashes.
+        lib.write(|tx| {
+            let mut cache = VectorCache::open(tx.root())?;
+            cache.insert(tx, "m", &[("h1".into(), vec![1.0, 0.0])])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            VectorCache::present_readonly(lib.root(), "m", ["h1", "h2"]).unwrap(),
+            HashSet::from(["h1".to_owned()])
+        );
     }
 }

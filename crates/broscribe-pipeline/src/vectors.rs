@@ -454,9 +454,9 @@ fn embed_pending(
         if batch_meta.is_empty() {
             break;
         }
-        // Re-check live cache presence without initializing a zero-byte or
-        // corrupt file before `open_for_batch` sees the first accepted batch.
-        let present = VectorCache::present_if_initialized(
+        // Re-check live cache presence read-only outside `<library>/.lock`,
+        // leaving creation, migration, and corrupt-DB repair to the locked write.
+        let present = VectorCache::present_readonly(
             lib.root(),
             &model,
             batch_meta.iter().map(|(_, h)| h.as_str()),
