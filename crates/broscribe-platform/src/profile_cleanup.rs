@@ -601,6 +601,42 @@ pub struct Cleanup {
     pub kept: Vec<PathBuf>,
 }
 
+fn is_ownership_record(path: &Path, ignore_case: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let index_db = Path::new(paths::INDEX_DB)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("broscribe.sqlite");
+    let records = [
+        ".verified",
+        MODEL_PARTIAL_RECORD,
+        paths::MEETING_JSON,
+        paths::MEETING_MD,
+        index_db,
+        ".broscribe-profile",
+        ".broscribe-profile-location",
+    ];
+    records
+        .iter()
+        .any(|record| name == *record || (ignore_case && name.eq_ignore_ascii_case(record)))
+}
+
+/// Orders deletions so payloads and trees go first (deepest first), ownership
+/// records stay on disk until every dependent file they identify is gone
+/// (deepest first), and empty directories are removed last (deepest first).
+fn sort_cleanup_tasks(tasks: &mut [(PathBuf, Task)], ignore_case: bool) {
+    tasks.sort_by_key(|(path, task)| {
+        let tier = match task {
+            Task::EmptyDir => 2u8,
+            Task::File { .. } if is_ownership_record(path, ignore_case) => 1u8,
+            _ => 0u8,
+        };
+        (tier, std::cmp::Reverse(path.components().count()))
+    });
+}
+
 /// Plan every removal before deleting anything. Unknown entries are left
 /// untouched. The caller handles profile identity, overlap and admission.
 pub fn clean(
@@ -612,8 +648,7 @@ pub fn clean(
 ) -> Result<Cleanup> {
     let mut plan = plan_cleanup(root, &SHAPES[kind], skip, kind == "run", ignore_case)?;
     if apply {
-        plan.1
-            .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        sort_cleanup_tasks(&mut plan.1, ignore_case);
     }
     finish_cleanup(root, plan, apply)
 }
@@ -723,18 +758,7 @@ pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
     }
     // Keep ownership records until their payloads are gone, including when
     // a locked file causes removal to be retried.
-    plan.1.sort_by_key(|(path, task)| match task {
-        Task::EmptyDir => (2, std::cmp::Reverse(path.components().count())),
-        Task::File { .. }
-            if matches!(
-                path.file_name().and_then(|name| name.to_str()),
-                Some(".verified" | MODEL_PARTIAL_RECORD)
-            ) =>
-        {
-            (1, std::cmp::Reverse(0))
-        }
-        _ => (0, std::cmp::Reverse(0)),
-    });
+    sort_cleanup_tasks(&mut plan.1, cfg!(windows));
     finish_cleanup(root, plan, true).map(|report| (has_files, report))
 }
 
@@ -1940,5 +1964,127 @@ mod parity {
             expected,
             "regenerate with BROSCRIBE_REFRESH_CLEANUP_CASES=1 cargo test -p broscribe-platform windows_cleanup_fixture_matches_rust"
         );
+    }
+
+    #[test]
+    fn bulk_cleanup_deletes_payloads_before_ownership_records_so_retries_keep_proving_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Library meeting with `meeting.json`, `meeting.md`, `audio.m4a`,
+        //    `roster.json`, and an unknown user file.
+        let lib_root = dir.path().join("library");
+        let lib = broscribe_core::Library::open(&lib_root).unwrap();
+        let meeting_dir = lib_root.join("2026/04/m-000001");
+        std::fs::create_dir_all(&meeting_dir).unwrap();
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            broscribe_core::MeetingId::parse("m-000001").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            chrono::Utc::now().fixed_offset(),
+        );
+        meeting.recording = Some(broscribe_core::schema::Recording {
+            state: broscribe_core::schema::RecordingState::Available,
+            handling: broscribe_core::schema::Handling::Copy,
+            path: PathBuf::from("audio.m4a"),
+            original_path: None,
+            sha256: "ab".repeat(32),
+            bytes: 15,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: None,
+            delete_after: None,
+        });
+        broscribe_core::fsutil::write_json_atomic(&meeting_dir.join(paths::MEETING_JSON), &meeting)
+            .unwrap();
+        let md = broscribe_core::render::render_meeting_md(
+            &meeting,
+            &broscribe_core::render::PeopleLookup::default(),
+        )
+        .unwrap();
+        std::fs::write(meeting_dir.join(paths::MEETING_MD), md).unwrap();
+        std::fs::write(meeting_dir.join("audio.m4a"), b"synthetic audio").unwrap();
+        std::fs::write(meeting_dir.join("roster.json"), b"{}").unwrap();
+        std::fs::write(meeting_dir.join("user-notes.txt"), b"keep me").unwrap();
+        drop(lib);
+
+        let mut plan = plan_cleanup(&lib_root, &SHAPES["library"], &[], false, false).unwrap();
+        sort_cleanup_tasks(&mut plan.1, false);
+        let pos = |suffix: &str| {
+            plan.1
+                .iter()
+                .position(|(p, _)| p.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing task for {suffix}"))
+        };
+        assert!(pos("audio.m4a") < pos(paths::MEETING_JSON));
+        assert!(pos("audio.m4a") < pos(paths::MEETING_MD));
+        assert!(pos("roster.json") < pos(paths::MEETING_JSON));
+        assert!(pos(paths::MEETING_JSON) < pos("m-000001"));
+
+        // Simulate failure right at `audio.m4a` (before tier-1 records run):
+        // executing tasks prior to `audio.m4a` leaves `meeting.json` intact so
+        // a fresh `clean()` retry still proves ownership of `audio.m4a` and
+        // deletes it while leaving `user-notes.txt` untouched.
+        let audio_idx = pos("audio.m4a");
+        finish_cleanup(
+            &lib_root,
+            (Cleanup::default(), plan.1[..audio_idx].to_vec()),
+            true,
+        )
+        .unwrap();
+        assert!(meeting_dir.join(paths::MEETING_JSON).is_file());
+        assert!(meeting_dir.join("audio.m4a").is_file());
+
+        let retried = clean(&lib_root, "library", true, &[], false).unwrap();
+        assert!(retried.changed);
+        assert!(!meeting_dir.join("audio.m4a").exists());
+        assert!(!meeting_dir.join(paths::MEETING_JSON).exists());
+        assert!(!meeting_dir.join(paths::MEETING_MD).exists());
+        assert!(meeting_dir.join("user-notes.txt").is_file());
+
+        // 2. Bulk profile data cleanup with a verified model directory:
+        //    payload (`weights.bin`) must come before `.verified` and
+        //    `.broscribe-profile`, so an interrupted payload removal still
+        //    proves model ownership on a fresh retry.
+        let data_root = dir.path().join("data");
+        let model_dir = data_root.join("models/synth-model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(data_root.join(".broscribe-profile"), b"{}").unwrap();
+        std::fs::write(model_dir.join("weights.bin"), b"synthetic weights").unwrap();
+        std::fs::write(
+            model_dir.join(".verified"),
+            serde_json::to_vec(&json!({
+                "id": "synth-model",
+                "files": [{ "path": "weights.bin" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut data_plan = plan_cleanup(&data_root, &SHAPES["data"], &[], false, false).unwrap();
+        sort_cleanup_tasks(&mut data_plan.1, false);
+        let dpos = |suffix: &str| {
+            data_plan
+                .1
+                .iter()
+                .position(|(p, _)| p.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing data task for {suffix}"))
+        };
+        assert!(dpos("weights.bin") < dpos(".verified"));
+        assert!(dpos("weights.bin") < dpos(".broscribe-profile"));
+        assert!(dpos(".verified") < dpos("synth-model"));
+
+        let weights_idx = dpos("weights.bin");
+        finish_cleanup(
+            &data_root,
+            (Cleanup::default(), data_plan.1[..weights_idx].to_vec()),
+            true,
+        )
+        .unwrap();
+        assert!(model_dir.join(".verified").is_file());
+        assert!(model_dir.join("weights.bin").is_file());
+
+        let retried_data = clean(&data_root, "data", true, &[], false).unwrap();
+        assert!(retried_data.changed);
+        assert!(!model_dir.exists());
+        assert!(!data_root.exists());
     }
 }

@@ -253,6 +253,43 @@ try {
     throw 'Foreign audio-looking files were not kept and reported'
   }
 
+  # Verified model cleanup must delete payloads before `.verified` / `.entries.json`
+  # so a locked payload failure preserves ownership records for a fresh retry.
+  $modelProfile = Join-Path $temp 'model-order-profile'
+  $modelDir = Join-Path $modelProfile 'models/synth-model'
+  [void][IO.Directory]::CreateDirectory($modelDir)
+  $payloadFile = Join-Path $modelDir 'z-weights.bin'
+  $verifiedFile = Join-Path $modelDir '.verified'
+  [IO.File]::WriteAllText($payloadFile, 'synthetic weights')
+  [IO.File]::WriteAllText($verifiedFile, '{"id":"synth-model","files":[{"path":"z-weights.bin"}]}')
+  $kept = [Collections.Generic.List[string]]::new()
+  $keptParents = [Collections.Generic.List[string]]::new()
+  $planTasks = [Collections.Generic.List[object]]::new()
+  Plan-Owned $modelProfile $shapes.data '' @() $planTasks
+  $orderedTasks = @($planTasks | Sort-Object `
+    { Get-TaskTier $_ }, `
+    { -($_.path.Split([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Length) })
+  $payloadIdx = [Array]::FindIndex($orderedTasks, [Predicate[object]]{ param($t) $t.path -ceq $payloadFile })
+  $verifiedIdx = [Array]::FindIndex($orderedTasks, [Predicate[object]]{ param($t) $t.path -ceq $verifiedFile })
+  if ($payloadIdx -lt 0 -or $verifiedIdx -lt 0 -or $payloadIdx -ge $verifiedIdx) {
+    throw "Model payload ($payloadIdx) was not ordered before .verified ($verifiedIdx)"
+  }
+  if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    $lock = [IO.File]::Open($payloadFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $failed = $false
+    try {
+      try { Remove-Owned $modelProfile 'data' @() } catch { $failed = $true }
+    } finally { $lock.Dispose() }
+    if (!$failed) { throw 'Locked model payload did not fail removal' }
+    if (!(Test-Path -LiteralPath $verifiedFile)) {
+      throw '.verified was deleted before the locked model payload'
+    }
+  }
+  Remove-Owned $modelProfile 'data' @()
+  if (Test-Path -LiteralPath $modelProfile) {
+    throw 'Retry after unlocking model payload did not remove the model folder'
+  }
+
   $outside = Join-Path $temp 'outside-journal'
   [void][IO.Directory]::CreateDirectory($outside)
   $linkProfile = Join-Path $temp 'linked-profile'

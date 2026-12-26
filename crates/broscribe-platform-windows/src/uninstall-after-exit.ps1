@@ -573,6 +573,20 @@ function Clear-ModelMoves($folder, $tasks) {
   }
 }
 
+function Get-TaskTier($task) {
+  if ($task.kind -eq 'empty') { return 2 }
+  if ($task.kind -eq 'file') {
+    $name = [IO.Path]::GetFileName($task.path)
+    if ($name -in @(
+      '.verified', '.entries.json', 'meeting.json', 'meeting.md',
+      'broscribe.sqlite', '.broscribe-profile', '.broscribe-profile-location'
+    )) {
+      return 1
+    }
+  }
+  return 0
+}
+
 function Remove-Owned($folder, $kind, $skip) {
   if ($null -eq (Attributes $folder)) { return }
   if (!(Has-Type $folder $true)) { $kept.Add($folder); return }
@@ -585,8 +599,13 @@ function Remove-Owned($folder, $kind, $skip) {
       $keptParents.Add($parent)
     }
   }
-  Clear-ModelMoves $folder $tasks
-  foreach ($task in $tasks) {
+  # Delete payloads and trees before ownership records, and empty directories
+  # deepest first, so a locked payload never leaves an orphaned file behind on retry.
+  $ordered = @($tasks | Sort-Object `
+    { Get-TaskTier $_ }, `
+    { -($_.path.Split([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar).Length) })
+  Clear-ModelMoves $folder $ordered
+  foreach ($task in $ordered) {
     if ($task.kind -eq 'file' -and (Has-Type $task.path $false)) {
       [IO.File]::Delete($task.path)
     } elseif ((Has-Type $task.path $true)) {

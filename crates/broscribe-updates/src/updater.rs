@@ -1101,8 +1101,9 @@ impl<'a> Updater<'a> {
 
     /// [`Self::rollback`]'s check for a confirmation: the installed update
     /// awaiting confirmation must be exactly `expected`
-    /// ([`codes::EXPECTATION_CHANGED`] otherwise). Call it before obtaining
-    /// an install admission and keep this updater until the rollback.
+    /// ([`codes::EXPECTATION_CHANGED`] otherwise), and the previous build must
+    /// still be restorable under the installation lock. Call it before
+    /// obtaining an install admission and keep this updater until the rollback.
     /// Changes nothing.
     pub fn awaiting_expected(&mut self, expected: &UpdateExpectation) -> Result<()> {
         let journal = self.journal_in(Phase::Committed)?;
@@ -1110,6 +1111,7 @@ impl<'a> Updater<'a> {
         self.check_stage(&journal)?;
         check_expected(expected, &journal)?;
         self.check_restore_trees(&journal)?;
+        self.require_restorable_from(&journal)?;
         self.guard_rollback(&journal).map(drop)
     }
 
@@ -1137,6 +1139,7 @@ impl<'a> Updater<'a> {
         self.check_stage(&journal)?;
         check_expected(expected, &journal)?;
         self.check_restore_trees(&journal)?;
+        self.require_restorable_from(&journal)?;
         lease.confirm()?;
         journal.fence = Some(lease.fence());
         self.restore(&mut journal, started)
@@ -1264,6 +1267,31 @@ impl<'a> Updater<'a> {
         Ok(guards)
     }
 
+    fn find_previous_slot(&self, journal: &Journal) -> Option<PathBuf> {
+        [journal.incoming(), journal.previous(), journal.discard()]
+            .into_iter()
+            .find(|slot| self.identity_at(slot).as_ref() == Some(&journal.from))
+    }
+
+    /// Under the installation lock, verifies that `journal.from` still exists
+    /// in an active staging slot and passes release-tree validation before a
+    /// requested rollback stops the agent, confirms the lease, or switches the
+    /// journal out of `Committed`.
+    fn require_restorable_from(&self, journal: &Journal) -> Result<PathBuf> {
+        let old = self.find_previous_slot(journal).ok_or_else(|| {
+            fail(
+                codes::RECOVERY_FAILED,
+                format!(
+                    "the previous installation (build {}) is no longer available to restore; \
+                     confirm the installed update to finish cleanup",
+                    journal.from.build
+                ),
+            )
+        })?;
+        self.check_release_tree(&old, journal, &journal.from)?;
+        Ok(old)
+    }
+
     /// Puts `journal.from` back at the installation root from wherever it
     /// is, then removes the staging folder and the journal (the journal
     /// last). Idempotent: every step is decided from the identities on disk,
@@ -1308,19 +1336,15 @@ impl<'a> Updater<'a> {
         let root = journal.install_root.clone();
         let slots = [journal.incoming(), journal.previous(), journal.discard()];
         if self.identity_at(&root).as_ref() != Some(&journal.from) {
-            let old = slots
-                .iter()
-                .find(|slot| self.identity_at(slot).as_ref() == Some(&journal.from))
-                .cloned()
-                .ok_or_else(|| {
-                    fail(
-                        codes::RECOVERY_FAILED,
-                        format!(
-                            "the previous installation (build {}) was not found; nothing was deleted",
-                            journal.from.build
-                        ),
-                    )
-                })?;
+            let old = self.find_previous_slot(journal).ok_or_else(|| {
+                fail(
+                    codes::RECOVERY_FAILED,
+                    format!(
+                        "the previous installation (build {}) was not found; nothing was deleted",
+                        journal.from.build
+                    ),
+                )
+            })?;
             if exists(&root) {
                 if !self.exchange(&root, &old)? {
                     let park = slots
