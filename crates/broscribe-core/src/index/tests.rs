@@ -1375,7 +1375,8 @@ fn keyword_search_works_without_or_with_a_broken_vector_cache() {
     assert!(hybrid.iter().all(|h| h.score.is_some()));
     drop(idx);
 
-    // A rebuild replaces the unreadable cache.
+    // A rebuild skips unreadable vector caches so the first embedding batch
+    // selects the right page size; opening the cache directly replaces it.
     rebuild(&lib);
     assert_eq!(
         VectorCache::open(lib.root()).unwrap().count(None).unwrap(),
@@ -4044,8 +4045,104 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
     );
     assert!(!wal_path.exists() && !shm_path.exists());
 
-    // 2. Swapped main DB, newly appeared sidecar, or replaced sidecar between
-    //    probe and retirement are ALL refused BEFORE unlinking ANY file.
+    // Foreign DB whose sole table is `sqliteData` (underscore in `LIKE 'sqlite_%'`
+    // would have misread it as empty!) is also refused byte-for-byte untouched.
+    let _ = fs::remove_file(&db_path);
+    {
+        let foreign = Connection::open(&db_path).unwrap();
+        foreign
+            .execute_batch(
+                "CREATE TABLE sqliteData(v TEXT);
+                 INSERT INTO sqliteData VALUES ('keep-sqlitedata');",
+            )
+            .unwrap();
+    }
+    let sqlitedata_bytes = fs::read(&db_path).unwrap();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        sqlitedata_bytes,
+        "foreign DB with sole sqliteData table must stay byte-for-byte untouched"
+    );
+    assert!(!wal_path.exists() && !shm_path.exists());
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+    // Foreign WAL DB with committed uncheckpointed frames and no live owner
+    // must NOT be checkpointed or lose its WAL/SHM sidecars when refused.
+    let _ = fs::remove_file(&db_path);
+    {
+        let foreign = Connection::open(&db_path).unwrap();
+        foreign
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        foreign
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE foreign_wal_sentinel(v TEXT);
+                 INSERT INTO foreign_wal_sentinel VALUES ('uncheckpointed-frame');",
+            )
+            .unwrap();
+    }
+    assert!(
+        wal_path.is_file() && fs::metadata(&wal_path).unwrap().len() > 0,
+        "fixture must have non-empty uncheckpointed WAL"
+    );
+    let foreign_wal_main = fs::read(&db_path).unwrap();
+    let foreign_wal_bytes = fs::read(&wal_path).unwrap();
+    let foreign_shm_present = shm_path.exists();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        foreign_wal_main,
+        "foreign WAL DB main file must not be checkpointed on refusal"
+    );
+    assert_eq!(
+        fs::read(&wal_path).unwrap(),
+        foreign_wal_bytes,
+        "foreign WAL bytes must stay untouched on refusal"
+    );
+    assert_eq!(shm_path.exists(), foreign_shm_present);
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+
+    // 2. Swapped main DB, newly appeared sidecar (both immediately after probe
+    //    AND right before retirement), or replaced sidecar are ALL refused
+    //    BEFORE unlinking ANY file.
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let early_wal = wal_path.clone();
+    AFTER_CORRUPT_PROBE.set(Some(Box::new(move || {
+        fs::write(&early_wal, b"early-unexpected-wal").unwrap();
+    })));
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        vec![0u8; 4096],
+        "main DB must not be unlinked when a sidecar appeared right after probe"
+    );
+    assert_eq!(fs::read(&wal_path).unwrap(), b"early-unexpected-wal");
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+    let _ = fs::remove_file(&wal_path);
+
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let early_shm = shm_path.clone();
+    AFTER_CORRUPT_PROBE.set(Some(Box::new(move || {
+        fs::write(&early_shm, b"early-unexpected-shm").unwrap();
+    })));
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert_eq!(fs::read(&db_path).unwrap(), vec![0u8; 4096]);
+    assert_eq!(fs::read(&shm_path).unwrap(), b"early-unexpected-shm");
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+    let _ = fs::remove_file(&shm_path);
     fs::write(&db_path, vec![0u8; 4096]).unwrap();
     let swap_path = db_path.clone();
     BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
@@ -4158,6 +4255,73 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             "orphaned WAL must stay untouched while shared lock is held"
         );
         drop(shared);
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        let check: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+
+        // 4b. Zero-byte regular main DB alongside non-empty WAL sentinel:
+        //     health reports Corrupt without deleting the WAL, open/rebuild
+        //     return library_busy while shared lock is held, and recovery
+        //     succeeds once released.
+        let _ = fs::remove_file(&shm_path);
+        fs::write(&db_path, []).unwrap();
+        fs::write(&wal_path, b"zero-main-wal-sentinel").unwrap();
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Corrupt
+        );
+        assert_eq!(
+            fs::read(&wal_path).unwrap(),
+            b"zero-main-wal-sentinel",
+            "health must never let SQLite delete WAL beside a zero-byte main DB"
+        );
+        assert!(Index::open_readonly(lib.root()).is_err());
+        assert_eq!(fs::read(&wal_path).unwrap(), b"zero-main-wal-sentinel");
+        let shared =
+            crate::lock::IndexAccessLock::acquire_shared(lib.root(), Duration::ZERO).unwrap();
+        assert_eq!(
+            Index::open(lib.root()).err().unwrap().code(),
+            "library_busy"
+        );
+        assert_eq!(
+            lib.write(|tx| Index::rebuild(tx)).unwrap_err().code(),
+            "library_busy"
+        );
+        assert_eq!(fs::metadata(&db_path).unwrap().len(), 0);
+        assert_eq!(fs::read(&wal_path).unwrap(), b"zero-main-wal-sentinel");
+        drop(shared);
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        let check: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+
+        // 4c. Positive case: corrupt middle pages with real pre-existing
+        //     legitimate SQLite `-wal`/`-shm` sidecars retire and rebuild cleanly.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT OR REPLACE INTO meta(key, value) VALUES ('wal_probe', '1');",
+            )
+            .unwrap();
+        }
+        assert!(wal_path.is_file() && fs::metadata(&wal_path).unwrap().len() > 0);
+        let mut valid_bytes = fs::read(&db_path).unwrap();
+        let page_size = u16::from_be_bytes([valid_bytes[16], valid_bytes[17]]) as usize;
+        let page_size = if page_size == 1 { 65536 } else { page_size };
+        for byte in &mut valid_bytes[page_size..page_size * 3] {
+            *byte = 0xFF;
+        }
+        fs::write(&db_path, &valid_bytes).unwrap();
         let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
         assert_eq!((report.meetings, report.people), (2, 3));
         let check: String = Connection::open(&db_path)

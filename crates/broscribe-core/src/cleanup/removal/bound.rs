@@ -90,6 +90,10 @@ impl Stamp {
     pub(super) fn identity(self) -> FileIdentity {
         FileIdentity(self.id.0, self.id.1.to_le_bytes())
     }
+
+    pub(super) fn len(self) -> u64 {
+        self.len
+    }
 }
 
 pub(super) struct Dir(File);

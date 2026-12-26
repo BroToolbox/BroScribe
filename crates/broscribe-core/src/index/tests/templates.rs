@@ -393,11 +393,20 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
+    let fts_desc = snippet_plan
+        .first()
+        .and_then(|d| d.split_once("SCAN f VIRTUAL TABLE INDEX "))
+        .map(|(_, idx)| idx)
+        .unwrap_or_else(|| {
+            panic!("snippet query must drive from ONE bounded FTS5 scan: {snippet_plan:#?}")
+        });
     assert!(
-        snippet_plan
-            .first()
-            .is_some_and(|d| d.contains("SCAN f VIRTUAL TABLE INDEX")),
-        "snippet query must drive from ONE bounded FTS5 scan, not an outer json_each loop: {snippet_plan:#?}"
+        fts_desc.contains('<') && fts_desc.contains('>'),
+        "snippet FTS5 scan must keep both BETWEEN range bounds ('<' and '>'): {snippet_plan:#?}"
+    );
+    assert!(
+        !fts_desc.contains('='),
+        "snippet FTS5 scan must not rewrite +f.rowid IN (...) to rowid equality ('='): {snippet_plan:#?}"
     );
     assert!(
         snippet_plan.iter().any(|d| d.contains("LIST SUBQUERY")),

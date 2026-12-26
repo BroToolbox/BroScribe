@@ -346,7 +346,7 @@ pub(super) fn create_bulk_indexes_raw(conn: &Connection) -> rusqlite::Result<()>
 /// distinctive BroScribe columns, or a valid positive integer `schema_version`).
 pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u32>> {
     let objects: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+        "SELECT count(*) FROM sqlite_master WHERE lower(substr(name, 1, 7)) <> 'sqlite_'",
         [],
         |r| r.get(0),
     )?;
@@ -778,7 +778,10 @@ pub(super) fn drop_all_raw(conn: &Connection) -> rusqlite::Result<()> {
             "TABLE",
             "type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'",
         ),
-        ("TABLE", "type = 'table' AND name NOT LIKE 'sqlite_%'"),
+        (
+            "TABLE",
+            "type = 'table' AND lower(substr(name, 1, 7)) <> 'sqlite_'",
+        ),
     ] {
         let names: Vec<String> = {
             let mut stmt =

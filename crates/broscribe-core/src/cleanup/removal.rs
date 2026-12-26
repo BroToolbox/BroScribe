@@ -3105,8 +3105,9 @@ impl StoreRoot {
     }
 
     /// Verifies `path` is a regular, non-symlink, single-link file inside this
-    /// store and returns its live [`FileIdentity`] (`Ok(None)` when absent).
-    pub(crate) fn regular_file_identity(&self, path: &Path) -> Result<Option<FileIdentity>> {
+    /// store and returns its live `(`[`FileIdentity`]`, byte_len)` (`Ok(None)`
+    /// when absent).
+    pub(crate) fn regular_file_info(&self, path: &Path) -> Result<Option<(FileIdentity, u64)>> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
             Ok(Some(path)) => path,
             Ok(None) => return Ok(None),
@@ -3126,7 +3127,7 @@ impl StoreRoot {
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
         }
-        Ok(Some(version.identity()))
+        Ok(Some((version.identity(), version.len())))
     }
 
     /// Reads a regular, non-symlink, single-link file inside this store without

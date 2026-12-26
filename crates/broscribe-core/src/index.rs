@@ -458,6 +458,9 @@ thread_local! {
     /// Runs once inside the next step of an upgrade, with the library held,
     /// or inside the next search of notes, with its snapshot open.
     static MEANWHILE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Runs once right after a failed corrupt-DB probe, before releasing the
+    /// shared lock or starting retirement.
+    static AFTER_CORRUPT_PROBE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     /// Runs once right before corrupt-index retirement acquires its exclusive lock.
     static BEFORE_RETIRE_CORRUPT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
@@ -465,6 +468,13 @@ thread_local! {
 #[cfg(test)]
 fn meanwhile() {
     if let Some(run) = MEANWHILE.take() {
+        run();
+    }
+}
+
+#[cfg(test)]
+fn after_corrupt_probe() {
+    if let Some(run) = AFTER_CORRUPT_PROBE.take() {
         run();
     }
 }
@@ -564,11 +574,21 @@ impl Index {
     }
 
     fn open_read(lib_root: &Path, migrate: bool) -> Result<Self> {
-        verify_regular_index_paths(lib_root)?;
+        let verified = verify_regular_index_paths(lib_root)?;
         let path = Self::path(lib_root);
+        if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            return Err(Error::Internal(
+                "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
+                    .into(),
+            ));
+        }
         if !crate::cleanup::present(&path)? {
             return Err(missing_index());
         }
+        refuse_hot_rollback_journal(&path)?;
         let access_lock =
             crate::lock::IndexAccessLock::acquire_shared_existing(lib_root, BUSY_TIMEOUT)?;
         let mut conn = open_reader(&path)?;
@@ -755,27 +775,37 @@ impl Index {
             .as_ref()
             .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
         {
-            // Previous retirement removed the main DB before a sidecar failed:
-            // exclude readers and clear orphaned sidecars before recreating.
+            // Missing or zero-byte main DB alongside `-wal`/`-shm` sidecars:
+            // exclude readers and clear verified targets before recreating.
             let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
             retire_index_files(lib.root(), verified.as_ref())?;
-            let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished)
+            let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
                 .map_err(RebuildAttemptError::into_error)?;
             (report, exclusive, conn)
         } else {
             let shared = crate::lock::IndexAccessLock::acquire_shared(lib.root(), BUSY_TIMEOUT)?;
-            match Self::rebuild_db_once(tx, review_backfill, &unfinished) {
+            match Self::rebuild_db_once(tx, review_backfill, &unfinished, verified.as_ref()) {
                 Ok((report, conn)) => (report, shared, conn),
-                Err(RebuildAttemptError::Corrupt(err)) => {
-                    let expected = expected_identities_after_probe(lib.root(), verified.as_ref())?;
+                Err(RebuildAttemptError::Corrupt(probe)) => {
+                    #[cfg(test)]
+                    after_corrupt_probe();
                     drop(shared);
-                    tracing::warn!(error = %err, "retiring corrupt search index before rebuild");
+                    tracing::warn!(error = %probe.error, "retiring corrupt search index before rebuild");
                     #[cfg(test)]
                     before_retire_corrupt();
                     let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
+                    let expected = verified.map(|mut v| {
+                        for idx in [1usize, 2usize] {
+                            if v.identities[idx].is_none() {
+                                v.identities[idx] = probe.sidecars[idx - 1];
+                            }
+                        }
+                        v
+                    });
                     retire_index_files(lib.root(), expected.as_ref())?;
-                    let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished)
-                        .map_err(RebuildAttemptError::into_error)?;
+                    let (report, conn) =
+                        Self::rebuild_db_once(tx, review_backfill, &unfinished, None)
+                            .map_err(RebuildAttemptError::into_error)?;
                     (report, exclusive, conn)
                 }
                 Err(RebuildAttemptError::Other(e)) => return Err(e),
@@ -802,9 +832,34 @@ impl Index {
         tx: &WriteTx<'_>,
         review_backfill: bool,
         unfinished: &BTreeMap<MeetingId, SkippedFile>,
+        pre_probe: Option<&VerifiedIndexPaths>,
     ) -> std::result::Result<(RebuildReport, Connection), RebuildAttemptError> {
         let lib = tx.library();
-        let mut conn = open_rw_raw(lib.root())?;
+        let mut conn = open_rw_raw(lib.root(), pre_probe)?;
+        let page_size = conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
+            .ok();
+        let result = Self::rebuild_db_in_conn(tx, &mut conn, review_backfill, unfinished);
+        match result {
+            Ok(report) => Ok((report, conn)),
+            Err(RebuildAttemptError::Corrupt(probe)) => Err(corrupt_with_probe_sidecars(
+                lib.root(),
+                conn,
+                pre_probe,
+                page_size,
+                probe.error,
+            )),
+            Err(RebuildAttemptError::Other(e)) => Err(RebuildAttemptError::Other(e)),
+        }
+    }
+
+    fn rebuild_db_in_conn(
+        tx: &WriteTx<'_>,
+        conn: &mut Connection,
+        review_backfill: bool,
+        unfinished: &BTreeMap<MeetingId, SkippedFile>,
+    ) -> std::result::Result<RebuildReport, RebuildAttemptError> {
+        let lib = tx.library();
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_rebuild_sqlite)?;
@@ -985,17 +1040,24 @@ impl Index {
         // skipped stays pending.
         write_pending(lib.root(), &unindexed).map_err(RebuildAttemptError::Other)?;
         tx.index_forget_all();
-        Ok((report, conn))
+        Ok(report)
     }
 
     /// Whether an existing index needs its Review evidence backfilled. This
     /// probe never upgrades the schema or creates an index for a new library.
     pub fn review_upgrade_pending(lib_root: &Path) -> Result<bool> {
-        verify_regular_index_paths(lib_root)?;
+        let verified = verify_regular_index_paths(lib_root)?;
+        if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            return Ok(false);
+        }
         let path = Self::path(lib_root);
         if !crate::cleanup::present(&path)? {
             return Ok(false);
         }
+        refuse_hot_rollback_journal(&path)?;
         let _access =
             crate::lock::IndexAccessLock::acquire_shared_existing(lib_root, BUSY_TIMEOUT)?;
         match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
@@ -1008,11 +1070,18 @@ impl Index {
     /// Upgrades the Review layout, backfilling from canonical files when it
     /// lacks evidence. Another client may have finished while we waited.
     pub fn upgrade_review_evidence(tx: &WriteTx<'_>) -> Result<()> {
-        verify_regular_index_paths(tx.root())?;
+        let verified = verify_regular_index_paths(tx.root())?;
+        if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            return Ok(());
+        }
         let path = Self::path(tx.root());
         if !crate::cleanup::present(&path)? {
             return Ok(());
         }
+        refuse_hot_rollback_journal(&path)?;
         let pending = {
             let _access =
                 crate::lock::IndexAccessLock::acquire_shared_existing(tx.root(), BUSY_TIMEOUT)?;
@@ -1868,11 +1937,21 @@ fn manually_removed_meetings(
     if ids.is_empty() {
         return Ok(ids);
     }
-    verify_regular_index_paths(root)?;
+    let verified = verify_regular_index_paths(root)?;
     let path = Index::path(root);
+    if verified
+        .as_ref()
+        .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+    {
+        return Err(Error::Internal(
+            "index: damaged search index with orphaned sidecars; run `broscribe index rebuild`"
+                .into(),
+        ));
+    }
     if !crate::cleanup::present(&path)? {
         return Err(missing_index());
     }
+    refuse_hot_rollback_journal(&path)?;
     let _access = crate::lock::IndexAccessLock::acquire_shared_existing(root, BUSY_TIMEOUT)?;
     let conn = open_reader(&path)?;
     let mut indexed = conn
@@ -1907,15 +1986,20 @@ fn manually_removed_meetings(
     Ok(removed)
 }
 
+pub(super) struct CorruptProbe {
+    error: rusqlite::Error,
+    sidecars: [Option<crate::cleanup::FileIdentity>; 2],
+}
+
 pub(super) enum RebuildAttemptError {
-    Corrupt(rusqlite::Error),
+    Corrupt(Box<CorruptProbe>),
     Other(Error),
 }
 
 impl RebuildAttemptError {
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::Corrupt(e) => db(e),
+            Self::Corrupt(probe) => db(probe.error),
             Self::Other(e) => e,
         }
     }
@@ -1942,7 +2026,10 @@ fn is_corrupt_sqlite(e: &rusqlite::Error) -> bool {
 
 fn map_rebuild_sqlite(e: rusqlite::Error) -> RebuildAttemptError {
     if is_corrupt_sqlite(&e) {
-        RebuildAttemptError::Corrupt(e)
+        RebuildAttemptError::Corrupt(Box::new(CorruptProbe {
+            error: e,
+            sidecars: [None, None],
+        }))
     } else {
         RebuildAttemptError::Other(db(e))
     }
@@ -1959,12 +2046,16 @@ fn index_db_files(db_path: &Path) -> [PathBuf; 3] {
 struct VerifiedIndexPaths {
     store: crate::cleanup::StoreRoot,
     identities: [Option<crate::cleanup::FileIdentity>; 3],
+    main_len: Option<u64>,
 }
 
 impl VerifiedIndexPaths {
+    /// True when `-wal` or `-shm` exists while `broscribe.sqlite` is either
+    /// absent or zero-length (in both cases SQLite's pager would see zero
+    /// pages and unlink an existing `-wal` on the first read under shared access).
     fn has_orphaned_sidecars(&self) -> bool {
-        self.identities[0].is_none()
-            && (self.identities[1].is_some() || self.identities[2].is_some())
+        let main_missing_or_empty = self.identities[0].is_none() || self.main_len == Some(0);
+        main_missing_or_empty && (self.identities[1].is_some() || self.identities[2].is_some())
     }
 }
 
@@ -1974,12 +2065,56 @@ fn verify_regular_index_paths(lib_root: &Path) -> Result<Option<VerifiedIndexPat
     };
     let db_path = Index::path(lib_root);
     let files = index_db_files(&db_path);
-    let identities = [
-        store.regular_file_identity(&files[0])?,
-        store.regular_file_identity(&files[1])?,
-        store.regular_file_identity(&files[2])?,
-    ];
-    Ok(Some(VerifiedIndexPaths { store, identities }))
+    let main = store.regular_file_info(&files[0])?;
+    let wal = store.regular_file_info(&files[1])?;
+    let shm = store.regular_file_info(&files[2])?;
+    Ok(Some(VerifiedIndexPaths {
+        store,
+        identities: [
+            main.map(|(id, _)| id),
+            wal.map(|(id, _)| id),
+            shm.map(|(id, _)| id),
+        ],
+        main_len: main.map(|(_, len)| len),
+    }))
+}
+
+/// Refuses an existing database that has a hot rollback `-journal` beside it
+/// before any read-write open can play the journal back into a foreign file.
+fn refuse_hot_rollback_journal(db_path: &Path) -> Result<()> {
+    let mut journal = db_path.as_os_str().to_os_string();
+    journal.push("-journal");
+    let journal_path = PathBuf::from(journal);
+    if !crate::cleanup::present(&journal_path)? {
+        return Ok(());
+    }
+    let ro = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    );
+    match ro.and_then(|conn| schema::stored_version_raw(&conn)) {
+        Ok(Some(0)) => Err(crate::cleanup::unproven(
+            db_path,
+            "is not a BroScribe search index",
+        )),
+        Err(e)
+            if e.sqlite_error().is_some_and(|se| {
+                matches!(
+                    se.extended_code,
+                    rusqlite::ffi::SQLITE_READONLY_RECOVERY
+                        | rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                )
+            }) =>
+        {
+            Err(crate::cleanup::unproven(
+                db_path,
+                "has an active rollback journal and is not a BroScribe search index",
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if is_corrupt_sqlite(&e) => Ok(()),
+        Err(e) => Err(db(e)),
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -2014,47 +2149,140 @@ fn map_retire_error(err: Error, windows_sharing: impl Fn(&std::io::Error) -> boo
     }
 }
 
-/// Snapshots the regular-file identities of `broscribe.sqlite` and its
-/// `-wal`/`-shm` sidecars immediately after a failed corrupt-DB probe (while
-/// still holding the library and shared access locks). Verifies the main DB
-/// and any pre-existing sidecars did not change during the probe, while
-/// capturing the exact identity of any sidecar our own probe created.
-fn expected_identities_after_probe(
+/// Captures identities of `-wal`/`-shm` sidecars proven created by `conn`
+/// while `conn` is still open (matching SQLite's WAL / WAL-index signature for
+/// `page_size`), closes `conn`, and clears any sidecar SQLite itself already
+/// unlinked on close so absence stays strict before any post-probe step.
+fn corrupt_with_probe_sidecars(
     lib_root: &Path,
-    before: Option<&VerifiedIndexPaths>,
-) -> Result<Option<VerifiedIndexPaths>> {
-    let Some(before) = before else {
-        return Ok(None);
-    };
-    let Some(after) = verify_regular_index_paths(lib_root)? else {
-        return Err(crate::cleanup::unproven(
-            &Index::path(lib_root),
-            "index root disappeared before retirement",
-        ));
-    };
-    let db_path = Index::path(lib_root);
-    let files = index_db_files(&db_path);
-    if before.identities[0].is_none() || after.identities[0] != before.identities[0] {
-        return Err(crate::cleanup::unproven(
-            &files[0],
-            "changed before removal",
-        ));
-    }
+    conn: Connection,
+    pre_probe: Option<&VerifiedIndexPaths>,
+    page_size: Option<u32>,
+    error: rusqlite::Error,
+) -> RebuildAttemptError {
+    let page_size = page_size.or_else(|| sqlite_header_page_size(&Index::path(lib_root)));
+    let mut probe_sidecars = pre_probe
+        .zip(page_size)
+        .map(|(pre, ps)| capture_probe_sidecars(lib_root, pre, ps))
+        .unwrap_or([None, None]);
+    drop(conn);
+    let files = index_db_files(&Index::path(lib_root));
     for idx in [1usize, 2usize] {
-        if let (Some(pre), Some(post)) = (before.identities[idx], after.identities[idx])
-            && pre != post
+        if probe_sidecars[idx - 1].is_some()
+            && matches!(crate::cleanup::present(&files[idx]), Ok(false))
         {
-            return Err(crate::cleanup::unproven(
-                &files[idx],
-                "changed before removal",
-            ));
+            probe_sidecars[idx - 1] = None;
         }
     }
-    Ok(Some(after))
+    RebuildAttemptError::Corrupt(Box::new(CorruptProbe {
+        error,
+        sidecars: probe_sidecars,
+    }))
+}
+
+fn sqlite_header_page_size(db_path: &Path) -> Option<u32> {
+    use std::io::Read as _;
+    let mut header = [0u8; 20];
+    let mut file = fs::File::open(db_path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    // Only a WAL-mode database header (bytes 18..20 == [2, 2]) causes SQLite
+    // to create `-wal`/`-shm` during an initial schema probe.
+    if header[18] != 2 || header[19] != 2 {
+        return None;
+    }
+    let raw = u16::from_be_bytes([header[16], header[17]]);
+    let size = if raw == 1 { 65_536 } else { u32::from(raw) };
+    (size >= 512 && size.is_power_of_two()).then_some(size)
+}
+
+/// Captures identities of `-wal`/`-shm` sidecars that were absent before our
+/// failed probe AND now exist while our WAL connection is still open AND carry
+/// SQLite's own WAL / WAL-index signature for `page_size`. Any unrelated file
+/// (or any file appearing after `conn` closes) is left `None` so phase-1
+/// retirement fails closed.
+fn capture_probe_sidecars(
+    lib_root: &Path,
+    pre_probe: &VerifiedIndexPaths,
+    page_size: u32,
+) -> [Option<crate::cleanup::FileIdentity>; 2] {
+    let files = index_db_files(&Index::path(lib_root));
+    let mut out = [None, None];
+    if pre_probe.identities[1].is_none()
+        && let Ok(Some((id, len))) = pre_probe.store.regular_file_info(&files[1])
+        && is_sqlite_probe_wal(&pre_probe.store, &files[1], len, page_size)
+    {
+        out[0] = Some(id);
+    }
+    if pre_probe.identities[2].is_none()
+        && let Ok(Some((id, len))) = pre_probe.store.regular_file_info(&files[2])
+        && is_sqlite_probe_shm(&pre_probe.store, &files[2], len, page_size)
+    {
+        out[1] = Some(id);
+    }
+    out
+}
+
+fn is_sqlite_probe_wal(
+    store: &crate::cleanup::StoreRoot,
+    path: &Path,
+    len: u64,
+    page_size: u32,
+) -> bool {
+    // A freshly opened WAL before the first committed frame is 0 bytes; once
+    // initialized, bytes 0..4 hold the WAL magic and bytes 8..12 hold page_size.
+    if len == 0 {
+        return true;
+    }
+    let Ok(Some(bytes)) = store.read_regular_file_optional(path) else {
+        return false;
+    };
+    if bytes.len() < 32 {
+        return false;
+    }
+    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let wal_page_size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    matches!(magic, 0x377f_0682 | 0x377f_0683) && wal_page_size == page_size
+}
+
+fn is_sqlite_probe_shm(
+    store: &crate::cleanup::StoreRoot,
+    path: &Path,
+    len: u64,
+    page_size: u32,
+) -> bool {
+    // SQLite's WalIndexHdr is 48 bytes duplicated at 0..48 and 48..96:
+    // iVersion == 3007000 (native-endian u32 at 0..4) and szPage (u16 at
+    // 14..16, with 1 meaning 65536) matching the database page size.
+    if len < 32_768 || !len.is_multiple_of(32_768) {
+        return false;
+    }
+    let Ok(Some(bytes)) = store.read_regular_file_optional(path) else {
+        return false;
+    };
+    if bytes.len() < 96 || bytes[0..48] != bytes[48..96] {
+        return false;
+    }
+    let version = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let is_init = bytes[12];
+    let raw_sz = u16::from_ne_bytes([bytes[14], bytes[15]]);
+    let mx_frame = u32::from_ne_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let shm_page_size = if raw_sz == 1 {
+        65_536
+    } else {
+        u32::from(raw_sz)
+    };
+    // Empty freshly opened WAL leaves `szPage == 0 && mxFrame == 0` in WalIndexHdr;
+    // populated WAL sets `szPage` to the database page size.
+    version == 3_007_000
+        && is_init == 1
+        && (shm_page_size == page_size || (shm_page_size == 0 && mx_frame == 0))
 }
 
 /// Two-phase pinned retirement of `broscribe.sqlite`, `-wal`, and `-shm`:
-/// phase 1 validates EVERY file in the set against its expected identity
+/// phase 1 validates EVERY file in the set against its pre-probe identity
 /// (refusing links, hard links, changed files, and newly appeared files)
 /// BEFORE phase 2 unlinks any file.
 fn retire_index_files(lib_root: &Path, verified: Option<&VerifiedIndexPaths>) -> Result<()> {
@@ -2090,7 +2318,15 @@ fn retire_index_files(lib_root: &Path, verified: Option<&VerifiedIndexPaths>) ->
 /// layout marks. Without a database, a library with nothing to index needs
 /// none.
 fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBackfill)> {
-    verify_regular_index_paths(lib_root)?;
+    let verified = verify_regular_index_paths(lib_root)?;
+    if verified
+        .as_ref()
+        .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+    {
+        // Missing or zero-byte main DB with WAL/SHM sidecars: report Corrupt
+        // without opening SQLite (whose pager would delete the WAL on read).
+        return Ok((IndexDatabase::Corrupt, schema::PendingBackfill::default()));
+    }
     let path = Index::path(lib_root);
     if !crate::cleanup::present(&path)? {
         let indexable = match Library::open_existing(lib_root) {
@@ -2106,6 +2342,7 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
         };
         return Ok((state, schema::PendingBackfill::default()));
     }
+    refuse_hot_rollback_journal(&path)?;
     let _access = crate::lock::IndexAccessLock::acquire_shared_existing(lib_root, BUSY_TIMEOUT)?;
     match database_state_raw(lib_root, &path) {
         Ok(state) => Ok(state),
@@ -2324,11 +2561,24 @@ fn configure_writer_durability(conn: &Connection, durable: bool) -> rusqlite::Re
 }
 
 /// A writable connection in WAL mode, creating `.index/` and the file if needed.
-fn open_rw_raw(lib_root: &Path) -> std::result::Result<Connection, RebuildAttemptError> {
-    verify_regular_index_paths(lib_root).map_err(RebuildAttemptError::Other)?;
+fn open_rw_raw(
+    lib_root: &Path,
+    pre_probe: Option<&VerifiedIndexPaths>,
+) -> std::result::Result<Connection, RebuildAttemptError> {
+    let verified = verify_regular_index_paths(lib_root).map_err(RebuildAttemptError::Other)?;
+    let db_path = Index::path(lib_root);
+    if verified
+        .as_ref()
+        .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+    {
+        return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+            &db_path,
+            "has orphaned WAL/SHM sidecars requiring exclusive recovery",
+        )));
+    }
+    refuse_hot_rollback_journal(&db_path).map_err(RebuildAttemptError::Other)?;
     let dir = lib_root.join(paths::INDEX_DIR);
     fsutil::create_dir_durable(&dir).map_err(RebuildAttemptError::Other)?;
-    let db_path = Index::path(lib_root);
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -2338,27 +2588,49 @@ fn open_rw_raw(lib_root: &Path) -> std::result::Result<Connection, RebuildAttemp
     .map_err(map_rebuild_sqlite)?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(map_rebuild_sqlite)?;
+    // Suppress close-time WAL checkpointing until BroScribe ownership is
+    // proven so refusing a foreign WAL DB never checkpoints its frames or
+    // removes its sidecars on drop.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(map_rebuild_sqlite)?;
     // Verify the database is either empty or a recognized BroScribe index
     // BEFORE `PRAGMA journal_mode = WAL` so foreign rollback-journal DBs are
     // refused byte-for-byte untouched (header bytes 18-19 stay unmodified).
-    if schema::stored_version_raw(&conn).map_err(map_rebuild_sqlite)? == Some(0) {
-        return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
-            &db_path,
-            "is not a BroScribe search index",
-        )));
+    match schema::stored_version_raw(&conn) {
+        Ok(Some(0)) => {
+            return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+                &db_path,
+                "is not a BroScribe search index",
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if is_corrupt_sqlite(&e) => {
+            return Err(corrupt_with_probe_sidecars(
+                lib_root, conn, pre_probe, None, e,
+            ));
+        }
+        Err(e) => return Err(RebuildAttemptError::Other(db(e))),
     }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .map_err(map_rebuild_sqlite)?;
     conn.execute_batch(&format!(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
     ))
     .map_err(map_rebuild_sqlite)?;
     let durable = !cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
-    configure_writer_durability(&conn, durable).map_err(map_rebuild_sqlite)?;
+    if let Err(e) = configure_writer_durability(&conn, durable) {
+        return Err(if is_corrupt_sqlite(&e) {
+            corrupt_with_probe_sidecars(lib_root, conn, pre_probe, None, e)
+        } else {
+            RebuildAttemptError::Other(db(e))
+        });
+    }
     schema::register_has_text(&conn).map_err(map_rebuild_sqlite)?;
     Ok(conn)
 }
 
 fn open_rw(lib_root: &Path) -> Result<Connection> {
-    open_rw_raw(lib_root).map_err(RebuildAttemptError::into_error)
+    open_rw_raw(lib_root, None).map_err(RebuildAttemptError::into_error)
 }
 
 use crate::fold;
