@@ -3218,15 +3218,55 @@ fn refresh_person_meetings(conn: &Connection, person: &str) -> Result<()> {
     refresh_people_meetings(conn, &[person])
 }
 
-/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
-/// changed people: deletes and re-inserts each affected meeting's FTS rows at
-/// most once.
-fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
-    if people.is_empty() {
-        return Ok(());
+fn contains_any_person_token(text: &str, changed: &HashSet<&str>) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}")
+            && changed.contains(&after[..end])
+        {
+            return true;
+        }
+        rest = &rest[start + 1..];
     }
+    false
+}
+
+fn is_changed_person_token(value: Option<&str>, changed: &HashSet<&str>) -> bool {
+    value
+        .and_then(|s| s.strip_prefix("{{"))
+        .and_then(|s| s.strip_suffix("}}"))
+        .is_some_and(|id| changed.contains(id))
+}
+
+fn col_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<&'a str> {
+    row.get_ref(idx).map_err(db)?.as_str().map_err(|e| {
+        db(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        ))
+    })
+}
+
+fn col_opt_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> Result<Option<&'a str>> {
+    row.get_ref(idx).map_err(db)?.as_str_or_null().map_err(|e| {
+        db(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        ))
+    })
+}
+
+fn affected_meetings_for_people(conn: &Connection, people: &[&str]) -> Result<BTreeSet<String>> {
     let mut unique = BTreeSet::new();
-    for &person in people {
+    if people.is_empty() {
+        return Ok(unique);
+    }
+    let changed: HashSet<&str> = people.iter().copied().collect();
+    if changed.len() == 1 {
+        let person = *changed.iter().next().expect("non-empty set");
         for id in collect_strings(
             conn,
             // A line's person is its correction's, else its named speaker's.
@@ -3249,7 +3289,60 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
         )? {
             unique.insert(id);
         }
+        return Ok(unique);
     }
+    // Batch path: run the indexed relation queries per changed person, then
+    // scan each generated-text table once instead of once per person.
+    for &person in &changed {
+        for id in collect_strings(
+            conn,
+            "SELECT meeting_id FROM person_meetings WHERE person_id = ?1 AND relation = 'line'
+             UNION
+             SELECT meeting_id FROM speakers WHERE person_id = ?1
+             UNION
+             SELECT meeting_id FROM participants WHERE person_id = ?1",
+            person,
+        )? {
+            unique.insert(id);
+        }
+    }
+    for sql in [
+        "SELECT meeting_id, summary FROM enrichments",
+        "SELECT meeting_id, markdown FROM template_results",
+    ] {
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let mid = col_str(row, 0)?;
+            if !unique.contains(mid) && contains_any_person_token(col_str(row, 1)?, &changed) {
+                unique.insert(mid.to_owned());
+            }
+        }
+    }
+    for sql in [
+        "SELECT meeting_id, text, by_name FROM decisions",
+        "SELECT meeting_id, text, owner_name FROM actions",
+    ] {
+        let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let mid = col_str(row, 0)?;
+            if !unique.contains(mid)
+                && (contains_any_person_token(col_str(row, 1)?, &changed)
+                    || is_changed_person_token(col_opt_str(row, 2)?, &changed))
+            {
+                unique.insert(mid.to_owned());
+            }
+        }
+    }
+    Ok(unique)
+}
+
+/// Union-batched counterpart of [`refresh_person_meetings`] across multiple
+/// changed people: deletes and re-inserts each affected meeting's FTS rows at
+/// most once.
+fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
+    let unique = affected_meetings_for_people(conn, people)?;
     if unique.is_empty() {
         return Ok(());
     }

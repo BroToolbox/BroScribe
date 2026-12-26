@@ -683,7 +683,7 @@ const MICROPHONE_WORDS: &[&str] = &["mic", "microfone", "micro"];
 /// The full-text query for `text`. A voice without a name matches its
 /// [`render::voice_token`] in any language, and the same words in copied
 /// prose. Word boundaries find it; SQLite handles the rest of the punctuation.
-fn label_fts_query(text: &str, prefix: bool) -> Option<String> {
+pub(super) fn label_fts_query(text: &str, prefix: bool) -> Option<String> {
     let words: Vec<_> = super::search::search_word_spans(text).collect();
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
     let mut clauses = Vec::new();
@@ -750,9 +750,9 @@ fn marked_snippet(snippet: &str) -> String {
 }
 
 /// Query text with its positional parameters.
-struct Sql {
-    text: String,
-    params: Vec<Value>,
+pub(super) struct Sql {
+    pub(super) text: String,
+    pub(super) params: Vec<Value>,
 }
 
 impl Sql {
@@ -1066,43 +1066,27 @@ impl Index {
         })
     }
 
-    /// Runs in the search's snapshot. `pending`: what waited before it. A
-    /// repair can end in between, and the snapshot still has the old rows.
-    fn generated_rows(
-        &self,
+    pub(super) fn generated_rows_sql(
         kinds: &[GeneratedKind],
-        text: &str,
-        prefix: bool,
+        q: String,
         after: Option<&CatalogKey>,
         limit: Option<usize>,
-        mut pending: PendingRepair,
-    ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
-        #[cfg(test)]
-        super::meanwhile();
-        let now = self.unindexed()?;
-        pending.rebuild |= now.rebuild;
-        pending.meetings.extend(now.meetings);
-        let Some(q) = label_fts_query(text, prefix) else {
-            return Ok(Vec::new());
-        };
+        pending: &PendingRepair,
+    ) -> Result<Sql> {
         use super::search::{ELLIPSIS, SNIPPET_TOKENS};
         let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
                      SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
-                            f.meeting_id AS mid, f.kind || ':' || f.item_id AS item,
-                            t.template_name AS name,
-                            CASE WHEN f.kind IN ('summary', 'template')
-                              THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
+                            f.meeting_id AS mid, f.kind AS kind, f.item_id AS item_id,
+                            f.kind || ':' || f.item_id AS item
                      FROM enrichment_fts f
-                     LEFT JOIN template_results t ON f.kind = 'template'
-                       AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
-                     LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
                      WHERE enrichment_fts MATCH ?1
                        AND f.kind IN (SELECT value FROM json_each(?2))
                        AND (f.kind IN ('summary', 'template')
                          OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
-                   ), page AS MATERIALIZED (SELECT * FROM hits WHERE stale IS NOT NULL"
+                   ), ranked AS MATERIALIZED (
+                     SELECT fts_row, score, mid, kind, item_id, item FROM hits"
                 .into(),
             params: vec![
                 Value::Text(q),
@@ -1122,20 +1106,58 @@ impl Index {
                     ],
                     |v| sql.bind(v),
                 );
-                sql.push(&format!(" AND {condition}"));
+                sql.push(&format!(" WHERE {condition}"));
             }
             Some(_) => return Err(invalid_key()),
         }
-        sql.push(" ORDER BY score, mid, item");
+        sql.push(
+            " ORDER BY score, mid, item
+             ), page AS MATERIALIZED (
+               SELECT r.fts_row, r.score, r.mid, r.item, t.template_name AS name,
+                      CASE WHEN r.kind IN ('summary', 'template')
+                        THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
+               FROM ranked r
+               LEFT JOIN template_results t ON r.kind = 'template'
+                 AND t.meeting_id = r.mid AND t.template_id = r.item_id
+               LEFT JOIN enrichments e ON r.kind = 'summary' AND e.meeting_id = r.mid
+               WHERE (CASE WHEN r.kind IN ('summary', 'template')
+                        THEN coalesce(t.stale, e.stale) ELSE 0 END) IS NOT NULL",
+        );
         sql.limit(limit);
-        // One more scan of the match makes the snippets of these rows only.
+        // Bound the snippet scan to the winning page's rowid span.
         sql.push(&format!(
             ") SELECT p.score, p.mid, p.item, p.name, p.stale, m.title, m.started_at,
                       snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
                FROM enrichment_fts f CROSS JOIN page p ON p.fts_row = f.rowid
                JOIN meetings m ON m.id = p.mid
-               WHERE enrichment_fts MATCH ?1 ORDER BY p.score, p.mid, p.item"
+               WHERE enrichment_fts MATCH ?1
+                 AND f.rowid BETWEEN (SELECT min(fts_row) FROM page)
+                                 AND (SELECT max(fts_row) FROM page)
+               ORDER BY p.score, p.mid, p.item"
         ));
+        Ok(sql)
+    }
+
+    /// Runs in the search's snapshot. `pending`: what waited before it. A
+    /// repair can end in between, and the snapshot still has the old rows.
+    fn generated_rows(
+        &self,
+        kinds: &[GeneratedKind],
+        text: &str,
+        prefix: bool,
+        after: Option<&CatalogKey>,
+        limit: Option<usize>,
+        mut pending: PendingRepair,
+    ) -> Result<Vec<(GeneratedHit, CatalogKey)>> {
+        #[cfg(test)]
+        super::meanwhile();
+        let now = self.unindexed()?;
+        pending.rebuild |= now.rebuild;
+        pending.meetings.extend(now.meetings);
+        let Some(q) = label_fts_query(text, prefix) else {
+            return Ok(Vec::new());
+        };
+        let sql = Self::generated_rows_sql(kinds, q, after, limit, &pending)?;
         let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         let mut rows = stmt
             .query(params_from_iter(sql.params.iter()))

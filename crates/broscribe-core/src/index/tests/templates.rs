@@ -248,3 +248,286 @@ fn generated_pages_hold_every_match_once_when_ranks_tie() {
     }
     assert_eq!(found, ["t0", "t1", "t2", "t3", "t4"]);
 }
+
+#[test]
+fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_paging() {
+    use rusqlite::{params_from_iter, types::Value};
+
+    let (_tmp, lib) = setup();
+    let mut m1 = with_enrichment(
+        with_template(&lib),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-10T12:00:00Z",
+    );
+    m1.template_results.clear();
+    m1.enrichment.as_mut().unwrap().summary = "Orbit launch summary".into();
+    m1.enrichment.as_mut().unwrap().stale = false;
+    m1.set_template_result(result("t-a", "Alpha", "Orbit budget tie", &[]));
+    let mut stale_tpl = result("t-b", "Beta", "Orbit budget tie", &[]);
+    stale_tpl.stale = true;
+    m1.set_template_result(stale_tpl);
+    m1.set_template_result(result("t-c", "Gamma", "Orbit orbit orbit dense", &[]));
+    m1.notes = vec![crate::schema::Note {
+        at_s: 10.0,
+        text: "Orbit note at ten".into(),
+    }];
+    m1.notes_body = Some("Orbit saved note".into());
+    m1.bookmarks = vec![crate::schema::Bookmark {
+        at_s: 20.0,
+        label: Some("Orbit bookmark".into()),
+    }];
+
+    let mut m2 = with_enrichment(
+        lib.load_meeting(&mid(M2)).unwrap(),
+        "fake",
+        None,
+        None,
+        false,
+        "2026-11-11T12:00:00Z",
+    );
+    m2.enrichment.as_mut().unwrap().summary = "Orbit launch summary".into();
+    m2.enrichment.as_mut().unwrap().stale = true;
+    m2.set_template_result(result("t-a", "Alpha Two", "Orbit budget tie", &[]));
+    m2.notes_body = Some("Orbit second meeting saved note".into());
+    lib.write(|tx| {
+        tx.save_meeting(&m1)?;
+        tx.save_meeting(&m2)
+    })
+    .unwrap();
+    rebuild(&lib);
+
+    // Inject orphan FTS rows that rank ahead of real rows (high term count)
+    // to verify orphans are excluded BEFORE counting LIMIT.
+    {
+        let rw = Index::open(lib.root()).unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES (?1, 'template', 'orphan-tpl', 'orbit orbit orbit orbit orbit orbit')",
+                [m1.id.as_str()],
+            )
+            .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999999', 'summary', '', 'orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
+    }
+
+    let idx = reader(&lib);
+    let all_kinds = [
+        GeneratedKind::Summary,
+        GeneratedKind::Template,
+        GeneratedKind::Note,
+        GeneratedKind::Bookmark,
+        GeneratedKind::SavedNote,
+    ];
+
+    // Check EXPLAIN QUERY PLAN: hits must not touch template_results/enrichments,
+    // and page must scan ranked first without an extra sort B-tree.
+    let q = crate::index::enrichment::label_fts_query("orbi", true).unwrap();
+    let plan_sql = Index::generated_rows_sql(
+        &all_kinds,
+        q.clone(),
+        None,
+        Some(3),
+        &PendingRepair::default(),
+    )
+    .unwrap();
+    let plan_rows: Vec<(i64, i64, String)> = {
+        let mut stmt = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", plan_sql.text))
+            .unwrap();
+        stmt.query_map(params_from_iter(plan_sql.params.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let children_of = |label: &str| -> Vec<&str> {
+        let parent_id = plan_rows
+            .iter()
+            .find(|(_, _, d)| d.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in {plan_rows:#?}"))
+            .0;
+        plan_rows
+            .iter()
+            .filter(|(_, p, _)| *p == parent_id)
+            .map(|(_, _, d)| d.as_str())
+            .collect()
+    };
+    let hits_children = children_of("MATERIALIZE hits");
+    assert!(
+        !hits_children
+            .iter()
+            .any(|d| d.contains("template_results") || d.contains("enrichments")),
+        "hits CTE must not eagerly join prose tables: {plan_rows:#?}"
+    );
+    let page_children = children_of("MATERIALIZE page");
+    assert!(
+        page_children.iter().any(|d| d.contains("SCAN r")),
+        "page CTE must scan ranked in materialized order: {plan_rows:#?}"
+    );
+    assert!(
+        !page_children.iter().any(|d| d.contains("USE TEMP B-TREE")),
+        "page CTE must not re-sort joined rows: {plan_rows:#?}"
+    );
+
+    // Reference eager-join query matching pre-optimization behavior.
+    let eager_expected = |conn: &Connection,
+                          pending: &PendingRepair|
+     -> Vec<(String, String, Option<String>, bool)> {
+        let kinds_json = serde_json::to_string(&all_kinds).unwrap();
+        let pending_json = serde_json::to_string(
+            &pending
+                .meetings
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "WITH hits AS MATERIALIZED (
+                   SELECT f.rowid AS fts_row, bm25(enrichment_fts) AS score,
+                          f.meeting_id AS mid, f.kind || ':' || f.item_id AS item,
+                          t.template_name AS name,
+                          CASE WHEN f.kind IN ('summary', 'template')
+                            THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
+                   FROM enrichment_fts f
+                   LEFT JOIN template_results t ON f.kind = 'template'
+                     AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
+                   LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
+                   WHERE enrichment_fts MATCH ?1
+                     AND f.kind IN (SELECT value FROM json_each(?2))
+                     AND (f.kind IN ('summary', 'template')
+                       OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
+                 )
+                 SELECT mid, item, name, stale FROM hits
+                 WHERE stale IS NOT NULL
+                 ORDER BY score, mid, item",
+            )
+            .unwrap();
+        stmt.query_map(
+            params_from_iter([
+                Value::Text(q.clone()),
+                Value::Text(kinds_json),
+                Value::Text(pending_json),
+                Value::Integer(pending.rebuild.into()),
+            ]),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, bool>(3)?)),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+
+    let summarize = |hits: &[GeneratedHit]| -> Vec<(String, String, Option<String>, bool)> {
+        hits.iter()
+            .map(|h| {
+                (
+                    h.meeting_id.as_str().to_owned(),
+                    h.key.clone(),
+                    h.template_name.clone(),
+                    h.stale,
+                )
+            })
+            .collect()
+    };
+
+    let expected_all = eager_expected(&idx.conn, &PendingRepair::default());
+    assert_eq!(
+        expected_all.len(),
+        10,
+        "10 valid hits across m1+m2 (2 orphans excluded)"
+    );
+
+    let direct = idx
+        .search_generated(&all_kinds, "orbi", true, None)
+        .unwrap();
+    assert_eq!(summarize(&direct), expected_all);
+    assert!(direct.iter().all(|h| !h.snippet.is_empty()));
+
+    // Every page size must paginate identically without dropping rows to orphans or ties.
+    for page_size in [1usize, 2, 3, 5, 20] {
+        let mut collected = Vec::new();
+        let mut after = None;
+        loop {
+            let page = idx
+                .search_generated_page("orbi", page_size, after.as_ref())
+                .unwrap();
+            if page.next_cursor.is_some() {
+                assert_eq!(
+                    page.items.len(),
+                    page_size,
+                    "page_size={page_size} must stay full despite leading orphans"
+                );
+            }
+            collected.extend(page.items);
+            after = page.next_cursor;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            summarize(&collected),
+            expected_all,
+            "page_size={page_size} diverged from eager reference ordering"
+        );
+    }
+
+    // Empty result and orphan-only result must handle NULL min/max rowid bounds cleanly.
+    assert!(
+        idx.search_generated_page("zzzznonexistent", 5, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    {
+        let rw = Index::open(lib.root()).unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES (?1, 'template', 'orphan-only', 'quasarunique')",
+                [m1.id.as_str()],
+            )
+            .unwrap();
+    }
+    assert!(
+        idx.search_generated_page("quasarunique", 5, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    // Pending meeting exclusion preserves summaries/templates while hiding notes/bookmarks.
+    drop(idx);
+    mark_pending_batch(lib.root(), &[IndexItem::Meeting(mid(M1))]).unwrap();
+    let idx_pending = reader(&lib);
+    let pending_state = PendingRepair {
+        meetings: BTreeSet::from([mid(M1)]),
+        ..PendingRepair::default()
+    };
+    let expected_pending = eager_expected(&idx_pending.conn, &pending_state);
+    assert_eq!(expected_pending.len(), 7, "m1's 3 notes/bookmarks excluded");
+    let mut paged_pending = Vec::new();
+    let mut after = None;
+    loop {
+        let page = idx_pending
+            .search_generated_page("orbi", 2, after.as_ref())
+            .unwrap();
+        paged_pending.extend(page.items);
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(summarize(&paged_pending), expected_pending);
+}

@@ -3883,3 +3883,162 @@ fn writer_durability_uses_wal_synchronous_full_in_production() {
         .unwrap();
     assert_eq!(opened_sync, 0, "test builds keep synchronous = OFF");
 }
+
+#[test]
+fn refresh_people_meetings_batch_matches_single_person_across_all_branches() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    assert_eq!(INDEX_SCHEMA_VERSION, 20);
+
+    let mut idx = Index::open(lib.root()).unwrap();
+    // Seed synthetic meetings covering every branch + negative edge cases.
+    let conn = &idx.conn;
+    for mid in [
+        "m-b10001", "m-b10002", "m-b10003", "m-b10004", "m-b10005", "m-b10006", "m-b10007",
+        "m-b10008", "m-b10009", "m-b10010", "m-b10011",
+    ] {
+        conn.execute(
+            "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source, processing_status, window_revision)
+             VALUES (?1, ?1, 'T', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00.000000000Z', 10.0, 'import', 'done', 'r1')",
+            [mid],
+        )
+        .unwrap();
+    }
+    // 1. person_meetings line relation
+    conn.execute(
+        "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES ('p-line01', 'm-b10001', 'line')",
+        [],
+    )
+    .unwrap();
+    // 2. speakers
+    conn.execute(
+        "INSERT INTO speakers(meeting_id, speaker_id, person_id, assignment, talk_s) VALUES ('m-b10002', 'S0', 'p-spkr01', 'confirmed', 5.0)",
+        [],
+    )
+    .unwrap();
+    // 3. participants
+    conn.execute(
+        "INSERT INTO participants(meeting_id, person_id, is_self) VALUES ('m-b10003', 'p-part01', 0)",
+        [],
+    )
+    .unwrap();
+    // 4. enrichments.summary (standard token + triple-brace token)
+    conn.execute(
+        "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
+         VALUES ('m-b10004', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Agreed with {{p-summ01}} today')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
+         VALUES ('m-b10005', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Nested {{{p-trip01}}} brace')",
+        [],
+    )
+    .unwrap();
+    // 5. decisions.text and decisions.by_name (exact whole-field match)
+    conn.execute(
+        "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
+         VALUES ('m-b10006', 'd1', 0, 'Ask {{p-dtxt01}} next week', 1.0, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
+         VALUES ('m-b10007', 'd1', 0, 'Plain decision text', 1.0, '{{p-dbnm01}}')",
+        [],
+    )
+    .unwrap();
+    // 6. actions.text and actions.owner_name (exact whole-field match)
+    conn.execute(
+        "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
+         VALUES ('m-b10008', 'a1', 0, 'Ping {{p-atxt01}} soon', 1.0, NULL, 'open', 'llm', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
+         VALUES ('m-b10009', 'a1', 0, 'Plain action text', 1.0, '{{p-aown01}}', 'open', 'llm', 0)",
+        [],
+    )
+    .unwrap();
+    // 7. template_results.markdown
+    conn.execute(
+        "INSERT INTO template_results(meeting_id, template_id, template_name, stale, revision, markdown)
+         VALUES ('m-b10010', 't1', 'Notes', 0, 'r1', 'Summary for {{p-tmpl01}}.')",
+        [],
+    )
+    .unwrap();
+    // Negative cases in m-b10011: prefix-extended token and non-whole-field by_name/owner_name
+    conn.execute(
+        "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
+         VALUES ('m-b10011', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Only {{p-summ0199}} here')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
+         VALUES ('m-b10011', 'd1', 0, 'No token', 1.0, 'prefix {{p-dbnm01}}')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
+         VALUES ('m-b10011', 'a1', 0, 'No token', 1.0, '{{p-aown01}} suffix', 'open', 'llm', 0)",
+        [],
+    )
+    .unwrap();
+
+    let batch = [
+        "p-line01",
+        "p-spkr01",
+        "p-part01",
+        "p-summ01",
+        "p-trip01",
+        "p-dtxt01",
+        "p-dbnm01",
+        "p-atxt01",
+        "p-aown01",
+        "p-tmpl01",
+        "p-unseen01",
+        "p-unseen02",
+    ];
+    let mut expected = BTreeSet::new();
+    for &p in &batch {
+        expected.extend(affected_meetings_for_people(conn, &[p]).unwrap());
+    }
+    let actual = affected_meetings_for_people(conn, &batch).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 10);
+    assert!(!actual.contains("m-b10011"));
+
+    // Duplicate single person takes the single-person path cleanly.
+    assert_eq!(
+        affected_meetings_for_people(conn, &["p-summ01", "p-summ01"]).unwrap(),
+        BTreeSet::from(["m-b10004".to_owned()])
+    );
+
+    // End-to-end upsert_saved_people with a batch of renamed + brand-new contacts.
+    let mut existing_people = people();
+    existing_people[0].name = "Ana BatchRenamed".into();
+    existing_people[1].name = "Bruno BatchRenamed".into();
+    for i in 0..20usize {
+        let pid = PersonId::parse(&format!("p-{:06x}", 0xab0000 + i)).unwrap();
+        let mut extra = Person::new(pid, format!("New Contact {i}"));
+        extra.hue = Some((i % 12) as u8);
+        existing_people.push(extra);
+    }
+    lib.write(|tx| {
+        for p in &existing_people {
+            tx.save_person(p)?;
+        }
+        idx.upsert_saved_people(tx, &existing_people)
+    })
+    .unwrap();
+    let ro = reader(&lib);
+    assert!(
+        ro.search_meetings(&text("BatchRenamed"))
+            .unwrap()
+            .iter()
+            .any(|m| m.meeting_id == mid(M1))
+    );
+}
