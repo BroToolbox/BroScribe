@@ -423,6 +423,11 @@ mod cases {
         assert_index_problem(visual, Key::LibraryIndexDamaged, Key::LibraryIndexRepair);
         let index = Index::path(library.root());
         std::fs::remove_file(&index).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = index.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
         refresh(visual);
         assert_index_problem(visual, Key::LibraryIndexMissing, Key::LibraryIndexRebuild);
         visual.update(|_, cx| {

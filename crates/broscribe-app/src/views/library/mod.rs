@@ -4522,6 +4522,16 @@ mod tests {
         );
     }
 
+    fn remove_index_files(lib_root: &std::path::Path) {
+        let index = Index::path(lib_root);
+        let _ = std::fs::remove_file(&index);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = index.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
+    }
+
     #[gpui::test]
     fn total_search_failure_clears_previous_rows_and_shows_alert(cx: &mut gpui::TestAppContext) {
         let (_dir, lib, _state, window, view, ids) = setup_library_test(cx, &["Alpha sync"]);
@@ -4534,8 +4544,14 @@ mod tests {
             assert!(meeting_row(view.rows(), hits, &alpha).is_some());
         });
 
-        // Corrupt the index so a new query fails completely.
-        std::fs::write(Index::path(lib.root()), b"not a database").unwrap();
+        // Replace the index with an unrecognized foreign SQLite database so
+        // search hits a non-rebuildable failure alert rather than the repair banner.
+        remove_index_files(lib.root());
+        {
+            let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+            conn.execute_batch("CREATE TABLE foreign_data(x INTEGER);")
+                .unwrap();
+        }
         vcx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |view, cx| {
                 view.search_input
@@ -4575,7 +4591,7 @@ mod tests {
                 .iter()
                 .all(|(id, ..)| id != "library-transcript-error")
         );
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         lib.write(|tx| Index::rebuild(tx)).unwrap();
         let retry = vcx.debug_bounds("library-search-retry").unwrap();
         vcx.simulate_click(retry.center(), gpui::Modifiers::none());
@@ -4592,7 +4608,7 @@ mod tests {
     #[gpui::test]
     fn missing_index_shows_rebuild_without_scrolling_at_largest(cx: &mut gpui::TestAppContext) {
         let (_dir, lib, state, _, _, _) = setup_library_test(cx, &["Synthetic orbit"]);
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         let (_, visual) = largest_meetings_window(&state, cx);
         visual.simulate_resize(size(880., 720.).map(px));
@@ -4612,7 +4628,7 @@ mod tests {
     #[gpui::test]
     fn missing_index_offers_rebuild_and_keeps_meeting_files(cx: &mut gpui::TestAppContext) {
         let (_dir, lib, state, window, view, ids) = setup_library_test(cx, &["Synthetic orbit"]);
-        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        remove_index_files(lib.root());
         state.update(cx, |state, cx| state.rerun_search(cx));
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
