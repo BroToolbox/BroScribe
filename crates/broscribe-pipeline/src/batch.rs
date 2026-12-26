@@ -950,11 +950,43 @@ pub(crate) enum AccountingError {
 }
 
 /// Worker-facing result of [`resume_batches_for_worker`], pairing the batch
-/// summary (completed work, retention, search) with any per-job unavailable
-/// accounting errors.
+/// summary (completed work, retention, search) with per-job unavailable
+/// accounting errors, per-job failures keyed by originating [`JobId`], and
+/// batches skipped solely due to stale checkpoints.
 pub(crate) struct ResumeOutcome {
     pub summary: BatchSummary,
     pub accounting_errors: BTreeMap<JobId, AccountingError>,
+    pub failed_by_job: BTreeMap<JobId, MeetingFailure>,
+    pub stale_only_batches: BTreeSet<String>,
+}
+
+/// Whether any unfinished batch still expects to process `id` on a future
+/// automatic resume: lists `id`, has not recorded `id` in `failed_jobs`, and
+/// is neither skipped as stale-only nor fenced by a foreign-profile job while
+/// unowned.
+pub(crate) fn job_deferred_in_batch(
+    queue: &Queue,
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    id: &JobId,
+    stale_only_batches: &BTreeSet<String>,
+) -> Result<bool> {
+    for b in list_batches(queue)? {
+        if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
+            continue;
+        }
+        if owned(&b, probe) {
+            return Ok(true);
+        }
+        if stale_only_batches.contains(&b.id) {
+            continue;
+        }
+        if peer_has_foreign_profile_job(queue, lib, &b)? {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Finishes every batch an earlier `import --manifest` left unfinished:
@@ -986,6 +1018,7 @@ pub(crate) fn resume_batches_for_worker(
     let mut summary = BatchSummary::default();
     let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
     let mut stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>> = BTreeMap::new();
+    let mut failed_by_job: BTreeMap<JobId, MeetingFailure> = BTreeMap::new();
     for batch in list_batches(&queue)? {
         let batch_id = batch.id.clone();
         let mut run = Run {
@@ -1002,6 +1035,7 @@ pub(crate) fn resume_batches_for_worker(
             redact_decode_errors: false,
         };
         let outcome = run.finish_batch(&mut summary, embedder, true)?;
+        failed_by_job.extend(outcome.failed_by_job);
         if !outcome.stale_only_members.is_empty() {
             stale_only_batches.insert(batch_id.clone(), outcome.stale_only_members);
         }
@@ -1016,11 +1050,19 @@ pub(crate) fn resume_batches_for_worker(
     if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {
         hook();
     }
-    let accounting_errors =
-        fail_unavailable_reembeds(env, &queue, &unavailable, &stale_only_batches, &mut summary);
+    let accounting_errors = fail_unavailable_reembeds(
+        env,
+        &queue,
+        &unavailable,
+        &stale_only_batches,
+        &mut summary,
+        &mut failed_by_job,
+    );
     Ok(ResumeOutcome {
         summary,
         accounting_errors,
+        failed_by_job,
+        stale_only_batches: stale_only_batches.into_keys().collect(),
     })
 }
 
@@ -1107,6 +1149,7 @@ fn fail_unavailable_reembeds(
     unavailable: &BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>>,
     stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
     summary: &mut BatchSummary,
+    failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
 ) -> BTreeMap<JobId, AccountingError> {
     let mut accounting_errors = BTreeMap::new();
     if unavailable.is_empty() {
@@ -1177,7 +1220,11 @@ fn fail_unavailable_reembeds(
             })
         });
         match attempt {
-            Ok(true) => summary.failed.push(job_failure(&first.job, &error)),
+            Ok(true) => {
+                let failure = job_failure(&first.job, &error);
+                failed_by_job.insert(id.clone(), failure.clone());
+                summary.failed.push(failure);
+            }
             Ok(false) => {}
             Err(Error::LibraryBusy(_)) => {
                 accounting_errors.insert(id.clone(), AccountingError::Busy);
@@ -1192,7 +1239,9 @@ fn fail_unavailable_reembeds(
                     && stored.generation_run == first.job.generation_run
                     && stored.error.as_deref() == Some(error_text.as_str())
                 {
-                    summary.failed.push(job_failure(&first.job, &error));
+                    let failure = job_failure(&first.job, &error);
+                    failed_by_job.insert(id.clone(), failure.clone());
+                    summary.failed.push(failure);
                 }
                 let code = err.code();
                 let message = err.to_string();
@@ -1230,6 +1279,7 @@ struct Phase3Outcome {
     foreign: BTreeSet<MeetingId>,
     unavailable: BTreeMap<JobId, UnavailableCandidate>,
     stale_only_members: Vec<StaleCheckpoint>,
+    failed_by_job: BTreeMap<JobId, MeetingFailure>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -1921,15 +1971,20 @@ impl Run<'_, '_> {
                 "batch membership or phase 1 is incomplete; rerun the manifest before enrollment"
                     .into(),
             );
+            let mut failed_by_job = BTreeMap::new();
             if !owned(&batch, self.env.probe) {
-                self.fail_stranded(&batch, summary)?;
+                self.fail_stranded(&batch, summary, &mut failed_by_job)?;
             }
-            return Ok(Phase3Outcome::default());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         let mut ready = Vec::new();
         let mut analyzing = 0;
         let mut stale_checkpoints = Vec::new();
         let mut interrupted = Vec::new();
+        let mut failed_by_job = BTreeMap::new();
         for id in &batch.jobs {
             let job = match self.queue.get(id) {
                 Ok(j) => j,
@@ -1971,7 +2026,7 @@ impl Run<'_, '_> {
             }
         }
         for job in &interrupted {
-            if !self.fail_interrupted(job, summary)? {
+            if !self.fail_interrupted(job, summary, &mut failed_by_job)? {
                 analyzing += 1;
             }
         }
@@ -1982,11 +2037,15 @@ impl Run<'_, '_> {
                 "{analyzing} meeting(s) of this batch are still being analyzed by another \
                  process; enrollment waits for every meeting of the batch: run it again later"
             ));
-            return Ok(Phase3Outcome::default());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         if !stale_checkpoints.is_empty() {
             return Ok(Phase3Outcome {
                 stale_only_members: stale_checkpoints,
+                failed_by_job,
                 ..Phase3Outcome::default()
             });
         }
@@ -2002,7 +2061,10 @@ impl Run<'_, '_> {
                 .iter()
                 .all(|j| j.state == JobState::Failed && !j.claimable_state())
         {
-            return Ok(Phase3Outcome::default());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         self.env.say("enrolling people from hints");
         self.people = self.env.lib.list_people()?;
@@ -2011,11 +2073,15 @@ impl Run<'_, '_> {
             hook();
         }
         if !self.phase2(&ready, &batch.fingerprints, summary)? {
-            return Ok(Phase3Outcome::default());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         failpoint(FailPoint::AfterPhase2)?;
         self.env.say("resolving speakers");
-        let outcome = self.phase3(&ready, summary, embedder, &batch.reembed, resuming)?;
+        let mut outcome = self.phase3(&ready, summary, embedder, &batch.reembed, resuming)?;
+        outcome.failed_by_job.extend(failed_by_job);
         if outcome.foreign != batch.reembed {
             self.env.lib.write(|_| {
                 let Some(mut current) = load_batch(&self.queue, &self.batch)? else {
@@ -2048,7 +2114,12 @@ impl Run<'_, '_> {
     /// finishes without it instead of waiting for it forever. A job already
     /// `failed` (the worker fails interrupted entries) counts no second
     /// attempt. Returns `false` when another process holds the job now.
-    fn fail_interrupted(&self, job: &Job, summary: &mut BatchSummary) -> Result<bool> {
+    fn fail_interrupted(
+        &self,
+        job: &Job,
+        summary: &mut BatchSummary,
+        failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
+    ) -> Result<bool> {
         let lib = self.env.lib;
         let error = Error::InvalidInput(INTERRUPTED_ANALYSIS.into());
         if job.state != JobState::Failed {
@@ -2062,7 +2133,9 @@ impl Run<'_, '_> {
             }
             // Otherwise not claimable (no attempts left): nothing to count.
         }
-        summary.failed.push(job_failure(job, &error));
+        let failure = job_failure(job, &error);
+        failed_by_job.insert(job.id.clone(), failure.clone());
+        summary.failed.push(failure);
         self.record_failed_job(&job.id)?;
         Ok(true)
     }
@@ -2075,7 +2148,12 @@ impl Run<'_, '_> {
     /// [`MAX_ATTEMPTS`](broscribe_core::queue::MAX_ATTEMPTS) runs instead of
     /// waiting forever. Running the manifest again restarts the job and
     /// reuses its checkpoint.
-    fn fail_stranded(&self, batch: &BatchFile, summary: &mut BatchSummary) -> Result<()> {
+    fn fail_stranded(
+        &self,
+        batch: &BatchFile,
+        summary: &mut BatchSummary,
+        failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
+    ) -> Result<()> {
         let lib = self.env.lib;
         let batches = list_batches(&self.queue)?;
         for id in &batch.jobs {
@@ -2106,7 +2184,9 @@ impl Run<'_, '_> {
             let released = lease.release(lib);
             failed?;
             released?;
-            summary.failed.push(job_failure(&job, &error));
+            let failure = job_failure(&job, &error);
+            failed_by_job.insert(id.clone(), failure.clone());
+            summary.failed.push(failure);
         }
         Ok(())
     }
@@ -2629,7 +2709,11 @@ impl Run<'_, '_> {
                 if is_failpoint(&error) {
                     return Err(error);
                 }
-                summary.failed.push(job_failure(job, &error));
+                let failure = job_failure(job, &error);
+                outcome
+                    .failed_by_job
+                    .insert(job.id.clone(), failure.clone());
+                summary.failed.push(failure);
                 self.record_failed_job(&job.id)?;
             }
         }

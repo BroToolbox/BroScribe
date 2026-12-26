@@ -79,7 +79,7 @@ use crate::audio::{
     KeptSamples, Samples as _, TARGET_RATE, decode_meeting_ranges, decode_meeting_track,
 };
 use crate::batch::{
-    AccountingError, BatchSummary, MeetingFailure, job_batch_active, resume_batches_for_worker,
+    AccountingError, job_batch_active, job_deferred_in_batch, resume_batches_for_worker,
 };
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
@@ -1679,45 +1679,61 @@ fn manifest_jobs(
                         "could not record the unavailable re-embedding attempt: {message}"
                     ),
                 }),
-                None => {
-                    let batch = &resumed.summary;
-                    match queue.get(&job.id) {
-                        // A job the batch removed: resolved, unless the batch
-                        // reports its entry failed (and gave it up).
-                        Err(Error::NotFound(_)) => match batch_failure(batch, job) {
-                            Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
-                            None => Ok(Outcome::Done("resolved".into())),
-                        },
-                        Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
-                        Ok(j) if j.state == JobState::Failed => {
-                            if j.failure_attempt_after(job).is_some() {
-                                Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
-                            } else {
-                                // Unchanged pre-existing failure (e.g., a
-                                // deferred `Failed, 2` job waiting on a held
-                                // sibling): no new attempt was recorded here.
-                                Ok(Outcome::Busy)
+                None => match queue.get(&job.id) {
+                    // A job the batch removed: resolved, unless the batch
+                    // recorded a failure for this exact JobId (never matching
+                    // by `(source_id, index)`, which can collide across
+                    // separate manifests with `source_id: None`).
+                    Err(Error::NotFound(_)) => match resumed.failed_by_job.get(&job.id) {
+                        Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
+                        None => Ok(Outcome::Done("resolved".into())),
+                    },
+                    Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
+                    Ok(j) if j.state == JobState::Failed => {
+                        if j.failure_attempt_after(job).is_some() {
+                            Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+                        } else if !resumed.failed_by_job.contains_key(&job.id) {
+                            match job_deferred_in_batch(
+                                queue,
+                                env.lib,
+                                env.probe,
+                                &job.id,
+                                &resumed.stale_only_batches,
+                            ) {
+                                // Unchanged pre-existing failure on a job that
+                                // an active, non-stale batch still expects to
+                                // process (e.g., waiting on a held sibling).
+                                Ok(true) => Ok(Outcome::Busy),
+                                // No active non-stale batch will retry this job
+                                // (e.g., already in `failed_jobs` of an open
+                                // batch, or only in a stale-only batch):
+                                // advance one attempt per run keeping its
+                                // actionable error so it stops at `MAX_ATTEMPTS`.
+                                Ok(false) => {
+                                    let message = j.error.unwrap_or_else(|| "failed".into());
+                                    fail_job(env, queue, &job.id, &message)
+                                        .and(Err(Error::Internal(message)))
+                                }
+                                Err(e) => Err(e),
                             }
+                        } else {
+                            let message = j.error.unwrap_or_else(|| {
+                                resumed.failed_by_job.get(&job.id).map_or_else(
+                                    || "failed".into(),
+                                    |f| format!("{} ({})", f.message, f.code),
+                                )
+                            });
+                            fail_job(env, queue, &job.id, &message)
+                                .and(Err(Error::Internal(message)))
                         }
-                        Ok(_) => Ok(Outcome::Busy),
-                        Err(e) => Err(e),
                     }
-                }
+                    Ok(_) => Ok(Outcome::Busy),
+                    Err(e) => Err(e),
+                },
             },
         };
         report(queue, job, result, requested, emit, summary);
     }
-}
-
-/// The failure `batch` reports for manifest job `job`'s entry (its
-/// manifest index and source ID), if any.
-fn batch_failure<'a>(batch: &'a BatchSummary, job: &Job) -> Option<&'a MeetingFailure> {
-    let source = job.input.get("source_id").and_then(|v| v.as_str());
-    let index = job.input.get("index").and_then(serde_json::Value::as_u64);
-    batch
-        .failed
-        .iter()
-        .find(|f| f.source_id.as_deref() == source && index == Some(f.index as u64))
 }
 
 // ---- leased kinds ----

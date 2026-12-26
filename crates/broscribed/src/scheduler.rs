@@ -802,7 +802,6 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                         } => {
                             let failure_attempt = line
                                 .failure_attempt
-                                .clone()
                                 .filter(|_| line.job_id.as_deref() == Some(job3.id.as_str()));
                             let _ = tokio::task::spawn_blocking(move || {
                                 let guard = lock(&active3);
@@ -2144,6 +2143,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn manifest_sibling_failure_never_charges_selected_deferred_job_or_hijacks_its_events() {
+        use broscribe_core::queue::MANIFEST_KIND;
+
         // 1. Selected deferred job J (`Analyzed, 0`) alongside a discovered
         // manifest sibling F that emits an accounting `(io)` failure while
         // `broscribe-worker` exits 0 (`requested_failed == 0`).
@@ -2152,9 +2153,11 @@ pub(crate) mod tests {
         let seed_queue = Queue::open(seed_lib.root()).unwrap();
         let (job_j, job_f) = seed_lib
             .write(|tx| {
-                let j = seed_queue.enqueue(tx, "manifest", "deferred-j", serde_json::json!({}))?;
+                let j =
+                    seed_queue.enqueue(tx, MANIFEST_KIND, "deferred-j", serde_json::json!({}))?;
                 seed_queue.set_state(tx, &j, JobState::Analyzed, None)?;
-                let f = seed_queue.enqueue(tx, "manifest", "sibling-f", serde_json::json!({}))?;
+                let f =
+                    seed_queue.enqueue(tx, MANIFEST_KIND, "sibling-f", serde_json::json!({}))?;
                 seed_queue.set_state(tx, &f, JobState::Analyzed, None)?;
                 Ok((j, f))
             })
@@ -2177,25 +2180,25 @@ pub(crate) mod tests {
         let f_attempt = seed_queue.get(&job_f).unwrap().failure_attempt().unwrap();
 
         let lines = [
-            serde_json::json!({"event":"job_started","job_id":job_j.as_str(),"kind":"manifest"}),
-            serde_json::json!({"event":"job_started","job_id":job_f.as_str(),"kind":"manifest"}),
-            serde_json::json!({"event":"job_done","job_id":job_j.as_str(),"kind":"manifest","message":"left to another process"}),
+            serde_json::json!({"event":"job_started","job_id":job_j.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_started","job_id":job_f.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_done","job_id":job_j.as_str(),"kind":MANIFEST_KIND,"message":"left to another process"}),
             serde_json::json!({
                 "event":"job_failed",
                 "job_id":job_f.as_str(),
-                "kind":"manifest",
+                "kind":MANIFEST_KIND,
                 "failure_attempt":f_attempt,
                 "message":"could not record the unavailable re-embedding attempt: dir_sync failed (io)"
             }),
         ];
         let sh = lines
             .iter()
-            .map(|l| format!("printf '%s\\n' '{}'", l))
+            .map(|l| format!("printf '%s\\n' '{l}'"))
             .collect::<Vec<_>>()
             .join("\n");
         let ps = lines
             .iter()
-            .map(|l| format!("Write-Output '{}'", l))
+            .map(|l| format!("Write-Output '{l}'"))
             .collect::<Vec<_>>()
             .join("; ");
 
@@ -2204,7 +2207,14 @@ pub(crate) mod tests {
         let selected_j = queue.get(&job_j).unwrap();
         let events = daemon.subscribe();
 
-        assert!(run_job(&daemon.shared, selected_j, Vec::new(), false).await);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_job(&daemon.shared, selected_j, Vec::new(), false),
+            )
+            .await
+            .unwrap()
+        );
 
         let after_j = queue.get(&job_j).unwrap();
         assert_eq!(
@@ -2244,6 +2254,7 @@ pub(crate) mod tests {
             .iter()
             .find(|p| p.job_id == job_f.as_str() && p.phase == "failed")
             .expect("sibling F's failure event must still be published under F's ID");
+        assert_eq!(f_failed.kind, MANIFEST_KIND);
         assert!(
             f_failed
                 .message
@@ -2266,11 +2277,12 @@ pub(crate) mod tests {
             .write(|tx| {
                 let j = seed_queue2.enqueue(
                     tx,
-                    "manifest",
+                    MANIFEST_KIND,
                     "deferred-failed-j",
                     serde_json::json!({}),
                 )?;
-                let f = seed_queue2.enqueue(tx, "manifest", "unavail-f", serde_json::json!({}))?;
+                let f =
+                    seed_queue2.enqueue(tx, MANIFEST_KIND, "unavail-f", serde_json::json!({}))?;
                 Ok((j, f))
             })
             .unwrap();
@@ -2293,24 +2305,24 @@ pub(crate) mod tests {
         lease_f2.release(&seed_lib2).unwrap();
 
         let lines2 = [
-            serde_json::json!({"event":"job_started","job_id":job_j2.as_str(),"kind":"manifest"}),
-            serde_json::json!({"event":"job_started","job_id":job_f2.as_str(),"kind":"manifest"}),
-            serde_json::json!({"event":"job_done","job_id":job_j2.as_str(),"kind":"manifest","message":"left to another process"}),
+            serde_json::json!({"event":"job_started","job_id":job_j2.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_started","job_id":job_f2.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_done","job_id":job_j2.as_str(),"kind":MANIFEST_KIND,"message":"left to another process"}),
             serde_json::json!({
                 "event":"job_failed",
                 "job_id":job_f2.as_str(),
-                "kind":"manifest",
+                "kind":MANIFEST_KIND,
                 "message":"meeting m-3 recording file is missing (internal)"
             }),
         ];
         let sh2 = lines2
             .iter()
-            .map(|l| format!("printf '%s\\n' '{}'", l))
+            .map(|l| format!("printf '%s\\n' '{l}'"))
             .collect::<Vec<_>>()
             .join("\n");
         let ps2 = lines2
             .iter()
-            .map(|l| format!("Write-Output '{}'", l))
+            .map(|l| format!("Write-Output '{l}'"))
             .collect::<Vec<_>>()
             .join("; ");
 
@@ -2319,7 +2331,14 @@ pub(crate) mod tests {
         let selected_j2 = queue2.get(&job_j2).unwrap();
         let events2 = daemon2.subscribe();
 
-        assert!(run_job(&daemon2.shared, selected_j2, Vec::new(), false).await);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_job(&daemon2.shared, selected_j2, Vec::new(), false),
+            )
+            .await
+            .unwrap()
+        );
 
         let after_j2 = queue2.get(&job_j2).unwrap();
         assert_eq!(
@@ -2333,6 +2352,20 @@ pub(crate) mod tests {
                 && p != "crashed"
                 && !m.as_deref().is_some_and(|s| s.contains("m-3"))),
             "sibling F's error leaked into J2: {j2_phases:?}"
+        );
+
+        // 3. A completed manifest job whose folder cleanup removed reconciles
+        // as Done on clean worker exit (0).
+        let removed_j = daemon2
+            .shared
+            .lib
+            .write(|tx| queue2.enqueue(tx, MANIFEST_KIND, "cleaned-up-j", serde_json::json!({})))
+            .unwrap();
+        let snapshot_j = queue2.get(&removed_j).unwrap();
+        std::fs::remove_dir_all(queue2.job_dir(&removed_j)).unwrap();
+        assert_eq!(
+            reconcile(&daemon2.shared, &snapshot_j, true).unwrap(),
+            Reconciled::Done
         );
     }
 
