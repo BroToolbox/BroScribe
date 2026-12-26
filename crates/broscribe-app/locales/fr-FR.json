@@ -6142,7 +6142,7 @@
   "settings.dictation.ai_notice": "La traduction et la réécriture utilisent l’IA par défaut de {page}, et aucune n’est activée.",
   "settings.dictation.text_heading": "Texte",
   "settings.dictation.hesitations_title": "Retirer les hésitations",
-  "settings.dictation.hesitations_note": "Retire les mots d’hésitation comme « euh » et « hum ».",
+  "settings.dictation.hesitations_note": "Les hésitations supprimées dépendent du modèle de reconnaissance vocale et de la langue.",
   "settings.dictation.output_heading": "Collage",
   "settings.dictation.after_title": "Après la dictée",
   "settings.dictation.after_paste": "Coller au curseur",

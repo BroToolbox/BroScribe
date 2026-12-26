@@ -1281,6 +1281,17 @@ sweeps remove abandoned scratch WAVs. `uninstall --remove-data` removes the
 Recents store, its audio, the mute marker, scratch WAVs and recognized
 atomic-write files.
 
+Recognized and finished dictations keep the requested language in
+`source_language`. Recovery from a partial alone leaves it unset. Local
+hesitation removal uses the decoder's decision for each nonempty window.
+Multilingual Whisper distinguishes accepted hints from automatic predictions.
+The transcribe adapter reports only accepted hints. Recognizers that ignore
+hints supply no language. Missing or conflicting decisions limit cleanup to
+formatting, common fillers and immediate restarts across those fillers.
+Cleanup keeps repeated words by default and treats English “um” as a
+hesitation only with evidence of a pause or restart. These decisions stay
+local to the current dictation.
+
 Dictation translation and AI rewrite run in the dictation worker. They send text
 through `RequestScope::Dictation`, which checks cancellation and applies manual
 provider approval with a fresh consent and destination check at dispatch. Audio

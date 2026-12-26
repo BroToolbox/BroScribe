@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use broscribe_core::{Error, Result};
 use broscribe_ipc::asr::{Reply, TimedWord, write_region};
 
-use crate::{Asr, AsrOutput, AsrToken, ModelEntry, normalize_lang_tag};
+use crate::{Asr, AsrLanguage, AsrOutput, AsrToken, ModelEntry, normalize_lang_tag};
 
 pub const RUNTIME: &str = "transcribe";
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -271,8 +271,17 @@ impl Asr for TranscribeAsr {
     }
 
     fn transcribe_with(&self, audio: &[f32], language: Option<&str>) -> Result<AsrOutput> {
+        self.transcribe_with_language(audio, language)
+            .map(|(output, _)| output)
+    }
+
+    fn transcribe_with_language(
+        &self,
+        audio: &[f32],
+        language: Option<&str>,
+    ) -> Result<(AsrOutput, AsrLanguage)> {
         if audio.is_empty() {
-            return Ok(AsrOutput::default());
+            return Ok((AsrOutput::default(), AsrLanguage::Unreported));
         }
         let code = language_for(&self.entry, language);
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,7 +300,12 @@ impl Asr for TranscribeAsr {
                     if worker.was_killed() {
                         *slot = None;
                     }
-                    return Ok(out);
+                    // The helper accepts supported hints but its reply carries
+                    // no prediction for automatic recognition.
+                    return Ok((
+                        out,
+                        code.map_or(AsrLanguage::Unreported, AsrLanguage::Accepted),
+                    ));
                 }
                 Err(_) if accelerated && !retried => {
                     tracing::warn!("transcribe.cpp failed on GPU, retrying this region on CPU");
@@ -426,10 +440,10 @@ mod tests {
                 "    if len(hdr) < 4:\n",
                 "        break\n",
                 "    lang_len = struct.unpack('<I', hdr)[0]\n",
-                "    sys.stdin.buffer.read(lang_len)\n",
+                "    language = sys.stdin.buffer.read(lang_len).decode()\n",
                 "    pcm_len = struct.unpack('<I', sys.stdin.buffer.read(4))[0]\n",
                 "    sys.stdin.buffer.read(pcm_len)\n",
-                "    send({{'Transcript': {{'text': 'recovered', 'words': []}}}})\n",
+                "    send({{'Transcript': {{'text': language or 'auto', 'words': []}}}})\n",
             ),
             marker = marker.to_string_lossy().as_ref()
         );
@@ -453,8 +467,16 @@ mod tests {
             asr.worker.lock().unwrap().is_none(),
             "failed CPU worker must be cleared and reaped"
         );
-        let recovered = asr.transcribe(&[0.1; 160]).unwrap();
-        assert_eq!(recovered.text, "recovered");
+        let (recovered, language) = asr
+            .transcribe_with_language(&[0.1; 160], Some("pt-BR"))
+            .unwrap();
+        assert_eq!(recovered.text, "pt");
+        assert_eq!(language, AsrLanguage::Accepted("pt".into()));
+        let (automatic, unsupported) = asr
+            .transcribe_with_language(&[0.1; 160], Some("ru-RU"))
+            .unwrap();
+        assert_eq!(automatic.text, "auto");
+        assert_eq!(unsupported, AsrLanguage::Unreported);
         let second_pid = asr.worker.lock().unwrap().as_ref().unwrap().pid();
         assert_ne!(second_pid, first_pid);
     }

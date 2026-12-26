@@ -13,7 +13,7 @@ use broscribe_core::{Error, Result};
 use broscribe_ipc::dictation::{DictationText, MAX_CAPTURE_SECONDS, WorkerReply, WorkerRequest};
 use broscribe_models::llm::{LlmProvider, ProviderRegistry, SearchPaths, Verdict};
 use broscribe_models::outbound::RequestScope;
-use broscribe_models::{Asr, ExecutionContext, SherpaProvider};
+use broscribe_models::{Asr, AsrLanguage, ExecutionContext, SherpaProvider};
 use broscribe_pipeline::audio::{TARGET_RATE, decode_16k};
 use broscribe_platform::SecretStore;
 use broscribe_platform_native::NativePlatform;
@@ -190,12 +190,12 @@ impl Worker<'_> {
         check_cancelled(cancelled)?;
         let audio = decode_16k(&self.decoders, &wav)?;
         let language = config.dictation.language.as_deref();
-        let raw = recognize(asr, &audio.samples, language, cancelled)?;
+        let (raw, cleanup_language) = recognize(asr, &audio.samples, language, cancelled)?;
         let Some((rewrite, target)) = transforms else {
             return Ok(WorkerReply::Partial { fence, text: raw });
         };
         let cleaned = if config.dictation.remove_hesitations {
-            clean_dictation_text(&raw, language)
+            clean_dictation_text(&raw, cleanup_language.as_deref())
         } else {
             raw.clone()
         };
@@ -296,8 +296,9 @@ fn recognize(
     samples: &[f32],
     language: Option<&str>,
     cancelled: &AtomicBool,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let mut text = Vec::new();
+    let mut consensus = None;
     let mut remaining = &samples[..samples
         .len()
         .min(MAX_CAPTURE_SECONDS as usize * TARGET_RATE as usize)];
@@ -318,15 +319,26 @@ fn recognize(
             .chunks(ENERGY_FRAME)
             .any(|frame| rms(frame) >= SPEECH_FLOOR)
         {
-            let result = asr.transcribe_with(window, language)?;
+            let (result, reported) = asr.transcribe_with_language(window, language)?;
             if !result.text.trim().is_empty() {
+                // Cleanup runs on the joined text. A single unknown or
+                // conflicting window must disable language-specific rules
+                // for the whole utterance, even if later windows agree.
+                consensus = Some(match consensus {
+                    Some(previous) if previous != reported => AsrLanguage::Unreported,
+                    _ => reported,
+                });
                 text.push(result.text.trim().to_owned());
             }
         }
         remaining = rest;
     }
     check_cancelled(cancelled)?;
-    Ok(text.join(" "))
+    let cleanup_language = match consensus {
+        Some(AsrLanguage::Accepted(code) | AsrLanguage::Detected(code)) => Some(code),
+        Some(AsrLanguage::Unreported) | None => None,
+    };
+    Ok((text.join(" "), cleanup_language))
 }
 
 fn rms(samples: &[f32]) -> f32 {
@@ -407,7 +419,7 @@ mod tests {
         fn transcribe(&self, samples: &[f32]) -> Result<AsrOutput> {
             self.calls.lock().unwrap().push(samples.len());
             Ok(AsrOutput {
-                text: "synthetic speech".into(),
+                text: "quero um café. the the answer".into(),
                 ..AsrOutput::default()
             })
         }
@@ -447,12 +459,80 @@ mod tests {
         let mut speech = vec![0.25; TARGET_RATE as usize * 60];
         let quiet = MAX_WINDOW - TARGET_RATE as usize;
         speech[quiet - ENERGY_FRAME..quiet].fill(0.);
-        let output = recognize(&asr, &speech, None, &AtomicBool::new(false)).unwrap();
-        assert_eq!(output, "synthetic speech synthetic speech synthetic speech");
+        let (output, language) = recognize(&asr, &speech, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(output, ["quero um café. the the answer"; 3].join(" "));
+        assert_eq!(language, None);
         let calls = asr.calls.lock().unwrap();
         assert_eq!(calls[0], quiet);
         assert!(calls.iter().all(|&n| n <= MAX_WINDOW));
         assert_eq!(calls.iter().sum::<usize>(), speech.len());
+    }
+
+    #[test]
+    fn only_consistent_nonempty_decodes_can_select_cleanup_rules() {
+        use AsrLanguage::{Accepted, Detected, Unreported};
+
+        struct Script(Mutex<VecDeque<(&'static str, AsrLanguage)>>);
+        impl Asr for Script {
+            fn transcribe(&self, _: &[f32]) -> Result<AsrOutput> {
+                unreachable!()
+            }
+            fn transcribe_with_language(
+                &self,
+                _: &[f32],
+                hint: Option<&str>,
+            ) -> Result<(AsrOutput, AsrLanguage)> {
+                let (text, decision) = self.0.lock().unwrap().pop_front().unwrap();
+                if let Accepted(code) = &decision {
+                    assert_eq!(hint, Some(code.as_str()));
+                }
+                Ok((
+                    AsrOutput {
+                        text: text.into(),
+                        ..Default::default()
+                    },
+                    decision,
+                ))
+            }
+            fn accepts_hotwords(&self) -> bool {
+                false
+            }
+        }
+
+        let speech = vec![0.25; 3 * MAX_WINDOW];
+        let pt = || Detected("pt".into());
+        let en = || Detected("en".into());
+        for (requested, windows, expected) in [
+            (
+                Some("en"),
+                [
+                    ("the", Accepted("en".into())),
+                    ("the answer", Accepted("en".into())),
+                    ("", Unreported),
+                ],
+                "The answer",
+            ),
+            (
+                None,
+                [("eu", pt()), (" ", Unreported), ("eu quero um café", pt())],
+                "Eu quero um café",
+            ),
+            (
+                None,
+                [("the the", en()), ("quero um", pt()), ("café", en())],
+                "The the quero um café",
+            ),
+            (
+                None,
+                [("the the", Unreported), ("um", en()), ("answer", en())],
+                "The the um answer",
+            ),
+        ] {
+            let asr = Script(Mutex::new(windows.into()));
+            let (raw, language) =
+                recognize(&asr, &speech, requested, &AtomicBool::new(false)).unwrap();
+            assert_eq!(clean_dictation_text(&raw, language.as_deref()), expected);
+        }
     }
 
     #[test]
@@ -594,7 +674,9 @@ mod tests {
         assert!(matches!(
             reply,
             WorkerReply::Finished { fence, result }
-            if fence == plain && result.text == "Synthetic speech"
+            if fence == plain && result.text == "Quero um café. The the answer"
+                && result.original_text.as_deref() == Some("quero um café. the the answer")
+                && result.source_language.as_deref() == Some("en")
         ));
 
         let mut progress = Vec::new();
@@ -620,8 +702,9 @@ mod tests {
         assert_eq!(err.code(), "invalid_input");
         assert!(matches!(
             progress.as_slice(),
-            [WorkerReply::Recognized { fence, text, .. }]
-            if *fence == rewrite && text == "Synthetic speech"
+            [WorkerReply::Recognized { fence, text, source_language }]
+            if *fence == rewrite && text == "Quero um café. The the answer"
+                && source_language.as_deref() == Some("en")
         ));
     }
 

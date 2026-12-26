@@ -30,6 +30,15 @@ pub struct AsrOutput {
     pub tokens: Vec<AsrToken>,
 }
 
+/// What the decoder actually used for one region. An accepted hint is
+/// an instruction to the decoder, not a prediction about the audio.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AsrLanguage {
+    Unreported,
+    Accepted(String),
+    Detected(String),
+}
+
 pub trait Asr {
     /// Transcribes one segment (under 30 s).
     fn transcribe(&self, samples_16k: &[f32]) -> Result<AsrOutput>;
@@ -41,6 +50,17 @@ pub trait Asr {
     fn transcribe_with(&self, samples_16k: &[f32], language: Option<&str>) -> Result<AsrOutput> {
         let _ = language;
         self.transcribe(samples_16k)
+    }
+
+    /// Like [`Self::transcribe_with`], with the language decision from this
+    /// decode. In particular, never infer acceptance from a successful call.
+    fn transcribe_with_language(
+        &self,
+        samples_16k: &[f32],
+        language: Option<&str>,
+    ) -> Result<(AsrOutput, AsrLanguage)> {
+        let output = self.transcribe_with(samples_16k, language)?;
+        Ok((output, AsrLanguage::Unreported))
     }
 
     /// Transcribes a batch of `(samples_16k, language)` segments in input

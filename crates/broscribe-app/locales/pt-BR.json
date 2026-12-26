@@ -6142,7 +6142,7 @@
   "settings.dictation.ai_notice": "A tradução e a reescrita usam a IA padrão de {page}, e nenhuma está ativada.",
   "settings.dictation.text_heading": "Texto",
   "settings.dictation.hesitations_title": "Remover hesitações",
-  "settings.dictation.hesitations_note": "Remove palavras de hesitação como “hum” e “é…”.",
+  "settings.dictation.hesitations_note": "As hesitações removidas dependem do modelo de fala e do idioma.",
   "settings.dictation.output_heading": "Colagem",
   "settings.dictation.after_title": "Depois de ditar",
   "settings.dictation.after_paste": "Colar no cursor",

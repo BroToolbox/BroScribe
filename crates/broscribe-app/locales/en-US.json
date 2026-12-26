@@ -6349,7 +6349,7 @@
   "settings.dictation.ai_notice": "Translation and rewriting use your default AI in {page}, and none is turned on.",
   "settings.dictation.text_heading": "Text",
   "settings.dictation.hesitations_title": "Remove hesitations",
-  "settings.dictation.hesitations_note": "Removes filler words such as “um” and “uh”.",
+  "settings.dictation.hesitations_note": "Which hesitations are removed depends on the speech model and language.",
   "settings.dictation.output_heading": "Pasting",
   "settings.dictation.after_title": "After dictating",
   "settings.dictation.after_paste": "Paste at cursor",
