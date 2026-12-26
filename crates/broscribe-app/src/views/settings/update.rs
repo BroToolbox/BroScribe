@@ -1754,10 +1754,7 @@ impl UpdateView {
                 }
             });
         }
-        if std::mem::take(&mut self.check_when_ready)
-            && self.message.is_none()
-            && self.status_message.is_none()
-        {
+        if std::mem::take(&mut self.check_when_ready) && self.status_message.is_none() {
             self.check_from_menu(cx);
         }
         cx.notify();
@@ -2231,10 +2228,13 @@ impl UpdateView {
     pub(crate) fn check_from_menu(&mut self, cx: &mut Context<Self>) {
         if self.phase == Phase::Loading {
             self.check_when_ready = true;
-        } else if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| matches!(snapshot.state, UpdateState::Idle))
+        } else if self.phase == Phase::Ready
+            && !self.recording(cx)
+            && !self.notices.read(cx).holding()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| matches!(snapshot.state, UpdateState::Idle))
         {
             self.check_for_updates(cx);
         }
@@ -2885,6 +2885,19 @@ impl UpdateView {
         true
     }
 
+    fn trigger_restart(&mut self, restart: Restart, cx: &mut Context<Self>) {
+        if self.restart == Some(restart)
+            && !self.busy()
+            && !self.recording(cx)
+            && !self.refuse_exit_for_drafts(cx)
+        {
+            match restart {
+                Restart::Relaunch => cx.restart(),
+                Restart::QuitForRunner => cx.quit(),
+            }
+        }
+    }
+
     fn parts(&self, cx: &Context<Self>) -> Vec<Part> {
         use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
         let busy = self.busy();
@@ -2949,37 +2962,25 @@ impl UpdateView {
             ));
         }
         if let Some(restart) = self.restart {
+            let recording = self.recording(cx);
+            let reason = if recording {
+                i18n::t(Key::UpdateWaitRecording, cx)
+            } else {
+                i18n::t(Key::UpdateWaitBusy, cx)
+            };
             parts.push(Part::control(match restart {
                 Restart::Relaunch => Button::new("updates-restart")
                     .label(i18n::t(Key::UpdateActionRestart, cx))
                     .map(|button| {
-                        crate::ui::kit::disable_with_reason(
-                            button,
-                            busy,
-                            i18n::t(Key::UpdateWaitBusy, cx),
-                            cx,
-                        )
+                        crate::ui::kit::disable_with_reason(button, busy || recording, reason, cx)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.refuse_exit_for_drafts(cx) {
-                            cx.restart();
-                        }
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.trigger_restart(restart, cx))),
                 Restart::QuitForRunner => Button::new("updates-quit")
                     .label(i18n::t(Key::CommonQuitBroscribe, cx))
                     .map(|button| {
-                        crate::ui::kit::disable_with_reason(
-                            button,
-                            busy,
-                            i18n::t(Key::UpdateWaitBusy, cx),
-                            cx,
-                        )
+                        crate::ui::kit::disable_with_reason(button, busy || recording, reason, cx)
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.refuse_exit_for_drafts(cx) {
-                            cx.quit();
-                        }
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| this.trigger_restart(restart, cx))),
             }));
         }
         let Some(snapshot) = &self.snapshot else {
@@ -3618,20 +3619,9 @@ impl gpui::RenderOnce for UpdateBanner {
                                 },
                                 cx,
                             ),
-                            !this.busy(),
+                            !this.busy() && !this.recording(cx),
                             cx,
-                            move |view, _, cx| {
-                                if view.restart == Some(restart)
-                                    && !view.busy()
-                                    && !view.recording(cx)
-                                    && !view.refuse_exit_for_drafts(cx)
-                                {
-                                    match restart {
-                                        Restart::Relaunch => cx.restart(),
-                                        Restart::QuitForRunner => cx.quit(),
-                                    }
-                                }
-                            },
+                            move |view, _, cx| view.trigger_restart(restart, cx),
                         ))
                     });
                 el.when_some(state.available, |el, release| {
@@ -8082,5 +8072,129 @@ exec sleep 60
             Config::load(&data).unwrap().profile.speaker_embedding,
             "nemo-titanet-small"
         );
+    }
+
+    #[gpui::test]
+    fn menu_check_runs_again_after_prior_up_to_date_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        set_step_reply(
+            dir.path(),
+            "check",
+            &FakeStepReply {
+                stdout: json!({
+                    "state": "up_to_date",
+                    "installed": { "version": "0.6.0", "build": 60, "target": "aarch64-apple-darwin" }
+                })
+                .to_string(),
+                ..FakeStepReply::default()
+            },
+        );
+        let view = cx.update(|cx| UpdateView::shared(&state, cx));
+        cx.run_until_parked();
+
+        // First manual check leaves StepMessage::UpToDate in self.message.
+        view.update(cx, |this, cx| this.check_for_updates(cx));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        view.read_with(cx, |this, _| {
+            assert!(this.message.is_some());
+        });
+
+        // Reopening Updates from the menu calls refresh() (Phase::Loading) then check_from_menu().
+        view.update(cx, |this, cx| {
+            this.refresh(cx);
+            assert_eq!(this.phase(), &Phase::Loading);
+            this.check_from_menu(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            ran(dir.path(), "update check"),
+            2,
+            "second menu check must run even when an earlier UpToDate message is shown"
+        );
+
+        // If a recovery hold is active in local status, menu check stays blocked without clearing the hold.
+        let status_path = dir.path().join("status.json");
+        let mut held_status: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        held_status["agent"]["install"] = json!({ "durable": true });
+        std::fs::write(&status_path, held_status.to_string()).unwrap();
+        view.update(cx, |this, cx| {
+            this.refresh(cx);
+            this.check_from_menu(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 2);
+        view.read_with(cx, |this, cx| {
+            assert!(this.notices.read(cx).holding());
+        });
+    }
+
+    #[gpui::test]
+    fn updates_restart_and_quit_buttons_are_guarded_while_recording(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        let transport = crate::test_support::FakeTransport::with_handler(|_| Ok(json!({})));
+        let daemon = cx.update(|cx| crate::daemon::DaemonClient::detached(transport, cx));
+        state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+
+        let view = cx.update(|cx| UpdateView::shared(&state, cx));
+        cx.run_until_parked();
+        let restarts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        // Start a recording and test both Restart::Relaunch and Restart::QuitForRunner.
+        daemon.update(cx, |d, cx| {
+            d.panel.recording = Some(
+                serde_json::from_value(json!({
+                    "session_id": "s-rec", "status": "recording",
+                    "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 2.,
+                    "health": { "tracks": [] }
+                }))
+                .unwrap(),
+            );
+            cx.notify();
+        });
+        for restart in [Restart::Relaunch, Restart::QuitForRunner] {
+            view.update(cx, |this, cx| {
+                this.restart = Some(restart);
+                this.trigger_restart(restart, cx);
+            });
+            assert_eq!(restarts.get(), 0);
+        }
+
+        // Verify the rendered Settings -> Updates button is disabled while recording.
+        cx.update(crate::ui::theme::init);
+        view.update(cx, |this, cx| {
+            this.restart = Some(Restart::Relaunch);
+            cx.notify();
+        });
+        let (_, visual) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui::component::Root::new(view.clone(), window, cx)
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let node = &tree.nodes[tree.find("updates-restart")];
+            assert!(
+                !node.actions.iter().any(|a| a == "Click"),
+                "updates-restart must be disabled while recording: {:?}",
+                node.actions
+            );
+        });
+        crate::test_support::click_id(visual, "updates-restart");
+        assert_eq!(restarts.get(), 0);
+
+        // Once recording ends, Restart proceeds.
+        daemon.update(visual, |d, cx| {
+            d.panel.recording = None;
+            cx.notify();
+        });
+        view.update(visual, |this, cx| {
+            this.trigger_restart(Restart::Relaunch, cx);
+        });
+        assert_eq!(restarts.get(), 1);
     }
 }

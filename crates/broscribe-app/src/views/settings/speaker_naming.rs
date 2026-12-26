@@ -9,7 +9,8 @@ use gpui::{
 };
 
 use super::{
-    ChoiceGroup, SettingsView, args, core_user_text_in, error_line, kit, muted, reload_config,
+    ChoiceGroup, SettingNotice, SettingsView, args, core_user_text_in, error_line, kit, muted,
+    reload_config,
     speaker_grouping::{is_unedited_value, parse_percent, percent, percent_in},
 };
 use crate::i18n::{self, Key};
@@ -256,9 +257,23 @@ impl SettingsView {
                     move |view, window, cx| {
                         if view.speaker_naming.saved == naming {
                             view.speaker_naming.reset(window, cx);
+                            if !view
+                                .setting_notices
+                                .get(CONTROL)
+                                .is_some_and(SettingNotice::is_error)
+                            {
+                                view.setting_notices.remove(CONTROL);
+                                cx.notify();
+                                return;
+                            }
                         }
                         view.save_speaker_naming(naming, cx);
                     },
+                )
+                .allow_reselect(
+                    self.setting_notices
+                        .get(CONTROL)
+                        .is_some_and(SettingNotice::is_error),
                 )
                 .accessibility_label(format!("{label} · {}", facts.to_lowercase()))
                 .details(muted(format!("{id}-details"), facts, cx)),
@@ -445,5 +460,68 @@ mod tests {
             assert_eq!(&*editor.suggest.read(cx).value(), "70");
             assert_eq!(editor.saved.preset, SpeakerNamingPreset::Standard);
         });
+    }
+
+    #[gpui::test]
+    fn returning_from_custom_to_saved_preset_skips_cli_unless_retrying_error(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::tests::{TestCli, draw_twice};
+        use crate::test_support::click_id;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let saves = Arc::new(AtomicUsize::new(0));
+        let saves_bg = Arc::clone(&saves);
+        let cli = TestCli::fake(move |req, _| {
+            if req.joined().contains("settings speaker-naming") {
+                saves_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({}))
+        });
+        let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        visual.simulate_resize(gpui::size(gpui::px(880.), gpui::px(1400.)));
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_page(SettingsPage::SpeechAndVoices, window, cx);
+                view.page_scroll.scroll_to_top_of_item(
+                    super::super::SpeechAndVoicesCard::Speakers.scroll_index(),
+                );
+            });
+        });
+        visual.run_until_parked();
+        draw_twice(visual);
+
+        // Open Custom to inspect fields, then click back to the already-saved Standard preset:
+        // editor resets without invoking `settings speaker-naming`.
+        click_id(visual, "speaker-naming-custom");
+        draw_twice(visual);
+        assert!(view.read_with(visual, |v, _| v.speaker_naming.custom_open));
+        click_id(visual, "speaker-naming-standard");
+        visual.run_until_parked();
+        assert!(!view.read_with(visual, |v, _| v.speaker_naming.custom_open));
+        assert_eq!(
+            saves.load(Ordering::SeqCst),
+            0,
+            "clicking an already-saved preset without an error must not trigger a recheck"
+        );
+
+        // If a previous save/recheck left an error notice, clicking the saved preset DOES retry.
+        view.update(visual, |view, cx| {
+            view.setting_notices.insert(
+                CONTROL,
+                SettingNotice::Failed(Key::FeedbackSettingsSpeakerNaming),
+            );
+            cx.notify();
+        });
+        draw_twice(visual);
+        click_id(visual, "speaker-naming-standard");
+        visual.run_until_parked();
+        assert_eq!(
+            saves.load(Ordering::SeqCst),
+            1,
+            "re-selecting the saved preset after an error must still allow retry"
+        );
     }
 }

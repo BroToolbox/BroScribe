@@ -829,6 +829,12 @@ impl TemplatesSettings {
                             if (editor.existing.is_some() || same_id)
                                 && let Some(saved) = saved_template(&reply)
                             {
+                                editor.initial = Draft {
+                                    id: draft.id.clone(),
+                                    name: saved.name.clone(),
+                                    description: saved.description.clone(),
+                                    body: saved.body.clone(),
+                                };
                                 editor.existing = Some(saved.id.clone());
                                 editor.baseline = Some(saved);
                             }
@@ -3003,5 +3009,137 @@ mod tests {
             visual.run_until_parked();
         }
         visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
+    }
+
+    #[gpui::test]
+    fn in_flight_template_save_updates_initial_for_existing_and_new_templates(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (tx1, rx1) = futures::channel::oneshot::channel();
+        let (tx2, rx2) = futures::channel::oneshot::channel();
+        let gates: Arc<Mutex<std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>>> =
+            Arc::new(Mutex::new([rx1, rx2].into()));
+        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+            dir.path(),
+        ))
+        .unwrap();
+        let data_dir = paths.data_dir.clone();
+        templates::save_user(&data_dir, "weekly", "Weekly", "Notes", "Pre-save body").unwrap();
+        let library = broscribe_core::Library::open(&paths.default_library_dir).unwrap();
+        let data_for_cli = data_dir.clone();
+        let mut init = crate::test_support::app_init_fake(
+            paths,
+            broscribe_core::config::Config::default(),
+            library,
+            move |req, _| {
+                if req.joined().contains("templates edit ")
+                    || req.joined().contains("templates new ")
+                {
+                    let id = req.args[2].to_string_lossy().into_owned();
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap();
+                    let saved = templates::save_user(
+                        &data_for_cli,
+                        &id,
+                        body["name"].as_str().unwrap(),
+                        body["description"].as_str().unwrap(),
+                        body["body"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    return Ok(serde_json::json!({
+                        "template": {
+                            "id": saved.id,
+                            "name": saved.name,
+                            "description": saved.description,
+                            "body": saved.body,
+                            "builtin": saved.builtin,
+                            "overridden": saved.overridden
+                        }
+                    }));
+                }
+                Ok(serde_json::json!({}))
+            },
+        );
+        let gate_hook = Arc::clone(&gates);
+        init.cli = init.cli.with_test_gate(move |args| {
+            if args.iter().any(|a| a == "edit" || a == "new") {
+                gate_hook.lock().unwrap().pop_front()
+            } else {
+                None
+            }
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| TemplatesSettings::loaded(state.clone(), cx));
+        visual.run_until_parked();
+
+        // Case 1: editing an existing template while a save is in flight.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.edit("weekly", window, cx);
+                let body = this.editor.as_ref().unwrap().body.clone();
+                body.update(cx, |b, cx| b.set_value("Saved body", window, cx));
+                this.save(cx);
+                // Type an extra edit while save is in flight.
+                body.update(cx, |b, cx| b.set_value("Saved body + extra", window, cx));
+            });
+        });
+        tx1.send(()).unwrap();
+        visual.run_until_parked();
+
+        // Reverting back to the saved version must be clean (no discard prompt);
+        // reverting back to the obsolete pre-save version must be dirty.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(this.has_unsaved_edits(cx));
+                let body = this.editor.as_ref().unwrap().body.clone();
+                body.update(cx, |b, cx| b.set_value("Pre-save body", window, cx));
+                assert!(
+                    this.has_unsaved_edits(cx),
+                    "reverting to pre-save text differs from disk and must count as unsaved"
+                );
+                body.update(cx, |b, cx| b.set_value("Saved body", window, cx));
+                assert!(
+                    !this.has_unsaved_edits(cx),
+                    "reverting to saved text must be clean"
+                );
+                assert!(this.close_editor(window, cx, None));
+            });
+        });
+
+        // Case 2: newly created template (empty ID input) edited while save is in flight.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.new_template(window, cx);
+                let name = this.editor.as_ref().unwrap().name.clone();
+                let body = this.editor.as_ref().unwrap().body.clone();
+                name.update(cx, |n, cx| n.set_value("Standup", window, cx));
+                body.update(cx, |b, cx| b.set_value("First saved", window, cx));
+                this.save(cx);
+                body.update(cx, |b, cx| b.set_value("First saved + draft", window, cx));
+            });
+        });
+        tx2.send(()).unwrap();
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                assert_eq!(
+                    this.editor.as_ref().unwrap().existing.as_deref(),
+                    Some("standup")
+                );
+                assert!(this.has_unsaved_edits(cx));
+                let body = this.editor.as_ref().unwrap().body.clone();
+                body.update(cx, |b, cx| b.set_value("First saved", window, cx));
+                assert!(
+                    !this.has_unsaved_edits(cx),
+                    "new template with empty ID input must be clean when reverted to saved body"
+                );
+                assert!(this.close_editor(window, cx, None));
+            });
+        });
     }
 }
