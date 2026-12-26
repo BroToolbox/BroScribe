@@ -745,44 +745,112 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                     let Some(phase) = line.phase() else {
                         continue;
                     };
-                    let named = |j: &&Job| line.job_id.as_deref() == Some(j.id.as_str());
-                    let (job3, advanced) = {
+                    enum LineTarget {
+                        Current { job: Box<Job>, advanced: bool },
+                        Sibling { job_id: String, kind: String },
+                    }
+                    let target = {
                         let mut current = lock(&*current2);
-                        let next = batch.iter().find(named);
-                        let next = next.filter(|next| next.id != current.0.id);
-                        if let Some(next) = next {
-                            *current = (next.clone(), None);
+                        match line.job_id.as_deref() {
+                            None => {
+                                if line.message.is_some() {
+                                    current.1 = line.message.clone();
+                                }
+                                LineTarget::Current {
+                                    job: Box::new(current.0.clone()),
+                                    advanced: false,
+                                }
+                            }
+                            Some(id) if id == current.0.id.as_str() => {
+                                if line.message.is_some() {
+                                    current.1 = line.message.clone();
+                                }
+                                LineTarget::Current {
+                                    job: Box::new(current.0.clone()),
+                                    advanced: false,
+                                }
+                            }
+                            Some(id) => {
+                                if let Some(next) = batch.iter().find(|j| j.id.as_str() == id) {
+                                    *current = (next.clone(), line.message.clone());
+                                    LineTarget::Current {
+                                        job: Box::new(current.0.clone()),
+                                        advanced: true,
+                                    }
+                                } else {
+                                    // A discovered peer (such as a manifest
+                                    // sibling resumed in the same worker) must
+                                    // never overwrite `current`'s message or
+                                    // emit under the selected job's ID.
+                                    let kind =
+                                        line.kind.clone().unwrap_or_else(|| current.0.kind.clone());
+                                    LineTarget::Sibling {
+                                        job_id: id.to_owned(),
+                                        kind,
+                                    }
+                                }
+                            }
                         }
-                        if line.message.is_some() {
-                            current.1 = line.message.clone();
-                        }
-                        (current.0.clone(), next.is_some())
                     };
-                    let failure_attempt = line.failure_attempt.clone().filter(|_| named(&&job3));
                     let s3 = s2.clone();
                     let session3 = session2.clone();
                     let active3 = Arc::clone(&active2);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let guard = lock(&active3);
-                        if !*guard {
-                            return;
+                    match target {
+                        LineTarget::Current {
+                            job: job3,
+                            advanced,
+                        } => {
+                            let failure_attempt = line
+                                .failure_attempt
+                                .filter(|_| line.job_id.as_deref() == Some(job3.id.as_str()));
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let guard = lock(&active3);
+                                if !*guard {
+                                    return;
+                                }
+                                progress_with_session(
+                                    &s3,
+                                    &job3,
+                                    session3.as_deref(),
+                                    phase,
+                                    line.fraction,
+                                    line.message,
+                                    failure_attempt,
+                                    line.retention_stop,
+                                );
+                            })
+                            .await;
+                            if advanced {
+                                // The next job of a batch no longer stands before
+                                // the recordings.
+                                s2.rank_wake.notify_one();
+                            }
                         }
-                        progress_with_session(
-                            &s3,
-                            &job3,
-                            session3.as_deref(),
-                            phase,
-                            line.fraction,
-                            line.message,
-                            failure_attempt,
-                            line.retention_stop,
-                        );
-                    })
-                    .await;
-                    if advanced {
-                        // The next job of a batch no longer stands before
-                        // the recordings.
-                        s2.rank_wake.notify_one();
+                        LineTarget::Sibling { job_id, kind } => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let guard = lock(&active3);
+                                if !*guard {
+                                    return;
+                                }
+                                let meeting_id = JobId::parse(&job_id)
+                                    .ok()
+                                    .and_then(|id| {
+                                        Queue::open(s3.lib.root()).and_then(|q| q.get(&id)).ok()
+                                    })
+                                    .and_then(|job| job.meeting_id());
+                                s3.bus.publish(Event::JobProgress(JobProgress {
+                                    job_id,
+                                    kind,
+                                    meeting_id,
+                                    failure_attempt: line.failure_attempt,
+                                    phase: phase.into(),
+                                    fraction: line.fraction,
+                                    message: line.message,
+                                    retention_stop: line.retention_stop,
+                                }));
+                            })
+                            .await;
+                        }
                     }
                 }
             });
@@ -2071,6 +2139,234 @@ pub(crate) mod tests {
             lib.write(|tx| queue.set_state(tx, &id, JobState::Done, None))
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn manifest_sibling_failure_never_charges_selected_deferred_job_or_hijacks_its_events() {
+        use broscribe_core::queue::MANIFEST_KIND;
+
+        // 1. Selected deferred job J (`Analyzed, 0`) alongside a discovered
+        // manifest sibling F that emits an accounting `(io)` failure while
+        // `broscribe-worker` exits 0 (`requested_failed == 0`).
+        let tmp = tempfile::tempdir().unwrap();
+        let seed_lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+        let seed_queue = Queue::open(seed_lib.root()).unwrap();
+        let (job_j, job_f) = seed_lib
+            .write(|tx| {
+                let j =
+                    seed_queue.enqueue(tx, MANIFEST_KIND, "deferred-j", serde_json::json!({}))?;
+                seed_queue.set_state(tx, &j, JobState::Analyzed, None)?;
+                let f =
+                    seed_queue.enqueue(tx, MANIFEST_KIND, "sibling-f", serde_json::json!({}))?;
+                seed_queue.set_state(tx, &f, JobState::Analyzed, None)?;
+                Ok((j, f))
+            })
+            .unwrap();
+        // Simulate sibling F having advanced once (attempts == 2) on disk.
+        let child = FakeProcessProbe::new(4242);
+        for _ in 0..2 {
+            let lease = seed_queue
+                .claim(&seed_lib, &job_f, &child)
+                .unwrap()
+                .unwrap();
+            lease
+                .fail(
+                    &seed_lib,
+                    "meeting m-1 still has speaker centroids of old: no speech",
+                )
+                .unwrap();
+            lease.release(&seed_lib).unwrap();
+        }
+        let f_attempt = seed_queue.get(&job_f).unwrap().failure_attempt().unwrap();
+
+        let lines = [
+            serde_json::json!({"event":"job_started","job_id":job_j.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_started","job_id":job_f.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_done","job_id":job_j.as_str(),"kind":MANIFEST_KIND,"message":"left to another process"}),
+            serde_json::json!({
+                "event":"job_failed",
+                "job_id":job_f.as_str(),
+                "kind":MANIFEST_KIND,
+                "failure_attempt":f_attempt,
+                "message":"could not record the unavailable re-embedding attempt: dir_sync failed (io)"
+            }),
+        ];
+        let sh = lines
+            .iter()
+            .map(|l| format!("printf '%s\\n' '{l}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ps = lines
+            .iter()
+            .map(|l| format!("Write-Output '{l}'"))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let daemon = daemon_with(tmp.path(), script_worker(tmp.path(), &sh, &ps));
+        let queue = Queue::open(daemon.shared.lib.root()).unwrap();
+        let selected_j = queue.get(&job_j).unwrap();
+        let events = daemon.subscribe();
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_job(&daemon.shared, selected_j, Vec::new(), false),
+            )
+            .await
+            .unwrap()
+        );
+
+        let after_j = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (after_j.state, after_j.attempts, after_j.error.as_deref()),
+            (JobState::Analyzed, 0, None),
+            "selected deferred J must stay Analyzed with 0 attempts"
+        );
+        let after_f = queue.get(&job_f).unwrap();
+        assert_eq!((after_f.state, after_f.attempts), (JobState::Failed, 2));
+
+        let all_events: Vec<JobProgress> = std::iter::from_fn(|| events.try_next())
+            .filter_map(|e| match e {
+                Event::JobProgress(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let j_events: Vec<&JobProgress> = all_events
+            .iter()
+            .filter(|p| p.job_id == job_j.as_str())
+            .collect();
+        assert!(
+            j_events.iter().all(|p| p.phase != "failed"
+                && p.phase != "crashed"
+                && !p
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("(io)") || m.contains("re-embedding"))),
+            "sibling F's failure must never be attributed to J: {j_events:?}"
+        );
+        assert_eq!(
+            j_events
+                .last()
+                .map(|p| (p.phase.as_str(), p.message.as_deref())),
+            Some(("waiting", Some("left to another process")))
+        );
+        let f_failed = all_events
+            .iter()
+            .find(|p| p.job_id == job_f.as_str() && p.phase == "failed")
+            .expect("sibling F's failure event must still be published under F's ID");
+        assert_eq!(f_failed.kind, MANIFEST_KIND);
+        assert!(
+            f_failed
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("(io)")),
+            "expected (io) error on F: {f_failed:?}"
+        );
+        assert_eq!(
+            f_failed.failure_attempt.as_deref(),
+            Some(f_attempt.as_str())
+        );
+
+        // 2. Selected deferred job J already at `Failed, 2` with its actionable
+        // error alongside an ordinary unavailable sibling F failing: exit 0
+        // keeps J at `Failed, 2` with its original error intact.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let seed_lib2 = broscribe_core::Library::open(tmp2.path().join("library")).unwrap();
+        let seed_queue2 = Queue::open(seed_lib2.root()).unwrap();
+        let (job_j2, job_f2) = seed_lib2
+            .write(|tx| {
+                let j = seed_queue2.enqueue(
+                    tx,
+                    MANIFEST_KIND,
+                    "deferred-failed-j",
+                    serde_json::json!({}),
+                )?;
+                let f =
+                    seed_queue2.enqueue(tx, MANIFEST_KIND, "unavail-f", serde_json::json!({}))?;
+                Ok((j, f))
+            })
+            .unwrap();
+        let orig_err = "meeting m-2 still has speaker centroids of old: no usable speech";
+        for _ in 0..2 {
+            let lease = seed_queue2
+                .claim(&seed_lib2, &job_j2, &child)
+                .unwrap()
+                .unwrap();
+            lease.fail(&seed_lib2, orig_err).unwrap();
+            lease.release(&seed_lib2).unwrap();
+        }
+        let lease_f2 = seed_queue2
+            .claim(&seed_lib2, &job_f2, &child)
+            .unwrap()
+            .unwrap();
+        lease_f2
+            .fail(&seed_lib2, "meeting m-3 recording file is missing")
+            .unwrap();
+        lease_f2.release(&seed_lib2).unwrap();
+
+        let lines2 = [
+            serde_json::json!({"event":"job_started","job_id":job_j2.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_started","job_id":job_f2.as_str(),"kind":MANIFEST_KIND}),
+            serde_json::json!({"event":"job_done","job_id":job_j2.as_str(),"kind":MANIFEST_KIND,"message":"left to another process"}),
+            serde_json::json!({
+                "event":"job_failed",
+                "job_id":job_f2.as_str(),
+                "kind":MANIFEST_KIND,
+                "message":"meeting m-3 recording file is missing (internal)"
+            }),
+        ];
+        let sh2 = lines2
+            .iter()
+            .map(|l| format!("printf '%s\\n' '{l}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ps2 = lines2
+            .iter()
+            .map(|l| format!("Write-Output '{l}'"))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let daemon2 = daemon_with(tmp2.path(), script_worker(tmp2.path(), &sh2, &ps2));
+        let queue2 = Queue::open(daemon2.shared.lib.root()).unwrap();
+        let selected_j2 = queue2.get(&job_j2).unwrap();
+        let events2 = daemon2.subscribe();
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_job(&daemon2.shared, selected_j2, Vec::new(), false),
+            )
+            .await
+            .unwrap()
+        );
+
+        let after_j2 = queue2.get(&job_j2).unwrap();
+        assert_eq!(
+            (after_j2.state, after_j2.attempts, after_j2.error.as_deref()),
+            (JobState::Failed, 2, Some(orig_err)),
+            "deferred Failed,2 job J must keep its attempts and actionable error"
+        );
+        let j2_phases: Vec<_> = progress_of(&events2, &job_j2);
+        assert!(
+            j2_phases.iter().all(|(p, _, m)| p != "failed"
+                && p != "crashed"
+                && !m.as_deref().is_some_and(|s| s.contains("m-3"))),
+            "sibling F's error leaked into J2: {j2_phases:?}"
+        );
+
+        // 3. A completed manifest job whose folder cleanup removed reconciles
+        // as Done on clean worker exit (0).
+        let removed_j = daemon2
+            .shared
+            .lib
+            .write(|tx| queue2.enqueue(tx, MANIFEST_KIND, "cleaned-up-j", serde_json::json!({})))
+            .unwrap();
+        let snapshot_j = queue2.get(&removed_j).unwrap();
+        std::fs::remove_dir_all(queue2.job_dir(&removed_j)).unwrap();
+        assert_eq!(
+            reconcile(&daemon2.shared, &snapshot_j, true).unwrap(),
+            Reconciled::Done
+        );
     }
 
     #[tokio::test]

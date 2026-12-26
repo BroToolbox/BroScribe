@@ -328,6 +328,7 @@ impl Run<'_> {
         let mut batch_visits = 0usize;
         let mut active_jobs: Option<broscribe_core::queue::ActiveJobSnapshot> = None;
         let mut evidence_checked = false;
+        let mut visit_cache = reresolve::VisitCache::default();
         loop {
             let first_source = input.source_meetings.first().cloned();
             let next_deferred = input
@@ -448,6 +449,7 @@ impl Run<'_> {
                     config.readers.speaker_activity_mode(),
                     &mut kept_captions,
                     active_jobs.as_ref().expect("read above"),
+                    &mut visit_cache,
                 )?,
             };
             let flush_now = match visit {
@@ -504,6 +506,7 @@ impl Run<'_> {
                                     *plan,
                                     Some(&search_confirmation),
                                 )?;
+                                visit_cache.clear();
                                 evidence.own_write(&lib, &meeting)?;
                                 input.in_flight = None;
                                 commit(&mut input, generation, &meeting, source, &changes);

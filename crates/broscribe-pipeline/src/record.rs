@@ -757,11 +757,11 @@ fn run_recording(
     // Alignment, echo handling, ASR and embeddings read a 16 kHz timeline;
     // the device-rate one is only streamed to the encoder, never held whole.
     let analysis_timeline = plan_analysis_timeline(&input.journal_dir, &manifest, cutoff)?;
-    // The recording's wall-clock interval: its stop, or (still recording)
-    // the audio this pass covers.
-    let recording_end = manifest.stopped_at.unwrap_or_else(|| {
-        manifest.started_at + chrono::TimeDelta::milliseconds((duration * 1000.0).round() as i64)
-    });
+    // The recording's wall-clock interval: its stop (for recovered sessions,
+    // derived from `started_at + stopped_ns` so hours-later restarts never
+    // stretch into later calendar events), or (still recording) the audio this
+    // pass covers.
+    let recording_end = recording_end(&manifest, duration);
     let evidence = journal_evidence(env.lib, input, &mut kept)?;
     let calendar = cached_calendar(
         evidence.calendar.as_deref(),
@@ -2850,6 +2850,36 @@ fn read_record_reservation(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Wall-clock end of a recording interval for calendar matching.
+///
+/// Recovered stops derive the endpoint from `started_at` plus the host-relative
+/// `stopped_ns` (or the manifest's last host endpoint, retaining pauses), which
+/// also fixes manifests recovered before `recover_manifest` derived `stopped_at`.
+/// Normal sessions keep their recorded `stopped_at`.
+fn recording_end(
+    manifest: &journal::SessionManifest,
+    duration_s: f64,
+) -> chrono::DateTime<chrono::Utc> {
+    if manifest.stop_reason.as_deref() == Some("recovered") {
+        let end_ns = manifest
+            .stopped_ns
+            .unwrap_or_else(|| manifest.last_host_ns());
+        if let Some(end) = manifest.host_wall_time(end_ns) {
+            return end;
+        }
+    }
+    manifest.stopped_at.unwrap_or_else(|| {
+        let fallback_ms = if duration_s.is_finite() && duration_s >= 0.0 {
+            (duration_s * 1000.0).round() as i64
+        } else {
+            0
+        };
+        chrono::TimeDelta::try_milliseconds(fallback_ms)
+            .and_then(|delta| manifest.started_at.checked_add_signed(delta))
+            .unwrap_or(manifest.started_at)
+    })
 }
 
 /// The calendar meeting(s) of the recording interval `start..end` from the
@@ -9864,5 +9894,200 @@ mod tests {
                 "same_session_unconsumed={same_session_unconsumed}: expected {live:?} in {details}"
             );
         }
+    }
+
+    #[test]
+    fn recovered_recording_matches_actual_interval_not_later_event_after_hours_late_restart() {
+        use std::sync::{Arc, Mutex};
+        struct CapturingAsr(Arc<Mutex<Vec<String>>>);
+        impl broscribe_models::Asr for CapturingAsr {
+            fn transcribe(&self, _: &[f32]) -> Result<broscribe_models::AsrOutput> {
+                Ok(broscribe_models::AsrOutput {
+                    text: "synthetic recovered words".into(),
+                    tokens: Vec::new(),
+                })
+            }
+            fn accepts_hotwords(&self) -> bool {
+                true
+            }
+            fn set_hotwords(&mut self, words: &[String]) -> Result<()> {
+                *self.0.lock().unwrap() = words.to_vec();
+                Ok(())
+            }
+        }
+
+        let started: chrono::DateTime<chrono::Utc> = "2026-11-25T09:00:00Z".parse().unwrap();
+        let noon: chrono::DateTime<chrono::Utc> = "2026-11-25T12:00:00Z".parse().unwrap();
+        let event = |id: &str, title: &str, start: &str, end: &str, attendee: &str| {
+            let start: chrono::DateTime<chrono::Utc> = start.parse().unwrap();
+            let end: chrono::DateTime<chrono::Utc> = end.parse().unwrap();
+            broscribe_integrations::CalendarEvent {
+                id: id.into(),
+                integration: broscribe_integrations::IntegrationId::Google,
+                title: Some(title.into()),
+                start,
+                end,
+                join_links: Vec::new(),
+                app: Some("Zoom".into()),
+                account_generation: None,
+                google: Some(GOOGLE_AUTHORITY),
+                remote: None,
+                ical_uid: Some(id.into()),
+                series_id: None,
+                occurrence_id: Some(start.to_rfc3339()),
+                attendees: vec![broscribe_integrations::Attendee {
+                    name: Some(attendee.into()),
+                    email: Some(format!("{id}@example.invalid")),
+                    is_self: false,
+                }],
+            }
+        };
+        let earlier = event(
+            "early-standup",
+            "Synthetic Standup",
+            "2026-11-25T09:00:00Z",
+            "2026-11-25T09:15:00Z",
+            "Alex Early",
+        );
+        let later = event(
+            "later-review",
+            "Synthetic Later Review",
+            "2026-11-25T10:00:00Z",
+            "2026-11-25T11:00:00Z",
+            "Morgan Later",
+        );
+        let earlier_occurrence = earlier.recording_policy_id().unwrap();
+
+        // Test both an already-recovered manifest whose `stopped_at` was saved
+        // at restart time (noon) and a freshly recovered manifest.
+        for legacy_recovered_stopped_at in [true, false] {
+            let mut fixture = Fixture::new();
+            fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
+            let jroot = journal_root(&fixture);
+            let mut w = journal::JournalWriter::create_with_started_at(
+                &jroot,
+                "synthetic-session",
+                journal::SessionMeta {
+                    library_root: Some(fixture.lib.root().canonicalize().unwrap()),
+                    app: Some("Zoom".into()),
+                    setup: Some("headphones".into()),
+                    ..Default::default()
+                },
+                5.0,
+                std::process::id(),
+                started,
+            )
+            .unwrap();
+            w.begin_segment(CaptureTrack::Mic, 0, None, 16_000, 0)
+                .unwrap();
+            w.begin_segment(CaptureTrack::System, 0, None, 16_000, 0)
+                .unwrap();
+            w.append(CaptureTrack::Mic, 0, &speech(1.0, -18.0, 2))
+                .unwrap();
+            // Include a pause (3m..5m) and a second chunk ending at 10m (09:10).
+            w.pause(180_000_000_000).unwrap();
+            w.resume(300_000_000_000).unwrap();
+            w.append(
+                CaptureTrack::System,
+                599_000_000_000,
+                &speech(1.0, -18.0, 3),
+            )
+            .unwrap();
+            let dir = w.dir().to_owned();
+            std::mem::forget(w);
+
+            let mut recovered = journal::recover(&dir).unwrap();
+            assert_eq!(
+                recovered.stopped_at,
+                Some("2026-11-25T09:10:00Z".parse().unwrap())
+            );
+            if legacy_recovered_stopped_at {
+                // Simulate a manifest recovered by an older version at noon.
+                recovered.stopped_at = Some(noon);
+                broscribe_core::fsutil::write_json_atomic(
+                    &dir.join(journal::MANIFEST_FILE),
+                    &recovered,
+                )
+                .unwrap();
+            }
+            broscribe_core::fsutil::write_json_atomic(
+                &dir.join("calendar.json"),
+                &broscribe_integrations::CalendarCache {
+                    events: vec![earlier.clone(), later.clone()],
+                },
+            )
+            .unwrap();
+            prove(&dir.join("calendar.json"));
+
+            let input = RecordInput {
+                session_id: "synthetic-session".into(),
+                journal_dir: dir,
+                cutoff: None,
+            };
+            let lease = claim(&fixture, &input, false);
+            let seen_hotwords = Arc::new(Mutex::new(Vec::new()));
+            let mut models = models();
+            models.asr = Box::new(CapturingAsr(seen_hotwords.clone()));
+            let id = run(
+                &fixture.env(),
+                &mut models,
+                &lease,
+                &input,
+                false,
+                &FakeEncoder::default(),
+                &NoQuery,
+            )
+            .unwrap();
+            let meeting = fixture.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                meeting.title.as_deref(),
+                Some("Synthetic Standup"),
+                "legacy={legacy_recovered_stopped_at}"
+            );
+            assert_eq!(
+                meeting.calendar_occurrence.as_deref(),
+                Some(earlier_occurrence.as_str()),
+                "legacy={legacy_recovered_stopped_at}"
+            );
+            let hotwords = seen_hotwords.lock().unwrap();
+            assert!(
+                hotwords.iter().any(|w| w == "Alex Early"),
+                "expected earlier attendee hotword, got {hotwords:?}"
+            );
+            assert!(
+                !hotwords.iter().any(|w| w == "Morgan Later"),
+                "later event attendee must not leak into hotwords: {hotwords:?}"
+            );
+        }
+
+        // Normal stops keep their recorded `stopped_at` unchanged.
+        let mut normal = journal::SessionManifest {
+            version: 1,
+            session_id: "normal".into(),
+            state: journal::SessionState::Stopped,
+            owner_pid: 1,
+            started_at: started,
+            stopped_at: Some(noon),
+            stopped_ns: Some(600_000_000_000),
+            stop_reason: Some("user".into()),
+            chunk_seconds: 5.0,
+            meta: journal::SessionMeta::default(),
+            mic: journal::TrackJournal::default(),
+            system: journal::TrackJournal::default(),
+            pauses: Vec::new(),
+            track_pauses: Vec::new(),
+            languages: Vec::new(),
+            bookmarks: Vec::new(),
+            notes: Vec::new(),
+            participants: Vec::new(),
+        };
+        assert_eq!(recording_end(&normal, 600.0), noon);
+        normal.stop_reason = Some("recovered".into());
+        assert_eq!(
+            recording_end(&normal, 600.0),
+            "2026-11-25T09:10:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        );
     }
 }

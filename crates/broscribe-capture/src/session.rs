@@ -88,6 +88,9 @@ impl Default for SessionTimings {
     }
 }
 
+#[cfg(test)]
+type StopDrainHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Platform-independent recorder; native adapters are supplied by the daemon.
 pub struct Recorder {
     mic: Arc<dyn MicCapture>,
@@ -95,6 +98,8 @@ pub struct Recorder {
     info: Arc<dyn SystemInfo>,
     priority: Arc<dyn ProcessPriority>,
     timings: SessionTimings,
+    #[cfg(test)]
+    on_explicit_stop_drain: Option<StopDrainHook>,
 }
 
 /// Health as the journal thread keeps it, mic first.
@@ -162,12 +167,20 @@ impl Recorder {
             info,
             priority,
             timings: SessionTimings::default(),
+            #[cfg(test)]
+            on_explicit_stop_drain: None,
         }
     }
 
     #[doc(hidden)]
     pub fn with_timings(mut self, timings: SessionTimings) -> Self {
         self.timings = timings;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_explicit_stop_drain_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_explicit_stop_drain = Some(Arc::new(hook));
         self
     }
 
@@ -258,6 +271,8 @@ impl Recorder {
             health: health.clone(),
             ended: ended.clone(),
             timings: self.timings,
+            #[cfg(test)]
+            on_explicit_stop_drain: self.on_explicit_stop_drain.clone(),
         };
         let writer = thread::Builder::new()
             .name("capture-journal".into())
@@ -559,13 +574,17 @@ struct Started {
     result: Result<Opened>,
 }
 
-/// Runs device starts and stops in order, off the journal thread. A
-/// session started after the journal thread left is stopped at once.
+/// Runs device starts and stops in order, off the journal thread. Once
+/// `shutdown` is set, queued starts are skipped and any handle that already
+/// finished opening is stopped immediately, forwarding any stop failure so
+/// the journal thread can record `capture_incomplete`.
 fn spawn_device_thread(
     devices: Devices,
     ops: mpsc::Receiver<DeviceOp>,
     done: mpsc::Sender<Started>,
+    late_stop_errors: mpsc::Sender<(Track, Error)>,
     priority: Arc<dyn ProcessPriority>,
+    shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("capture-devices".into())
@@ -577,15 +596,27 @@ fn spawn_device_thread(
                         let _ = capture.stop();
                     }
                     DeviceOp::Start { track, generation } => {
+                        if shutdown.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let started = Started {
                             track,
                             generation,
                             result: devices.start(track, generation),
                         };
+                        if shutdown.load(Ordering::Acquire) {
+                            if let Ok((capture, _)) = started.result
+                                && let Err(error) = capture.stop()
+                            {
+                                let _ = late_stop_errors.send((track, error));
+                            }
+                            continue;
+                        }
                         if let Err(mpsc::SendError(started)) = done.send(started)
                             && let Ok((capture, _)) = started.result
+                            && let Err(error) = capture.stop()
                         {
-                            let _ = capture.stop();
+                            let _ = late_stop_errors.send((track, error));
                         }
                     }
                 }
@@ -929,6 +960,8 @@ struct Job {
     health: Arc<Mutex<Health>>,
     ended: Arc<Mutex<Option<Ended>>>,
     timings: SessionTimings,
+    #[cfg(test)]
+    on_explicit_stop_drain: Option<StopDrainHook>,
 }
 
 /// Closes and deletes the journal of a start that failed.
@@ -956,14 +989,24 @@ impl Job {
             health,
             ended,
             timings,
+            #[cfg(test)]
+            on_explicit_stop_drain,
         } = self;
         let anchor = Instant::now();
         let _ = priority.set_current_thread(PriorityClass::Capture);
         let dropped = devices.dropped.clone();
         let (ops, ops_rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();
-        let device_thread = match spawn_device_thread(devices, ops_rx, started_tx, priority.clone())
-        {
+        let (late_stop_tx, late_stop_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let device_thread = match spawn_device_thread(
+            devices,
+            ops_rx,
+            started_tx,
+            late_stop_tx,
+            priority.clone(),
+            shutdown.clone(),
+        ) {
             Ok(thread) => thread,
             Err(e) => {
                 abandon(journal, ns(anchor), Vec::new());
@@ -1075,7 +1118,7 @@ impl Job {
                     };
                     levels[audio.track.index()] =
                         levels[audio.track.index()].max(audio.chunk.level_peak);
-                    append(&mut journal, anchor, audio, &tracks.runs)?;
+                    append(&mut journal, anchor, audio, &tracks.runs, None)?;
                 }
                 if collect_dropped(&mut journal, &dropped, &health) {
                     tracks.health_notice.changed(false);
@@ -1163,19 +1206,34 @@ impl Job {
                     None
                 }
             };
+            let explicit_stop = command.as_ref().is_some_and(|c| matches!(c.op, Op::Stop));
+            // Latch the monotonic cutoff and publish shutdown as soon as Stop
+            // is accepted so neither drain admits post-stop audio and queued
+            // restarts are skipped even while the first drain writes to disk.
+            let stop_cutoff = explicit_stop.then(|| ns(anchor));
+            if explicit_stop {
+                shutdown.store(true, Ordering::Release);
+            }
             if command.is_some() && stopped_reason.is_none() {
+                #[cfg(test)]
+                if explicit_stop && let Some(hook) = on_explicit_stop_drain.as_ref() {
+                    hook();
+                }
                 for _ in 0..AUDIO_QUEUE {
                     let Ok(audio) = audio_rx.try_recv() else {
                         break;
                     };
-                    if let Err(error) = append(&mut journal, anchor, audio, &tracks.runs) {
+                    if let Err(error) =
+                        append(&mut journal, anchor, audio, &tracks.runs, stop_cutoff)
+                    {
                         stopped_reason = Some(format!("journal_error: {error}"));
                         break;
                     }
                 }
             }
-            let explicit_stop = command.as_ref().is_some_and(|c| matches!(c.op, Op::Stop));
             if stopped_reason.is_some() || explicit_stop {
+                let stop_ns = stop_cutoff.unwrap_or_else(|| ns(anchor));
+                shutdown.store(true, Ordering::Release);
                 let mut reason = stopped_reason.clone().unwrap_or_else(|| "user".into());
                 if let Some(ready) = ready.take() {
                     // The start failed before the session was admitted, so
@@ -1190,7 +1248,7 @@ impl Job {
                     let Tracks { runs, ops, .. } = tracks;
                     abandon(
                         journal,
-                        ns(anchor),
+                        stop_ns,
                         runs.into_iter().filter_map(|run| run.capture).collect(),
                     );
                     preview_control.stop.store(true, Ordering::Release);
@@ -1251,12 +1309,18 @@ impl Job {
                         finish(started.track, capture);
                     }
                 }
+                for (track, error) in late_stop_rx.try_iter() {
+                    tracing::warn!(?track, code = error.code(), "finishing recording track");
+                    incomplete = true;
+                }
                 incomplete |= collect_dropped(&mut journal, &dropped, &health);
                 let result = (|| -> Result<StoppedSession> {
                     // Leave room to close the journal when writing audio failed.
                     if reason != "disk_low" && !reason.starts_with("journal_error:") {
                         while let Ok(audio) = audio_rx.try_recv() {
-                            if let Err(error) = append(&mut journal, anchor, audio, &runs) {
+                            if let Err(error) =
+                                append(&mut journal, anchor, audio, &runs, Some(stop_ns))
+                            {
                                 stopped_reason
                                     .get_or_insert_with(|| format!("journal_error: {error}"));
                                 break;
@@ -1269,11 +1333,10 @@ impl Job {
                     if let Some(stop) = &stopped_reason {
                         reason.clone_from(stop);
                     }
-                    let now = ns(anchor);
-                    report(&status, &journal, now);
+                    report(&status, &journal, stop_ns);
                     let dir = journal.dir().to_path_buf();
                     let id = journal.manifest().session_id.clone();
-                    journal.finish_with(now, &reason, |journal| {
+                    journal.finish_with(stop_ns, &reason, |journal| {
                         publish(journal, &feed, &mut emitted, &*out.events);
                     })?;
                     Ok(StoppedSession {
@@ -1454,6 +1517,7 @@ fn append(
     anchor: Instant,
     audio: Audio,
     runs: &[TrackRun],
+    stop_ns: Option<u64>,
 ) -> Result<()> {
     let at = audio.chunk.host_time.unwrap_or_else(|| {
         audio
@@ -1468,6 +1532,24 @@ fn append(
         .saturating_duration_since(anchor)
         .as_nanos()
         .min(u128::from(u64::MAX)) as u64;
+    let rate = audio.chunk.sample_rate;
+    let frame_at = |ns: u64, len: usize| {
+        ((u128::from(ns.saturating_sub(host)) * u128::from(rate)).div_ceil(1_000_000_000))
+            .min(len as u128) as usize
+    };
+    let samples = match stop_ns {
+        Some(stop) => {
+            if host >= stop {
+                return Ok(());
+            }
+            let end = frame_at(stop, audio.chunk.samples_mono_f32.len());
+            if end == 0 {
+                return Ok(());
+            }
+            &audio.chunk.samples_mono_f32[..end]
+        }
+        None => audio.chunk.samples_mono_f32.as_slice(),
+    };
     let changed = writer.segment(audio.track).is_none_or(|s| {
         s.generation != audio.generation || s.sample_rate != audio.chunk.sample_rate
     });
@@ -1488,12 +1570,6 @@ fn append(
     }
     // A callback can arrive after resume even though its samples were captured
     // during the pause. Use capture time, not worker arrival time, to exclude it.
-    let samples = &audio.chunk.samples_mono_f32;
-    let rate = audio.chunk.sample_rate;
-    let frame_at = |ns: u64| {
-        ((u128::from(ns.saturating_sub(host)) * u128::from(rate)).div_ceil(1_000_000_000))
-            .min(samples.len() as u128) as usize
-    };
     let mut offset = 0;
     let start = writer
         .manifest()
@@ -1501,7 +1577,7 @@ fn append(
         .partition_point(|pause| pause.to_ns.is_some_and(|end| end <= host));
     for index in start..writer.manifest().pauses.len() {
         let pause = writer.manifest().pauses[index];
-        let before = frame_at(pause.from_ns);
+        let before = frame_at(pause.from_ns, samples.len());
         if before >= samples.len() {
             break;
         }
@@ -1512,7 +1588,10 @@ fn append(
                 &samples[offset..before],
             )?;
         }
-        offset = pause.to_ns.map_or(samples.len(), frame_at).max(offset);
+        offset = pause
+            .to_ns
+            .map_or(samples.len(), |end| frame_at(end, samples.len()))
+            .max(offset);
         if offset == samples.len() {
             break;
         }
@@ -1968,6 +2047,8 @@ mod tests {
         }
     }
 
+    type FlakyHook = Box<dyn FnMut(&Flaky) + Send>;
+
     /// A source whose current session can be failed and whose next starts
     /// can be refused, like a device lost mid-meeting.
     #[derive(Default)]
@@ -1978,11 +2059,14 @@ mod tests {
         failed: AtomicBool,
         refuse: AtomicUsize,
         restart_held: Mutex<bool>,
+        in_restart_wait: AtomicBool,
         final_packets: AtomicUsize,
         fail_stop: AtomicBool,
         restart_ready: Condvar,
+        on_open_late: Mutex<Option<FlakyHook>>,
+        on_stop: Mutex<Option<FlakyHook>>,
     }
-    struct FlakySession(Arc<Flaky>, usize);
+    struct FlakySession(Arc<Flaky>, usize, Instant);
     struct RestartHold(Arc<Flaky>);
     impl Drop for RestartHold {
         fn drop(&mut self) {
@@ -1992,15 +2076,21 @@ mod tests {
     }
     impl Flaky {
         fn hold_restarts(self: &Arc<Self>) -> RestartHold {
+            self.in_restart_wait.store(false, Ordering::Release);
             *lock(&self.restart_held) = true;
             RestartHold(self.clone())
         }
-        fn push(&self, samples: Vec<f32>) {
+        fn push_at(&self, at: Instant, samples: Vec<f32>) {
             if let Some(sink) = lock(&self.sink).as_mut() {
                 let mut chunk = MicChunk::new(samples, 16_000);
-                chunk.host_time = Some(Instant::now());
+                chunk.host_time = Some(at);
                 sink(chunk);
             }
+        }
+        fn push(&self, samples: Vec<f32>) {
+            let dur = Duration::from_secs_f64(samples.len() as f64 / 16_000.0);
+            let at = Instant::now().checked_sub(dur).unwrap_or_else(Instant::now);
+            self.push_at(at, samples);
         }
         fn fail(&self) {
             self.failed.store(true, Ordering::SeqCst);
@@ -2014,15 +2104,25 @@ mod tests {
             {
                 return Err(Error::NotFound("synthetic device is gone".into()));
             }
+            let held = lock(&self.restart_held);
+            if *held {
+                self.in_restart_wait.store(true, Ordering::Release);
+            }
             let held = self
                 .restart_ready
-                .wait_while(lock(&self.restart_held), |held| *held)
+                .wait_while(held, |held| *held)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.in_restart_wait.store(false, Ordering::Release);
             drop(held);
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             self.failed.store(false, Ordering::SeqCst);
             *lock(&self.sink) = Some(sink);
-            Ok(Box::new(FlakySession(self.clone(), epoch)))
+            if epoch > 1
+                && let Some(mut hook) = lock(&self.on_open_late).take()
+            {
+                hook(self);
+            }
+            Ok(Box::new(FlakySession(self.clone(), epoch, Instant::now())))
         }
     }
     impl CaptureSession for FlakySession {
@@ -2035,8 +2135,11 @@ mod tests {
         }
         fn stop(self: Box<Self>) -> Result<()> {
             if self.0.epoch.load(Ordering::SeqCst) == self.1 {
+                if let Some(mut hook) = lock(&self.0.on_stop).take() {
+                    hook(&self.0);
+                }
                 for _ in 0..self.0.final_packets.load(Ordering::SeqCst) {
-                    self.0.push(vec![0.25; 16]);
+                    self.0.push_at(self.2, vec![0.25; 16]);
                 }
                 lock(&self.0.sink).take();
                 if self.0.fail_stop.load(Ordering::SeqCst) {
@@ -2087,6 +2190,7 @@ mod tests {
                 },
             )
             .unwrap();
+            thread::sleep(Duration::from_millis(5));
             let stopped = Box::new(session).stop().unwrap();
             let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
             assert_eq!(manifest.stop_reason.as_deref(), Some("capture_incomplete"));
@@ -2823,5 +2927,305 @@ mod tests {
             should_notify_disk_change(announced, back_ok, rates),
             Some(true)
         );
+    }
+
+    #[test]
+    fn stop_suppresses_queued_restarts_and_drops_late_audio_from_blocked_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let mic = Arc::new(Flaky::default());
+        let system = Arc::new(Flaky::default());
+        let events = Arc::new(Quiet::default());
+        let started_at = Instant::now();
+        let mut session = Recorder::new(
+            Arc::new(FlakySource(mic.clone())),
+            Arc::new(FlakySource(system.clone())),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        )
+        .with_timings(fast_timings())
+        .start_session(
+            config(root.path(), None),
+            CaptureOutputs {
+                live: events.clone(),
+                events,
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        mic.push(vec![0.25; 160]);
+        session.add_tags(&[]).unwrap();
+
+        // Hold mic's restart so DeviceOp::Start blocks on the device thread,
+        // then also fail system so its DeviceOp::Start queues behind mic.
+        let restart = mic.hold_restarts();
+        *lock(&mic.on_open_late) = Some(Box::new(|flaky| {
+            flaky.push_at(Instant::now(), vec![0.9; 1600]);
+        }));
+        mic.fail();
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
+        });
+        system.fail();
+        wait_until("system restart queued behind mic", || {
+            session.health().tracks[1].state == TrackState::Restarting
+        });
+
+        let ended = session.ended.clone();
+        let stopping = thread::spawn(move || Box::new(session).stop());
+        // Synchronize on Stop acceptance (`ended` is recorded right after
+        // `stop_ns` is latched and `shutdown` is set, before `device_thread.join`).
+        wait_until("stop accepted", || lock(&ended).is_some());
+        let accepted_at = Instant::now();
+        // Hold past acceptance to prove `stopped_ns` does not grow while waiting
+        // for the blocked reopen to finish.
+        thread::sleep(Duration::from_millis(80));
+        let release_at = Instant::now();
+        drop(restart);
+
+        let stopped = stopping.join().unwrap().unwrap();
+        let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
+        assert_eq!(manifest.stop_reason.as_deref(), Some("user"));
+        let mic_frames: u64 = manifest.mic.chunks.iter().filter_map(|c| c.frames).sum();
+        assert_eq!(mic_frames, 160, "late audio after Stop must be discarded");
+        assert_eq!(
+            manifest.mic.segments.len(),
+            1,
+            "late restarted generation must not open a segment"
+        );
+        assert_eq!(
+            system.epoch.load(Ordering::SeqCst),
+            1,
+            "queued system restart must be skipped after shutdown begins"
+        );
+        assert!(
+            lock(&mic.sink).is_none() && lock(&system.sink).is_none(),
+            "late opened handle must be closed before Stop returns"
+        );
+        let accepted_bound_ns = accepted_at.saturating_duration_since(started_at).as_nanos() as u64;
+        let release_bound_ns = release_at.saturating_duration_since(started_at).as_nanos() as u64;
+        let stopped_ns = manifest.stopped_ns.unwrap();
+        assert!(
+            stopped_ns <= accepted_bound_ns && stopped_ns < release_bound_ns,
+            "stopped_ns {stopped_ns} should be latched before acceptance ({accepted_bound_ns}) and well before release ({release_bound_ns})"
+        );
+    }
+
+    #[test]
+    fn stop_publishes_shutdown_before_first_drain_so_queued_restart_never_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let mic = Arc::new(Flaky::default());
+        let system = Arc::new(Flaky::default());
+        let events = Arc::new(Quiet::default());
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (proceed_tx, proceed_rx) = mpsc::sync_channel::<()>(1);
+        let proceed_rx = Mutex::new(proceed_rx);
+
+        let session = Recorder::new(
+            Arc::new(FlakySource(mic.clone())),
+            Arc::new(FlakySource(system.clone())),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        )
+        .with_timings(fast_timings())
+        .with_explicit_stop_drain_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = lock(&proceed_rx).recv_timeout(Duration::from_secs(5));
+        })
+        .start_session(
+            config(root.path(), None),
+            CaptureOutputs {
+                live: events.clone(),
+                events,
+            },
+        )
+        .unwrap();
+
+        let restart = mic.hold_restarts();
+        mic.fail();
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
+        });
+        system.fail();
+        wait_until("system restart queued behind mic", || {
+            session.health().tracks[1].state == TrackState::Restarting
+        });
+
+        let stopping = thread::spawn(move || Box::new(session).stop());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("journal thread reached first stop drain");
+
+        // Release the blocked mic open while the journal thread is still held
+        // inside the first drain; the device thread must close mic immediately
+        // and skip the queued system Start because shutdown is already set.
+        drop(restart);
+        wait_until(
+            "late mic open returned and closed during first drain",
+            || mic.epoch.load(Ordering::SeqCst) == 2 && lock(&mic.sink).is_none(),
+        );
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            system.epoch.load(Ordering::SeqCst),
+            1,
+            "queued system restart must never open during the first stop drain"
+        );
+        let _ = proceed_tx.send(());
+
+        let stopped = stopping.join().unwrap().unwrap();
+        let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
+        assert_eq!(manifest.stop_reason.as_deref(), Some("user"));
+        assert_eq!(system.epoch.load(Ordering::SeqCst), 1);
+        assert!(lock(&mic.sink).is_none() && lock(&system.sink).is_none());
+    }
+
+    #[test]
+    fn stop_propagates_late_handle_stop_error_to_capture_incomplete() {
+        let root = tempfile::tempdir().unwrap();
+        let mic = Arc::new(Flaky::default());
+        let system = Arc::new(Flaky::default());
+        let events = Arc::new(Quiet::default());
+        let mut session = Recorder::new(
+            Arc::new(FlakySource(mic.clone())),
+            Arc::new(FlakySource(system.clone())),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        )
+        .with_timings(fast_timings())
+        .start_session(
+            config(root.path(), None),
+            CaptureOutputs {
+                live: events.clone(),
+                events: events.clone(),
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        mic.push(vec![0.25; 160]);
+        session.add_tags(&[]).unwrap();
+
+        let pre_cutoff_late = Instant::now() - Duration::from_millis(15);
+        let restart = mic.hold_restarts();
+        *lock(&mic.on_open_late) = Some(Box::new(move |flaky| {
+            // Deliver pre-cutoff buffered samples plus post-cutoff audio, then
+            // fail when the late-opened handle is stopped on shutdown.
+            flaky.push_at(pre_cutoff_late, vec![0.5; 160]);
+            flaky.push_at(Instant::now() + Duration::from_millis(10), vec![0.9; 320]);
+            flaky.fail_stop.store(true, Ordering::SeqCst);
+        }));
+        mic.fail();
+        wait_until("mic restart blocked inside open", || {
+            mic.in_restart_wait.load(Ordering::Acquire)
+        });
+
+        let ended = session.ended.clone();
+        let stopping = thread::spawn(move || Box::new(session).stop());
+        wait_until("stop accepted", || lock(&ended).is_some());
+        drop(restart);
+
+        let stopped = stopping.join().unwrap().unwrap();
+        assert!(
+            lock(&mic.sink).is_none(),
+            "late handle must still be closed even when stop() errors"
+        );
+        let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
+        assert_eq!(manifest.stop_reason.as_deref(), Some("capture_incomplete"));
+        assert!(
+            lock(&events.0).iter().any(|n| matches!(
+                n,
+                CaptureNotice::Stopped { reason } if reason == "capture_incomplete"
+            )),
+            "terminal capture_incomplete notice must be emitted"
+        );
+        let samples: Vec<f32> = manifest
+            .mic
+            .chunks
+            .iter()
+            .flat_map(|c| journal::read_chunk(&stopped.journal_dir, Track::Mic, c).unwrap())
+            .collect();
+        assert_eq!(
+            samples.iter().filter(|&&s| (s - 0.25).abs() < 1e-6).count(),
+            160,
+            "initial pre-stop samples must be preserved"
+        );
+        assert_eq!(
+            samples.iter().filter(|&&s| (s - 0.5).abs() < 1e-6).count(),
+            160,
+            "pre-cutoff buffered samples from late reopen must be preserved"
+        );
+        assert_eq!(
+            samples.iter().filter(|&&s| (s - 0.9).abs() < 1e-6).count(),
+            0,
+            "post-cutoff samples from late reopen must be discarded"
+        );
+    }
+
+    #[test]
+    fn stop_trims_crossing_block_and_preserves_buffered_pre_stop_samples() {
+        let root = tempfile::tempdir().unwrap();
+        let mic = Arc::new(Flaky::default());
+        let system = Arc::new(Flaky::default());
+        let events = Arc::new(Quiet::default());
+        let session = Recorder::new(
+            Arc::new(FlakySource(mic.clone())),
+            Arc::new(FlakySource(system.clone())),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        )
+        .with_timings(fast_timings())
+        .start_session(
+            config(root.path(), None),
+            CaptureOutputs {
+                live: events.clone(),
+                events,
+            },
+        )
+        .unwrap();
+        // Give the session enough elapsed host time so both fixed capture
+        // instants lie strictly after `anchor` and before `stop_ns`.
+        thread::sleep(Duration::from_millis(60));
+        let pre_start = Instant::now() - Duration::from_millis(40);
+        let crossing_offset = Duration::from_millis(20);
+        let crossing_start = pre_start + crossing_offset;
+        *lock(&mic.on_stop) = Some(Box::new(move |flaky| {
+            // 1. Fully pre-stop buffered block (10 ms at -40..-30 ms): kept in full.
+            flaky.push_at(pre_start, vec![0.25; 160]);
+            // 2. Wide crossing block (1 s starting 20 ms after `pre_start`, well
+            //    before Stop and extending ~980 ms past Stop): trimmed exactly at stop_ns.
+            flaky.push_at(crossing_start, vec![0.5; 16_000]);
+            // 3. Strictly post-stop block: dropped completely.
+            flaky.push_at(Instant::now() + Duration::from_millis(10), vec![0.9; 320]);
+        }));
+
+        let stopped = Box::new(session).stop().unwrap();
+        let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
+        assert_eq!(manifest.stop_reason.as_deref(), Some("user"));
+        let samples: Vec<f32> = manifest
+            .mic
+            .chunks
+            .iter()
+            .flat_map(|c| journal::read_chunk(&stopped.journal_dir, Track::Mic, c).unwrap())
+            .collect();
+        let pre_count = samples.iter().filter(|&&s| (s - 0.25).abs() < 1e-6).count();
+        let crossing_count = samples.iter().filter(|&&s| (s - 0.5).abs() < 1e-6).count();
+        let post_count = samples.iter().filter(|&&s| (s - 0.9).abs() < 1e-6).count();
+        assert_eq!(
+            pre_count, 160,
+            "buffered pre-stop block must be kept intact"
+        );
+        let pre_host_ns = manifest.mic.chunks[0].host_start_ns;
+        let crossing_host_ns = pre_host_ns + crossing_offset.as_nanos() as u64;
+        let stop_ns = manifest.stopped_ns.unwrap();
+        let expected_crossing = ((u128::from(stop_ns.saturating_sub(crossing_host_ns)) * 16_000)
+            .div_ceil(1_000_000_000))
+        .min(16_000) as usize;
+        assert!(
+            expected_crossing > 0 && expected_crossing < 16_000,
+            "crossing block must straddle stop_ns (expected={expected_crossing})"
+        );
+        assert_eq!(
+            crossing_count, expected_crossing,
+            "crossing block must be trimmed to the exact pre-stop prefix"
+        );
+        assert_eq!(post_count, 0, "post-stop block must be discarded");
     }
 }

@@ -78,7 +78,9 @@ use crate::analyze::centroid_of;
 use crate::audio::{
     KeptSamples, Samples as _, TARGET_RATE, decode_meeting_ranges, decode_meeting_track,
 };
-use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
+use crate::batch::{
+    AccountingError, fail_abandoned_manifest_job, job_batch_active, resume_batches_for_worker,
+};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
@@ -282,6 +284,12 @@ impl DeferredSearch {
 pub struct WorkerSummary {
     pub done: usize,
     pub failed: usize,
+    /// Failures among the job IDs explicitly requested of [`work_jobs`] (or
+    /// [`work_job`]), excluding discovered manifest siblings. `broscribe-worker
+    /// run-one` checks this for its process exit status so a sibling failure
+    /// does not make the daemon reconcile a deferred target job as crashed.
+    #[serde(skip)]
+    pub requested_failed: usize,
     /// Jobs another process took before this one could.
     pub busy: usize,
     /// Meetings completed by import, final recording or reprocess jobs
@@ -290,7 +298,7 @@ pub struct WorkerSummary {
     #[serde(skip)]
     pub(crate) search: Vec<DeferredSearch>,
     #[serde(skip)]
-    retention: Vec<RetentionTarget>,
+    pub(crate) retention: Vec<RetentionTarget>,
     /// Meetings whose confirmation jobs completed successfully.
     pub named: Vec<MeetingId>,
     /// Meetings whose identities a reidentify job changed (or repaired);
@@ -621,6 +629,7 @@ pub fn work_queue(
             &job,
             &mut models,
             &mut tried,
+            None,
             false,
             emit,
             &mut summary,
@@ -671,9 +680,10 @@ pub fn work_jobs(
     let queue = Queue::open(env.lib.root())?;
     let mut models = WorkerModels::default();
     let mut summary = WorkerSummary::default();
+    let requested: HashSet<JobId> = ids.iter().cloned().collect();
     let mut swept = false;
     for (n, id) in ids.iter().enumerate() {
-        if n > 0 && (summary.failed > 0 || stop()) {
+        if n > 0 && (summary.requested_failed > 0 || stop()) {
             break;
         }
         let job = match queue.get(id) {
@@ -699,6 +709,7 @@ pub fn work_jobs(
             &job,
             &mut models,
             &mut HashSet::from([job.id.clone()]),
+            Some(&requested),
             n > 0,
             emit,
             &mut summary,
@@ -789,6 +800,7 @@ fn dispatch(
     job: &Job,
     models: &mut WorkerModels,
     tried: &mut HashSet<JobId>,
+    requested: Option<&HashSet<JobId>>,
     later: bool,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
@@ -798,7 +810,7 @@ fn dispatch(
     }
     if job.kind == MANIFEST_KIND {
         manifest_jobs(
-            env, provider, opts, models, queue, job, tried, emit, summary,
+            env, provider, opts, models, queue, job, tried, requested, emit, summary,
         );
         return;
     }
@@ -829,7 +841,21 @@ fn dispatch(
         FINALIZE_KIND | PROVISIONAL_KIND => with_events(job, emit, |percents| {
             record_job(env, provider, opts, models, queue, job, percents, summary)
         }),
-        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND | REPROCESS_KIND => processing_job(
+        ENRICH_KIND | TEMPLATE_KIND | TRANSLATE_KIND => {
+            models.drop_all();
+            processing_job(
+                env,
+                provider,
+                opts,
+                models,
+                queue,
+                job,
+                emit,
+                &mut meeting,
+                summary,
+            )
+        }
+        REPROCESS_KIND => processing_job(
             env,
             provider,
             opts,
@@ -852,13 +878,14 @@ fn dispatch(
             summary.refreshed.push(id);
         }
     }
-    report(queue, job, result, emit, summary);
+    report(queue, job, result, requested, emit, summary);
 }
 
 fn report(
     queue: &Queue,
     job: &Job,
     result: Result<Outcome>,
+    requested: Option<&HashSet<JobId>>,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
@@ -883,6 +910,9 @@ fn report(
         }
         Err(e) => {
             summary.failed += 1;
+            if requested.is_none_or(|ids| ids.contains(&job.id)) {
+                summary.requested_failed += 1;
+            }
             let mut event = WorkerEvent::job(
                 WorkerEventKind::JobFailed,
                 job,
@@ -1556,6 +1586,7 @@ fn manifest_jobs(
     queue: &Queue,
     first: &Job,
     tried: &mut HashSet<JobId>,
+    requested: Option<&HashSet<JobId>>,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
@@ -1571,7 +1602,7 @@ fn manifest_jobs(
                 None,
                 None,
             ));
-            report(queue, first, Err(e), emit, summary);
+            report(queue, first, Err(e), requested, emit, summary);
             return;
         }
     }
@@ -1602,16 +1633,18 @@ fn manifest_jobs(
             }
             Err(e) => Err(e),
         };
-        report(queue, &job, result, emit, summary);
+        report(queue, &job, result, requested, emit, summary);
     }
     if checkpointed.is_empty() {
         return;
     }
-    // Enrolment and resolve of every pending batch, each on its own jobs.
+    // Enrolment and resolve of every pending batch, each on its own jobs,
+    // loading only the speaker embedder (not VAD/ASR/diarizer).
     let ran = models
-        .meeting_for(provider, &env.config.profile)
-        .and_then(|set| resume_batches(env, set));
-    if let Ok(batch) = &ran {
+        .embedder_for(provider, &env.config.profile.speaker_embedding)
+        .and_then(|embedder| resume_batches_for_worker(env, embedder));
+    if let Ok(resumed) = &ran {
+        let batch = &resumed.summary;
         summary.batches_resolved = true;
         summary.retention.extend(batch.retention.iter().cloned());
         for publication in &batch.search {
@@ -1626,42 +1659,71 @@ fn manifest_jobs(
         let result = match &ran {
             // Another process holds the library or a job: its turn.
             Err(Error::LibraryBusy(_)) => Ok(Outcome::Busy),
-            // Models that do not load, or a resolve that fails, are
-            // recorded on every checkpointed job still waiting (an
-            // attempt each), so a failure that repeats ends at
-            // [`MAX_ATTEMPTS`] instead of looping on every worker run.
+            // Models that do not load, or a whole-batch resolve error, are
+            // recorded on every checkpointed job still waiting (an attempt
+            // each), so a failure that repeats ends at [`MAX_ATTEMPTS`]
+            // instead of looping on every worker run.
             Err(e) => {
                 let message = format!("resolving the manifest batch failed: {e}");
                 fail_job(env, queue, &job.id, &message).and(Err(Error::Internal(message)))
             }
-            Ok(batch) => match queue.get(&job.id) {
-                // A job the batch removed: resolved, unless the batch
-                // reports its entry failed (and gave it up).
-                Err(Error::NotFound(_)) => match batch_failure(batch, job) {
-                    Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
-                    None => Ok(Outcome::Done("resolved".into())),
+            Ok(resumed) => match resumed.accounting_errors.get(&job.id) {
+                // Per-job unavailable-accounting errors are surfaced directly
+                // without invoking the group-wide `fail_job` fallback (which
+                // could double-charge a post-rename dir_sync failure or charge
+                // deferred/restarted peers).
+                Some(AccountingError::Busy) => Ok(Outcome::Busy),
+                Some(AccountingError::Failed { code, message }) => Err(Error::Service {
+                    code,
+                    message: format!(
+                        "could not record the unavailable re-embedding attempt: {message}"
+                    ),
+                }),
+                None => match queue.get(&job.id) {
+                    // A job the batch removed: resolved, unless the batch
+                    // recorded a failure for this exact JobId (never matching
+                    // by `(source_id, index)`, which can collide across
+                    // separate manifests with `source_id: None`).
+                    Err(Error::NotFound(_)) => match resumed.failed_by_job.get(&job.id) {
+                        Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
+                        None => Ok(Outcome::Done("resolved".into())),
+                    },
+                    Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
+                    Ok(j) if j.state == JobState::Failed => {
+                        if j.failure_attempt_after(job).is_some() {
+                            Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+                        } else {
+                            let fresh_failure = resumed.failed_by_job.get(&job.id);
+                            let message = fresh_failure
+                                .map(|f| f.message.clone())
+                                .or_else(|| j.error.clone())
+                                .unwrap_or_else(|| "failed".into());
+                            match fail_abandoned_manifest_job(
+                                env,
+                                queue,
+                                &j,
+                                &message,
+                                &resumed.stale_only_batches,
+                                fresh_failure.is_some(),
+                            ) {
+                                Ok(true) => Err(Error::Internal(message)),
+                                Ok(false) | Err(Error::LibraryBusy(_)) => Ok(Outcome::Busy),
+                                Err(err) => Err(Error::Service {
+                                    code: err.code(),
+                                    message: format!(
+                                        "could not record the abandoned manifest failure: {err}"
+                                    ),
+                                }),
+                            }
+                        }
+                    }
+                    Ok(_) => Ok(Outcome::Busy),
+                    Err(e) => Err(e),
                 },
-                Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
-                Ok(j) if j.state == JobState::Failed => {
-                    Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
-                }
-                Ok(_) => Ok(Outcome::Busy),
-                Err(e) => Err(e),
             },
         };
-        report(queue, job, result, emit, summary);
+        report(queue, job, result, requested, emit, summary);
     }
-}
-
-/// The failure `batch` reports for manifest job `job`'s entry (its
-/// manifest index and source ID), if any.
-fn batch_failure<'a>(batch: &'a BatchSummary, job: &Job) -> Option<&'a MeetingFailure> {
-    let source = job.input.get("source_id").and_then(|v| v.as_str());
-    let index = job.input.get("index").and_then(serde_json::Value::as_u64);
-    batch
-        .failed
-        .iter()
-        .find(|f| f.source_id.as_deref() == source && index == Some(f.index as u64))
 }
 
 // ---- leased kinds ----
@@ -7860,6 +7922,254 @@ mod follow_up_tests {
         }
         assert!(!queue.get(&id).unwrap().is_claimable());
         assert!(!runnable(&queue, &queue.get(&id).unwrap(), &fx.probe));
+    }
+
+    #[test]
+    fn manifest_resume_loads_only_speaker_embedder_when_asr_is_unavailable() {
+        use crate::batch::{BatchOptions, FAIL_AT, FailPoint, import_manifest};
+        use crate::manifest::{Manifest, ManifestMeeting};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmbedderOnly {
+            loads: AtomicUsize,
+            embedder_loads: AtomicUsize,
+        }
+        impl ModelProvider for EmbedderOnly {
+            fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                BrokenModels.load(profile)
+            }
+            fn load_vad(&self, id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+                BrokenModels.load_vad(id)
+            }
+            fn load_asr(&self, id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                BrokenModels.load_asr(id)
+            }
+            fn load_embedder(
+                &self,
+                id: &str,
+            ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+                self.embedder_loads.fetch_add(1, Ordering::Relaxed);
+                FakeModelProvider::default().load_embedder(id)
+            }
+        }
+
+        let fx = Fixture::new();
+        let file = fx.wav("call.wav", &[(Some(0), 4.0)]);
+        let man = Manifest {
+            id: "embedder-only-batch".into(),
+            generated_at: None,
+            people: Vec::new(),
+            meetings: vec![ManifestMeeting {
+                index: 0,
+                audio_path: file,
+                sources: Vec::new(),
+                per_participant: false,
+                source_id: Some("embedder-only-0".into()),
+                title: Some("Synthetic Resume".into()),
+                started_at: None,
+                ended_at: None,
+                duration_s: None,
+                language: None,
+                participants: Vec::new(),
+                hints: Vec::new(),
+            }],
+            issues: Vec::new(),
+        };
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &man,
+            &BatchOptions::default(),
+        )
+        .unwrap_err();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let id = queue.list(MANIFEST_KIND).unwrap().remove(0).id;
+
+        let provider = EmbedderOnly {
+            loads: AtomicUsize::new(0),
+            embedder_loads: AtomicUsize::new(0),
+        };
+        let summary = work_job(&fx.env(), &provider, &options(&fx), &id, &mut |_| {}).unwrap();
+        assert_eq!((summary.done, summary.failed), (1, 0));
+        assert_eq!(
+            provider.loads.load(Ordering::Relaxed),
+            0,
+            "manifest resume must not load full ModelSet (VAD/ASR/diarizer)"
+        );
+        assert_eq!(provider.embedder_loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn llm_jobs_drop_cached_speech_models_while_reprocess_and_consecutive_speech_reuse_them() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedAsr {
+            inner: Box<dyn broscribe_models::Asr + Send>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedAsr {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl broscribe_models::Asr for TrackedAsr {
+            fn transcribe(&self, samples_16k: &[f32]) -> Result<broscribe_models::AsrOutput> {
+                self.inner.transcribe(samples_16k)
+            }
+            fn transcribe_with(
+                &self,
+                samples_16k: &[f32],
+                language: Option<&str>,
+            ) -> Result<broscribe_models::AsrOutput> {
+                self.inner.transcribe_with(samples_16k, language)
+            }
+            fn accepts_hotwords(&self) -> bool {
+                self.inner.accepts_hotwords()
+            }
+            fn set_hotwords(&mut self, words: &[String]) -> Result<()> {
+                self.inner.set_hotwords(words)
+            }
+        }
+
+        struct TrackingProvider {
+            loads: AtomicUsize,
+            drops: Arc<AtomicUsize>,
+        }
+        impl ModelProvider for TrackingProvider {
+            fn load(&self, profile: &broscribe_core::config::Profile) -> Result<ModelSet> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                let mut set = FakeModelProvider::default().load(profile)?;
+                set.asr = Box::new(TrackedAsr {
+                    inner: set.asr,
+                    drops: self.drops.clone(),
+                });
+                Ok(set)
+            }
+            fn load_vad(&self, id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+                FakeModelProvider::default().load_vad(id)
+            }
+            fn load_asr(&self, id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+                FakeModelProvider::default().load_asr(id)
+            }
+            fn load_embedder(
+                &self,
+                id: &str,
+            ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+                FakeModelProvider::default().load_embedder(id)
+            }
+        }
+
+        let fx = Fixture::new();
+        let file1 = fx.wav("first.wav", &[(Some(0), 4.0)]);
+        let file2 = fx.wav("second.wav", &[(Some(1), 4.0)]);
+        let j_import1 = queued_import(&fx, &file1, serde_json::json!({}));
+        let j_import2 = queued_import(&fx, &file2, serde_json::json!({}));
+        let provider = TrackingProvider {
+            loads: AtomicUsize::new(0),
+            drops: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // 1. Consecutive speech jobs reuse the cached ModelSet without dropping.
+        let mut models = WorkerModels::default();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let mut summary = WorkerSummary::default();
+        let mut tried = std::collections::HashSet::new();
+        for id in [&j_import1, &j_import2] {
+            let job = queue.get(id).unwrap();
+            dispatch(
+                &fx.env(),
+                &provider,
+                &options(&fx),
+                &queue,
+                &job,
+                &mut models,
+                &mut tried,
+                None,
+                false,
+                &mut |_| {},
+                &mut summary,
+            );
+        }
+        assert_eq!(provider.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.drops.load(Ordering::Relaxed), 0);
+        assert!(models.meeting.is_some());
+
+        // 2. Reprocessing reuses the cached speech ModelSet without dropping it.
+        let meeting_id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let j_reprocess = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    REPROCESS_KIND,
+                    meeting_id.as_str(),
+                    serde_json::json!({ "meeting_id": meeting_id }),
+                )
+            })
+            .unwrap();
+        dispatch(
+            &fx.env(),
+            &provider,
+            &options(&fx),
+            &queue,
+            &queue.get(&j_reprocess).unwrap(),
+            &mut models,
+            &mut tried,
+            None,
+            false,
+            &mut |_| {},
+            &mut summary,
+        );
+        assert_eq!(provider.loads.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.drops.load(Ordering::Relaxed), 0);
+        assert!(models.meeting.is_some());
+
+        // 3. Each LLM job kind drops cached speech runtimes on entry.
+        for (idx, kind) in [ENRICH_KIND, TEMPLATE_KIND, TRANSLATE_KIND]
+            .into_iter()
+            .enumerate()
+        {
+            models
+                .meeting_for(&provider, &fx.config.profile)
+                .expect("reload cached meeting models");
+            let drops_before = provider.drops.load(Ordering::Relaxed);
+            let j_llm = fx
+                .lib
+                .write(|tx| {
+                    queue.enqueue(
+                        tx,
+                        kind,
+                        &format!("llm-drop-{idx}"),
+                        serde_json::json!({ "meeting_id": meeting_id }),
+                    )
+                })
+                .unwrap();
+            dispatch(
+                &fx.env(),
+                &provider,
+                &options(&fx),
+                &queue,
+                &queue.get(&j_llm).unwrap(),
+                &mut models,
+                &mut tried,
+                None,
+                false,
+                &mut |_| {},
+                &mut summary,
+            );
+            assert!(
+                models.meeting.is_none(),
+                "{kind} must drop cached speech models"
+            );
+            assert_eq!(
+                provider.drops.load(Ordering::Relaxed),
+                drops_before + 1,
+                "{kind} must release the speech ModelSet"
+            );
+        }
     }
 
     /// The worker processes the input its claim captured: a request that

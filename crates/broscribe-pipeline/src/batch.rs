@@ -258,6 +258,10 @@ thread_local! {
     /// cleaned up.
     pub(crate) static BEFORE_CLEANUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Test hook run in `resume_batches` between per-batch classification and
+    /// atomic unavailable-reembed failure accounting.
+    pub(crate) static BEFORE_FAIL_UNAVAILABLE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -759,7 +763,7 @@ fn run_sealed(
         fsutil::write_json_atomic(&batch_path(&run.queue, &run.batch), &current)
     })?;
     failpoint(FailPoint::AfterPhase1)?;
-    run.finish_batch(&mut summary, models.embedder.as_ref())?;
+    run.finish_batch(&mut summary, models.embedder.as_ref(), false)?;
     Ok(summary)
 }
 
@@ -935,18 +939,118 @@ fn embed_one_source_hints(
     Ok((people, labelled))
 }
 
+/// Per-job error encountered while recording a bounded `ReembedUnavailable`
+/// attempt, kept separate from whole-batch failures so the worker does not
+/// trigger its group-wide `fail_job` fallback over unrelated or already-written
+/// jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AccountingError {
+    Busy,
+    Failed { code: &'static str, message: String },
+}
+
+/// Worker-facing result of [`resume_batches_for_worker`], pairing the batch
+/// summary (completed work, retention, search) with per-job unavailable
+/// accounting errors, per-job failures keyed by originating [`JobId`], and
+/// stale-checkpoint mismatch evidence for batches skipped as stale-only.
+pub(crate) struct ResumeOutcome {
+    pub summary: BatchSummary,
+    pub accounting_errors: BTreeMap<JobId, AccountingError>,
+    pub failed_by_job: BTreeMap<JobId, MeetingFailure>,
+    pub stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>>,
+}
+
+/// Atomically charges one bounded failure attempt on an unchanged `Failed`
+/// manifest job `observed` only if no unfinished, active batch still expects
+/// to process it on a future automatic resume.
+///
+/// Re-reads all batches and re-verifies any `stale_only_batches` via live
+/// [`peer_still_stale_only`] under the same `LibraryLock -> claim_fence ->
+/// QueueLock` transaction ([`Queue::fail_if_unchanged`]) that writes the
+/// attempt: if a stale sibling was repaired, a batch gained a live owner, or
+/// `observed` was restarted/changed meanwhile, returns `Ok(false)` without
+/// spending an attempt. Unowned incomplete (`!sealed || !phase1_complete`),
+/// persistently stale, or foreign-profile batches do not defer charging.
+///
+/// When `force_charge` is `true` (a batch recorded a fresh failure for
+/// `observed.id` during this resume without advancing its attempt counter),
+/// skips the deferral check while still guarding the write with
+/// [`Queue::fail_if_unchanged`] so a concurrently restarted job is never
+/// charged.
+pub(crate) fn fail_abandoned_manifest_job(
+    env: &Env<'_>,
+    queue: &Queue,
+    observed: &Job,
+    error: &str,
+    stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
+    force_charge: bool,
+) -> Result<bool> {
+    env.lib.write(|tx| {
+        queue.fail_if_unchanged(tx, observed, env.probe, error, |_| {
+            if force_charge {
+                return Ok(true);
+            }
+            for b in list_batches(queue)? {
+                if !b.jobs.contains(&observed.id) || b.failed_jobs.contains(&observed.id) {
+                    continue;
+                }
+                if owned(&b, env.probe) {
+                    return Ok(false);
+                }
+                if !b.sealed || !b.phase1_complete {
+                    continue;
+                }
+                if let Some(observed_stale) = stale_only_batches.get(&b.id)
+                    && peer_still_stale_only(queue, env.probe, &b, observed_stale)?
+                {
+                    continue;
+                }
+                if peer_has_foreign_profile_job(queue, env.lib, &b)? {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        })
+    })
+}
+
 /// Finishes every batch an earlier `import --manifest` left unfinished:
-/// enrollment and resolution over each batch's own jobs (no inference). A
-/// batch with a meeting another live process is still analyzing is left
-/// for later, with a note.
-pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> {
+/// enrollment, any requested re-embedding, and resolution over each batch's
+/// own jobs. A batch with a meeting another live process is still analyzing
+/// is left for later, with a note.
+pub fn resume_batches(
+    env: &Env<'_>,
+    embedder: &dyn broscribe_models::SpeakerEmbedder,
+) -> Result<BatchSummary> {
+    let outcome = resume_batches_for_worker(env, embedder)?;
+    if let Some((_, err)) = outcome.accounting_errors.into_iter().next() {
+        return Err(match err {
+            AccountingError::Busy => Error::LibraryBusy("queue".into()),
+            AccountingError::Failed { code, message } => Error::Service { code, message },
+        });
+    }
+    Ok(outcome.summary)
+}
+
+/// Worker entry point for [`resume_batches`]: returns completed batch work and
+/// per-job unavailable-accounting errors separately so `manifest_jobs` surfaces
+/// accounting write errors without invoking its group-wide `fail_job` fallback.
+pub(crate) fn resume_batches_for_worker(
+    env: &Env<'_>,
+    embedder: &dyn broscribe_models::SpeakerEmbedder,
+) -> Result<ResumeOutcome> {
     let queue = Queue::open(env.lib.root())?;
     let mut summary = BatchSummary::default();
+    let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
+    let mut stale_only_batches: BTreeMap<String, Vec<StaleCheckpoint>> = BTreeMap::new();
+    let mut failed_by_job: BTreeMap<JobId, MeetingFailure> = BTreeMap::new();
     for batch in list_batches(&queue)? {
+        let batch_id = batch.id.clone();
         let mut run = Run {
             env,
             queue: queue.clone(),
-            model: models.embedder.model_id().to_owned(),
+            model: embedder.model_id().to_owned(),
             handling: env.config.import_handling,
             batch: batch.id,
             started_at: batch.created_at,
@@ -956,9 +1060,256 @@ pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> 
             encoder: None,
             redact_decode_errors: false,
         };
-        run.finish_batch(&mut summary, models.embedder.as_ref())?;
+        let outcome = run.finish_batch(&mut summary, embedder, true)?;
+        for id in &outcome.resolved_jobs {
+            failed_by_job.remove(id);
+        }
+        failed_by_job.extend(outcome.failed_by_job);
+        if !outcome.stale_only_members.is_empty() {
+            stale_only_batches.insert(batch_id.clone(), outcome.stale_only_members);
+        }
+        for (id, candidate) in outcome.unavailable {
+            unavailable
+                .entry(id)
+                .or_default()
+                .insert(batch_id.clone(), candidate);
+        }
     }
-    Ok(summary)
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {
+        hook();
+    }
+    let accounting_errors = fail_unavailable_reembeds(
+        env,
+        &queue,
+        &unavailable,
+        &stale_only_batches,
+        &mut summary,
+        &mut failed_by_job,
+    );
+    Ok(ResumeOutcome {
+        summary,
+        accounting_errors,
+        failed_by_job,
+        stale_only_batches,
+    })
+}
+
+fn same_job_revision(a: &Job, b: &Job) -> bool {
+    a.state == b.state
+        && a.attempts == b.attempts
+        && a.input == b.input
+        && a.error == b.error
+        && a.started_at == b.started_at
+        && a.updated_at == b.updated_at
+        && a.generation_run == b.generation_run
+        && a.lease == b.lease
+}
+
+/// Whether `batch` lists any job this profile cannot run (matching
+/// `finish_batch`'s profile gate). Checked only for peers whose vote is
+/// missing, avoiding per-job reads when every peer already voted.
+fn peer_has_foreign_profile_job(queue: &Queue, lib: &Library, batch: &BatchFile) -> Result<bool> {
+    for member in &batch.jobs {
+        match queue.get(member) {
+            Ok(job) if !lib.can_run_job(&job) => return Ok(true),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Re-verifies under the charging locks that a stale-only peer batch still has
+/// at least one currently relevant, unheld member whose live verified
+/// `hints.json` checkpoint mismatches the batch's expected fingerprint.
+fn peer_still_stale_only(
+    queue: &Queue,
+    probe: &dyn ProcessProbe,
+    batch: &BatchFile,
+    observed_stale: &[StaleCheckpoint],
+) -> Result<bool> {
+    for member in observed_stale {
+        if !batch.jobs.contains(&member.job_id) || batch.failed_jobs.contains(&member.job_id) {
+            continue;
+        }
+        let Some(expected) = batch.fingerprints.get(&member.job_id) else {
+            continue;
+        };
+        let live_job = match queue.get(&member.job_id) {
+            Ok(j) => j,
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if queue.is_held(&live_job, probe) {
+            continue;
+        }
+        let (bytes, live_mark) = match queue.read_metadata(&member.job_id, HINTS_JSON) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if expected == &member.expected_fingerprint && live_mark == member.checkpoint_mark {
+            return Ok(true);
+        }
+        let path = queue.job_dir(&member.job_id).join(HINTS_JSON);
+        if let Ok(hints) = HintsFile::from_bytes(&path, &bytes)
+            && stale_checkpoint(&batch.fingerprints, &member.job_id, &hints)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Counts one bounded failure attempt per checkpointed job whose meeting hit
+/// `ReembedUnavailable` during a worker resume, stopping endless worker loops
+/// after `MAX_ATTEMPTS` while keeping checkpoints and batch records for
+/// explicit reruns. Revalidates batch membership, live ownership, coherent
+/// per-batch agreement on one job revision and verified checkpoint mark, and
+/// live stale-peer evidence atomically inside the charging library write.
+///
+/// Per-job accounting write errors are captured per `JobId` (after re-reading
+/// the job to reflect any write that landed before a failed directory sync)
+/// instead of aborting the loop or triggering the worker's group-wide fallback.
+fn fail_unavailable_reembeds(
+    env: &Env<'_>,
+    queue: &Queue,
+    unavailable: &BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>>,
+    stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
+    summary: &mut BatchSummary,
+    failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
+) -> BTreeMap<JobId, AccountingError> {
+    let mut accounting_errors = BTreeMap::new();
+    if unavailable.is_empty() {
+        return accounting_errors;
+    }
+    let lib = env.lib;
+    for (id, votes) in unavailable {
+        let Some(first) = votes.values().next() else {
+            continue;
+        };
+        // Never combine votes cast across two different revisions or
+        // checkpoints of the same job ID.
+        if !votes.values().all(|vote| {
+            vote.checkpoint_mark == first.checkpoint_mark
+                && same_job_revision(&vote.job, &first.job)
+        }) {
+            continue;
+        }
+        let error = Error::InvalidInput(first.job_error.clone());
+        let error_text = error.to_string();
+        let attempt = lib.write(|tx| {
+            queue.fail_if_unchanged(tx, &first.job, env.probe, &error_text, |current| {
+                let batches = list_batches(queue)?;
+                if batches
+                    .iter()
+                    .any(|b| b.jobs.contains(id) && owned(b, env.probe))
+                {
+                    return Ok(false);
+                }
+                let live_mark = match queue.read_metadata(id, HINTS_JSON) {
+                    Ok(Some((_, mark))) => mark,
+                    Ok(None) | Err(Error::AlreadyExists(_) | Error::NotFound(_)) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                };
+                if live_mark != first.checkpoint_mark {
+                    return Ok(false);
+                }
+                let mut agreed_eligible = false;
+                for b in &batches {
+                    if !b.jobs.contains(id) || b.failed_jobs.contains(id) {
+                        continue;
+                    }
+                    if !b.sealed || !b.phase1_complete {
+                        continue;
+                    }
+                    if let Some(vote) = votes.get(&b.id) {
+                        if vote.checkpoint_mark != live_mark
+                            || !same_job_revision(&vote.job, current)
+                        {
+                            return Ok(false);
+                        }
+                        agreed_eligible = true;
+                        continue;
+                    }
+                    if peer_has_foreign_profile_job(queue, lib, b)? {
+                        continue;
+                    }
+                    if let Some(observed_stale) = stale_only_batches.get(&b.id)
+                        && peer_still_stale_only(queue, env.probe, b, observed_stale)?
+                    {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                Ok(agreed_eligible)
+            })
+        });
+        match attempt {
+            Ok(true) => {
+                let failure = job_failure(&first.job, &error);
+                failed_by_job.insert(id.clone(), failure.clone());
+                summary.failed.push(failure);
+            }
+            Ok(false) => {}
+            Err(Error::LibraryBusy(_)) => {
+                accounting_errors.insert(id.clone(), AccountingError::Busy);
+            }
+            Err(err) => {
+                // Re-read the job after an ambiguous write failure (e.g.
+                // atomic rename succeeded before directory sync failed) so
+                // `summary.failed` reflects what actually persisted.
+                if let Ok(stored) = queue.get(id)
+                    && stored.state == JobState::Failed
+                    && stored.attempts == first.job.attempts.saturating_add(1)
+                    && stored.generation_run == first.job.generation_run
+                    && stored.error.as_deref() == Some(error_text.as_str())
+                {
+                    let failure = job_failure(&first.job, &error);
+                    failed_by_job.insert(id.clone(), failure.clone());
+                    summary.failed.push(failure);
+                }
+                let code = err.code();
+                let message = err.to_string();
+                tracing::warn!(
+                    job = %id,
+                    code,
+                    "recording unavailable re-embed attempt failed: {message}"
+                );
+                summary.notes.push(format!(
+                    "job {id}: recording unavailable re-embed attempt failed: {message}"
+                ));
+                accounting_errors.insert(id.clone(), AccountingError::Failed { code, message });
+            }
+        }
+    }
+    accounting_errors
+}
+
+#[derive(Clone)]
+struct UnavailableCandidate {
+    job: Job,
+    checkpoint_mark: broscribe_core::ledger::Mark,
+    job_error: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct StaleCheckpoint {
+    job_id: JobId,
+    expected_fingerprint: String,
+    checkpoint_mark: broscribe_core::ledger::Mark,
+}
+
+#[derive(Default)]
+struct Phase3Outcome {
+    foreign: BTreeSet<MeetingId>,
+    unavailable: BTreeMap<JobId, UnavailableCandidate>,
+    stale_only_members: Vec<StaleCheckpoint>,
+    failed_by_job: BTreeMap<JobId, MeetingFailure>,
+    resolved_jobs: BTreeSet<JobId>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -1632,13 +1983,14 @@ impl Run<'_, '_> {
         &mut self,
         summary: &mut BatchSummary,
         embedder: &dyn broscribe_models::SpeakerEmbedder,
-    ) -> Result<()> {
+        resuming: bool,
+    ) -> Result<Phase3Outcome> {
         let Some(batch) = load_batch(&self.queue, &self.batch)? else {
-            return Ok(());
+            return Ok(Phase3Outcome::default());
         };
         for id in &batch.jobs {
             match self.queue.get(id) {
-                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(()),
+                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(Phase3Outcome::default()),
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -1649,15 +2001,20 @@ impl Run<'_, '_> {
                 "batch membership or phase 1 is incomplete; rerun the manifest before enrollment"
                     .into(),
             );
+            let mut failed_by_job = BTreeMap::new();
             if !owned(&batch, self.env.probe) {
-                self.fail_stranded(&batch, summary)?;
+                self.fail_stranded(&batch, summary, &mut failed_by_job)?;
             }
-            return Ok(());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         let mut ready = Vec::new();
         let mut analyzing = 0;
-        let mut stale_checkpoint_found = false;
+        let mut stale_checkpoints = Vec::new();
         let mut interrupted = Vec::new();
+        let mut failed_by_job = BTreeMap::new();
         for id in &batch.jobs {
             let job = match self.queue.get(id) {
                 Ok(j) => j,
@@ -1670,9 +2027,17 @@ impl Run<'_, '_> {
                 continue;
             } else {
                 match self.read_verified_hints(id) {
-                    Ok(Some((hints, _))) if stale_checkpoint(&batch.fingerprints, id, &hints) => {
+                    Ok(Some((hints, mark)))
+                        if stale_checkpoint(&batch.fingerprints, id, &hints) =>
+                    {
                         summary.notes.push(stale_note(id));
-                        stale_checkpoint_found = true;
+                        if let Some(expected) = batch.fingerprints.get(id) {
+                            stale_checkpoints.push(StaleCheckpoint {
+                                job_id: id.clone(),
+                                expected_fingerprint: expected.clone(),
+                                checkpoint_mark: mark,
+                            });
+                        }
                     }
                     Ok(Some((hints, _))) if self.env.lib.meeting_exists(&hints.meeting_id)? => {
                         ready.push(job)
@@ -1691,21 +2056,45 @@ impl Run<'_, '_> {
             }
         }
         for job in &interrupted {
-            if !self.fail_interrupted(job, summary)? {
+            if !self.fail_interrupted(job, summary, &mut failed_by_job)? {
                 analyzing += 1;
             }
         }
-        summary.rerun_requested |= stale_checkpoint_found;
+        summary.rerun_requested |= !stale_checkpoints.is_empty();
         if analyzing > 0 {
             summary.busy = summary.busy.max(analyzing);
             summary.notes.push(format!(
                 "{analyzing} meeting(s) of this batch are still being analyzed by another \
                  process; enrollment waits for every meeting of the batch: run it again later"
             ));
-            return Ok(());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
-        if stale_checkpoint_found {
-            return Ok(());
+        if !stale_checkpoints.is_empty() {
+            return Ok(Phase3Outcome {
+                stale_only_members: stale_checkpoints,
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
+        }
+        // Skip batches whose remaining ready jobs are all exhausted on
+        // automatic worker resumes so unrelated batch scans never re-run
+        // enrollment or re-embedding on them, while preserving checkpoints for
+        // explicit manifest reruns. Mixed batches intentionally keep exhausted
+        // ready entries in phase 2 so active siblings still pool their hints,
+        // while phase 3 skips exhausted entries on automatic resumes.
+        if resuming
+            && !ready.is_empty()
+            && ready
+                .iter()
+                .all(|j| j.state == JobState::Failed && !j.claimable_state())
+        {
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         self.env.say("enrolling people from hints");
         self.people = self.env.lib.list_people()?;
@@ -1714,17 +2103,21 @@ impl Run<'_, '_> {
             hook();
         }
         if !self.phase2(&ready, &batch.fingerprints, summary)? {
-            return Ok(());
+            return Ok(Phase3Outcome {
+                failed_by_job,
+                ..Phase3Outcome::default()
+            });
         }
         failpoint(FailPoint::AfterPhase2)?;
         self.env.say("resolving speakers");
-        let foreign = self.phase3(&ready, summary, embedder, &batch.reembed)?;
-        if foreign != batch.reembed {
+        let mut outcome = self.phase3(&ready, summary, embedder, &batch.reembed, resuming)?;
+        outcome.failed_by_job.extend(failed_by_job);
+        if outcome.foreign != batch.reembed {
             self.env.lib.write(|_| {
                 let Some(mut current) = load_batch(&self.queue, &self.batch)? else {
                     return Ok(());
                 };
-                current.reembed = foreign;
+                current.reembed.clone_from(&outcome.foreign);
                 fsutil::write_json_atomic(&batch_path(&self.queue, &self.batch), &current)
             })?;
         }
@@ -1732,7 +2125,7 @@ impl Run<'_, '_> {
             "done: {} resolved, {} named automatically, {} suggested",
             summary.resolved, summary.auto_named, summary.suggested
         ));
-        Ok(())
+        Ok(outcome)
     }
 
     /// Whether an import running in another process lists `id`: its phase 1
@@ -1751,7 +2144,12 @@ impl Run<'_, '_> {
     /// finishes without it instead of waiting for it forever. A job already
     /// `failed` (the worker fails interrupted entries) counts no second
     /// attempt. Returns `false` when another process holds the job now.
-    fn fail_interrupted(&self, job: &Job, summary: &mut BatchSummary) -> Result<bool> {
+    fn fail_interrupted(
+        &self,
+        job: &Job,
+        summary: &mut BatchSummary,
+        failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
+    ) -> Result<bool> {
         let lib = self.env.lib;
         let error = Error::InvalidInput(INTERRUPTED_ANALYSIS.into());
         if job.state != JobState::Failed {
@@ -1765,7 +2163,9 @@ impl Run<'_, '_> {
             }
             // Otherwise not claimable (no attempts left): nothing to count.
         }
-        summary.failed.push(job_failure(job, &error));
+        let failure = job_failure(job, &error);
+        failed_by_job.insert(job.id.clone(), failure.clone());
+        summary.failed.push(failure);
         self.record_failed_job(&job.id)?;
         Ok(true)
     }
@@ -1778,7 +2178,12 @@ impl Run<'_, '_> {
     /// [`MAX_ATTEMPTS`](broscribe_core::queue::MAX_ATTEMPTS) runs instead of
     /// waiting forever. Running the manifest again restarts the job and
     /// reuses its checkpoint.
-    fn fail_stranded(&self, batch: &BatchFile, summary: &mut BatchSummary) -> Result<()> {
+    fn fail_stranded(
+        &self,
+        batch: &BatchFile,
+        summary: &mut BatchSummary,
+        failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
+    ) -> Result<()> {
         let lib = self.env.lib;
         let batches = list_batches(&self.queue)?;
         for id in &batch.jobs {
@@ -1809,7 +2214,9 @@ impl Run<'_, '_> {
             let released = lease.release(lib);
             failed?;
             released?;
-            summary.failed.push(job_failure(&job, &error));
+            let failure = job_failure(&job, &error);
+            failed_by_job.insert(id.clone(), failure.clone());
+            summary.failed.push(failure);
         }
         Ok(())
     }
@@ -2116,24 +2523,46 @@ impl Run<'_, '_> {
     /// embedding model are skipped with a note, and keep the batch open.
     /// A meeting with centroids of another model is re-embedded first when
     /// the previous run asked for it (`reembed`, the batch record), else it
-    /// is named for the next run. Returns the meetings to re-embed then.
+    /// is named for the next run. Returns the meetings to re-embed then, plus
+    /// per-job unavailable classifications.
     fn phase3(
         &self,
         jobs: &[Job],
         summary: &mut BatchSummary,
         embedder: &dyn broscribe_models::SpeakerEmbedder,
         reembed: &BTreeSet<MeetingId>,
-    ) -> Result<BTreeSet<MeetingId>> {
+        resuming: bool,
+    ) -> Result<Phase3Outcome> {
         let lib = self.env.lib;
-        let mut foreign = BTreeSet::new();
+        let mut outcome = Phase3Outcome::default();
         let thresholds = self.env.thresholds(&self.model);
         let mut people_cache = CachedPeopleSamples::new(&self.model);
         let mut unfinished = false;
         for job in jobs {
             let result = (|| -> Result<()> {
-                let Some((hints, _)) = self.read_verified_hints(&job.id)? else {
+                let Some((hints, checkpoint_mark)) = self.read_verified_hints(&job.id)? else {
                     return Ok(());
                 };
+                // Snapshot the job right alongside its verified checkpoint
+                // mark (after phase 2 metadata writes and before any slow
+                // re-embedding) so worker failure accounting verifies nothing
+                // restarted or replaced this job in the interim.
+                let observed = match self.queue.get(&job.id) {
+                    Ok(j) => j,
+                    Err(Error::NotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                // Skip exhausted jobs during automatic worker resumes so
+                // unrelated scans never re-run re-embedding on them, while
+                // keeping their checkpoint and `reembed` entry for explicit
+                // manifest reruns.
+                if resuming && observed.state == JobState::Failed && !observed.claimable_state() {
+                    if reembed.contains(&hints.meeting_id) {
+                        outcome.foreign.insert(hints.meeting_id);
+                    }
+                    unfinished = true;
+                    return Ok(());
+                }
                 let load = || match lib.load_meeting(&hints.meeting_id) {
                     Ok(meeting) => Ok(Some(meeting)),
                     Err(Error::NotFound(_)) => Ok(None),
@@ -2158,7 +2587,7 @@ impl Run<'_, '_> {
                 if let Some(found) = meeting.as_ref()
                     && let Some(other) = foreign_model(found, &self.model)
                 {
-                    foreign.insert(hints.meeting_id.clone());
+                    outcome.foreign.insert(hints.meeting_id.clone());
                     unfinished = true;
                     // A rerun can only re-embed a recording that opens; one
                     // that is gone, or was replaced, is no step to offer
@@ -2189,11 +2618,25 @@ impl Run<'_, '_> {
                             "its recording file is missing: put it back where it was, then run \
                              the manifest again"
                         };
-                        summary.notes.push(format!(
+                        let job_error = format!(
+                            "meeting {} has speaker centroids of {other}, not {}, and \
+                             cannot be re-embedded: {step}",
+                            hints.meeting_id, self.model
+                        );
+                        let note = format!(
                             "meeting {}{named} has speaker centroids of {other}, not {}, and \
                              cannot be re-embedded: {step}",
                             hints.meeting_id, self.model
-                        ));
+                        );
+                        outcome.unavailable.insert(
+                            job.id.clone(),
+                            UnavailableCandidate {
+                                job: observed.clone(),
+                                checkpoint_mark,
+                                job_error,
+                            },
+                        );
+                        summary.notes.push(note);
                         return Ok(());
                     }
                     if tried {
@@ -2208,12 +2651,21 @@ impl Run<'_, '_> {
                             title: found.title.clone(),
                             reason: UnavailableReason::NoUsableSpeech,
                         });
-                        summary.notes.push(format!(
+                        let note = format!(
                             "meeting {} still has speaker centroids of {other}, not {}: \
                              re-embedding found no speech it could use, so its voices stay with \
                              that model",
                             hints.meeting_id, self.model
-                        ));
+                        );
+                        outcome.unavailable.insert(
+                            job.id.clone(),
+                            UnavailableCandidate {
+                                job: observed.clone(),
+                                checkpoint_mark,
+                                job_error: note.clone(),
+                            },
+                        );
+                        summary.notes.push(note);
                         return Ok(());
                     }
                     summary.rerun_requested = true;
@@ -2273,6 +2725,7 @@ impl Run<'_, '_> {
                 let released = lease.release(lib);
                 let f = result?;
                 released?;
+                outcome.resolved_jobs.insert(job.id.clone());
                 if let Some((f, search, retention)) = f {
                     summary.resolved += 1;
                     summary.search.extend(search);
@@ -2287,7 +2740,11 @@ impl Run<'_, '_> {
                 if is_failpoint(&error) {
                     return Err(error);
                 }
-                summary.failed.push(job_failure(job, &error));
+                let failure = job_failure(job, &error);
+                outcome
+                    .failed_by_job
+                    .insert(job.id.clone(), failure.clone());
+                summary.failed.push(failure);
                 self.record_failed_job(&job.id)?;
             }
         }
@@ -2296,7 +2753,7 @@ impl Run<'_, '_> {
             hook();
         }
         summary.jobs_removed += self.cleanup(jobs, !unfinished, &mut summary.notes)?;
-        Ok(foreign)
+        Ok(outcome)
     }
 
     /// Removes the batch's `done` job folders that no live holder has and no

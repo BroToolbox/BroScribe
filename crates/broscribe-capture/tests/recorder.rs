@@ -275,7 +275,7 @@ fn dropping_handle_closes_a_recoverable_journal() {
         Arc::new(FakeProcessPriority::default()),
     );
     let preview = Arc::new(Preview::default());
-    let session = recorder
+    let mut session = recorder
         .start(
             config(root.path()),
             CaptureOutputs {
@@ -285,6 +285,7 @@ fn dropping_handle_closes_a_recoverable_journal() {
         )
         .unwrap();
     mic.push(Instant::now(), vec![0.25; 1600]);
+    session.add_tags(&[]).unwrap();
     drop(session);
     // A corrupt journal next to it is reported, never hides it.
     let corrupt = root.path().join("corrupt-session");
@@ -540,7 +541,12 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
         2,
         "the failure and the refused restart only"
     );
-    system.push(Instant::now(), vec![0.5; 160]);
+    system.push(
+        Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(Instant::now),
+        vec![0.5; 160],
+    );
     system_frames += 160;
     let stopped = session.stop().unwrap();
     let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
@@ -875,8 +881,9 @@ fn a_slow_system_start_never_stalls_microphone_journaling() {
         "nothing is announced before the start returns"
     );
     drop(release);
-    let session = start.join().unwrap().unwrap();
+    let mut session = start.join().unwrap().unwrap();
     system.source.push(Instant::now(), vec![0.5; 160]);
+    session.add_tags(&[]).unwrap();
     let stopped = session.stop().unwrap();
     let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
     assert_eq!(manifest.stop_reason.as_deref(), Some("user"));
