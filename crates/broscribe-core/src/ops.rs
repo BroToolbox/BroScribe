@@ -1838,10 +1838,7 @@ fn stage_weak_samples_with_base(
         if ch.before.auto_person() != ch.after.auto_person() {
             changed.insert(ch.speaker_id);
             if let Some(person) = ch.before.auto_person() {
-                if user
-                    .conflict(meeting, ch.speaker_id, Some(person))
-                    .is_some()
-                {
+                if user.has_line_conflict(meeting, ch.speaker_id, person) {
                     conflict_drops
                         .entry(person.clone())
                         .or_default()

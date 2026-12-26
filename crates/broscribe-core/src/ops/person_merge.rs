@@ -728,6 +728,7 @@ pub fn merge_people(
                 pending.affected.insert(meeting.id.clone());
             }
             if pending.affected.contains(&meeting.id) {
+                super::guard_automatic_names(&mut meeting);
                 meetings.push(meeting);
             }
         }
@@ -758,6 +759,7 @@ pub fn merge_people(
             .iter()
             .map(|p| p.model.clone())
             .collect::<BTreeSet<_>>();
+        strip_cleared_merge_samples(&meetings, &mut prints)?;
         for model in &models {
             super::cap_confirmed_voiceprints(&mut prints, model)?;
         }
@@ -791,7 +793,6 @@ pub fn merge_people(
         let mut saved_meetings = Vec::with_capacity(meetings.len());
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);
-            super::guard_automatic_names(&mut meeting);
             meeting.updated_at = schema::now();
             tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
             saved_meetings.push(meeting);
@@ -925,6 +926,49 @@ fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
             keep.embeddings.push(print);
         }
     }
+}
+
+/// Drops weak auto/reader samples (and conflicting reader samples on genuine
+/// line conflicts) for affected speakers whose automatic assignment to `keep`
+/// did not survive remapping or `guard_automatic_names`, including on resumed
+/// merges. Confirmed samples from rejected-only cases and unrelated speakers
+/// stay intact.
+fn strip_cleared_merge_samples(meetings: &[Meeting], prints: &mut Voiceprints) -> Result<()> {
+    let keep = prints.person_id.clone();
+    for meeting in meetings {
+        let evidence = super::UserSpeakerEvidence::of(meeting);
+        for speaker in super::effective_speakers(meeting) {
+            if speaker.assignment == crate::schema::Assignment::Confirmed
+                || super::auto_person(speaker) == Some(&keep)
+            {
+                continue;
+            }
+            let line_conflict = evidence.has_line_conflict(meeting, speaker.id, &keep);
+            let drop_weak = line_conflict
+                || evidence
+                    .conflict(meeting, speaker.id, Some(&keep))
+                    .is_some()
+                || evidence.has_live_line(speaker.id);
+            let auto_id = super::unique_weak_sample_id(meeting, speaker.id, &keep)?;
+            prints.embeddings.retain(|print| {
+                let is_reader_or_auto = matches!(
+                    print.source.kind,
+                    VoiceprintKind::Auto | VoiceprintKind::Captions | VoiceprintKind::UiActivity
+                );
+                if !is_reader_or_auto
+                    || !super::sample_of_speaker(print, meeting, speaker.id, auto_id.as_ref())
+                {
+                    return true;
+                }
+                if line_conflict {
+                    return false;
+                }
+                !(print.strength == Strength::Weak
+                    && (print.source.kind == VoiceprintKind::Auto || drop_weak))
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct VerifiedEnrollment {

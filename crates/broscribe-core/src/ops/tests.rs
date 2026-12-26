@@ -2336,6 +2336,217 @@ fn caption_samples_cannot_self_match_and_rejection_removes_them() {
 }
 
 #[test]
+fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excluding_matching() {
+    // Direct rejection of an automatic name removes weak samples only, leaving
+    // promoted Confirmed Captions & UiActivity samples stored while excluding
+    // them from matching via `allows_voiceprint`.
+    let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+    m.speakers[0].assignment = Assignment::Auto;
+    m.speakers[0].person_id = Some(pid(ANA));
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m.clone()],
+    );
+    let weak_auto = weak_sample(&m, sid(1), &pid(ANA)).unwrap().unwrap();
+    let mut confirmed_caption = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &m,
+        &basis(0),
+        0.0,
+        2.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    confirmed_caption.source.set_speaker(&m, sid(1));
+    let mut confirmed_activity = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &m,
+        &basis(0),
+        2.0,
+        4.0,
+        VoiceprintKind::UiActivity,
+        Strength::Confirmed,
+    );
+    confirmed_activity.source.set_speaker(&m, sid(1));
+    let caption_id = confirmed_caption.id.clone();
+    let activity_id = confirmed_activity.id.clone();
+    let auto_id = weak_auto.id.clone();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &pid(ANA),
+            vec![weak_auto, confirmed_caption, confirmed_activity],
+        )
+    })
+    .unwrap();
+
+    with_index(&lib, |tx, idx| {
+        reject_suggestion(tx, idx, &m.id, sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+
+    let remaining: BTreeSet<String> = lib
+        .load_voiceprints(&pid(ANA))
+        .unwrap()
+        .embeddings
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!remaining.contains(&auto_id), "weak auto sample removed");
+    assert!(
+        remaining.contains(&caption_id),
+        "confirmed caption sample preserved on rejection"
+    );
+    assert!(
+        remaining.contains(&activity_id),
+        "confirmed activity sample preserved on rejection"
+    );
+    // Excluded from matching for another meeting while rejected.
+    assert!(
+        load_person_samples(&lib, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty(),
+        "rejected confirmed reader samples must not match other meetings"
+    );
+
+    // Same preservation when a grouped speaker's automatic name is cleared via
+    // a grouped member's rejection (both through redirected `reject_suggestion`
+    // and inherited member rejection in `sync_weak_samples`).
+    let mut gm = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+    gm.speakers[0].assignment = Assignment::Auto;
+    gm.speakers[0].person_id = Some(pid(ANA));
+    gm.speakers[0].talk_s = 20.0;
+    let (_tmp2, lib2) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![gm.clone()],
+    );
+    let g_auto = weak_sample(&gm, sid(1), &pid(ANA)).unwrap().unwrap();
+    let mut g_caption = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &gm,
+        &basis(0),
+        0.0,
+        2.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    g_caption.source.set_speaker(&gm, sid(1));
+    let mut g_activity = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &gm,
+        &basis(0),
+        2.0,
+        4.0,
+        VoiceprintKind::UiActivity,
+        Strength::Confirmed,
+    );
+    g_activity.source.set_speaker(&gm, sid(1));
+    let (g_auto_id, g_cap_id, g_act_id) = (
+        g_auto.id.clone(),
+        g_caption.id.clone(),
+        g_activity.id.clone(),
+    );
+    lib2.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![g_auto, g_caption, g_activity]))
+        .unwrap();
+    with_index(&lib2, |tx, idx| {
+        group_speakers(
+            tx,
+            idx,
+            &gm.id,
+            sid(1),
+            &[sid(2)],
+            GroupOrigin::User,
+            &SpeakerFence::of(&gm),
+            MODEL,
+            None,
+        )
+    })
+    .unwrap();
+    // Inherited member rejection cleared via `guard_automatic_names` + `sync_weak_samples`.
+    let mut inherited = lib2.load_meeting(&gm.id).unwrap();
+    inherited
+        .speaker_mut(sid(2))
+        .unwrap()
+        .rejected_person_ids
+        .push(pid(ANA));
+    let guard_changes = guard_automatic_names(&mut inherited);
+    assert_eq!(guard_changes.len(), 1);
+    assert_eq!(
+        inherited.speaker(sid(1)).unwrap().assignment,
+        Assignment::None
+    );
+    with_index(&lib2, |tx, idx| {
+        sync_weak_samples(tx, &inherited, &guard_changes)?;
+        save_and_index(tx, idx, &mut inherited)
+    })
+    .unwrap();
+    let remaining2: BTreeSet<String> = lib2
+        .load_voiceprints(&pid(ANA))
+        .unwrap()
+        .embeddings
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!remaining2.contains(&g_auto_id));
+    assert!(remaining2.contains(&g_cap_id));
+    assert!(remaining2.contains(&g_act_id));
+    assert!(
+        load_person_samples(&lib2, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    // Counter-check: genuine contradictory line evidence DOES drop conflicting
+    // confirmed reader samples when clearing the automatic name.
+    let mut lm = meeting(MA, 10, vec![spk(1, Some(basis(0)))]);
+    lm.speakers[0].assignment = Assignment::Auto;
+    lm.speakers[0].person_id = Some(pid(ANA));
+    let (_tmp3, lib3) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![lm.clone()],
+    );
+    let mut l_caption = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        &lm,
+        &basis(0),
+        0.0,
+        2.0,
+        VoiceprintKind::Captions,
+        Strength::Confirmed,
+    );
+    l_caption.source.set_speaker(&lm, sid(1));
+    lib3.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![l_caption]))
+        .unwrap();
+    let line_fp = segment_fingerprint(&lm.segments[0]);
+    with_index(&lib3, |tx, idx| {
+        set_utterance_people(tx, idx, &lm.id, &[line_fp], Some(BIA), MODEL)
+    })
+    .unwrap();
+    assert!(
+        lib3.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "contradictory line evidence must drop conflicting confirmed reader samples"
+    );
+}
+
+#[test]
 fn weak_sample_retains_exact_contributing_turns() {
     let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     m.segments = vec![

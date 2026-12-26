@@ -580,7 +580,10 @@ pub fn identify_batch(
             }
         }
     }
-    for (occurrence, conflict) in &skipped {
+    for (occurrence, conflict) in &mut skipped {
+        if conflict.candidate.is_some() {
+            conflict.candidate = Some(person.id.clone());
+        }
         // Only a note on a voice that stays in Review.
         if let Err(e) = tx
             .load_meeting(&occurrence.meeting_id)
