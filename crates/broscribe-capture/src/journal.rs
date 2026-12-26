@@ -243,8 +243,7 @@ pub struct SessionManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<DateTime<Utc>>,
     /// Host time of the stop (the end of the data for a recovered journal).
-    /// Forensic metadata only: it tells how far a stopped capture ran past
-    /// its last chunk; timelines and jobs never read it.
+    /// Also bounds the wall-clock end of a recovered session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_ns: Option<u64>,
     /// `user`, `disk_low`, `journal_error`, `recovered`…
@@ -312,6 +311,38 @@ impl SessionManifest {
                 to_s: span.to_ns.map(recording_s),
             })
             .collect()
+    }
+
+    /// Checked wall-clock instant corresponding to `host_ns` after `started_at`.
+    pub fn host_wall_time(&self, host_ns: u64) -> Option<DateTime<Utc>> {
+        let delta = chrono::TimeDelta::from_std(Duration::from_nanos(host_ns)).ok()?;
+        self.started_at.checked_add_signed(delta)
+    }
+
+    /// Furthest host-relative timestamp covered by the manifest's closed chunks
+    /// (retaining pauses already included in host time).
+    pub fn last_host_ns(&self) -> u64 {
+        let mut last = 0u64;
+        for track in Track::ALL {
+            let journal = self.track(track);
+            for chunk in &journal.chunks {
+                let rate = journal
+                    .segments
+                    .iter()
+                    .find(|s| s.index == chunk.segment)
+                    .map_or(0, |s| s.sample_rate);
+                if let Some(frames) = chunk.frames
+                    && rate > 0
+                {
+                    last = last.max(
+                        chunk
+                            .host_start_ns
+                            .saturating_add(frames_to_ns(frames, rate)),
+                    );
+                }
+            }
+        }
+        last
     }
 
     /// The last closed (fsynced) chunk of each track.
@@ -981,13 +1012,14 @@ fn recover_manifest(
         pause.to_ns.get_or_insert(last_ns.max(pause.from_ns));
     }
     manifest.state = SessionState::Stopped;
-    manifest.stopped_at = Some(Utc::now());
     if manifest.stopped_ns.is_none() {
         manifest.stopped_ns = Some(last_ns);
     }
     if manifest.stop_reason.is_none() {
         manifest.stop_reason = Some("recovered".into());
     }
+    let end_ns = manifest.stopped_ns.unwrap_or(last_ns);
+    manifest.stopped_at = Some(manifest.host_wall_time(end_ns).unwrap_or_else(Utc::now));
     write_manifest(dir, &manifest)?;
     if let Some((mark, _)) = wal_info
         && let Ok(Some(store)) = broscribe_core::cleanup::StoreRoot::open(dir)
@@ -3782,5 +3814,38 @@ mod tests {
         assert!(recovered.mic.chunks[0].mark.is_none());
         remove(&dir).unwrap();
         assert_eq!(fs::read(&chunk).unwrap(), bytes);
+    }
+
+    #[test]
+    fn crash_recovery_derives_stopped_at_from_started_at_and_host_endpoint_retaining_pauses() {
+        let root = tempfile::tempdir().unwrap();
+        let started_at: DateTime<Utc> = "2026-11-25T09:00:00Z".parse().unwrap();
+        let mut w = JournalWriter::create_with_started_at(
+            root.path(),
+            "recovered-endpoint",
+            SessionMeta::default(),
+            5.0,
+            std::process::id(),
+            started_at,
+        )
+        .unwrap();
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        // 3 minutes of audio, 2-minute pause (3m..5m), then 5 minutes more (5m..10m).
+        w.append(Track::Mic, 0, &ramp(100, 1.0)).unwrap();
+        w.pause(180_000_000_000).unwrap();
+        w.resume(300_000_000_000).unwrap();
+        w.append(Track::Mic, 599_000_000_000, &ramp(100, 1.0))
+            .unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(recovered.stop_reason.as_deref(), Some("recovered"));
+        assert_eq!(recovered.stopped_ns, Some(600_000_000_000));
+        assert_eq!(
+            recovered.stopped_at,
+            Some("2026-11-25T09:10:00Z".parse().unwrap()),
+            "recovered stopped_at must use started_at + host endpoint rather than Utc::now()"
+        );
     }
 }
