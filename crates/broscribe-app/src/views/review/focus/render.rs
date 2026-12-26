@@ -846,6 +846,7 @@ impl ReviewView {
                                 ))
                             }),
                     )
+                    .children(self.activity_line(ix, row, true, cx))
                     .child(
                         crate::ui::heading(
                             "identify-question",

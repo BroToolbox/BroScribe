@@ -290,17 +290,17 @@ impl SpeakerState {
             Assignment::Confirmed | Assignment::Auto => Self {
                 assignment: speaker.assignment,
                 person_id: speaker.person_id.clone(),
-                score: speaker.score,
+                score: speaker.voice_score(speaker.score),
             },
             Assignment::Suggested => Self {
                 assignment: Assignment::Suggested,
                 person_id: speaker.suggestion.as_ref().map(|s| s.person_id.clone()),
-                score: speaker.suggestion.as_ref().map(|s| s.score),
+                score: speaker.voice_score(speaker.suggestion.as_ref().map(|s| s.score)),
             },
             Assignment::None => Self {
                 assignment: Assignment::None,
                 person_id: None,
-                score: speaker.score,
+                score: speaker.voice_score(speaker.score),
             },
         }
     }
@@ -4332,10 +4332,8 @@ fn review_entries(
             item.assignment = speaker.assignment;
             item.person_id.clone_from(&speaker.person_id);
             item.person_name = None;
-            item.score = speaker.score;
             item.suggested_person_id = speaker.suggestion.as_ref().map(|s| s.person_id.clone());
             item.suggested_name = None;
-            item.suggested_score = speaker.suggestion.as_ref().map(|s| s.score);
             if too_short {
                 let evidence = evidence_by_meeting
                     .entry(m.id.clone())
@@ -4365,6 +4363,18 @@ fn review_entries(
             .as_ref()
             .ok()
             .and_then(|(_, meeting)| meeting.speaker(item.speaker_id));
+        // The index has no score provenance. Only display a score from
+        // a readable speaker still pointing to the displayed person.
+        item.suggested_score = speaker.and_then(|s| {
+            let suggestion = s.suggestion.as_ref()?;
+            s.voice_score(
+                (Some(&suggestion.person_id) == item.suggested_person_id.as_ref())
+                    .then_some(suggestion.score),
+            )
+        });
+        item.score = speaker
+            .filter(|s| s.person_id == item.person_id)
+            .and_then(|s| s.voice_score(s.score));
         let live_suggestion_lines = speaker.and_then(|speaker| speaker.live_suggestion_lines);
         let mut conflict_names = BTreeMap::new();
         let identity_conflict = if let Some(conflict) =

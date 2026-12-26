@@ -816,6 +816,8 @@ impl RuleEngine {
             let active = !tile.muted && tile.active;
             samples.push(SampleParticipant {
                 display_name: normalized,
+                ocr_name: tile.name.is_none(),
+                visual_speaking: speaking && !tile.speaking,
                 is_self,
                 speaking,
                 active,
@@ -840,9 +842,7 @@ impl RuleEngine {
                 samples.push(SampleParticipant {
                     display_name: name.clone(),
                     is_self,
-                    speaking: false,
-                    active: false,
-                    muted: false,
+                    ..Default::default()
                 });
             }
         }
@@ -863,6 +863,7 @@ impl RuleEngine {
                         }
                         if !existing.muted {
                             existing.speaking = true;
+                            existing.visual_speaking = false;
                         }
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -873,8 +874,7 @@ impl RuleEngine {
                             display_name: normalized,
                             is_self,
                             speaking: true,
-                            active: false,
-                            muted: false,
+                            ..Default::default()
                         });
                     }
                 }
@@ -1632,11 +1632,24 @@ mod tests {
         };
         let extracted = r.extract(&whole);
         let vis = vec![VisualTileResult {
-            tile_id: "tile-anon".into(),
+            tile_id: extracted
+                .visual_queries()
+                .into_iter()
+                .find(|q| q.needs_name)
+                .unwrap()
+                .tile_id,
             speaking: true,
             ocr_name: Some("Ocr Noise".into()),
         }];
         let events = engine.apply_with_visual(extracted, &vis, 2.0);
+        use crate::ActivityMethod::{Accessibility, OcrName, VisualIndicator};
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ReaderEvent::SpeakerActivity(a)
+            if a.display_name == "Ocr Noise" && a.signal == crate::ActivitySignal::Speaking
+                && a.methods == [OcrName, VisualIndicator].into()))
+        );
         let rosters: Vec<&[RosterMember]> = events
             .iter()
             .filter_map(|e| match e {
@@ -1732,6 +1745,7 @@ mod tests {
                 ReaderEvent::SpeakerActivity(a)
                     if a.display_name == "Visible Person"
                         && a.signal == crate::ActivitySignal::Speaking
+                        && a.methods == [Accessibility, VisualIndicator].into()
             )),
             "visible tile must receive its speaking result: {dup_events:?}"
         );

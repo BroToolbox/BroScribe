@@ -351,6 +351,7 @@ pub enum AppEvent {
     OpenMeetingTime {
         id: MeetingId,
         at: f64,
+        speaker: Option<broscribe_core::SpeakerId>,
     },
     ConfirmRetriedDeletion {
         id: MeetingId,
@@ -2929,6 +2930,17 @@ impl AppState {
         cx.emit(AppEvent::OpenMeetingLine { id, segment });
     }
 
+    pub(crate) fn open_meeting_at_time(
+        &mut self,
+        id: MeetingId,
+        at: f64,
+        speaker: Option<broscribe_core::SpeakerId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_meeting(id.clone(), cx);
+        cx.emit(AppEvent::OpenMeetingTime { id, at, speaker });
+    }
+
     /// Opens the meeting an action or decision comes from, at its line or
     /// time, unless the user goes elsewhere while that is looked up.
     pub(crate) fn open_source(&mut self, source: Source, cx: &mut Context<Self>) {
@@ -2943,10 +2955,7 @@ impl AppState {
                 }
                 match place {
                     Some(Place::Line(line)) => this.open_meeting_at_line(id, line, cx),
-                    Some(Place::Time(at)) => {
-                        this.open_meeting(id.clone(), cx);
-                        cx.emit(AppEvent::OpenMeetingTime { id, at });
-                    }
+                    Some(Place::Time(at)) => this.open_meeting_at_time(id, at, None, cx),
                     None => this.open_meeting(id, cx),
                 }
             });

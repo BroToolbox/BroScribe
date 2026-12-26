@@ -8,10 +8,13 @@ pub mod activity;
 pub mod alignment;
 pub mod captions;
 pub mod dump;
+pub mod evidence;
 pub mod host;
 pub mod probe;
 pub mod rules;
 pub mod selector;
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +78,17 @@ pub enum ActivitySignal {
     Present,
 }
 
+/// How the reader got a label or cue, independently of what it observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityMethod {
+    Accessibility,
+    OcrName,
+    VisualIndicator,
+    #[serde(other)]
+    Unknown,
+}
+
 /// One hysteresis-smoothed UI interval on the recording timeline. Open
 /// intervals may be emitted repeatedly with growing `end_s`; consumers
 /// deduplicate by `(signal, participant_key, start_s)`.
@@ -84,6 +98,9 @@ pub struct SpeakerActivityEvent {
     pub display_name: String,
     pub is_self: bool,
     pub signal: ActivitySignal,
+    /// Methods contributing to this interval. Older journals have no methods.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub methods: BTreeSet<ActivityMethod>,
     pub start_s: f64,
     pub end_s: f64,
 }

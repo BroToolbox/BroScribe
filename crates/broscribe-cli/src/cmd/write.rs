@@ -1220,10 +1220,10 @@ fn write_review_entry(out: &mut dyn Write, entry: &ops::ReviewEntry) -> std::io:
     let item = &entry.item;
     let state = match (&item.person_name, &item.suggested_name) {
         (Some(name), _) if item.assignment == Assignment::Auto => format!("auto: {name}"),
-        (_, Some(name)) => format!(
-            "suggested: {name} ({:.2})",
-            item.suggested_score.unwrap_or_default()
-        ),
+        (_, Some(name)) => match item.suggested_score {
+            Some(score) => format!("suggested: {name} ({score:.2})"),
+            None => format!("suggested: {name}"),
+        },
         _ => "unnamed".to_owned(),
     };
     writeln!(
@@ -1447,6 +1447,62 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     Ok(())
                 })
             }
+        }
+        SpeakersCmd::Evidence { meeting, speaker } => {
+            let mid = meeting_id(&meeting)?;
+            let sid = speaker_id(&speaker)?;
+            let (dir, m) = lib.find_meeting_without_words(&mid)?;
+            if m.speaker(sid).is_none() {
+                return Err(Error::NotFound(format!("speaker {sid} in meeting {mid}")));
+            }
+            let shown = ops::effective_speaker(&m, sid);
+            let activity = broscribe_readers::evidence::EvidenceReader::new(&lib)
+                .for_meeting(&dir, &m)?
+                .remove(&shown);
+            ctx.emit(
+                json!({
+                    "meeting_id": mid,
+                    "speaker_id": shown,
+                    "redirected_from": (shown != sid).then_some(sid),
+                    "activity": activity,
+                }),
+                |out| {
+                    let Some(evidence) = activity else {
+                        return writeln!(out, "{mid} {shown}: no meeting-app evidence available.");
+                    };
+                    writeln!(
+                        out,
+                        "{mid} {shown}: {:.2}s of matching speech (lag adjustment {:.2}s).",
+                        evidence.overlap_s, evidence.applied_lag_s
+                    )?;
+                    use broscribe_readers::{ActivityMethod, ActivitySignal};
+                    for (signal, methods) in evidence.cues {
+                        let label = match signal {
+                            ActivitySignal::Speaking => "Speaking indicator",
+                            ActivitySignal::Active => "Speaker highlight",
+                            ActivitySignal::Present => "Visible participant",
+                        };
+                        writeln!(
+                            out,
+                            "{label}: {}",
+                            methods
+                                .iter()
+                                .map(|m| match m {
+                                    ActivityMethod::Accessibility => "accessibility",
+                                    ActivityMethod::OcrName => "name read by OCR",
+                                    ActivityMethod::VisualIndicator => "visual indicator",
+                                    ActivityMethod::Unknown => "unknown method",
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )?;
+                    }
+                    for [start, end] in evidence.ranges {
+                        writeln!(out, "{start:.3}–{end:.3} s")?;
+                    }
+                    Ok(())
+                },
+            )
         }
         SpeakersCmd::Samples { meeting, speaker } => {
             let mid = meeting_id(&meeting)?;

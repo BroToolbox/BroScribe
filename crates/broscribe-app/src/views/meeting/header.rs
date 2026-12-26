@@ -1399,7 +1399,7 @@ impl MeetingView {
                             true,
                             cx,
                             |this, window, cx| {
-                                this.play_from(this.playback.position_s, window, cx);
+                                this.play_following(this.playback.position_s, window, cx);
                             },
                         )
                         .small(),
@@ -1426,7 +1426,7 @@ impl MeetingView {
                         true,
                         cx,
                         |this, window, cx| {
-                            this.play_from(this.playback.position_s, window, cx);
+                            this.play_following(this.playback.position_s, window, cx);
                         },
                     )
                     .small(),

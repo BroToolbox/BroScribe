@@ -732,7 +732,18 @@ pub fn status(lib: &Library, model: &str) -> Result<Option<LearningStatus>> {
     let Some(job) = existing_recheck(lib, model)? else {
         return Ok(None);
     };
-    let input = ReidentifyInput::of(&job).unwrap_or_default();
+    let mut input = ReidentifyInput::of(&job).unwrap_or_default();
+    // Historical suggestions in job.json have no source. Do not expose a
+    // possible activity ratio as voice similarity, or rewrite the stored job.
+    if let Some(report) = &mut input.report {
+        for change in report.meetings.iter_mut().flat_map(|m| &mut m.changes) {
+            for state in [&mut change.before, &mut change.after] {
+                if state.assignment == Assignment::Suggested {
+                    state.score = None;
+                }
+            }
+        }
+    }
     let stale_after = TimeDelta::from_std(Queue::DEFAULT_HEARTBEAT * Queue::STALE_INTERVALS)
         .unwrap_or(TimeDelta::MAX);
     // A lease stamped in the future (clock moved back) is not fresh either.

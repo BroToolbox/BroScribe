@@ -487,11 +487,11 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                         "person_id": s.person_id,
                         "assignment": s.assignment,
                         "revision": ops::speaker_revision(&m, s),
-                        "score": s.score,
+                        "score": s.voice_score(s.score),
                         "suggestion": s.suggestion.as_ref().map(|g| json!({
                             "person_id": g.person_id,
                             "name": people.display_name(&g.person_id),
-                            "score": g.score,
+                            "score": s.voice_score(Some(g.score)),
                         })),
                         "talk_s": s.talk_s,
                         "merged_into": ops::is_grouped_member(&m, s.id)
@@ -616,13 +616,13 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                     format_hms(s.talk_s)
                 );
                 if let Some(g) = &s.suggestion {
-                    line.push_str(&format!(
-                        "  suggestion: {} ({:.2})",
-                        people
-                            .display_name(&g.person_id)
-                            .unwrap_or(g.person_id.as_str()),
-                        g.score
-                    ));
+                    let name = people
+                        .display_name(&g.person_id)
+                        .unwrap_or(g.person_id.as_str());
+                    line.push_str(&format!("  suggestion: {name}"));
+                    if let Some(score) = s.voice_score(Some(g.score)) {
+                        line.push_str(&format!(" ({score:.2})"));
+                    }
                 }
                 if let Some(n) = s
                     .live_suggestion_lines
