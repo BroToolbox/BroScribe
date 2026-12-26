@@ -443,3 +443,64 @@ fn opened_file_mark_matches_bytes_mark_and_rejects_short_read() {
     let err = opened_file_mark(&path, &mut file).unwrap_err();
     assert_eq!(err.code(), "io");
 }
+
+#[test]
+fn rollback_verified_append_truncates_only_exact_prefix_and_written_suffix() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("captions.jsonl");
+    let prefix = b"{\"line\":1}\n";
+    let appended = b"{\"line\":2}\n";
+    fs::write(&path, prefix).unwrap();
+    let Mark::FullFile {
+        len: old_len,
+        sha256: prev_sha,
+    } = full_file_mark(&path).unwrap()
+    else {
+        panic!("expected FullFile mark");
+    };
+
+    // Exact prefix + exact suffix -> truncated cleanly back to prefix.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let (written, res) = write_all_counting(&mut file, appended);
+    res.unwrap();
+    assert_eq!(written, appended.len());
+    assert!(rollback_verified_append(
+        &mut file, old_len, &prev_sha, appended, written
+    ));
+    assert_eq!(fs::read(&path).unwrap(), prefix);
+
+    // Foreign extra bytes appended -> refused, nothing truncated.
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(appended).unwrap();
+    file.write_all(b"{\"foreign\":true}\n").unwrap();
+    assert!(!rollback_verified_append(
+        &mut file,
+        old_len,
+        &prev_sha,
+        appended,
+        appended.len()
+    ));
+    assert!(fs::read(&path).unwrap().ends_with(b"{\"foreign\":true}\n"));
+
+    // Foreign bytes of the same length as `appended` -> refused, nothing truncated.
+    let foreign_same_len = b"{\"line\":9}\n";
+    assert_eq!(foreign_same_len.len(), appended.len());
+    let mut combined = prefix.to_vec();
+    combined.extend_from_slice(foreign_same_len);
+    fs::write(&path, &combined).unwrap();
+    assert!(!rollback_verified_append(
+        &mut file,
+        old_len,
+        &prev_sha,
+        appended,
+        appended.len()
+    ));
+    assert_eq!(fs::read(&path).unwrap(), combined);
+}

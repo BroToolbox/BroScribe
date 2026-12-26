@@ -229,8 +229,9 @@ const FUTURE_CLOCK_SKEW_SECS: i64 = 5;
 
 fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     last_refresh_at.is_none_or(|at| {
-        let elapsed = now.signed_duration_since(at).num_seconds();
-        !(-FUTURE_CLOCK_SKEW_SECS..DAY).contains(&elapsed)
+        let elapsed = now.signed_duration_since(at);
+        !(-chrono::Duration::seconds(FUTURE_CLOCK_SKEW_SECS)..chrono::Duration::seconds(DAY))
+            .contains(&elapsed)
     })
 }
 
@@ -2056,6 +2057,11 @@ impl Integrations {
             .retain(|calendar| !lost.contains(calendar));
         tx.s.selection_generation = bump(grant.selection_generation)?;
         tx.s.last_sync = None;
+        if !tx.s.native_calendar_ids.is_empty() {
+            // While still-selected calendars await the updated cache file, mark calendar
+            // capability as Error so readers treat the copy as incomplete until rewrite.
+            tx.s.capabilities.calendar = Capability::Error;
+        }
         tx.persist()?;
         Ok(GoogleCalendarStamp {
             generation: grant.generation,

@@ -3918,28 +3918,30 @@ fn future_last_refresh_timestamp_triggers_daily_keep_alive() {
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
 }
 
+struct BlockingGetStore {
+    inner: Arc<FakeSecretStore>,
+    pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl SecretStore for BlockingGetStore {
+    fn get(&self, key: &str) -> broscribe_platform::Result<Option<String>> {
+        let pause = self.pause.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, value: &str) -> broscribe_platform::Result<()> {
+        self.inner.set(key, value)
+    }
+    fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
 #[test]
 fn google_authority_does_not_block_on_secret_store_held_by_state_lock() {
-    struct BlockingGetStore {
-        inner: Arc<FakeSecretStore>,
-        pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    }
-    impl SecretStore for BlockingGetStore {
-        fn get(&self, key: &str) -> broscribe_platform::Result<Option<String>> {
-            if let Some((entered, release)) = self.pause.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            self.inner.get(key)
-        }
-        fn set(&self, key: &str, value: &str) -> broscribe_platform::Result<()> {
-            self.inner.set(key, value)
-        }
-        fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
-            self.inner.delete(key)
-        }
-    }
-
     let id = IntegrationId::Google;
     let server = Server::new(|_| reply(200, json!({"people": []})));
     let tmp = tempfile::tempdir().unwrap();

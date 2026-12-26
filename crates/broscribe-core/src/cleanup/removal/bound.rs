@@ -25,7 +25,7 @@ pub(super) enum Kind {
 pub(super) struct Stamp {
     pub kind: Kind,
     id: (u64, u128),
-    len: u64,
+    pub(super) len: u64,
     times: (i64, i64, i64, i64),
 }
 

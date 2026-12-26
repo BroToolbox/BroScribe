@@ -1879,6 +1879,53 @@ fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals()
 
     // Now the shared calendar itself is deleted/unshared and returns 404 on page 1.
     *h.cloud.not_found.lock().unwrap() = vec!["/api/me/calendars/shared-copy/calendarView".into()];
+
+    // First, simulate a failed cache rename after the early registry save: valid old JSON
+    // remains on disk, withdrawn `shared` loses its freshness immediately, `shared` is
+    // removed from authority, AND `cached_account_calendar` fails closed (`superseded`)
+    // instead of returning an empty `Ok` that could hide `own()`'s Don't record policy!
+    #[cfg(debug_assertions)]
+    {
+        let cache_path = account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph)
+            .join("accounts")
+            .join(a.account.account_id.as_str())
+            .join(CALENDAR_FILE);
+        broscribe_core::fsutil::fail_next_rename_for(Some("calendar.json"));
+        let (from, to) = (Utc::now() - Delta::days(1), Utc::now() + Delta::days(1));
+        assert!(h.service.sync_account(&a.account, from, to).is_err());
+        // Valid old JSON (carrying the prior selection generation) is still on disk.
+        let stale_on_disk: CalendarCache = broscribe_core::fsutil::read_json(&cache_path).unwrap();
+        assert_eq!(stale_on_disk.events.len(), 2);
+        assert!(
+            stale_on_disk
+                .events
+                .iter()
+                .all(|e| { e.remote.as_ref().unwrap().selection_generation == initial_sel_gen })
+        );
+        // Withdrawn route's freshness was cleared at the first save.
+        let after_fail = h.service.list_accounts(None).unwrap().remove(0);
+        let withdrawn_route = after_fail
+            .route_reads
+            .iter()
+            .find(|r| r.target == shared)
+            .unwrap();
+        assert_eq!(withdrawn_route.copy, RouteCopy::Empty);
+        assert_eq!(withdrawn_route.cached_events, 0);
+        assert_eq!(withdrawn_route.last_success, None);
+        // Authority dropped `shared` and advanced selection_generation while keeping `own()`.
+        let authority = h.service.account_authority(&a.account).unwrap().unwrap();
+        assert!(authority.selection_generation > initial_sel_gen);
+        assert_eq!(authority.selected_calendars, vec![own()]);
+        // Cached read fails closed so sibling `own()` policies cannot be bypassed by Auto.
+        assert_eq!(
+            h.service
+                .cached_account_calendar(&a.account)
+                .unwrap_err()
+                .code(),
+            "superseded"
+        );
+    }
+
     let missing = h.sync(&a.account);
     assert_eq!(missing.outcome, AccountSyncOutcome::Partial);
     assert_eq!(
@@ -1926,26 +1973,6 @@ fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals()
 
 #[test]
 fn microsoft_calendar_authority_fails_closed_on_malformed_settings_and_skips_credential_locks() {
-    struct BlockingGetStore {
-        inner: Arc<FakeSecretStore>,
-        pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    }
-    impl SecretStore for BlockingGetStore {
-        fn get(&self, key: &str) -> broscribe_platform::Result<Option<String>> {
-            if let Some((entered, release)) = self.pause.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                release.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            self.inner.get(key)
-        }
-        fn set(&self, key: &str, value: &str) -> broscribe_platform::Result<()> {
-            self.inner.set(key, value)
-        }
-        fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
-            self.inner.delete(key)
-        }
-    }
-
     let h = Accounts::new();
     *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
     let a = h.add("a");
@@ -1957,7 +1984,7 @@ fn microsoft_calendar_authority_fails_closed_on_malformed_settings_and_skips_cre
     // 1. Lock-free authority reads do not block behind a SecretStore::get() holding registry locks.
     let (enter_tx, enter_rx) = std::sync::mpsc::channel();
     let (rel_tx, rel_rx) = std::sync::mpsc::channel();
-    let blocking_secrets = Arc::new(BlockingGetStore {
+    let blocking_secrets = Arc::new(super::BlockingGetStore {
         inner: h.secrets.clone(),
         pause: Mutex::new(Some((enter_tx, rel_rx))),
     });
@@ -2016,6 +2043,59 @@ fn microsoft_calendar_authority_fails_closed_on_malformed_settings_and_skips_cre
             .unwrap_err()
             .code(),
         "not_configured"
+    );
+
+    // 2b. Invalid string tenant syntax edited on disk before reload also fails closed.
+    std::fs::write(
+        &cfg_path,
+        "[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\ntenant = \"bad tenant!\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        h.service.calendar_accounts(None).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service.account_authority(&a.account).unwrap_err().code(),
+        "not_configured"
+    );
+    assert_eq!(
+        h.service
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "not_configured"
+    );
+
+    // 2c. A stale facade (e.g. built after a broken reload with empty Microsoft settings)
+    //     whose config.toml was later repaired on disk without reloading must fail closed
+    //     with `superseded` rather than returning empty / Ok(None).
+    std::fs::write(&cfg_path, &original_cfg).unwrap();
+    let stale_facade = Integrations::new(
+        h.tmp.path(),
+        IntegrationsConfig::default(),
+        h.secrets.clone(),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    assert_eq!(
+        stale_facade.calendar_accounts(None).unwrap_err().code(),
+        "superseded"
+    );
+    assert_eq!(
+        stale_facade
+            .account_authority(&a.account)
+            .unwrap_err()
+            .code(),
+        "superseded"
+    );
+    assert_eq!(
+        stale_facade
+            .cached_account_calendar(&a.account)
+            .unwrap_err()
+            .code(),
+        "superseded"
     );
 
     // 3. Confirmed changed client_id in valid TOML returns empty / Ok(None) (not an error).

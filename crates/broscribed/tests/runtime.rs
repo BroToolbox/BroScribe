@@ -575,6 +575,11 @@ impl broscribed::integrations::IntegrationMaintenance for Accounts {
     ) -> std::result::Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
         Ok(Vec::new())
     }
+    fn calendar_accounts(
+        &self,
+    ) -> std::result::Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+        Ok(Vec::new())
+    }
     fn remote_authority(
         &self,
         _: &broscribe_core::calendar::AccountRef,
@@ -1140,6 +1145,11 @@ struct CalendarTicks(
 );
 impl broscribed::integrations::IntegrationMaintenance for CalendarTicks {
     fn list_accounts(
+        &self,
+    ) -> std::result::Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+        Ok(Vec::new())
+    }
+    fn calendar_accounts(
         &self,
     ) -> std::result::Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
         Ok(Vec::new())

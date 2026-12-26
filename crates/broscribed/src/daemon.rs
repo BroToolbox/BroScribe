@@ -6,10 +6,12 @@
 //! [`Library::write`]s on blocking threads, never while waiting on a child
 //! process; the session mutex is never held across a library write it did
 //! not find already held. Complete lock order is strictly:
-//! `s.journal_ops → LibraryLock → s.session → s.pending → s.stopped → s.saved / s.rebuilt_stopped`.
-//! Never acquire `s.pending` while holding `s.stopped` (matching `Shared::notify`
-//! and `Shared::notify_failed_batch`), and never acquire `LibraryLock` under
-//! `s.session` or `s.stopped`.
+//! `s.journal_ops → s.state_publish → LibraryLock → s.session → s.pending → s.stopped → s.saved / s.rebuilt_stopped`.
+//! `s.state_publish` wraps `Shared::state()` and `bus.publish(...)` and is never
+//! acquired while holding any lock taken by `Shared::state()` (`s.session`,
+//! `s.detector`, `s.pending`, `s.stopped`, etc.). Never acquire `s.pending` while
+//! holding `s.stopped` (matching `Shared::notify` and `Shared::notify_failed_batch`),
+//! and never acquire `LibraryLock` under `s.session` or `s.stopped`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -971,9 +973,10 @@ impl Shared {
         {
             return;
         }
-        let accounts = lock(&self.integrations)
-            .clone()
-            .and_then(|service| service.list_accounts().ok());
+        // Clone into a local statement so the `self.integrations` mutex guard drops
+        // BEFORE invoking `list_accounts()`, which may block behind SecretStore calls.
+        let service = lock(&self.integrations).clone();
+        let accounts = service.and_then(|service| service.list_accounts().ok());
         let mut pending = lock(&self.pending);
         pending.retain(|id, p| {
             let Pending::OpenIntegration(_, integration) = p else {
@@ -5320,6 +5323,8 @@ fn stop_selected(
     } else {
         Vec::new()
     };
+    active.live_queue.close();
+    let stopped = active.handle.stop();
     if !dismissed.is_empty() {
         let daemon = Daemon {
             shared: Arc::clone(s),
@@ -5328,8 +5333,6 @@ fn stop_selected(
             daemon.expire_prompt_if_not_asking(&app);
         }
     }
-    active.live_queue.close();
-    let stopped = active.handle.stop();
     if entry.stop_reason.is_none()
         && let Ok(stopped) = &stopped
         && let Ok(manifest) = broscribe_capture::journal::load_manifest(&stopped.journal_dir)
@@ -7866,6 +7869,11 @@ pub(crate) mod tests {
             })
         }
         fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+            Ok(Vec::new())
+        }
+        fn calendar_accounts(
+            &self,
+        ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
             Ok(Vec::new())
         }
     }
@@ -16220,6 +16228,7 @@ policy = "ask"
         let session_id = started["session_id"].as_str().unwrap().to_owned();
 
         let rx = d.shared.bus.subscribe();
+        let slow_rx = d.shared.bus.subscribe();
         let (enter_tx, enter_rx) = std::sync::mpsc::channel();
         let (rel_tx, rel_rx) = std::sync::mpsc::channel();
         *lock(&d.shared.state_gate.0) = Some((enter_tx, rel_rx));
@@ -16239,7 +16248,19 @@ policy = "ask"
             })
             .unwrap();
         });
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            lock(&d.shared.session)
+                .as_ref()
+                .map(|a| a.handle.status().status),
+            Some(RecordingStatus::Paused)
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for active session to pause"
+            );
+            std::thread::yield_now();
+        }
 
         // Release publisher 1; publisher 2 must enqueue Paused strictly after Running.
         rel_tx.send(()).unwrap();
@@ -16259,13 +16280,137 @@ policy = "ask"
             vec![RecordingStatus::Recording, RecordingStatus::Paused]
         );
 
-        // Lagged resync also observes Paused.
-        let resync = d.resync_after(&Event::Lagged { dropped: 3 });
+        // Overflow a slow subscriber's bounded queue so it genuinely receives Event::Lagged
+        // and confirm resync_after restores Paused.
+        for i in 0..=crate::bus::DEFAULT_CAPACITY {
+            d.shared.bus.publish(Event::NotificationDismissed {
+                id: format!("overflow-{i}"),
+            });
+        }
+        let lagged = slow_rx.try_next().expect("slow subscriber must lag");
+        assert!(matches!(lagged, Event::Lagged { .. }), "got {lagged:?}");
+        let resync = d.resync_after(&lagged);
         let resync_status = resync.into_iter().find_map(|event| match event {
             Event::State(state) => state.recording.map(|r| r.status),
             _ => None,
         });
         assert_eq!(resync_status, Some(RecordingStatus::Paused));
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_integration_prompts_drops_integrations_lock_before_listing_accounts() {
+        struct ParkedAccounts {
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl crate::integrations::IntegrationMaintenance for ParkedAccounts {
+            fn reload(&self) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn keep_alive(&self) -> Result<Vec<NotificationRequest>, IpcError> {
+                Ok(Vec::new())
+            }
+            fn sync(
+                &self,
+                _: Option<&str>,
+                _: bool,
+            ) -> Result<Vec<broscribe_integrations::SyncRow>, IpcError> {
+                Ok(Vec::new())
+            }
+            fn native_calendar(
+                &self,
+                _: broscribe_platform::CalendarProvider,
+                _: broscribe_ipc::SystemCalendarAction,
+            ) -> Result<broscribe_integrations::IntegrationStatus, IpcError> {
+                Err(IpcError::new("not_configured", "unused"))
+            }
+            fn native_generation(
+                &self,
+                _: broscribe_platform::CalendarProvider,
+            ) -> Result<Option<u64>, IpcError> {
+                Ok(None)
+            }
+            fn calendar_generation(
+                &self,
+                _: broscribe_integrations::IntegrationId,
+            ) -> Result<Option<u64>, IpcError> {
+                Ok(None)
+            }
+            fn google_authority(
+                &self,
+            ) -> Result<Option<broscribe_integrations::GoogleCalendarStamp>, IpcError> {
+                Ok(None)
+            }
+            fn remote_authority(
+                &self,
+                _: &broscribe_core::calendar::AccountRef,
+            ) -> Result<Option<broscribe_integrations::AccountAuthority>, IpcError> {
+                Ok(None)
+            }
+            fn remote_calendar_events(
+                &self,
+            ) -> Result<crate::integrations::CalendarRead, IpcError> {
+                Ok(Default::default())
+            }
+            fn list_accounts(
+                &self,
+            ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+                let entered = lock(&self.entered).take();
+                let release = lock(&self.release).take();
+                if let Some(tx) = entered {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = release {
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(Vec::new())
+            }
+            fn calendar_accounts(
+                &self,
+            ) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        d.set_integrations(Arc::new(ParkedAccounts {
+            entered: Mutex::new(Some(enter_tx)),
+            release: Mutex::new(Some(rel_rx)),
+        }));
+        lock(&d.shared.pending).insert(
+            "reauth-1".into(),
+            Pending::OpenIntegration(
+                NotificationRequest {
+                    id: "reauth-1".into(),
+                    notice: None,
+                    title: "Sign in".into(),
+                    body: "Reconnect account".into(),
+                    actions: Vec::new(),
+                    meeting_id: None,
+                },
+                "microsoft-graph/11111111111111111111111111111111".into(),
+            ),
+        );
+
+        let s = Arc::clone(&d.shared);
+        let t = std::thread::spawn(move || s.reconcile_integration_prompts());
+        enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While list_accounts() is parked (simulating SecretStore::get), `self.integrations`
+        // must NOT be held so detection calendar reads and Stop proceed immediately.
+        assert!(
+            d.shared.integrations.try_lock().is_ok(),
+            "self.integrations lock must be dropped before list_accounts()"
+        );
+        let (read, _) = crate::integrations::cached_calendars(&d.shared, false).unwrap();
+        assert!(!read.incomplete);
+
+        rel_tx.send(()).unwrap();
+        t.join().unwrap();
         d.finish().await;
     }
 

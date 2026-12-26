@@ -481,6 +481,7 @@ impl Integrations {
             stored.view.target_results.clear();
             stored.view.route_reads.clear();
             stored.readable_targets.clear();
+            stored.copy_stale = false;
             stored.view.calendar = Capability::Unknown;
             stored.view.last_sync = None;
             let view = stored.view.clone();
@@ -657,6 +658,20 @@ impl Integrations {
                             persistence::bump(stored.view.selection_generation)?;
                     }
                     stored.readable_targets.retain(|t| !fenced.contains(&t));
+                    if !stored.readable_targets.is_empty()
+                        && stored.view.selection_generation != initial.view.selection_generation
+                    {
+                        stored.copy_stale = true;
+                    }
+                    // Clear withdrawn routes' freshness at the first save so a later cache
+                    // write failure never leaves them claiming a fresh copy.
+                    for read in &mut stored.view.route_reads {
+                        if fenced.contains(&&read.target) {
+                            read.last_success = None;
+                            read.copy = RouteCopy::Empty;
+                            read.cached_events = 0;
+                        }
+                    }
                 }
             }
             if !fenced.is_empty() {
@@ -710,6 +725,7 @@ impl Integrations {
                 }
             }
             write_json_private_if_changed(&cache_path, &cache)?;
+            stored.copy_stale = false;
             stored.view.target_results = targets.clone();
             for result in &targets {
                 if matches!(result.outcome, CalendarTargetOutcome::Available { .. })
@@ -818,6 +834,7 @@ impl Integrations {
                 "calendar route removed; the other routes' copy waits for the next sync"
             );
             let stored = &mut r.accounts[index];
+            stored.copy_stale = !stored.readable_targets.is_empty();
             for read in &mut stored.view.route_reads {
                 read.copy = RouteCopy::Empty;
                 read.cached_events = 0;
@@ -836,16 +853,19 @@ impl Integrations {
         })
     }
 
-    pub fn account_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>> {
-        let registry = self.read_registry_readonly(integration_id(account.integration))?;
+    fn account_authority_state(
+        &self,
+        account: &AccountRef,
+    ) -> Result<Option<(AccountAuthority, bool)>> {
+        let id = integration_id(account.integration);
+        let registry = self.read_registry_readonly(id)?;
         let stored = registry.account(account)?;
         if stored.view.status != AccountStatus::Active || stored.view.access_error.is_some() {
             return Ok(None);
         }
-        match self.require_account_current(stored) {
-            Ok(()) => {}
-            Err(IntegrationError::Superseded(_)) => return Ok(None),
-            Err(error) => return Err(error),
+        let current = self.authoritative(id)?;
+        if !self.calendar_account_current(stored, &current)? {
+            return Ok(None);
         }
         let selected_calendars = stored
             .view
@@ -858,21 +878,48 @@ impl Integrations {
             })
             .cloned()
             .collect();
-        Ok(Some(AccountAuthority {
-            account: account.clone(),
-            generation: stored.view.generation,
-            selection_generation: stored.view.selection_generation,
-            selected_calendars,
-        }))
+        Ok(Some((
+            AccountAuthority {
+                account: account.clone(),
+                generation: stored.view.generation,
+                selection_generation: stored.view.selection_generation,
+                selected_calendars,
+            },
+            stored.copy_stale,
+        )))
+    }
+
+    pub fn account_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>> {
+        Ok(self
+            .account_authority_state(account)?
+            .map(|(authority, _)| authority))
     }
 
     pub fn cached_account_calendar(&self, account: &AccountRef) -> Result<CalendarCache> {
-        let Some(authority) = self.account_authority(account)? else {
+        let Some((authority, copy_stale)) = self.account_authority_state(account)? else {
             return Ok(CalendarCache::default());
         };
+        let id = integration_id(account.integration);
+        if copy_stale && !authority.selected_calendars.is_empty() {
+            return Err(IntegrationError::Superseded(id.to_string()));
+        }
         let mut cache: CalendarCache =
             read_json_opt(&persistence::account_path(&self.data_dir, account).join(CALENDAR_FILE))?
                 .unwrap_or_default();
+        // If any still-readable route remains while the on-disk copy still holds an older
+        // selection generation (e.g. between an early withdrawal save and cache rewrite, or
+        // after a failed cache rename), fail closed so sibling Don't record choices stay guarded.
+        if !authority.selected_calendars.is_empty()
+            && cache.events.iter().any(|e| {
+                e.remote.as_ref().is_some_and(|s| {
+                    s.account == authority.account
+                        && s.generation == authority.generation
+                        && s.selection_generation < authority.selection_generation
+                })
+            })
+        {
+            return Err(IntegrationError::Superseded(id.to_string()));
+        }
         cache.events.retain(|e| {
             e.remote.as_ref().is_some_and(|s| {
                 s.account == authority.account
@@ -882,10 +929,8 @@ impl Integrations {
             })
         });
         cache.prune(Utc::now());
-        if self.account_authority(account)? != Some(authority) {
-            return Err(IntegrationError::Superseded(
-                integration_id(account.integration).to_string(),
-            ));
+        if self.account_authority_state(account)? != Some((authority, false)) {
+            return Err(IntegrationError::Superseded(id.to_string()));
         }
         Ok(cache)
     }

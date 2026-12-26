@@ -483,6 +483,37 @@ impl Integrations {
         Ok(())
     }
 
+    /// Whether `stored` is authorized for calendar reads under authoritative `config.toml`
+    /// settings `current`.
+    /// - `Ok(true)`: confirmed active and matching both disk config and this facade.
+    /// - `Ok(false)`: confirmed client ID or authority-host mismatch (disconnected; omit
+    ///   without marking calendar reads incomplete).
+    /// - `Err(_)`: invalid tenant syntax or stale loaded facade (e.g. `config.toml` was
+    ///   edited or repaired without reloading); callers propagate this so calendar reads
+    ///   fail closed and mark `incomplete = true` until reload.
+    fn calendar_account_current(
+        &self,
+        stored: &StoredAccount,
+        current: &IntegrationSettings,
+    ) -> Result<bool> {
+        let id = integration_id(stored.view.account.integration);
+        if current.effective_client_id(id) != Some(stored.view.identity.client_id.as_str()) {
+            return Ok(false);
+        }
+        // Validate tenant syntax on disk even before reload (inspects only `current.tenant`,
+        // preserving `with_endpoints` loopback fixtures).
+        Endpoints::for_integration(id, current)?;
+        if self.effective_client_id(id).as_deref() != Some(stored.view.identity.client_id.as_str())
+            || configured_tenant(current) != configured_tenant(&self.config.settings(id))
+        {
+            return Err(IntegrationError::Superseded(id.to_string()));
+        }
+        if authority_host(self.endpoints(id)?)? != stored.view.identity.authority_host {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn require_account_current(&self, stored: &StoredAccount) -> Result<()> {
         self.account_current_in(
             stored,
@@ -548,10 +579,8 @@ impl Integrations {
             }
             let current = self.authoritative(id)?;
             for stored in active {
-                match self.account_current_in(stored, &current) {
-                    Ok(()) => accounts.push(stored.view.clone()),
-                    Err(IntegrationError::Superseded(_)) => {}
-                    Err(error) => return Err(error),
+                if self.calendar_account_current(stored, &current)? {
+                    accounts.push(stored.view.clone());
                 }
             }
         }
@@ -866,6 +895,7 @@ impl Integrations {
                     groups_enabled: false,
                     authorized_scopes: Vec::new(),
                     denial_fence: 0,
+                    copy_stale: false,
                     view: MicrosoftAccount {
                         account: AccountRef {
                             integration: provider,
@@ -897,6 +927,7 @@ impl Integrations {
                 stored.shared_enabled = false;
                 stored.groups_enabled = false;
                 stored.readable_targets.clear();
+                stored.copy_stale = false;
                 stored.view.target_results.clear();
                 stored.view.route_reads.clear();
                 stored.view.calendar = Capability::Unknown;

@@ -16,8 +16,8 @@ use broscribe_detect::DetectRules;
 use broscribe_ipc::{Event, IpcError, ReaderDegraded, ReaderStatus, RecordingStatus};
 use broscribe_readers::{IncompleteReason, ReaderBatch, ReaderEvent};
 use serde_json::{Value, json};
+use std::fs::OpenOptions;
 use std::time::{Duration, Instant};
-use std::{fs::OpenOptions, io::Write};
 
 /// A reader sends a batch (its heartbeat at least) every two seconds; one
 /// silent for this long, or with no batch this long after its incarnation
@@ -487,26 +487,50 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                 .open(&path)
                 .map_err(|_| IpcError::new("io", "opening reader journal"))?
         };
+        let created_id = created
+            .then(|| broscribe_core::cleanup::FileIdentity::from_file(&file).ok())
+            .flatten();
         // Process now (a worker process) reads under a shared lock
         // so it sees the append and its proof as one revision.
         if let Err(error) = file.lock() {
-            if created {
+            if let Some(id) = created_id {
                 drop(file);
-                let _ = std::fs::remove_file(&path);
+                let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                    &path,
+                    id,
+                    &broscribe_core::ledger::full_bytes_mark(&[]),
+                );
             }
             return Err(IpcError::from(broscribe_core::Error::io_at(&path, error)));
         }
         let mark = match &active.captions_mark {
             None => {
-                if let Err(error) = file
-                    .write_all(&appended_captions)
-                    .and_then(|()| broscribe_core::fsutil::sync_file_data(&file))
+                let (written, write_res) =
+                    broscribe_core::ledger::write_all_counting(&mut file, &appended_captions);
+                if let Err(error) =
+                    write_res.and_then(|()| broscribe_core::fsutil::sync_file_data(&file))
                 {
-                    let _ = file.set_len(0);
-                    let _ = broscribe_core::fsutil::sync_file_data(&file);
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    let _ = broscribe_core::fsutil::sync_dir(&dir);
+                    if let Some(id) = created_id
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
+                    {
+                        let empty_mark = broscribe_core::ledger::full_bytes_mark(&[]);
+                        if let broscribe_core::ledger::Mark::FullFile { sha256, .. } = &empty_mark
+                            && broscribe_core::ledger::rollback_verified_append(
+                                &mut file,
+                                0,
+                                sha256,
+                                &appended_captions,
+                                written,
+                            )
+                        {
+                            drop(file);
+                            let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                                &path,
+                                id,
+                                &empty_mark,
+                            );
+                        }
+                    }
                     return Err(IpcError::from(broscribe_core::Error::io_at(&path, error)));
                 }
                 broscribe_core::ledger::full_bytes_mark(&appended_captions)
@@ -529,9 +553,11 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                 active.captions_mark = Some(mark);
             }
             Err(error) => {
+                // Verify the proof file separately without reopening `captions.jsonl`
+                // (Windows mandatory LockFileEx denies a second-handle read while locked).
                 let proof_committed =
-                    broscribe_core::cleanup::verified_journal_metadata_mark(&path).as_ref()
-                        == Some(&mark)
+                    broscribe_core::cleanup::proof_file_matches_mark(&path, &mark)
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
                         && mark.matches_handle(&path, &mut file).unwrap_or(false);
                 if proof_committed {
                     if let Err(sync_err) = broscribe_core::fsutil::sync_dir(&dir) {
@@ -547,15 +573,17 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                         active.captions_mark.as_ref(),
                     )
                     .is_ok()
+                        && broscribe_core::cleanup::path_identifies_file(&path, &file)
                         && mark.matches_handle(&path, &mut file).unwrap_or(false);
                     if owned_partial {
                         match &active.captions_mark {
                             None => {
-                                let _ = file.set_len(0);
-                                let _ = broscribe_core::fsutil::sync_file_data(&file);
                                 drop(file);
-                                let _ = std::fs::remove_file(&path);
-                                let _ = broscribe_core::fsutil::sync_dir(&dir);
+                                if let Some(id) = created_id {
+                                    let _ = broscribe_core::cleanup::remove_owned_journal_file(
+                                        &path, id, &mark,
+                                    );
+                                }
                             }
                             Some(broscribe_core::ledger::Mark::FullFile { len, .. }) => {
                                 let _ = file.set_len(*len);

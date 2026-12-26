@@ -21,6 +21,12 @@ pub(super) struct StoredAccount {
     /// never publishes after it, also for a route that was never readable.
     #[serde(default)]
     pub denial_fence: u64,
+    /// Set when `selection_generation` advances while still-readable routes remain and
+    /// cleared once the cache rewrite commits; keeps sibling calendar reads fail-closed
+    /// across the early-save window and after a failed cache write even if the previous
+    /// cache held zero events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_stale: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

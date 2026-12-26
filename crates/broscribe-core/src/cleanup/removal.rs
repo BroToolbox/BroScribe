@@ -2394,16 +2394,90 @@ impl OpenPlaybackCache {
     }
 }
 
-pub(crate) fn copy_exclusive(path: &Path, source: &mut fs::File) -> std::io::Result<()> {
+pub(crate) fn copy_exclusive(path: &Path, source: &mut fs::File) -> std::io::Result<FileIdentity> {
     let folder = path.parent().expect("file parent");
     let folder = if folder.as_os_str().is_empty() {
         Path::new(".")
     } else {
         folder
     };
-    Dir::open(&folder.canonicalize()?)?
-        .copy_exclusive(path.file_name().expect("file name"), source)
-        .map(|_| ())
+    Dir::open(&folder.canonicalize()?)?.copy_exclusive(path.file_name().expect("file name"), source)
+}
+
+/// Returns `true` only when `path` is a regular file in its parent directory
+/// with the same physical identity as `file` (never following symlinks, without
+/// reading `path`'s data so it works under a Windows mandatory lock).
+pub(crate) fn path_identifies_file(path: &Path, file: &fs::File) -> bool {
+    let Ok(handle_id) = FileIdentity::from_file(file) else {
+        return false;
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(canon_parent) = parent.canonicalize() else {
+        return false;
+    };
+    let Ok(dir) = Dir::open(&canon_parent) else {
+        return false;
+    };
+    let Ok(entry) = dir.entry(name) else {
+        return false;
+    };
+    entry.kind == bound::Kind::File && entry.identity() == handle_id
+}
+
+/// Reads `path` via a nonblocking, no-follow regular-file open bounded by
+/// `expected`'s exact byte length and returns its bytes only when both its
+/// content mark and directory stamp match `expected`. Prevents a FIFO or
+/// oversized replacement from blocking or exhausting memory before validation.
+pub(crate) fn read_regular_matching_mark(
+    path: &Path,
+    expected: &crate::ledger::Mark,
+) -> Result<Option<Vec<u8>>> {
+    let crate::ledger::Mark::FullFile { len, .. } = expected else {
+        return Ok(None);
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Some(store) = StoreRoot::open(parent)? else {
+        return Ok(None);
+    };
+    let Ok(at) = store.bound_location(path) else {
+        return Ok(None);
+    };
+    let dir_path = at.parent().expect("contained parent");
+    let name = at.file_name().expect("contained name");
+    let (file, stamp) = match Dir::open(dir_path).and_then(|dir| dir.read_file(name)) {
+        Ok(opened) if opened.1.kind == bound::Kind::File => opened,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io_at(path, e)),
+    };
+    if stamp.len != *len {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity((*len).min(1024 * 1024) as usize);
+    file.take(len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io_at(path, e))?;
+    if bytes.len() as u64 != *len || crate::ledger::full_bytes_mark(&bytes) != *expected {
+        return Ok(None);
+    }
+    if Dir::open(dir_path).and_then(|dir| dir.entry(name)).ok() != Some(stamp) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 /// Verified exclusive scratch file ready to be named under a short lock.

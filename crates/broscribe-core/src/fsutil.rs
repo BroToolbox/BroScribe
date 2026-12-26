@@ -169,7 +169,14 @@ pub(crate) fn write_atomic_tracked_with_mode(
     mode: Option<u32>,
     published: &mut bool,
 ) -> Result<()> {
-    replace(path, bytes, mode, true, Some(published), || Ok(true))
+    let mut published_id = None;
+    let res = replace(path, bytes, mode, true, Some(&mut published_id), || {
+        Ok(true)
+    });
+    if published_id.is_some() {
+        *published = true;
+    }
+    res
 }
 
 /// Checks the destination at publication time. A missing destination is
@@ -177,7 +184,7 @@ pub(crate) fn write_atomic_tracked_with_mode(
 pub fn write_atomic_checked(
     path: &Path,
     bytes: &[u8],
-    replace_existing: impl FnOnce() -> Result<bool>,
+    replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     replace(path, bytes, None, true, None, replace_existing)
 }
@@ -187,19 +194,20 @@ pub fn write_atomic_checked_with_mode(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    replace_existing: impl FnOnce() -> Result<bool>,
+    replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     replace(path, bytes, mode, true, None, replace_existing)
 }
 
-/// [`write_atomic_checked_with_mode`] that also sets `*published = true` once the new
-/// file is in place (before the durability folder sync runs).
+/// [`write_atomic_checked_with_mode`] that also records publication in `published`
+/// (`Some(created_id)` once the new file is in place, before the durability folder
+/// sync runs; `created_id` is `Some` for exclusive creation).
 pub(crate) fn write_atomic_checked_tracked_with_mode(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    published: &mut bool,
-    replace_existing: impl FnOnce() -> Result<bool>,
+    published: &mut Option<Option<crate::cleanup::FileIdentity>>,
+    replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     replace(path, bytes, mode, true, Some(published), replace_existing)
 }
@@ -212,7 +220,11 @@ pub(crate) fn write_atomic_volatile(path: &Path, bytes: &[u8]) -> Result<()> {
     replace(path, bytes, None, false, None, || Ok(true))
 }
 
-#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
 thread_local! {
     pub(crate) static FAIL_DIR_SYNC_FOR: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
@@ -221,36 +233,27 @@ thread_local! {
 }
 
 /// Test hook: fail the next post-rename directory sync for `file_name` on the
-/// current thread (only active in tests / debug `test-no-fsync` builds).
+/// current thread (only active in tests / `test-support` / debug `test-no-fsync` builds).
 #[doc(hidden)]
-#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
 pub fn fail_next_dir_sync_for(file_name: Option<&'static str>) {
     FAIL_DIR_SYNC_FOR.set(file_name);
 }
 
 /// Test hook: fail the next atomic publication before rename/link for `file_name`
-/// on the current thread (only active in tests / debug `test-no-fsync` builds).
+/// on the current thread (only active in tests / `test-support` / debug `test-no-fsync` builds).
 #[doc(hidden)]
-#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(debug_assertions, feature = "test-no-fsync")
+))]
 pub fn fail_next_rename_for(file_name: Option<&'static str>) {
     FAIL_RENAME_FOR.set(file_name);
-}
-
-fn rename_replacing(tmp: &Path, path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        // Brief retry when a scanner or indexer holds the target open (ERROR_SHARING_VIOLATION).
-        for delay_ms in [10u64, 20, 40, 80] {
-            match fs::rename(tmp, path) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(32) => {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    fs::rename(tmp, path)
 }
 
 fn replace(
@@ -258,8 +261,8 @@ fn replace(
     bytes: &[u8],
     mode: Option<u32>,
     durable: bool,
-    published_out: Option<&mut bool>,
-    replace_existing: impl FnOnce() -> Result<bool>,
+    published_out: Option<&mut Option<Option<crate::cleanup::FileIdentity>>>,
+    mut replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -302,38 +305,78 @@ fn replace(
         Ok(f)
     };
     let io = |error| Error::io_at(path, error);
-    let published = write().map_err(io).and_then(|mut file| {
-        let should_replace = replace_existing()?;
-        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-        if FAIL_RENAME_FOR
-            .get()
-            .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
-        {
-            FAIL_RENAME_FOR.set(None);
-            return Err(Error::io_at(
-                path,
-                io::Error::other("injected pre-rename publication error"),
-            ));
+    let published = write().map_err(io).and_then(|file| {
+        #[cfg(windows)]
+        let delays = [Some(10u64), Some(20), Some(40), Some(80), None];
+        #[cfg(not(windows))]
+        let delays: [Option<u64>; 1] = [None];
+
+        let mut file = Some(file);
+        for delay_ms in delays {
+            // Revalidate before every attempt (including each Windows busy retry) so a file
+            // changed during a retry delay is never overwritten under stale permission.
+            let should_replace = replace_existing()?;
+            #[cfg(any(
+                test,
+                feature = "test-support",
+                all(debug_assertions, feature = "test-no-fsync")
+            ))]
+            if FAIL_RENAME_FOR
+                .get()
+                .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
+            {
+                FAIL_RENAME_FOR.set(None);
+                return Err(Error::io_at(
+                    path,
+                    io::Error::other("injected pre-rename publication error"),
+                ));
+            }
+            if should_replace {
+                // Close our temp handle before rename to avoid Windows AV/SMB sharing errors.
+                drop(file.take());
+                match fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(None),
+                    Err(err)
+                        if cfg!(windows)
+                            && matches!(err.raw_os_error(), Some(5 | 32))
+                            && let Some(ms) = delay_ms =>
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                    Err(err) => return Err(io(err)),
+                }
+            } else {
+                let mut f = match file.take() {
+                    Some(f) => f,
+                    None => File::open(&tmp).map_err(io)?,
+                };
+                let id = publish_new_file_identity(path, &mut f, fs::hard_link(&tmp, path))?;
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Ok(id);
+            }
         }
-        if should_replace {
-            rename_replacing(&tmp, path).map_err(io)?;
-        } else {
-            publish_new_file(path, &mut file, fs::hard_link(&tmp, path))?;
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(())
+        unreachable!()
     });
-    if let Err(e) = published {
-        if created {
-            let _ = fs::remove_file(&tmp);
+    let created_id = match published {
+        Ok(id) => id,
+        Err(e) => {
+            if created {
+                let _ = fs::remove_file(&tmp);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
-    if let Some(flag) = published_out {
-        *flag = true;
+    };
+    if let Some(slot) = published_out {
+        *slot = Some(created_id);
     }
     if durable {
-        #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+        #[cfg(any(
+            test,
+            feature = "test-support",
+            all(debug_assertions, feature = "test-no-fsync")
+        ))]
         if FAIL_DIR_SYNC_FOR
             .get()
             .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
@@ -353,9 +396,20 @@ fn replace(
 /// handle into an exclusive destination when that operation is unsupported.
 /// The caller owns scratch cleanup and any destination directory sync.
 pub fn publish_new_file(path: &Path, file: &mut File, published: io::Result<()>) -> Result<()> {
+    publish_new_file_identity(path, file, published).map(|_| ())
+}
+
+fn publish_new_file_identity(
+    path: &Path,
+    file: &mut File,
+    published: io::Result<()>,
+) -> Result<Option<crate::cleanup::FileIdentity>> {
     let result = match published {
-        Err(error) if publication_needs_copy(&error) => crate::cleanup::copy_exclusive(path, file),
-        result => result,
+        Ok(()) => Ok(crate::cleanup::FileIdentity::from_file(file).ok()),
+        Err(error) if publication_needs_copy(&error) => {
+            crate::cleanup::copy_exclusive(path, file).map(Some)
+        }
+        Err(error) => Err(error),
     };
     result.map_err(|error| match error.kind() {
         ErrorKind::AlreadyExists => Error::AlreadyExists(path.display().to_string()),
@@ -459,18 +513,24 @@ pub(crate) fn make_private_dir(dir: &Path) -> io::Result<()> {
 /// contents separately; this does not promise directory-entry persistence
 /// through power loss on platforms that cannot perform the directory sync.
 pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        all(debug_assertions, feature = "test-no-fsync")
+    ))]
+    if FAIL_DIR_SYNC_FOR
+        .get()
+        .is_some_and(|want| dir.file_name().and_then(|n| n.to_str()) == Some(want))
+    {
+        FAIL_DIR_SYNC_FOR.set(None);
+        return Err(Error::io_at(
+            dir,
+            io::Error::other("injected directory sync error"),
+        ));
+    }
     #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
     {
-        if FAIL_DIR_SYNC_FOR
-            .get()
-            .is_some_and(|want| dir.file_name().and_then(|n| n.to_str()) == Some(want))
-        {
-            FAIL_DIR_SYNC_FOR.set(None);
-            return Err(Error::io_at(
-                dir,
-                io::Error::other("injected directory sync error"),
-            ));
-        }
+        let _ = dir;
         Ok(())
     }
     #[cfg(all(unix, not(any(test, all(debug_assertions, feature = "test-no-fsync")))))]
