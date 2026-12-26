@@ -65,8 +65,8 @@ pub use profile::{
     library_fingerprint, paths_overlap, profile_key, same_path, secret_namespace, stable_path,
 };
 pub use shell::{
-    ActivationPolicy, AppActivation, Handoff, HandoffListener, HandoffReceiver, HandoffRequest,
-    HandoffSender, InstanceChannel, StatusIconPlace, handoff_channel,
+    ActivationPolicy, AppActivation, Handoff, HandoffDelivery, HandoffListener, HandoffReceiver,
+    HandoffRequest, HandoffSender, InstanceChannel, StatusIconPlace, handoff_channel,
 };
 pub use system::{
     AgentInstanceProbe, AgentServiceStatus, Autostart, BrowserLauncher, HostPlatform, LoginJob,

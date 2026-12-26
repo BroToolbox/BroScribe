@@ -808,6 +808,7 @@ fn launched(
     // channel (SHL-14), whether or not the agent runs.
     if let Some(handoffs) = handoffs {
         let shell = shell.clone();
+        let reload_pending = Rc::new(std::cell::Cell::new(false));
         launch::serve_app_control(
             handoffs,
             move |handoff, cx| {
@@ -875,6 +876,7 @@ fn launched(
                             let checking = cx.background_executor().spawn(async move {
                                 library_reload_same(&data_dir, &default_library, &open_library)
                             });
+                            let reload_pending = reload_pending.clone();
                             cx.spawn(async move |cx| {
                                 let same = checking.await;
                                 cx.update(|cx| {
@@ -890,7 +892,15 @@ fn launched(
                                     ) {
                                         handoff.reply("busy");
                                     } else {
-                                        finish_reload_handoff(handoff, same, App::restart, cx);
+                                        finish_reload_handoff(
+                                            handoff,
+                                            same,
+                                            state.clone(),
+                                            imports.clone(),
+                                            reload_pending.clone(),
+                                            App::restart,
+                                            cx,
+                                        );
                                     }
                                 });
                             })
@@ -1248,30 +1258,136 @@ fn library_reload_same(
     }
 }
 
+/// Poll interval while a `ReloadLibrary` restart waits for window-local drafts
+/// (People, Meeting notes, Settings, Panel) to clear without requesting redraws.
+const RELOAD_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Replies `done` to a `ReloadLibrary` handoff and, when switching libraries,
-/// sequences `restart` after a bounded listener flush acknowledgement.
+/// sequences `restart` after a confirmed wire flush (or bounded stall wait).
+/// Never restarts on an expired (`refused`) or failed-write handoff, and
+/// rechecks [`crate::views::settings::library_switch_busy`] right before
+/// restarting so drafts or active work started during the wait hold the switch
+/// pending until safe.
 fn finish_reload_handoff(
     handoff: broscribe_platform::Handoff,
     same: bool,
+    state: Entity<AppState>,
+    imports: Entity<crate::views::import_sheet::ImportRuns>,
+    reload_pending: Rc<std::cell::Cell<bool>>,
     restart: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
 ) {
-    let flushed = handoff.done_flushed();
-    if same {
+    use broscribe_platform::HandoffDelivery;
+
+    let delivery = handoff.done_flushed();
+    if same || matches!(delivery, HandoffDelivery::Expired) || reload_pending.replace(true) {
         return;
     }
-    if let Some(flushed) = flushed {
-        let timeout = cx
-            .background_executor()
-            .timer(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
-        cx.spawn(async move |cx| {
-            futures::future::select(flushed, timeout).await;
-            cx.update(restart);
-        })
-        .detach();
-    } else {
-        restart(cx);
+    match delivery {
+        HandoffDelivery::Delivered => {
+            restart_reload_when_idle(state, imports, reload_pending, restart, cx);
+        }
+        HandoffDelivery::Pending(flushed) => {
+            let timeout = cx
+                .background_executor()
+                .timer(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
+            cx.spawn(async move |cx| {
+                let proceed = match futures::future::select(flushed, timeout).await {
+                    futures::future::Either::Left((Ok(true), _))
+                    | futures::future::Either::Right(_) => true,
+                    futures::future::Either::Left((Ok(false) | Err(_), _)) => false,
+                };
+                cx.update(|cx| {
+                    if proceed {
+                        restart_reload_when_idle(state, imports, reload_pending, restart, cx);
+                    } else {
+                        reload_pending.set(false);
+                    }
+                });
+            })
+            .detach();
+        }
+        HandoffDelivery::Expired => {}
     }
+}
+
+fn restart_reload_when_idle(
+    state: Entity<AppState>,
+    imports: Entity<crate::views::import_sheet::ImportRuns>,
+    reload_pending: Rc<std::cell::Cell<bool>>,
+    restart: impl FnOnce(&mut App) + 'static,
+    cx: &mut App,
+) {
+    if !crate::views::settings::library_switch_busy(state.read(cx), imports.read(cx), cx) {
+        reload_pending.set(false);
+        restart(cx);
+        return;
+    }
+    let restart = Rc::new(RefCell::new(Some(restart)));
+    let subs: Rc<RefCell<Vec<gpui::Subscription>>> = Rc::new(RefCell::new(Vec::new()));
+    let (cancel_tx, mut cancel_rx) = futures::channel::oneshot::channel::<()>();
+    let cancel_tx = Rc::new(RefCell::new(Some(cancel_tx)));
+    let try_restart = {
+        let state = state.clone();
+        let imports = imports.clone();
+        let reload_pending = reload_pending.clone();
+        let restart = restart.clone();
+        let subs = subs.clone();
+        let cancel_tx = cancel_tx.clone();
+        Rc::new(move |cx: &mut App| -> bool {
+            if restart.borrow().is_none() {
+                return true;
+            }
+            if crate::views::settings::library_switch_busy(state.read(cx), imports.read(cx), cx) {
+                return false;
+            }
+            subs.borrow_mut().clear();
+            if let Some(tx) = cancel_tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            reload_pending.set(false);
+            if let Some(restart) = restart.borrow_mut().take() {
+                restart(cx);
+            }
+            true
+        })
+    };
+    let mut guards = Vec::with_capacity(3);
+    {
+        let check = try_restart.clone();
+        guards.push(cx.observe(&state, move |_, cx| {
+            check(cx);
+        }));
+    }
+    {
+        let check = try_restart.clone();
+        guards.push(cx.observe(&imports, move |_, cx| {
+            check(cx);
+        }));
+    }
+    if let Some(daemon) = state.read(cx).daemon().cloned() {
+        let check = try_restart.clone();
+        guards.push(cx.observe(&daemon, move |_, cx| {
+            check(cx);
+        }));
+    }
+    *subs.borrow_mut() = guards;
+    // Drafts in People, Meeting notes, Settings or Panel live on window-local
+    // view entities; recheck cleanly without requesting frame redraws.
+    cx.spawn(async move |cx| {
+        loop {
+            let timer = cx.background_executor().timer(RELOAD_IDLE_POLL);
+            match futures::future::select(timer, &mut cancel_rx).await {
+                futures::future::Either::Right(_) => break,
+                futures::future::Either::Left(_) => {
+                    if cx.update(|cx| try_restart(cx)) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .detach();
 }
 
 fn accessibility_handoff(
@@ -2755,7 +2871,18 @@ mod tests {
     fn reload_handoff_waits_for_writer_flush_or_bound_before_restart(cx: &mut TestAppContext) {
         use std::cell::Cell;
 
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
+        let (state, imports) = cx.update(|cx| {
+            (
+                shell.borrow().as_ref().unwrap().state.clone(),
+                crate::views::import_sheet::ImportRuns::global(cx),
+            )
+        });
+        let reload_pending = Rc::new(Cell::new(false));
         let restarted = Rc::new(Cell::new(0usize));
+
+        // 1. Confirmed flush ack triggers restart once.
         let (handoff, reply, ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
         cx.update(|cx| {
@@ -2763,6 +2890,9 @@ mod tests {
             finish_reload_handoff(
                 handoff,
                 false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
                 move |_| restarted.set(restarted.get() + 1),
                 cx,
             );
@@ -2780,8 +2910,9 @@ mod tests {
         ack.flushed();
         cx.run_until_parked();
         assert_eq!(restarted.get(), 1);
+        assert!(!reload_pending.get());
 
-        // If the writer never acknowledges, the bounded wait still triggers restart.
+        // 2. If the writer stalls without dropping, the bounded wait triggers restart.
         let (handoff, reply, _held_ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
         cx.update(|cx| {
@@ -2789,6 +2920,9 @@ mod tests {
             finish_reload_handoff(
                 handoff,
                 false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
                 move |_| restarted.set(restarted.get() + 1),
                 cx,
             );
@@ -2802,7 +2936,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(restarted.get(), 2);
 
-        // Same library replies done without restarting.
+        // 3. Same library replies done without restarting.
         let (handoff, reply, ack) =
             broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
         cx.update(|cx| {
@@ -2810,6 +2944,9 @@ mod tests {
             finish_reload_handoff(
                 handoff,
                 true,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
                 move |_| restarted.set(restarted.get() + 1),
                 cx,
             );
@@ -2821,5 +2958,297 @@ mod tests {
         ack.flushed();
         cx.run_until_parked();
         assert_eq!(restarted.get(), 2);
+
+        // 4. Dropped ack (failed write) must NOT trigger a restart.
+        let (handoff, reply, failed_ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            reply.try_recv(),
+            Ok(broscribe_platform::shell::HANDOFF_DONE)
+        );
+        drop(failed_ack);
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            2,
+            "failed reply write must not restart the app"
+        );
+        assert!(!reload_pending.get());
+
+        // 5. Expired handoff (listener already timed out and replied refused) must NOT restart.
+        let (handoff, reply, _ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        drop(reply);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            2,
+            "expired/refused handoff must never restart the app"
+        );
+        assert!(!reload_pending.get());
+    }
+
+    #[gpui::test]
+    fn reload_handoff_defers_restart_when_busy_appears_during_flush_or_timeout(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(cx, dir.path(), shell_agent(), FakeNotifier::default());
+        let (state, imports) = cx.update(|cx| {
+            (
+                shell.borrow().as_ref().unwrap().state.clone(),
+                crate::views::import_sheet::ImportRuns::global(cx),
+            )
+        });
+        let reload_pending = Rc::new(Cell::new(false));
+        let restarted = Rc::new(Cell::new(0usize));
+
+        // 1. Flush-ack branch: local worker becomes busy during the flush wait.
+        let (handoff, _reply, ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        state.update(cx, |s, cx| {
+            s.set_worker_state(crate::jobs::WorkerState::Running);
+            cx.notify();
+        });
+        ack.flushed();
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            0,
+            "restart must defer while local worker is busy after flush ack"
+        );
+        state.update(cx, |s, cx| {
+            s.set_worker_state(crate::jobs::WorkerState::Idle);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            1,
+            "resolving the busy worker must fire exactly one restart"
+        );
+        assert!(!reload_pending.get());
+
+        // 2. Timeout branch: an unsaved Settings draft appears during the wait.
+        let main = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show_settings(Some(crate::state::SettingsPage::SummariesAndAi), cx);
+            shell.window.unwrap()
+        });
+        cx.run_until_parked();
+        let settings = cx
+            .update(|cx| {
+                main.read_with(cx, |root, _| {
+                    root.view()
+                        .clone()
+                        .downcast::<ui::MainWindow>()
+                        .ok()
+                        .and_then(|main| main.read(cx).settings_entity())
+                })
+                .ok()
+                .flatten()
+            })
+            .expect("settings entity mounted");
+
+        let (handoff, _reply, _held_ack) =
+            broscribe_platform::Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        main.update(cx, |_, window, cx| {
+            settings.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("Unsaved draft during reload", window, cx);
+            });
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(broscribe_platform::shell::HANDOFF_FLUSH_WAIT);
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            1,
+            "timeout branch must not discard an unsaved draft created during wait"
+        );
+
+        // Clearing the draft lets the deferred restart complete once.
+        main.update(cx, |_, window, cx| {
+            settings.update(cx, |s, cx| {
+                s.set_summary_instructions_for_test("", window, cx);
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(RELOAD_IDLE_POLL);
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            2,
+            "clearing the draft must fire exactly one deferred restart"
+        );
+        assert!(!reload_pending.get());
+    }
+
+    #[gpui::test]
+    fn reopening_closed_main_window_into_settings_runs_zero_hidden_searches(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let search_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_for_cli = Arc::clone(&search_calls);
+        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = broscribe_core::Library::open(dir.path().join("lib")).unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            library.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.setup.defer_assistant = true;
+        let mut init =
+            crate::test_support::app_init(paths, config, library, dir.path().join("broscribe"));
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            if req.full_joined().contains("search") {
+                calls_for_cli.lock().unwrap().push(req.full_joined());
+            }
+            Ok(serde_json::json!({ "results": [], "next_cursor": null }))
+        });
+        cx.update(crate::ui::theme::init);
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let deps = SetupDeps {
+            mic: Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16_000)),
+            system: Arc::new(broscribe_platform::fakes::FakeSystemInfo::default()),
+        };
+
+        // Open and activate the main window (as the OS does for `focus: true`),
+        // let initial index reconciliation settle on Today, then switch to
+        // Meetings and run a text search.
+        let mut window: Option<WindowHandle<Root>> = None;
+        cx.update(|cx| {
+            ui::show_main_window(&mut window, &state, &deps, cx);
+        });
+        window
+            .unwrap()
+            .update(cx, |_, win, _| win.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.navigate(Route::Meetings, cx);
+                s.search_meetings(
+                    broscribe_core::index::SearchQuery {
+                        text: Some("synthetic".into()),
+                        ..broscribe_core::index::SearchQuery::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            !search_calls.lock().unwrap().is_empty(),
+            "initial Meetings text search must run while the window is open"
+        );
+        search_calls.lock().unwrap().clear();
+
+        let first = window.take().unwrap();
+        first.update(cx, |_, win, _| win.remove_window()).unwrap();
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.library_changed(
+                &crate::watch::Changes {
+                    index: true,
+                    ..crate::watch::Changes::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            search_calls.lock().unwrap().is_empty(),
+            "closed main window must run 0 searches on library changes"
+        );
+
+        // Reopen directly into Settings (same sequence as Shell::show_settings).
+        cx.update(|cx| {
+            ui::show_main_window(&mut window, &state, &deps, cx);
+            ui::settings_window::show(&state, &deps, Some(crate::state::SettingsPage::General), cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+        let calls = search_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            0,
+            "reopening directly into Settings must run 0 hidden Meetings searches: {calls:?}"
+        );
+
+        // Returning from Settings to Meetings runs the deferred refresh once.
+        let reopened = window.unwrap();
+        reopened
+            .update(cx, |_, win, cx| {
+                ui::settings_window::finish_leave_settings(win, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let calls = search_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "leaving Settings to Meetings must run exactly 1 deferred search: {calls:?}"
+        );
     }
 }

@@ -171,9 +171,9 @@ fn answer(mut stream: UnixStream, sender: &HandoffSender, handle_wait: Duration)
     stream.set_nonblocking(true)?;
     let line = read_line(&mut stream, Instant::now() + REQUEST_WAIT)?;
     let (answer, ack) = answer_request_with_ack(&line, sender, handle_wait);
-    let result = write_line(&mut stream, answer, Instant::now() + REQUEST_WAIT);
+    write_line(&mut stream, answer, Instant::now() + REQUEST_WAIT)?;
     ack.flushed();
-    result
+    Ok(())
 }
 
 /// Sends `word` to the running app and reads its answer, all before

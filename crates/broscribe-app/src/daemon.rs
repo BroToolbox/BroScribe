@@ -23,14 +23,41 @@ use crate::i18n::{self, Key, Locale};
 use crate::readers::AppReaders;
 use crate::views::panel::PanelModel;
 
+/// Outcome of a bounded event-stream wait.
+pub enum EventPoll {
+    Event(Event),
+    Timeout,
+    Closed,
+}
+
 pub trait EventStream: Send {
     /// The next event; `Ok(None)` once the stream ended. A broken stream is
     /// [`AGENT_UNREACHABLE`].
     fn next_event(&mut self) -> Result<Option<Event>, IpcError>;
+
+    /// Waits at most `timeout` for the next event, preserving partial lines on
+    /// [`EventPoll::Timeout`] so the reader thread can observe shutdown without
+    /// dropping or reconnecting an idle stream.
+    fn next_event_within(&mut self, timeout: Duration) -> Result<EventPoll, IpcError> {
+        let _ = timeout;
+        self.next_event().map(|ev| match ev {
+            Some(event) => EventPoll::Event(event),
+            None => EventPoll::Closed,
+        })
+    }
 }
 impl EventStream for Subscription {
     fn next_event(&mut self) -> Result<Option<Event>, IpcError> {
         Subscription::next_event(self).map_err(|e| IpcError::new(AGENT_UNREACHABLE, e.to_string()))
+    }
+
+    fn next_event_within(&mut self, timeout: Duration) -> Result<EventPoll, IpcError> {
+        match Subscription::next_event_before(self, Instant::now() + timeout) {
+            Ok(Some(event)) => Ok(EventPoll::Event(event)),
+            Ok(None) => Ok(EventPoll::Closed),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(EventPoll::Timeout),
+            Err(error) => Err(IpcError::new(AGENT_UNREACHABLE, error.to_string())),
+        }
     }
 }
 
@@ -356,21 +383,64 @@ fn peer_protocol(message: &str) -> Option<u32> {
         .find(|version| *version != broscribe_ipc::PROTOCOL_VERSION)
 }
 
+/// Bounded wait between shutdown checks on an idle event stream.
+const EVENT_READ_POLL: Duration = Duration::from_millis(500);
+
 /// Owns the stream across background reads, and reconnects after EOF/errors.
 #[derive(Default)]
 pub struct Connection {
     stream: Option<Box<dyn EventStream>>,
 }
 impl Connection {
+    #[cfg(test)]
     fn read(&mut self, transport: &dyn Transport) -> Result<Option<Event>, IpcError> {
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        self.read_until_stopped(transport, &stopped, EVENT_READ_POLL)
+            .expect("never stopped")
+    }
+
+    fn read_until_stopped(
+        &mut self,
+        transport: &dyn Transport,
+        stopped: &std::sync::atomic::AtomicBool,
+        poll_interval: Duration,
+    ) -> Option<EventRead> {
+        if stopped.load(AtomicOrdering::Acquire) {
+            return None;
+        }
         if self.stream.is_none() {
-            self.stream = Some(transport.subscribe()?);
+            match transport.subscribe() {
+                Ok(stream) => self.stream = Some(stream),
+                Err(error) => return Some(Err(error)),
+            }
         }
-        let result = self.stream.as_mut().expect("connected stream").next_event();
-        if !matches!(result, Ok(Some(_))) || matches!(result, Ok(Some(Event::Lagged { .. }))) {
-            self.stream = None;
+        loop {
+            if stopped.load(AtomicOrdering::Acquire) {
+                return None;
+            }
+            match self
+                .stream
+                .as_mut()
+                .expect("connected stream")
+                .next_event_within(poll_interval)
+            {
+                Ok(EventPoll::Timeout) => continue,
+                Ok(EventPoll::Event(event)) => {
+                    if matches!(event, Event::Lagged { .. }) {
+                        self.stream = None;
+                    }
+                    return Some(Ok(Some(event)));
+                }
+                Ok(EventPoll::Closed) => {
+                    self.stream = None;
+                    return Some(Ok(None));
+                }
+                Err(error) => {
+                    self.stream = None;
+                    return Some(Err(error));
+                }
+            }
         }
-        result
     }
 }
 
@@ -645,6 +715,13 @@ type EventRead = Result<Option<Event>, IpcError>;
 /// reads never occupy a worker in GPUI's fixed background thread pool.
 struct EventReaderThread {
     requests: std::sync::mpsc::SyncSender<oneshot::Sender<EventRead>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for EventReaderThread {
+    fn drop(&mut self) {
+        self.stopped.store(true, AtomicOrdering::Release);
+    }
 }
 
 impl EventReaderThread {
@@ -652,25 +729,44 @@ impl EventReaderThread {
         transport: Arc<dyn Transport>,
         admission: Option<Arc<ModeLease>>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_poll(transport, admission, EVENT_READ_POLL)
+    }
+
+    fn spawn_with_poll(
+        transport: Arc<dyn Transport>,
+        admission: Option<Arc<ModeLease>>,
+        poll_interval: Duration,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<oneshot::Sender<EventRead>>(1);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
             .name("daemon-event-stream".into())
             .spawn(move || {
                 let _admission = admission;
                 let mut connection = Connection::default();
                 while let Ok(reply) = rx.recv() {
-                    let result = connection.read(transport.as_ref());
+                    let Some(result) = connection.read_until_stopped(
+                        transport.as_ref(),
+                        &reader_stopped,
+                        poll_interval,
+                    ) else {
+                        break;
+                    };
                     if reply.send(result).is_err() {
                         break;
                     }
                 }
             })?;
-        Ok(Self { requests: tx })
+        Ok(Self {
+            requests: tx,
+            stopped,
+        })
     }
 
     fn read_next(&self) -> Option<oneshot::Receiver<EventRead>> {
         let (tx, rx) = oneshot::channel();
-        self.requests.send(tx).ok()?;
+        self.requests.try_send(tx).ok()?;
         Some(rx)
     }
 }
@@ -2313,5 +2409,80 @@ mod tests {
             d.panel.turns.iter().map(|t| t.turn_id.clone()).collect()
         });
         assert_eq!(ids, vec!["t1", "t2"]);
+    }
+
+    #[test]
+    fn event_reader_thread_exits_and_releases_stream_on_drop_with_silent_peer() {
+        let subscriptions = Arc::new(AtomicUsize::new(0));
+        let stream_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = Arc::new(());
+
+        struct SilentStream {
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+            _token: Arc<()>,
+        }
+        impl Drop for SilentStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl EventStream for SilentStream {
+            fn next_event(&mut self) -> Result<Option<Event>, IpcError> {
+                unreachable!("reader must use next_event_within")
+            }
+            fn next_event_within(&mut self, timeout: Duration) -> Result<EventPoll, IpcError> {
+                std::thread::sleep(timeout);
+                Ok(EventPoll::Timeout)
+            }
+        }
+
+        struct SilentTransport {
+            subscriptions: Arc<AtomicUsize>,
+            stream_dropped: Arc<std::sync::atomic::AtomicBool>,
+            token: Arc<()>,
+        }
+        impl Transport for SilentTransport {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                self.subscriptions.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(SilentStream {
+                    dropped: Arc::clone(&self.stream_dropped),
+                    _token: Arc::clone(&self.token),
+                }))
+            }
+            fn call(&self, _: Call) -> Result<Value, IpcError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let transport: Arc<dyn Transport> = Arc::new(SilentTransport {
+            subscriptions: Arc::clone(&subscriptions),
+            stream_dropped: Arc::clone(&stream_dropped),
+            token: Arc::clone(&token),
+        });
+        let reader =
+            EventReaderThread::spawn_with_poll(transport, None, Duration::from_millis(15)).unwrap();
+        let _pending = reader.read_next().expect("queued read");
+        // Let several idle timeouts pass without reconnecting.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            subscriptions.load(Ordering::SeqCst),
+            1,
+            "idle timeouts must not reconnect the event stream"
+        );
+        assert!(!stream_dropped.load(Ordering::SeqCst));
+
+        // Dropping the reader wakes shutdown between bounded waits and exits
+        // the thread, releasing both the stream and transport/lease references
+        // without waiting on the silent peer.
+        drop(reader);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&token) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "reader thread did not exit and release resources"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stream_dropped.load(Ordering::SeqCst));
     }
 }

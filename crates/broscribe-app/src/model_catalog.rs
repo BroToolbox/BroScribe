@@ -825,8 +825,15 @@ pub(crate) fn spawn_pull_with_cancel(
     let spawned = std::thread::Builder::new()
         .name("model-pull".into())
         .spawn(move || {
-            let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &slot);
-            slot.close();
+            struct CloseOnDrop(Arc<PullProgressSlot>);
+            impl Drop for CloseOnDrop {
+                fn drop(&mut self) {
+                    self.0.close();
+                }
+            }
+            let close = CloseOnDrop(slot);
+            let result = run_pull(&cli, &id, accepted_license.as_deref(), &cancel, &close.0);
+            drop(close);
             let _ = tx.send(result);
         });
     let task = match spawned {

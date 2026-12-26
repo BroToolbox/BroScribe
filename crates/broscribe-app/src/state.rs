@@ -32,8 +32,8 @@ use gpui::{
 };
 
 use crate::generation::{
-    GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher,
-    NotificationJobRead, NotificationSink, Outcome, WatchedJob, finished_result,
+    GenerationFailure, GenerationNotice, GenerationSubmission, GenerationWatcher, JobRead,
+    NotificationSink, Outcome, WatchedJob, finished_result,
 };
 use crate::i18n;
 use crate::jobs::activity::ActivityFeed;
@@ -81,7 +81,7 @@ pub(crate) struct MeetingPlace {
 
 /// What one watched generation job read: the job, and the meeting's title
 /// once it finished.
-type GenerationRead = (JobId, u64, Result<NotificationJobRead>, Option<String>);
+type GenerationRead = (JobId, u64, Result<JobRead>, Option<String>);
 
 /// The wall clock the app's queue checks use (replaced in tests).
 type Clock = Rc<dyn Fn() -> DateTime<FixedOffset>>;
@@ -694,6 +694,13 @@ pub struct AppState {
     /// Meetings is not visible, so hidden text queries do not spawn cold
     /// `broscribe search` subprocesses off-route.
     search_refresh_pending: bool,
+    /// Initial query captured when an embedded `LibraryView` mounts before any
+    /// search has run, so deferred first-open searches keep `LibraryFilters`'s
+    /// default query options.
+    pending_initial_search: Option<SearchQuery>,
+    /// Deduplicates the one-turn microtask that flushes deferred reopen
+    /// searches after the caller finishes choosing the reopen destination.
+    search_reopen_flush_pending: bool,
     /// Settings covers the Meetings list; the route stays.
     search_covered: bool,
     /// Once the shell or a `MainWindow` registers presence tracking, closed
@@ -897,6 +904,8 @@ impl AppState {
             route_visit: 0,
             search: MeetingSearch::default(),
             search_refresh_pending: false,
+            pending_initial_search: None,
+            search_reopen_flush_pending: false,
             search_covered: false,
             track_main_window: false,
             last_index: None,
@@ -2282,7 +2291,12 @@ impl AppState {
         let daemon_sub = cx.subscribe(
             &daemon,
             |state, _, event: &crate::daemon::DaemonEvent, cx| {
-                if matches!(event, crate::daemon::DaemonEvent::Received(_)) {
+                if matches!(event, crate::daemon::DaemonEvent::Received(_))
+                    && (state.local_jobs_allowed
+                        || state.deferred_wakeup.is_some()
+                        || state.worker.has_pending_starts()
+                        || matches!(state.jobs.worker, WorkerState::Restarting { .. }))
+                {
                     state.set_local_jobs_allowed(false, cx);
                 }
             },
@@ -2754,26 +2768,26 @@ impl AppState {
             };
             let outcome = match read {
                 // Still queued, running, or retrying: the job is not over.
-                Ok(NotificationJobRead::Pending) => continue,
-                Ok(NotificationJobRead::Cancelled | NotificationJobRead::Superseded) => {
+                Ok(JobRead::Pending(_) | JobRead::Retrying(_)) => continue,
+                Ok(JobRead::Cancelled | JobRead::Superseded) => {
                     self.generation.finish(&job, run);
                     continue;
                 }
                 // A deleted meeting revokes its jobs; end the watch silently.
-                Ok(NotificationJobRead::Failed(error))
+                Ok(JobRead::Failed(error))
                     if error.as_deref() == Some(broscribe_core::queue::REVOKED) =>
                 {
                     self.generation.finish(&job, run);
                     continue;
                 }
                 // The stored error in words, never as stored (WRT-04).
-                Ok(NotificationJobRead::Failed(error)) => {
+                Ok(JobRead::Failed(error)) => {
                     Outcome::Failed(Some(GenerationFailure::from_stored(
                         error.as_deref().unwrap_or_default(),
                         watched.target.kind(),
                     )))
                 }
-                Ok(NotificationJobRead::Finished(created)) => {
+                Ok(JobRead::Finished(created)) => {
                     let failures: Vec<_> = self
                         .jobs
                         .recent_failures
@@ -3000,7 +3014,7 @@ impl AppState {
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
             if self.search_refresh_pending && self.search_shown(cx) {
-                self.rerun_search(cx);
+                self.flush_pending_search(cx);
                 return;
             }
             cx.notify();
@@ -3013,6 +3027,32 @@ impl AppState {
         !self.search_covered
             && (!self.track_main_window || crate::ui::main_window_is_open(cx))
             && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    }
+
+    fn flush_pending_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self.pending_initial_search.take()
+            && self.search.generation() == 0
+        {
+            self.search_meetings(query, cx);
+        } else {
+            self.rerun_search(cx);
+        }
+    }
+
+    fn schedule_reopen_search_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.search_refresh_pending || self.search_reopen_flush_pending {
+            return;
+        }
+        self.search_reopen_flush_pending = true;
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |state, cx| {
+                state.search_reopen_flush_pending = false;
+                if state.search_refresh_pending && state.search_shown(cx) {
+                    state.flush_pending_search(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Enables main-window visibility gating for Meetings searches (called by
@@ -3032,7 +3072,7 @@ impl AppState {
         }
         if crate::ui::main_window_is_open(cx) {
             if self.search_refresh_pending && self.search_shown(cx) {
-                self.rerun_search(cx);
+                self.schedule_reopen_search_refresh(cx);
             }
         } else {
             if self.search.generation() > 0 || self.search.loading().is_some() {
@@ -3042,18 +3082,40 @@ impl AppState {
         }
     }
 
+    /// Uncovers Meetings search when an embedded `LibraryView` mounts in a new
+    /// main window and defers any pending or initial search by one foreground
+    /// turn so reopening directly into Settings (`show_main_window` followed by
+    /// `settings_window::show`) covers Meetings before any hidden search runs.
+    pub(crate) fn uncover_search_for_window_open(
+        &mut self,
+        initial_query: Option<SearchQuery>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_covered = false;
+        if let Some(query) = initial_query
+            && self.search.generation() == 0
+        {
+            self.pending_initial_search = Some(query);
+            self.search_refresh_pending = true;
+        }
+        if self.search_refresh_pending && self.search_shown(cx) {
+            self.schedule_reopen_search_refresh(cx);
+        }
+    }
+
     /// Settings covers or uncovers the Meetings list; a refresh that waited
     /// runs once it is shown again.
     pub(crate) fn cover_search(&mut self, covered: bool, cx: &mut Context<Self>) {
         self.search_covered = covered;
         if self.search_refresh_pending && self.search_shown(cx) {
-            self.rerun_search(cx);
+            self.flush_pending_search(cx);
         }
     }
 
     /// Starts a bounded, cancellable read of the first search page.
     pub fn search_meetings(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.start(query);
         self.run_search(job, cx);
     }
@@ -3070,6 +3132,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> PageJob {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.start(query);
         cx.notify();
         job
@@ -3078,6 +3141,7 @@ impl AppState {
     /// Refreshes at least as many meetings as are already listed.
     pub fn rerun_search(&mut self, cx: &mut Context<Self>) {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.refresh();
         self.run_search(job, cx);
     }
@@ -3718,9 +3782,14 @@ impl AppState {
                     self.worker.crashes += 1;
                     let crashes = self.worker.crashes;
                     tracing::warn!(crashes, "queue worker crashed");
-                    if crashes < MAX_CONSECUTIVE_CRASHES {
+                    if crashes < MAX_CONSECUTIVE_CRASHES && self.can_run_local_worker(cx) {
                         self.jobs.worker = WorkerState::Restarting { crashes };
                         restart_after_crash = true;
+                    } else if crashes < MAX_CONSECUTIVE_CRASHES {
+                        self.jobs.worker = WorkerState::Idle;
+                        if self.daemon_connected(cx) {
+                            check_again = true;
+                        }
                     } else {
                         self.jobs.worker = WorkerState::Unavailable {
                             detail: detail.clone(),
@@ -5465,6 +5534,44 @@ license = "MIT"
         assert!(
             state.read_with(cx, |s, _| s.generations().is_watching(&transient_job)),
             "transient read errors must keep the watch active"
+        );
+
+        // 4. An unmounted/missing library root must stay retryable rather than
+        // being mistaken for a permanently deleted meeting.
+        let unmounted_dir = tempfile::tempdir().unwrap();
+        let unmounted_root = unmounted_dir.path().join("removable-lib");
+        let unmounted_lib = Library::open(&unmounted_root).unwrap();
+        let unmounted_id = unmounted_lib.new_meeting_id().unwrap();
+        let unmounted_job = crate::generation::GenerationTarget::Summary.job_id(&unmounted_id);
+        let unmounted_state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(unmounted_dir.path())).unwrap(),
+                    Config::default(),
+                    unmounted_lib,
+                    unmounted_dir.path().join("no-cli"),
+                ),
+                cx,
+            )
+        });
+        std::fs::remove_dir_all(&unmounted_root).unwrap();
+        unmounted_state.update(cx, |s, cx| {
+            s.watch_generation(
+                unmounted_job.clone(),
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: unmounted_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            unmounted_state.read_with(cx, |s, _| s.generations().is_watching(&unmounted_job)),
+            "missing library root (unmounted volume) must keep the generation watch active"
         );
     }
 

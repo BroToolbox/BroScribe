@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request_with_ack};
+use broscribe_platform::shell::{HANDOFF_MAX_LINE, HandoffAck, answer_request_with_ack};
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_windows::{PipeSecurity, WinPipeStream, app_pipe_name, verify_pipe_client};
-use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 
 use super::{REQUEST_WAIT, remaining};
@@ -115,12 +115,32 @@ async fn answer(
         .map_err(|_| io::Error::from(ErrorKind::TimedOut))??;
     // This thread serves nothing else meanwhile.
     let (answer, ack) = answer_request_with_ack(&line, sender, handle_wait);
-    let written = write_reply(&mut server, format!("{answer}\n").as_bytes(), REQUEST_WAIT).await;
-    ack.flushed();
-    written?;
-    // Keep the instance until the peer has read the answer and closed.
+    write_and_ack(
+        &mut server,
+        format!("{answer}\n").as_bytes(),
+        REQUEST_WAIT,
+        ack,
+    )
+    .await
+}
+
+async fn write_and_ack(
+    server: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    reply: &[u8],
+    wait: Duration,
+    ack: HandoffAck,
+) -> io::Result<()> {
+    write_reply(server, reply, wait).await?;
+    // Keep the pipe instance alive until the peer has read the answer and
+    // closed, then confirm the flush so the app does not exit before the
+    // client drains the pipe.
     let mut rest = [0u8; 1];
-    let _ = tokio::time::timeout(REQUEST_WAIT, server.read(&mut rest)).await;
+    if matches!(
+        tokio::time::timeout(wait, server.read(&mut rest)).await,
+        Ok(Ok(0))
+    ) {
+        ack.flushed();
+    }
     Ok(())
 }
 
@@ -227,5 +247,45 @@ mod tests {
         let (mut writer, _reader) = tokio::io::duplex(1);
         let result = write_reply(&mut writer, b"done\n", Duration::from_millis(20)).await;
         assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn write_and_ack_waits_for_peer_close_and_rejects_write_failure() {
+        use broscribe_platform::shell::{Handoff, HandoffDelivery, HandoffRequest};
+
+        let (mut server, mut client) = tokio::io::duplex(64);
+        let (handoff, _reply, ack) = Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        let HandoffDelivery::Pending(mut flushed) = handoff.done_flushed() else {
+            panic!("expected pending delivery");
+        };
+        let task = tokio::spawn(async move {
+            write_and_ack(&mut server, b"done\n", Duration::from_secs(1), ack).await
+        });
+        let mut received = [0u8; 5];
+        client.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"done\n");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            flushed.try_recv().unwrap(),
+            None,
+            "ack must wait until the peer closes after reading"
+        );
+        drop(client);
+        task.await.unwrap().unwrap();
+        assert_eq!(flushed.try_recv().unwrap(), Some(true));
+
+        // Write failure (peer closed before write) resolves ack to false.
+        let (mut server, client) = tokio::io::duplex(64);
+        drop(client);
+        let (handoff, _reply, ack) = Handoff::new_with_ack(HandoffRequest::ReloadLibrary);
+        let HandoffDelivery::Pending(mut flushed) = handoff.done_flushed() else {
+            panic!("expected pending delivery");
+        };
+        assert!(
+            write_and_ack(&mut server, b"done\n", Duration::from_secs(1), ack)
+                .await
+                .is_err()
+        );
+        assert_eq!(flushed.try_recv().unwrap(), Some(false));
     }
 }

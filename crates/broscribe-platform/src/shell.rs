@@ -190,15 +190,15 @@ pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(8);
 /// before the app exits for a restart.
 pub const HANDOFF_FLUSH_WAIT: Duration = Duration::from_millis(500);
 
-/// Completes once the listener thread finishes flushing a handoff reply (or
-/// drops the acknowledgement).
+/// Completes once the listener thread finishes flushing a `done` reply
+/// (`true`), or drops the acknowledgement without a confirmed flush (`false`).
 #[derive(Debug)]
-pub struct HandoffAck(Option<futures::channel::oneshot::Sender<()>>);
+pub struct HandoffAck(Option<futures::channel::oneshot::Sender<bool>>);
 
 impl HandoffAck {
     pub fn flushed(mut self) {
         if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
 }
@@ -206,9 +206,22 @@ impl HandoffAck {
 impl Drop for HandoffAck {
     fn drop(&mut self) {
         if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
+            let _ = tx.send(false);
         }
     }
+}
+
+/// Outcome of sending [`HANDOFF_DONE`] via [`Handoff::done_flushed`].
+#[derive(Debug)]
+pub enum HandoffDelivery {
+    /// Reply was accepted by a channel that does not track wire flush (fakes).
+    Delivered,
+    /// Reply was accepted by the listener; resolves to `true` once flushed to
+    /// the peer, or `false` if writing/flushing failed or the listener exited.
+    Pending(futures::channel::oneshot::Receiver<bool>),
+    /// The listener already timed out (replied `refused`) or closed before the
+    /// app could answer.
+    Expired,
 }
 
 /// One request delivered to the running app. [`Handoff::done`] answers the
@@ -217,7 +230,7 @@ impl Drop for HandoffAck {
 pub struct Handoff {
     pub request: HandoffRequest,
     answered: mpsc::SyncSender<&'static str>,
-    flushed: Option<futures::channel::oneshot::Receiver<()>>,
+    flushed: Option<futures::channel::oneshot::Receiver<bool>>,
 }
 
 impl Handoff {
@@ -257,11 +270,17 @@ impl Handoff {
         self.reply(HANDOFF_DONE);
     }
 
-    /// The app handled the request; returns a receiver that resolves once the
-    /// listener thread finishes writing the reply (when tracked by the channel).
-    pub fn done_flushed(self) -> Option<futures::channel::oneshot::Receiver<()>> {
-        let _ = self.answered.try_send(HANDOFF_DONE);
-        self.flushed
+    /// The app handled the request; returns [`HandoffDelivery`] distinguishing
+    /// a tracked wire flush, an untracked delivery, and an expired/timed-out
+    /// handoff where the listener already replied `refused`.
+    pub fn done_flushed(self) -> HandoffDelivery {
+        if self.answered.try_send(HANDOFF_DONE).is_err() {
+            return HandoffDelivery::Expired;
+        }
+        match self.flushed {
+            Some(rx) => HandoffDelivery::Pending(rx),
+            None => HandoffDelivery::Delivered,
+        }
     }
 
     /// Return a fixed protocol value to the caller.
@@ -314,11 +333,11 @@ pub fn answer_request_with_ack(
     if sender.unbounded_send(handoff).is_err() {
         return (HANDOFF_REFUSED, HandoffAck(None));
     }
-    let value = match answered.recv_timeout(wait) {
-        Ok(value) => value,
-        Err(_) => HANDOFF_REFUSED,
-    };
-    (value, ack)
+    match answered.recv_timeout(wait) {
+        Ok(value) if value == HANDOFF_DONE => (value, ack),
+        Ok(value) => (value, HandoffAck(None)),
+        Err(_) => (HANDOFF_REFUSED, HandoffAck(None)),
+    }
 }
 
 /// `Ok` when the running app answered that it handled the request.

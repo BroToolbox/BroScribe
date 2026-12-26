@@ -679,9 +679,9 @@ impl AgentStarter {
     ) -> Self {
         let subscription = cx.subscribe(&daemon, |this, daemon, event: &DaemonEvent, cx| {
             if matches!(event, DaemonEvent::Received(_)) && daemon.read(cx).connected {
-                this.invalidate_probe();
-                this.state
-                    .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+                if this.probe.is_some() {
+                    this.invalidate_probe();
+                }
                 if this.status != AgentStartStatus::Starting
                     && this.status != AgentStartStatus::Idle
                 {
@@ -757,14 +757,15 @@ impl AgentStarter {
         let Some(service) = self.autostart.clone() else {
             return;
         };
-        if self.daemon.read(cx).connected
-            || self.probe.is_some()
-            || self.status.is_pending()
-            || self.installing > 0
-        {
+        if self.daemon.read(cx).connected || self.status.is_pending() || self.installing > 0 {
             return;
         }
-        self.probe_generation = self.probe_generation.wrapping_add(1);
+        // Fail closed synchronously before any activation-driven queue scan
+        // runs, and supersede any older in-flight probe whose snapshot may
+        // predate an external service install or start.
+        self.invalidate_probe();
+        self.state
+            .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
         let generation = self.probe_generation;
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         let admission = self.state.read(cx).cli().admission();
@@ -923,15 +924,15 @@ impl AgentStarter {
             };
             let waiting = this
                 .update(cx, |this, cx| {
-                    let status = if this.daemon.read(cx).connected {
+                    let connected = this.daemon.read(cx).connected;
+                    let status = if connected {
                         AgentStartStatus::Idle
                     } else {
                         status
                     };
                     let waiting = status == AgentStartStatus::WaitingForAgent;
-                    let not_installed = status == AgentStartStatus::NotInstalled;
                     this.set_status(status, cx);
-                    if not_installed {
+                    if !waiting && !connected {
                         this.refresh_service(cx);
                     }
                     waiting
@@ -952,6 +953,9 @@ impl AgentStarter {
                         },
                         cx,
                     );
+                    if !this.daemon.read(cx).connected {
+                        this.refresh_service(cx);
+                    }
                 }
             })
             .ok();
@@ -1835,6 +1839,182 @@ mod tests {
             endpoint_running.store(false, Ordering::SeqCst);
             starter.update(cx, |a, cx| a.refresh_service(cx));
             cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        }
+
+        #[gpui::test]
+        fn activation_suspends_stale_grant_and_supersedes_inflight_probes(cx: &mut TestAppContext) {
+            use broscribe_core::queue::Queue;
+            use broscribe_platform::fakes::FakeAutostart;
+
+            let dir = tempfile::tempdir().unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            let queue = Queue::open(library.root()).unwrap();
+            library
+                .write(|tx| {
+                    queue.enqueue(tx, "import", "activation-job", serde_json::json!({}))?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let launches = Arc::new(AtomicUsize::new(0));
+            let launch_count = launches.clone();
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(
+                    crate::test_support::app_init(
+                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        Config::default(),
+                        library,
+                        dir.path().join("no-cli"),
+                    ),
+                    cx,
+                );
+                state.worker_mut().set_launcher(move |_, _, tx| {
+                    launch_count.fetch_add(1, Ordering::SeqCst);
+                    tx.send(crate::jobs::WorkerMsg::Finished);
+                    Ok(())
+                });
+                state
+            });
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "offline",
+                    ),
+                    cx,
+                )
+            });
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            let service = Arc::new(FakeAutostart::default());
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+            let endpoint_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe_flag = endpoint_running.clone();
+            let starter = cx.new(|cx| {
+                let mut starter = AgentStarter::with_autostart(
+                    state.clone(),
+                    daemon.clone(),
+                    Some(service.clone()),
+                    cx,
+                );
+                starter.set_endpoint_probe(move |_| probe_flag.load(Ordering::SeqCst));
+                starter
+            });
+
+            // Start with an already-granted fallback (previous activation saw no agent).
+            starter.update(cx, |a, cx| a.refresh_service(cx));
+            cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+            // 1. Hold the activation probe, run the exact window-activation sequence
+            // (`refresh_service` then `window_activated`), and ensure 0 launches happen
+            // while the probe is pending even though the queue still has pending work.
+            let (release_probe1, gate1) = futures::channel::oneshot::channel();
+            starter.update(cx, |a, cx| {
+                a.push_probe_gate(gate1);
+                a.refresh_service(cx);
+            });
+            assert!(
+                !state.read_with(cx, |s, _| s.local_jobs_allowed()),
+                "activation must synchronously suspend the prior fallback grant"
+            );
+            state.update(cx, |s, cx| s.window_activated(cx));
+            while cx.dispatcher.tick(true) {}
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "window_activated must not launch a local worker while the ownership probe is held"
+            );
+
+            // 2. While probe #1 (which sampled NotInstalled) is still held, the agent is
+            // installed externally (Stopped) and a second activation arrives. The newer
+            // probe supersedes probe #1 so releasing probe #1 must never grant fallback.
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+            let (release_probe2, gate2) = futures::channel::oneshot::channel();
+            starter.update(cx, |a, cx| {
+                a.push_probe_gate(gate2);
+                a.refresh_service(cx);
+            });
+            state.update(cx, |s, cx| s.window_activated(cx));
+            release_probe1.send(()).unwrap();
+            while cx.dispatcher.tick(true) {}
+            assert!(
+                !state.read_with(cx, |s, _| s.local_jobs_allowed()),
+                "superseded NotInstalled probe must not grant fallback"
+            );
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            release_probe2.send(()).unwrap();
+            cx.run_until_parked();
+            assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+            // 3. Once uninstalled again with no running endpoint, a fresh activation
+            // probe grants fallback and launches the local worker once.
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+            starter.update(cx, |a, cx| a.refresh_service(cx));
+            state.update(cx, |s, cx| s.window_activated(cx));
+            cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 2);
+        }
+
+        #[gpui::test]
+        fn failed_agent_start_reprobes_ownership_while_keeping_failure_status(
+            cx: &mut TestAppContext,
+        ) {
+            use broscribe_platform::fakes::FakeAutostart;
+
+            let dir = tempfile::tempdir().unwrap();
+            let service = Arc::new(FakeAutostart::default());
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+            let service_for_cli = Arc::clone(&service);
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init_fake(
+                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        Config::default(),
+                        Library::open(dir.path().join("lib")).unwrap(),
+                        move |request, _| {
+                            if request.joined() == "daemon start" {
+                                *service_for_cli.agent_status.lock().unwrap() =
+                                    Some(AgentServiceStatus::NotInstalled);
+                            }
+                            cli_result_raw(3, b"")
+                        },
+                    ),
+                    cx,
+                )
+            });
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "offline",
+                    ),
+                    cx,
+                )
+            });
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            let starter = cx.new(|cx| {
+                let mut starter = AgentStarter::with_autostart(
+                    state.clone(),
+                    daemon.clone(),
+                    Some(service.clone()),
+                    cx,
+                );
+                starter.set_endpoint_probe(|_| false);
+                starter
+            });
+
+            // Start fails (`daemon start` exits non-zero); if the service was removed
+            // meanwhile, the post-failure re-probe restores fallback without wiping
+            // the explicit Failed status.
+            starter.update(cx, |a, cx| assert!(a.start(cx)));
+            cx.run_until_parked();
+            starter.read_with(cx, |a, _| {
+                assert!(matches!(a.status(), AgentStartStatus::Failed(_)));
+            });
             assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
         }
     }

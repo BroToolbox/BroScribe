@@ -2194,10 +2194,14 @@ impl MainWindow {
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pending) = self.pending_history_nav.as_mut()
-            && pending.forward == forward
-        {
-            pending.extra_steps += 1;
+        if let Some(pending) = self.pending_history_nav.as_mut() {
+            if pending.forward == forward {
+                pending.extra_steps += 1;
+            } else if pending.extra_steps > 0 {
+                pending.extra_steps -= 1;
+            } else {
+                self.cancel_history_nav();
+            }
             return;
         }
         self.navigate_history_steps(forward, 0, window, cx);
@@ -2363,10 +2367,13 @@ impl MainWindow {
         self.sync_sidebar_targets(cx);
         self.sync_route(window, cx);
         let shown = ShellSnapshot::of(self.state.read(cx));
-        if shown.route != self.shown.route {
-            crate::ui_state::remember_section(&shown.route, cx);
+        if shown != self.shown {
+            if shown.route != self.shown.route {
+                crate::ui_state::remember_section(&shown.route, cx);
+            }
+            self.shown = shown;
+            cx.notify();
         }
-        self.shown = shown;
     }
 
     fn apply_history_entry(
@@ -8482,8 +8489,123 @@ mod tests {
         assert_eq!(back_routes, vec![Route::Meetings]);
         assert_eq!(
             forward_routes,
-            vec![Route::Actions, Route::Meeting { id: second }]
+            vec![Route::Actions, Route::Meeting { id: second.clone() }]
         );
+
+        // 4. Held Back followed by opposing Forward cancels the pending Back
+        // without stepping Forward into C.
+        let (release_cancel, cancel_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            state.update(cx, |state, cx| state.navigate(Route::Today, cx));
+            main.update(cx, |main, cx| {
+                main.sync_route(window, cx);
+                main.shown = ShellSnapshot::of(state.read(cx));
+                main.back = VecDeque::from([plain(Route::Meetings), meeting(first.clone())]);
+                main.forward = VecDeque::from([meeting(second.clone())]);
+                main.history_nav_gates.push_back(cancel_gate);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(true, window, cx);
+            });
+        });
+        release_cancel.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Today,
+            "opposing Forward must cancel the held Back instead of jumping into C"
+        );
+        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
+            (
+                main.back
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+                main.forward
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(
+            back_routes,
+            vec![Route::Meetings, Route::Meeting { id: first.clone() }]
+        );
+        assert_eq!(forward_routes, vec![Route::Meeting { id: second.clone() }]);
+
+        // 5. Held Back, Back, Forward nets to a single Back step (lands on A,
+        // preserving Forward [C, B]).
+        let (release_net_back, net_back_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.back = VecDeque::from([plain(Route::Meetings), meeting(first.clone())]);
+                main.forward = VecDeque::from([meeting(second.clone())]);
+                main.history_nav_gates.push_back(net_back_gate);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(true, window, cx);
+            });
+        });
+        release_net_back.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Meeting { id: first.clone() },
+            "Back, Back, Forward must net to one Back step"
+        );
+        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
+            (
+                main.back
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+                main.forward
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(back_routes, vec![Route::Meetings]);
+        assert_eq!(
+            forward_routes,
+            vec![Route::Meeting { id: second.clone() }, Route::Today]
+        );
+
+        // 6. Mirror: held Forward followed by Back cancels the pending Forward
+        // without stepping Back into A.
+        let (release_fwd_cancel, fwd_cancel_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            state.update(cx, |state, cx| state.navigate(Route::Today, cx));
+            main.update(cx, |main, cx| {
+                main.sync_route(window, cx);
+                main.shown = ShellSnapshot::of(state.read(cx));
+                main.back = VecDeque::from([meeting(first.clone())]);
+                main.forward = VecDeque::from([meeting(second.clone())]);
+                main.history_nav_gates.push_back(fwd_cancel_gate);
+                main.navigate_history(true, window, cx);
+                main.navigate_history(false, window, cx);
+            });
+        });
+        release_fwd_cancel.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Today,
+            "opposing Back must cancel the held Forward instead of stepping Back"
+        );
+        let (back_routes, forward_routes) = main.read_with(visual, |main, _| {
+            (
+                main.back
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+                main.forward
+                    .iter()
+                    .map(|e| e.route.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(back_routes, vec![Route::Meeting { id: first }]);
+        assert_eq!(forward_routes, vec![Route::Meeting { id: second }]);
     }
 
     #[gpui::test]

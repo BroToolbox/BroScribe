@@ -1069,6 +1069,10 @@ impl WorkerControl {
         self.rerun = false;
     }
 
+    pub(crate) fn has_pending_starts(&self) -> bool {
+        self.start_after_check || self.start_requested_during_check || self.rerun
+    }
+
     #[cfg(test)]
     pub(crate) fn push_check_gate(&mut self, gate: futures::channel::oneshot::Receiver<()>) {
         self.check_gates.push_back(gate);
