@@ -342,6 +342,9 @@ pub struct RejectOutcome {
     /// group (identity unchanged).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub separated: Vec<Separation>,
+    /// The rejection is saved, but this work after it did not finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub followup_warnings: Vec<&'static str>,
 }
 
 /// Preflight summary of [`check_unconfirm_request`].
@@ -2584,29 +2587,74 @@ pub fn reject_suggestion(
             after: SpeakerState::of(s),
         });
     }
-    let retention = if changed {
+    if changed {
         lib.load_own_voiceprints(&rejected)?;
         check_sample_owners(&lib, &meeting)?;
-        if !separated.is_empty() {
-            let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        tx.begin_transcript_merge(meeting_id)?;
+        let result = (|| -> Result<RejectOutcome> {
+            if !separated.is_empty() {
+                let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
+                for ch in &mut changes {
+                    if let Some(sp) = meeting.speaker(ch.speaker_id) {
+                        ch.after = SpeakerState::of(sp);
+                    }
+                }
+            }
+            let revision = TranscriptRevision::capture(&meeting)?;
+            learning::request_for_publication(tx, model, &revision)?;
+            let (_, dropped_models, _) =
+                drop_meeting_samples_detailed(tx, &rejected, &meeting, speaker_id, true)?;
+            for m in dropped_models {
+                if m != model {
+                    learning::request_for_publication(tx, &m, &revision)?;
+                }
+            }
+            sync_weak_samples(tx, &meeting, &changes)?;
+            let followup_warnings = publish_and_index(tx, index, &mut meeting)?;
+            let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
+            Ok(RejectOutcome {
+                retention: revision.retention_target(),
+                rejected,
+                speaker_id,
+                redirected_from,
+                after,
+                separated,
+                followup_warnings,
+            })
+        })();
+        return tx.finish_transcript_merge(result);
+    }
+
+    // Explicitly repeating an already-recorded rejection idempotently cleans up
+    // any weak sample an earlier interrupted save left behind on `rejected`.
+    let mut vps = lib.load_own_voiceprints(&rejected)?;
+    let auto_id = unique_weak_sample_id(&meeting, speaker_id, &rejected)?;
+    let before_len = vps.embeddings.len();
+    let mut dropped_models = BTreeSet::new();
+    vps.embeddings.retain(|e| {
+        let keep = e.strength != Strength::Weak
+            || !sample_of_speaker(e, &meeting, speaker_id, auto_id.as_ref());
+        if !keep {
+            dropped_models.insert(e.model.clone());
         }
+        keep
+    });
+    if vps.embeddings.len() != before_len {
         let revision = TranscriptRevision::capture(&meeting)?;
-        learning::request_for_publication(tx, model, &revision)?;
-        save_and_index(tx, index, &mut meeting)?;
-        drop_meeting_samples(tx, &rejected, &meeting, speaker_id, true)?;
-        sync_weak_samples(tx, &meeting, &changes)?;
-        revision.retention_target()
-    } else {
-        None
-    };
+        for m in dropped_models {
+            learning::request_for_publication(tx, &m, &revision)?;
+        }
+        tx.save_voiceprints(&vps)?;
+    }
     let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     Ok(RejectOutcome {
-        retention,
+        retention: None,
         rejected,
         speaker_id,
         redirected_from,
         after,
         separated,
+        followup_warnings: Vec::new(),
     })
 }
 
@@ -6578,19 +6626,6 @@ fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
         });
     }
     Ok(())
-}
-
-/// Removes only this speaker's learned samples (of every embedding model),
-/// preserving other speakers of the same person. Rejections remove weak
-/// evidence only.
-fn drop_meeting_samples(
-    tx: &mut WriteTx<'_>,
-    person: &PersonId,
-    meeting: &Meeting,
-    speaker: SpeakerId,
-    weak_only: bool,
-) -> Result<()> {
-    drop_meeting_samples_detailed(tx, person, meeting, speaker, weak_only).map(|_| ())
 }
 
 /// Deterministic weak-sample ID for `speaker` only when no other speaker in

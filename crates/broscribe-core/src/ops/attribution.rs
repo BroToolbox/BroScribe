@@ -302,17 +302,11 @@ pub fn set_utterance_people(
     }
 
     super::check_sample_owners(&lib, &meeting)?;
-    let person = match person_ref {
+    let new_person = match person_ref {
         None => None,
-        Some(reference) => {
-            let (p, created) = resolve_or_new_person(&lib, reference)?;
-            if created {
-                tx.save_person(&p)?;
-                index.upsert_person(tx, &p)?;
-            }
-            Some(p.id)
-        }
+        Some(reference) => Some(resolve_or_new_person(&lib, reference)?),
     };
+    let person = new_person.as_ref().map(|(p, _)| p.id.clone());
     // Refuses a misplaced voice file before any sample is withdrawn.
     if let Some(person) = &person
         && let Some(capture) = &mut tx.review_edit
@@ -405,29 +399,43 @@ pub fn set_utterance_people(
     });
     let changed = kept != before || overrides_changed;
     meeting.utterance_people = kept;
-    if changed {
-        if overrides_changed {
-            live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
+    tx.begin_transcript_merge(meeting_id)?;
+    let result = (|| -> Result<Meeting> {
+        if let Some((p, true)) = &new_person {
+            tx.save_person(p)?;
         }
-        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
-    }
-    // An explicit repeat can supply evidence for a line saved before this
-    // feature, or retry an extraction whose audio was unavailable.
-    if let Some(person) = &person {
-        let lines = meeting
-            .utterance_people
-            .iter()
-            .filter(|line| &line.person_id == person && targets.contains(&line.fingerprint_key()));
-        queue_line_confirmations(tx, &meeting, model, lines, false)?;
-    }
-    if !changed {
-        return Ok(meeting);
-    }
-    let revision = TranscriptRevision::capture(&meeting)?;
-    let _ = withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
-    mark_generated_stale(&mut meeting);
-    save_and_index(tx, index, &mut meeting)?;
-    Ok(meeting)
+        if changed {
+            if overrides_changed {
+                live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
+            }
+            let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        }
+        // An explicit repeat can supply evidence for a line saved before this
+        // feature, or retry an extraction whose audio was unavailable.
+        if let Some(person) = &person {
+            let lines = meeting.utterance_people.iter().filter(|line| {
+                &line.person_id == person && targets.contains(&line.fingerprint_key())
+            });
+            queue_line_confirmations(tx, &meeting, model, lines, false)?;
+        }
+        if !changed {
+            if let Some((p, true)) = &new_person {
+                index.upsert_person(tx, p)?;
+            }
+            return Ok(meeting);
+        }
+        let revision = TranscriptRevision::capture(&meeting)?;
+        let _ = withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
+        mark_generated_stale(&mut meeting);
+        meeting.updated_at = schema::now();
+        tx.save_meeting(&meeting)?;
+        if let Some((p, true)) = &new_person {
+            index.upsert_person(tx, p)?;
+        }
+        index.upsert_meeting(tx, &meeting)?;
+        Ok(meeting)
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 /// A batch of lines on one track, taken under the same analysis and forget fence.

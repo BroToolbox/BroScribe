@@ -454,11 +454,15 @@ pub fn undo_live_promotion(
     speaker.live_speaker_override = true;
     clear_name(speaker);
     mark_group_override(&mut meeting, naming.speaker_id);
-    let _ = remove_samples(tx, &meeting, &meeting, naming)?;
-    super::mark_generated_stale(&mut meeting);
-    save_and_index(tx, index, &mut meeting)?;
-    crate::queue::request_vectors(tx, id, None)?;
-    Ok(())
+    tx.begin_transcript_merge(id)?;
+    let result = (|| {
+        let _ = remove_samples(tx, &meeting, &meeting, naming)?;
+        super::mark_generated_stale(&mut meeting);
+        save_and_index(tx, index, &mut meeting)?;
+        crate::queue::request_vectors(tx, id, None)?;
+        Ok(())
+    })();
+    tx.finish_transcript_merge(result)
 }
 
 pub(super) fn mark_group_override(meeting: &mut Meeting, id: crate::SpeakerId) {

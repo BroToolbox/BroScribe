@@ -1465,7 +1465,8 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
     let (_tmp, lib) = setup(people(), vec![ma, mb]);
 
     // Seed weak voiceprints for Ana from both meetings so `sync_weak_samples`
-    // writes `voiceprints.json` AFTER canonical `save_and_index` succeeds.
+    // writes `voiceprints.json` under the meeting's merge recovery receipt
+    // BEFORE `publish_meeting_edit` renames `meeting.json`.
     lib.write(|tx| {
         for mid_str in [MA, MB] {
             let weak = crate::schema::Voiceprint {
@@ -1500,12 +1501,44 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
         (Some(lib.meeting_dir(&mid(MB)).unwrap()), mid(MB)),
     ];
 
-    // Inject a directory sync failure on `voiceprints.json` so MA persists its
-    // canonical `meeting.json` + SQLite index, then fails late in
-    // `sync_weak_samples`. With `max_writes = 1`, MA must preserve its
-    // committed `TranscriptRevision` AND charge the write budget so MB yields
-    // to the next turn.
+    // 1) A failure during `sync_weak_samples` happens BEFORE `meeting.json`
+    // rename: merge recovery rolls back `voiceprints.json`, leaves MA unchanged,
+    // and reports `Failed` (not `CommittedWithError`).
     crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    let pre_rename = lib
+        .write(|tx| {
+            crate::ops::grouping::auto_group_meetings_batch_with_budget(
+                tx,
+                &entries[..1],
+                MODEL,
+                Some(&auto_thresholds()),
+                true,
+                1,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap();
+    assert!(pre_rename.fatal.is_none());
+    assert!(matches!(
+        &pre_rename.items[0],
+        AutoGroupBatchItem::SkippedError { meeting_id, error }
+            if meeting_id == &mid(MA) && error.code() == "io"
+    ));
+    assert_eq!(
+        lib.load_meeting(&mid(MA))
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id,
+        Some(pid(ANA))
+    );
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 2);
+
+    // 2) Inject a late directory sync failure on `meeting.json` (after atomic
+    // rename): MA's weak sample is ALREADY removed from Ana's profile before
+    // rename, MA preserves its committed `TranscriptRevision`, and with
+    // `max_writes = 1` MA charges the write budget so MB yields to the next turn.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::MEETING_JSON));
     let turn = lib
         .write(|tx| {
             crate::ops::grouping::auto_group_meetings_batch_with_budget(
@@ -1536,12 +1569,12 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
             assert_eq!(revision.meeting(), &mid(MA));
         }
         other => panic!(
-            "expected CommittedWithError for voiceprints dir sync failure, got {:?}",
+            "expected CommittedWithError for post-rename dir sync failure, got {:?}",
             std::mem::discriminant(other)
         ),
     }
-    // MA's canonical meeting on disk cleared Ana's rejected Auto assignment; MB
-    // was not yet mutated in turn 1.
+    // MA's canonical meeting on disk cleared Ana's rejected Auto assignment and
+    // already removed MA's weak sample; MB was not yet mutated in turn 1.
     assert_eq!(
         lib.load_meeting(&mid(MA))
             .unwrap()
@@ -1558,10 +1591,14 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
             .person_id,
         Some(pid(ANA))
     );
+    let after_ma = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings;
+    assert_eq!(after_ma.len(), 1);
+    assert_eq!(after_ma[0].id, format!("vp-weak-{MB}"));
 
-    // Next, test `continue_on_error = false` on MB with a late weak-sample
-    // failure: `fatal` AND `fatal_committed` must both be populated.
-    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+    // 3) Next, test `continue_on_error = false` on MB with a late post-rename
+    // failure: `fatal` AND `fatal_committed` must both be populated, and MB's
+    // weak sample is already removed.
+    crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::MEETING_JSON));
     let fatal_turn = lib
         .write(|tx| {
             crate::ops::grouping::auto_group_meetings_batch_with_budget(
@@ -1583,6 +1620,12 @@ fn auto_group_meetings_batch_late_failure_after_save_preserves_publication_and_c
             .expect("fatal_committed revision")
             .meeting(),
         &mid(MB)
+    );
+    assert!(
+        lib.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
     );
 }
 

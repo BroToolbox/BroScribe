@@ -2547,6 +2547,159 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
 }
 
 #[test]
+fn reject_and_group_remove_weak_samples_before_late_failures_and_repeat_cleans_orphans() {
+    let make_auto_lib = |with_member_rejection: bool| {
+        let mut s1 = spk(1, Some(basis(0)));
+        s1.assignment = Assignment::Auto;
+        s1.person_id = Some(pid(ANA));
+        s1.talk_s = 20.0;
+        let mut s2 = spk(2, Some(basis(1)));
+        if with_member_rejection {
+            s2.rejected_person_ids.push(pid(ANA));
+        }
+        let m = meeting(MA, 10, vec![s1, s2]);
+        let (tmp, lib) = setup(
+            vec![(Person::new(pid(ANA), "Ana Example"), Vec::new())],
+            vec![m.clone()],
+        );
+        let auto_vp = weak_sample(&m, sid(1), &pid(ANA)).unwrap().unwrap();
+        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![auto_vp]))
+            .unwrap();
+        (tmp, lib, m)
+    };
+
+    // 1) reject_suggestion with FAIL_AFTER_MEETING_JSON: weak Auto sample is
+    // already gone before rename and does not influence another meeting.
+    let (_tmp1, lib1, m1) = make_auto_lib(false);
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let out1 = with_index(&lib1, |tx, idx| {
+        reject_suggestion(tx, idx, &m1.id, sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(out1.followup_warnings, ["meeting_save_incomplete"]);
+    assert!(
+        lib1.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    assert!(
+        load_person_samples(&lib1, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    // 2) reject_suggestion with failed SQLite index upsert: weak Auto sample is
+    // already gone and does not influence another meeting.
+    let (_tmp2, lib2, m2) = make_auto_lib(false);
+    {
+        let conn = rusqlite::Connection::open(Index::path(lib2.root())).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+        )
+        .unwrap();
+    }
+    let out2 = with_index(&lib2, |tx, idx| {
+        reject_suggestion(tx, idx, &m2.id, sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(out2.followup_warnings, ["index_refresh_failed"]);
+    assert!(
+        lib2.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    assert!(
+        load_person_samples(&lib2, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    // 3) Idempotent cleanup on explicit repeat rejection for an already-orphaned
+    // weak Auto sample (e.g., left by an older interrupted save).
+    let (_tmp3, lib3, mut m3) = make_auto_lib(false);
+    m3.speakers[0].assignment = Assignment::None;
+    m3.speakers[0].person_id = None;
+    m3.speakers[0].rejected_person_ids.push(pid(ANA));
+    lib3.write(|tx| tx.save_meeting(&m3)).unwrap();
+    assert_eq!(
+        lib3.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(),
+        1
+    );
+    let out3 = with_index(&lib3, |tx, idx| {
+        reject_suggestion(tx, idx, &m3.id, sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+    assert!(out3.followup_warnings.is_empty());
+    assert!(
+        lib3.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "explicit repeat rejection must remove orphaned weak sample"
+    );
+    assert!(
+        load_person_samples(&lib3, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    // 4) group_speakers clearing a kept Auto name under a member's rejection
+    // removes weak samples BEFORE FAIL_AFTER_MEETING_JSON and SQLite failures.
+    let (_tmp4, lib4, m4) = make_auto_lib(true);
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    let gout4 = with_index(&lib4, |tx, idx| {
+        group_speakers(
+            tx,
+            idx,
+            &m4.id,
+            sid(1),
+            &[sid(2)],
+            GroupOrigin::User,
+            &SpeakerFence::of(&m4),
+            MODEL,
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(gout4.followup_warnings, ["meeting_save_incomplete"]);
+    assert!(
+        lib4.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    assert!(
+        load_person_samples(&lib4, MODEL)
+            .unwrap()
+            .for_meeting(&mid(MB))
+            .is_empty()
+    );
+
+    // 5) Pre-rename failure during reject_suggestion rolls back the weak sample
+    // so an unchanged meeting keeps its profile intact.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp5, lib5, m5) = make_auto_lib(false);
+        let dir5 = lib5.meeting_dir(&m5.id).unwrap();
+        let before_vps = lib5.load_voiceprints(&pid(ANA)).unwrap();
+        std::fs::set_permissions(&dir5, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = with_index(&lib5, |tx, idx| {
+            reject_suggestion(tx, idx, &m5.id, sid(1), Some(ANA), MODEL, None)
+        });
+        std::fs::set_permissions(&dir5, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.is_err());
+        assert_eq!(lib5.load_voiceprints(&pid(ANA)).unwrap(), before_vps);
+    }
+}
+
+#[test]
 fn weak_sample_retains_exact_contributing_turns() {
     let mut m = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     m.segments = vec![

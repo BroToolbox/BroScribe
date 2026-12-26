@@ -2397,6 +2397,15 @@ impl ReviewEdit {
             .map(|warning| warning.map(|(_, error)| error))
     }
 
+    fn single_meeting_recovery_target(&self) -> Option<MeetingId> {
+        (self.meetings.len() == 1
+            && self.merge.is_none()
+            && self.exclusions.is_none()
+            && self.sidecars.is_empty())
+        .then(|| self.meetings.keys().next().cloned())
+        .flatten()
+    }
+
     /// Check cancellation after acquiring the writer and keep the warning
     /// code separate from a refusal to apply the edit.
     pub fn replay_checked(
@@ -2406,20 +2415,18 @@ impl ReviewEdit {
         check: impl FnOnce() -> Result<()>,
     ) -> Result<Option<(&'static str, Error)>> {
         with_index_checked(lib, check, |tx, index| {
-            if self.line_merge
-                && let Some(meeting) = self.meetings.keys().next().cloned()
-            {
+            if let Some(meeting) = self.single_meeting_recovery_target() {
                 // Only a missing target invalidates this receipt. Other
                 // failures opening the recovery record remain retryable.
                 tx.begin_transcript_merge(&meeting)
                     .map_err(missing_as_changed)?;
                 let mut next = self.clone();
-                let result = next.replay_locked(tx, index, redo);
+                let result = next.replay_locked(tx, index, redo, true);
                 let warning = tx.finish_transcript_merge(result)?;
                 *self = next;
                 Ok(warning)
             } else {
-                self.replay_locked(tx, index, redo)
+                self.replay_locked(tx, index, redo, false)
             }
         })
     }
@@ -2504,6 +2511,7 @@ impl ReviewEdit {
         tx: &mut WriteTx<'_>,
         index: &mut Index,
         redo: bool,
+        use_merge_publish: bool,
     ) -> Result<Option<(&'static str, Error)>> {
         let lib = tx.library().clone();
         if person_merge::pending_person_merge(&lib)?.is_some() {
@@ -3188,12 +3196,17 @@ impl ReviewEdit {
         let refresh_actions =
             self.merge.is_some() && crate::manual_actions::before_owner_change(tx)?;
         self.retrying = true;
+        let mut deferred_people_upserts = Vec::new();
         for profile in profiles.values().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
             let change = &self.people[&person.id];
             if change.details.is_some() {
                 tx.save_person_with_notes(person, notes)?;
-                index.upsert_person(tx, person)?;
+                if use_merge_publish {
+                    deferred_people_upserts.push(person.clone());
+                } else {
+                    index.upsert_person(tx, person)?;
+                }
             }
             if !change.prints.is_empty()
                 || !change.removed_confirmations.is_empty()
@@ -3473,7 +3486,7 @@ impl ReviewEdit {
                     dispatch_confirmations = true;
                 }
             }
-            if self.line_merge {
+            if use_merge_publish {
                 meeting.updated_at = schema::now();
                 if let Some(error) = tx.publish_meeting_edit(&meeting)? {
                     followup_error.get_or_insert(("meeting_save_incomplete", error));
@@ -3493,6 +3506,11 @@ impl ReviewEdit {
                 && let Err(error) = queue::dispatch_confirmations(tx, &mut meeting)
             {
                 followup_error.get_or_insert(("voice_refresh_pending", error));
+            }
+        }
+        for person in deferred_people_upserts {
+            if let Err(error) = index.upsert_person(tx, &person) {
+                followup_error.get_or_insert(("index_refresh_failed", error));
             }
         }
         for sidecar in sidecars {
@@ -3532,7 +3550,13 @@ impl ReviewEdit {
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            index.remove_person(tx, &id)?;
+            if use_merge_publish {
+                if let Err(error) = index.remove_person(tx, &id) {
+                    followup_error.get_or_insert(("index_refresh_failed", error));
+                }
+            } else {
+                index.remove_person(tx, &id)?;
+            }
         }
         if refresh_actions {
             crate::manual_actions::after_owner_change(tx, index);
