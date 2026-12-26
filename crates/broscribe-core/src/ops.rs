@@ -1012,13 +1012,21 @@ impl TrackedPeopleSamples {
 
 /// Every person's stored samples for embedding `model` (confirmed and weak);
 /// people without samples for that model are left out. A stored sample
-/// that is not a finite vector is skipped: it never ranks or names anyone
-/// ([`identity_check`] reports it, [`repair_identity_with_search`] removes it). A profile
-/// whose embedded `voiceprints.json` owner does not match its folder is logged
-/// and skipped so one misplaced file cannot block identification for the rest
-/// of the library.
+/// that is not a finite vector or cannot be decoded is skipped: it never ranks
+/// or names anyone ([`identity_check`] reports it, [`repair_identity_with_search`]
+/// removes it). A profile whose `voiceprints.json` cannot be read or whose
+/// embedded owner does not match its folder is logged and skipped so one
+/// damaged file cannot block identification for the rest of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
-    load_person_samples_inner(lib, model, None, false).map(|tracked| tracked.samples)
+    load_person_samples_inner(lib, model, None, false, false).map(|tracked| tracked.samples)
+}
+
+/// Strict variant of [`load_person_samples`] for background re-resolution
+/// sweeps that could withdraw existing automatic names: fails on an unreadable
+/// `voiceprints.json` or an undecodable sample rather than scoring against an
+/// incomplete pool.
+pub fn load_person_samples_strict(lib: &Library, model: &str) -> Result<PeopleSamples> {
+    load_person_samples_inner(lib, model, None, false, true).map(|tracked| tracked.samples)
 }
 
 /// Like [`load_person_samples`], validating `Captions`/`UiActivity`
@@ -1029,7 +1037,7 @@ pub fn load_person_samples_with_meeting(
     model: &str,
     current: Option<&Meeting>,
 ) -> Result<PeopleSamples> {
-    load_person_samples_inner(lib, model, current, false).map(|tracked| tracked.samples)
+    load_person_samples_inner(lib, model, current, false, false).map(|tracked| tracked.samples)
 }
 
 /// Like [`load_person_samples`], also returning bracketed source-meeting stamps
@@ -1037,7 +1045,7 @@ pub fn load_person_samples_with_meeting(
 /// the same single directory scan and at most one `meeting.json` parse per
 /// distinct source meeting.
 pub fn load_person_samples_tracked(lib: &Library, model: &str) -> Result<TrackedPeopleSamples> {
-    load_person_samples_inner(lib, model, None, true)
+    load_person_samples_inner(lib, model, None, true, false)
 }
 
 fn load_person_samples_inner(
@@ -1045,6 +1053,7 @@ fn load_person_samples_inner(
     model: &str,
     current: Option<&Meeting>,
     track_sources: bool,
+    strict: bool,
 ) -> Result<TrackedPeopleSamples> {
     struct LoadedProfile {
         person_id: PersonId,
@@ -1053,9 +1062,23 @@ fn load_person_samples_inner(
 
     let mut profiles: Vec<LoadedProfile> = Vec::new();
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut skipped_error = false;
     for person in lib.list_people()? {
-        let mut vps = lib.load_voiceprints(&person.id)?;
+        let mut vps = match lib.load_voiceprints(&person.id) {
+            Ok(vps) => vps,
+            Err(error) if !strict => {
+                tracing::warn!(
+                    person = %person.id,
+                    code = error.code(),
+                    "skipping unreadable voiceprints profile"
+                );
+                skipped_error = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if !voiceprints_match(&person.id, &vps) {
+            skipped_error = true;
             continue;
         }
         vps.embeddings.retain(|vp| vp.model == model);
@@ -1091,7 +1114,7 @@ fn load_person_samples_inner(
     } else {
         Vec::new()
     };
-    let mut cacheable = track_sources;
+    let mut cacheable = track_sources && !skipped_error;
     if let Some(meeting) = current
         && let Some(refs) = reader_checks.remove(&meeting.id)
     {
@@ -1179,8 +1202,19 @@ fn load_person_samples_inner(
             {
                 continue;
             }
-            let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
-                continue;
+            let v = match identity::usable_vector(&vp.vector_b64, vp.dim) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(error) if !strict => {
+                    tracing::warn!(
+                        person = %samples.person_id,
+                        code = error.code(),
+                        "skipping unreadable voice sample"
+                    );
+                    cacheable = false;
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             let norm = identity::norm_sq_f64(&v).sqrt();
             match vp.strength {
@@ -4948,7 +4982,7 @@ pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
 /// The hex digest of a folded person key: its tombstone's file name, and
 /// how a forget whose hint scrub is unfinished remembers the key without
 /// its text ([`SCRUB_PENDING`]).
-fn key_digest(key: &str) -> String {
+pub(crate) fn key_digest(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(fold(key).as_bytes());
     schema::hex(&digest[..8])
@@ -5118,8 +5152,8 @@ fn is_old_voice_mark(lib: &Library, mark: &str) -> Result<bool> {
         let tokens = mark.split_whitespace();
         tokens.take_while(|token| !token.starts_with(SCRUB_PENDING))
     }
-    for person in lib.list_people()? {
-        let own = read_mark(&tombstone_path(lib.root(), person.id.as_str()))?;
+    for id in identity_checks::active_person_ids(lib)? {
+        let own = read_mark(&tombstone_path(lib.root(), id.as_str()))?;
         if own.is_some_and(|own| forget(&own).eq(forget(mark))) {
             return Ok(true);
         }
@@ -5845,18 +5879,18 @@ fn unusable_sample(vp: &Voiceprint) -> Option<bool> {
 /// (readable). Changes nothing and creates nothing.
 pub fn identity_check(lib: &Library) -> Result<IdentityCheck> {
     let mut out = IdentityCheck::default();
-    for person in lib.list_people()? {
-        let vps = match lib.load_voiceprints(&person.id) {
-            Ok(vps) if vps.person_id == person.id => vps,
+    for id in identity_checks::active_person_ids(lib)? {
+        let vps = match lib.load_voiceprints(&id) {
+            Ok(vps) if vps.person_id == id => vps,
             _ => {
-                out.unreadable_voiceprints.push(person.id);
+                out.unreadable_voiceprints.push(id);
                 continue;
             }
         };
         out.people += 1;
         out.samples += vps.embeddings.len();
         let mut bad = UnusableSamples {
-            person_id: person.id,
+            person_id: id,
             undecodable: 0,
             non_finite: 0,
         };
@@ -5914,9 +5948,9 @@ pub fn repair_identity_with_search(
             .map(|target| (target.person.clone(), Some(target.revision.as_str())))
             .collect()
     } else {
-        lib.list_people()?
+        identity_checks::active_person_ids(&lib)?
             .into_iter()
-            .map(|person| (person.id, None))
+            .map(|id| (id, None))
             .collect()
     };
     for (person, expected) in candidates {
@@ -6663,9 +6697,9 @@ pub fn migrate_sample_speakers(
     };
     let meeting = &*meeting;
     let mut changed = 0;
-    for person in tx.library().list_people()? {
-        let mut vps = tx.library().load_voiceprints(&person.id)?;
-        if !voiceprints_match(&person.id, &vps) {
+    for person_id in identity_checks::active_person_ids(tx.library())? {
+        let mut vps = tx.library().load_voiceprints(&person_id)?;
+        if !voiceprints_match(&person_id, &vps) {
             continue;
         }
         let mut dirty = false;
@@ -6680,7 +6714,7 @@ pub fn migrate_sample_speakers(
             let speaker = e.source.speaker_id.and_then(&new_speaker);
             if e.source.kind == VoiceprintKind::LiveConfirmation
                 && !speaker.and_then(|id| meeting.speaker(id)).is_some_and(|s| {
-                    s.assignment == Assignment::Confirmed && s.named_person() == Some(&person.id)
+                    s.assignment == Assignment::Confirmed && s.named_person() == Some(&person_id)
                 })
             {
                 relearn.insert(e.model.clone());
@@ -6691,7 +6725,7 @@ pub fn migrate_sample_speakers(
                 changed += 1;
             }
             let auto_named = |s: &schema::Speaker| {
-                s.assignment == Assignment::Auto && s.person_id.as_ref() == Some(&person.id)
+                s.assignment == Assignment::Auto && s.person_id.as_ref() == Some(&person_id)
             };
             if e.source.kind == VoiceprintKind::Auto
                 && e.strength == Strength::Weak

@@ -549,10 +549,21 @@ fn resolve_person_name(
 
 pub(super) fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
     let ids = crate::lifecycle::person_ids(lib)?;
-    Ok(ids
-        .into_iter()
-        .filter(|id| lib.person_dir(id).join(crate::paths::PERSON_MD).is_file())
-        .collect())
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let dir = lib.person_dir(&id);
+        let dir_meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::io_at(&dir, error)),
+        };
+        if dir_meta.is_dir()
+            && crate::library::canonical_file_present(&dir.join(crate::paths::PERSON_MD))?
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 fn key(meeting: &MeetingId, speaker: SpeakerId, model: &str) -> String {

@@ -408,16 +408,32 @@ pub fn forget_fences(lib: &Library) -> Result<std::collections::BTreeMap<PersonI
     let mut out = std::collections::BTreeMap::new();
     // Nobody was ever forgotten: no profile to read.
     let dir = lib.root().join(crate::ops::FORGOTTEN_DIR);
-    match fs::read_dir(&dir).map(|mut entries| entries.next().is_none()) {
-        Ok(false) => {}
-        Ok(true) => return Ok(out),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(Error::io_at(&dir, e)),
+    let tombstones: std::collections::HashSet<std::ffi::OsString> = cleanup::entries(&dir)?
+        .into_iter()
+        .map(|entry| entry.file_name())
+        .collect();
+    if tombstones.is_empty() {
+        return Ok(out);
     }
-    for person in lib.list_people()? {
-        let fence = forget_fence(lib, person.id.as_str())?;
+    for id in crate::lifecycle::person_ids(lib)? {
+        let digest = crate::ops::key_digest(id.as_str());
+        if !tombstones.contains(std::ffi::OsStr::new(&digest)) {
+            continue;
+        }
+        let person_dir = lib.person_dir(&id);
+        let dir_meta = match fs::symlink_metadata(&person_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io_at(&person_dir, e)),
+        };
+        if !dir_meta.is_dir()
+            || !crate::library::canonical_file_present(&person_dir.join(crate::paths::PERSON_MD))?
+        {
+            continue;
+        }
+        let fence = forget_fence(lib, id.as_str())?;
         if fence != NEVER_FORGOTTEN {
-            out.insert(person.id, fence);
+            out.insert(id, fence);
         }
     }
     Ok(out)
@@ -1339,6 +1355,50 @@ mod tests {
             forget_fences(&lib).unwrap().get(&ana.id),
             Some(&same_instant)
         );
+    }
+
+    #[test]
+    fn forget_fences_avoids_person_md_reads_and_ignores_non_forgotten_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let ana = schema::Person::new(lib.new_person_id(), "Ana Example");
+        let bia = schema::Person::new(lib.new_person_id(), "Bia Example");
+        let cai = schema::Person::new(lib.new_person_id(), "Cai Example");
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_person(&bia)?;
+            tx.save_person(&cai)
+        })
+        .unwrap();
+        crate::ops::with_index(&lib, |tx, index| {
+            crate::ops::forget_voice(tx, index, ana.id.as_str())
+        })
+        .unwrap();
+        // A leftover person folder without person.md must not produce a fence
+        // even if its tombstone exists (person was forgotten, not voice-only).
+        let gone_id = lib.new_person_id();
+        fs::create_dir_all(lib.person_dir(&gone_id)).unwrap();
+        fs::write(
+            crate::ops::tombstone_path(lib.root(), gone_id.as_str()),
+            "2026-01-01T00:00:00+00:00 0001\n",
+        )
+        .unwrap();
+
+        let reads_before = crate::library::person_reads();
+        let fences = forget_fences(&lib).unwrap();
+        assert_eq!(
+            crate::library::person_reads() - reads_before,
+            0,
+            "forget_fences must not read or YAML-parse person.md files"
+        );
+        assert_eq!(fences.len(), 1);
+        assert_eq!(
+            fences.get(&ana.id),
+            Some(&forget_fence(&lib, ana.id.as_str()).unwrap())
+        );
+        assert!(!fences.contains_key(&bia.id));
+        assert!(!fences.contains_key(&cai.id));
+        assert!(!fences.contains_key(&gone_id));
     }
 
     #[test]

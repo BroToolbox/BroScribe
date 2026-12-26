@@ -296,7 +296,7 @@ impl Evidence {
         let expected = evidence_fingerprint(lib)?;
         Ok(Self {
             model: model.to_owned(),
-            people: ops::load_person_samples(lib, model)?,
+            people: ops::load_person_samples_strict(lib, model)?,
             expected,
         })
     }
@@ -802,7 +802,7 @@ fn plan_meetings(
     activity_mode: UiSpeakerNaming,
     kept_unchanged: &mut Vec<PathBuf>,
 ) -> Result<Vec<MeetingPlan>> {
-    let people = ops::load_person_samples(lib, model)?;
+    let people = ops::load_person_samples_strict(lib, model)?;
     let mut caption_people = lib.list_people()?;
     let active_jobs = Queue::active_jobs_readonly(lib.root())?;
     let invitees = lib.invitees_for_suggestions();
@@ -3142,6 +3142,58 @@ mod tests {
             re_resolve(&fx.lib, "fake", Some(&strict()))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_unrelated_voiceprints_allows_finish_while_strict_reresolve_refuses() {
+        let fx = sweep(1, true);
+        let bia = Person::new(fx.lib.new_person_id(), "Bia Example");
+        fx.lib.write(|tx| tx.save_person(&bia)).unwrap();
+        std::fs::write(
+            fx.lib
+                .person_dir(&bia.id)
+                .join(broscribe_core::paths::VOICEPRINTS_JSON),
+            "{not valid json",
+        )
+        .unwrap();
+
+        let existing_id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let before_speaker = fx.lib.load_meeting(&existing_id).unwrap().speakers[0].clone();
+        assert_eq!(before_speaker.assignment, Assignment::Auto);
+
+        // Background re-resolution stays strict so a damaged profile cannot
+        // withdraw existing automatic names.
+        assert!(super::Evidence::load(&fx.lib, "fake").is_err());
+        assert!(plan(&fx.lib, "fake", Some(&strict())).is_err());
+        assert!(re_resolve(&fx.lib, "fake", Some(&strict())).is_err());
+        assert_eq!(
+            fx.lib.load_meeting(&existing_id).unwrap().speakers[0],
+            before_speaker
+        );
+
+        // Finishing a new recording/import isolates the corrupt unrelated
+        // profile and still completes cleanly.
+        let mut new_meeting = broscribe_core::schema::Meeting::new(
+            fx.lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        new_meeting.processing.status = broscribe_core::schema::ProcessingStatus::Analyzed;
+        fx.lib
+            .write(|tx| {
+                crate::finish::finish_meeting_in_memory(
+                    tx,
+                    &mut new_meeting,
+                    "fake",
+                    Some(&strict()),
+                    None,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            new_meeting.processing.status,
+            broscribe_core::schema::ProcessingStatus::Done
         );
     }
 }
