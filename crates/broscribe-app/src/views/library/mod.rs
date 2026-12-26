@@ -770,7 +770,7 @@ pub struct LibraryView {
     index_repair: Option<IndexRepair>,
     index_repair_seq: u64,
     index_rebuilt_announcement: Option<u64>,
-    probed_meetings_revision: Option<u64>,
+    probed_meetings_revision: Option<(u64, u64)>,
     shown: Option<Shown>,
     seen_revisions: Option<(u64, u64, u64)>,
     /// The selected row and the meeting it shows (kept across refreshes).
@@ -1733,6 +1733,7 @@ impl LibraryView {
         let healthy_gen = search.healthy_index_generation();
         let search_has_index_problem = search.has_index_problem();
         let deferred_refresh = state.search_refresh_pending();
+        let probe_id = state.index_health_probe_id();
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
         let locale = i18n::locale(cx);
         let locale_changed = self
@@ -1934,14 +1935,12 @@ impl LibraryView {
                 repair_cleared = true;
             } else if deferred_refresh
                 && !search_has_index_problem
-                && self.probed_meetings_revision != Some(revisions.0)
-            {
-                let scheduled = self
+                && self.probed_meetings_revision != Some((revisions.0, probe_id))
+                && let Some(id) = self
                     .state
-                    .update(cx, |state, cx| state.probe_index_health_if_hidden(true, cx));
-                if scheduled {
-                    self.probed_meetings_revision = Some(revisions.0);
-                }
+                    .update(cx, |state, cx| state.probe_index_health_if_hidden(true, cx))
+            {
+                self.probed_meetings_revision = Some((revisions.0, id));
             }
         }
         if let Some(shown) = shown {
@@ -5238,14 +5237,36 @@ mod tests {
             );
         });
 
-        // Once the index is rebuilt and confirmed healthy off-route, the old
-        // library_changed query error stays intact without vetoing clearing of
-        // IndexRepair::Failed.
+        // Once the index is rebuilt and confirmed healthy off-route, a
+        // same-revision unforced refresh (toggling keywords-only while the
+        // forced probe is in flight) must preserve that probe rather than
+        // cancelling it and leaving IndexRepair::Failed pinned, and the old
+        // library_changed query error stays intact without vetoing clearing.
         lib.write(|tx| Index::rebuild(tx)).unwrap();
-        state.update(&mut visual, |state, cx| state.refresh_all(cx));
+        let (rebuilt_rev, release_probe) = state.update(&mut visual, |state, cx| {
+            let release = state.hold_next_index_health_probe();
+            state.refresh_all(cx);
+            (state.meetings_revision(), release)
+        });
+        visual.run_until_parked();
+        assert!(
+            !release_probe.is_canceled(),
+            "forced health probe must remain waiting on the hold channel"
+        );
+        state.update(&mut visual, |state, cx| {
+            assert!(state.search().query().text.is_some());
+            state.set_keywords_only(true, cx);
+        });
+        visual.run_until_parked();
+        assert!(
+            !release_probe.is_canceled(),
+            "same-revision unforced refresh must not cancel the in-flight forced probe"
+        );
+        let _ = release_probe.send(());
         visual.run_until_parked();
         visual.update(|window, cx| {
             assert_eq!(state.read(cx).route(), &crate::state::Route::Today);
+            assert_eq!(state.read(cx).meetings_revision(), rebuilt_rev);
             assert_eq!(
                 state.read(cx).search().error().map(|e| e.code),
                 Some("library_changed")

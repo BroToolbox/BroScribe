@@ -706,8 +706,10 @@ pub struct AppState {
     /// Once the shell or a `MainWindow` registers presence tracking, closed
     /// windows also suppress Meetings searches until a main window reopens.
     track_main_window: bool,
-    /// Revision counter and task for bounded off-route read-only `Index::health` probes.
+    /// Revision counter, active probe target `(meetings_revision, search_generation)`,
+    /// and task for bounded off-route read-only `Index::health` probes.
     index_health_probe: u64,
+    index_health_probe_active: Option<(u64, u64)>,
     index_health_probe_task: Option<Task<()>>,
     #[cfg(test)]
     index_health_probe_hold: Option<oneshot::Receiver<()>>,
@@ -914,6 +916,7 @@ impl AppState {
             search_covered: false,
             track_main_window: false,
             index_health_probe: 0,
+            index_health_probe_active: None,
             index_health_probe_task: None,
             #[cfg(test)]
             index_health_probe_hold: None,
@@ -3159,29 +3162,52 @@ impl AppState {
         self.search_refresh_pending
     }
 
+    pub(crate) fn index_health_probe_id(&self) -> u64 {
+        self.index_health_probe
+    }
+
+    fn cancel_index_health_probe(&mut self) {
+        if self.index_health_probe_task.take().is_some() {
+            self.index_health_probe += 1;
+            self.index_health_probe_active = None;
+        }
+    }
+
     /// Runs a bounded, revision-checked read-only `Index::health` probe while
     /// Meetings is hidden so confirmed index repairs retire stale shell banners
-    /// without running off-route text searches. Returns `true` when a probe was
-    /// scheduled.
+    /// without running off-route text searches. Returns the probe ID when a
+    /// probe was scheduled (or a matching in-flight probe was kept).
     pub(crate) fn probe_index_health_if_hidden(
         &mut self,
         force: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
-        // Any new probe decision supersedes an earlier in-flight probe even if
+    ) -> Option<u64> {
+        let current_target = (self.meetings_revision, self.search.generation());
+        // Preserve an in-flight probe for the same revision and search
+        // generation when an unforced hidden refresh runs (e.g. toggling
+        // keywords-only or finishing a config reload) without an active
+        // upgrade check.
+        if !force
+            && !self.search_shown(cx)
+            && self.index_upgrade.progress_key().is_none()
+            && !self.search.has_index_problem()
+            && self.index_health_probe_active == Some(current_target)
+        {
+            return Some(self.index_health_probe);
+        }
+        // Any other probe decision supersedes an earlier in-flight probe even if
         // this call does not schedule a replacement (for example while an index
         // upgrade check is running).
-        self.index_health_probe += 1;
-        self.index_health_probe_task = None;
+        self.cancel_index_health_probe();
         if self.search_shown(cx)
             || (!force && !self.search.has_index_problem())
             || self.index_upgrade.progress_key().is_some()
         {
-            return false;
+            return None;
         }
+        self.index_health_probe += 1;
         let probe_gen = self.index_health_probe;
-        let search_gen = self.search.generation();
-        let meetings_rev = self.meetings_revision;
+        let (meetings_rev, search_gen) = current_target;
         let root = self.library.root().to_path_buf();
         #[cfg(test)]
         let hold = self.index_health_probe_hold.take();
@@ -3189,6 +3215,7 @@ impl AppState {
             .background_executor()
             .spawn(async move { broscribe_core::index::Index::health(&root) });
         let expected_root = self.library.root().to_path_buf();
+        self.index_health_probe_active = Some(current_target);
         self.index_health_probe_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             #[cfg(test)]
@@ -3206,7 +3233,7 @@ impl AppState {
                 );
             });
         }));
-        true
+        Some(probe_gen)
     }
 
     fn apply_index_health_probe(
@@ -3221,6 +3248,7 @@ impl AppState {
         if self.index_health_probe != probe_gen {
             return;
         }
+        self.index_health_probe_active = None;
         self.index_health_probe_task = None;
         if self.library.root() != expected_root
             || self.search.generation() != search_gen
@@ -3315,8 +3343,7 @@ impl AppState {
     }
 
     fn run_search(&mut self, mut job: PageJob, cx: &mut Context<Self>) {
-        self.index_health_probe += 1;
-        self.index_health_probe_task = None;
+        self.cancel_index_health_probe();
         cx.notify();
         job.keywords_only = self.keywords_only(cx);
         if self.index_upgrade.progress_key().is_some() {
@@ -3348,6 +3375,7 @@ impl AppState {
             return;
         }
         self.index_upgrade = IndexUpgrade::Checking;
+        self.cancel_index_health_probe();
         self.next_review_read();
         self.next_meetings_read();
         cx.notify();
