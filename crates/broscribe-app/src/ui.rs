@@ -222,9 +222,20 @@ impl HistoryEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryDirection {
+    Back,
+    Forward,
+}
+
+impl HistoryDirection {
+    fn is_forward(self) -> bool {
+        matches!(self, Self::Forward)
+    }
+}
+
 struct PendingHistoryNav {
-    forward: bool,
-    extra_steps: usize,
+    queued: VecDeque<HistoryDirection>,
     _task: gpui::Task<()>,
 }
 
@@ -2194,28 +2205,28 @@ impl MainWindow {
     }
 
     fn navigate_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let direction = if forward {
+            HistoryDirection::Forward
+        } else {
+            HistoryDirection::Back
+        };
         if let Some(pending) = self.pending_history_nav.as_mut() {
-            if pending.forward == forward {
-                pending.extra_steps += 1;
-            } else if pending.extra_steps > 0 {
-                pending.extra_steps -= 1;
-            } else {
-                self.cancel_history_nav();
-            }
+            pending.queued.push_back(direction);
             return;
         }
-        self.navigate_history_steps(forward, 0, window, cx);
+        self.navigate_history_steps(direction, VecDeque::new(), window, cx);
     }
 
     fn navigate_history_steps(
         &mut self,
-        forward: bool,
-        mut extra_steps: usize,
+        mut direction: HistoryDirection,
+        mut queued: VecDeque<HistoryDirection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         loop {
             self.cancel_history_nav();
+            let forward = direction.is_forward();
             let people_pane = self.people_history_target(cx);
             if people_pane == Some(!forward)
                 && let Some(people) = &self.people
@@ -2224,10 +2235,10 @@ impl MainWindow {
                     people.show_single_detail(forward, window, cx)
                 });
                 cx.notify();
-                if extra_steps == 0 {
+                let Some(next) = queued.pop_front() else {
                     return;
-                }
-                extra_steps -= 1;
+                };
+                direction = next;
                 continue;
             }
             let current = self.history_entry(&self.shown.route, cx);
@@ -2244,17 +2255,22 @@ impl MainWindow {
             }
             let Some(top) = source.back() else {
                 self.apply_history_fallback(forward, current, cx);
-                cx.notify();
-                return;
+                let Some(next) = queued.pop_front() else {
+                    cx.notify();
+                    return;
+                };
+                self.sync_after_history_step(window, cx);
+                direction = next;
+                continue;
             };
             if top.route.selected_meeting().is_none() {
                 let entry = source.pop_back().expect("peeked history entry");
                 self.apply_history_entry(forward, people_pane, current, entry, cx);
-                if extra_steps == 0 {
+                let Some(next) = queued.pop_front() else {
                     return;
-                }
+                };
                 self.sync_after_history_step(window, cx);
-                extra_steps -= 1;
+                direction = next;
                 continue;
             }
             let mut candidates = Vec::new();
@@ -2314,16 +2330,15 @@ impl MainWindow {
                     if this.navigation_gen != generation {
                         return;
                     }
-                    let extra_steps = this
+                    let queued = this
                         .pending_history_nav
                         .take()
-                        .map_or(0, |pending| pending.extra_steps);
-                    this.finish_async_history_nav(forward, drop_count, extra_steps, window, cx);
+                        .map_or_else(VecDeque::new, |pending| pending.queued);
+                    this.finish_async_history_nav(forward, drop_count, queued, window, cx);
                 });
             });
             self.pending_history_nav = Some(PendingHistoryNav {
-                forward,
-                extra_steps,
+                queued,
                 _task: task,
             });
             return;
@@ -2334,7 +2349,7 @@ impl MainWindow {
         &mut self,
         forward: bool,
         drop_count: usize,
-        extra_steps: usize,
+        mut queued: VecDeque<HistoryDirection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2351,14 +2366,19 @@ impl MainWindow {
         match source.pop_back() {
             Some(entry) => {
                 self.apply_history_entry(forward, people_pane, current, entry, cx);
-                if extra_steps > 0 {
+                if let Some(next) = queued.pop_front() {
                     self.sync_after_history_step(window, cx);
-                    self.navigate_history_steps(forward, extra_steps - 1, window, cx);
+                    self.navigate_history_steps(next, queued, window, cx);
                 }
             }
             None => {
                 self.apply_history_fallback(forward, current, cx);
-                cx.notify();
+                if let Some(next) = queued.pop_front() {
+                    self.sync_after_history_step(window, cx);
+                    self.navigate_history_steps(next, queued, window, cx);
+                } else {
+                    cx.notify();
+                }
             }
         }
     }
@@ -8604,8 +8624,154 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         });
-        assert_eq!(back_routes, vec![Route::Meeting { id: first }]);
-        assert_eq!(forward_routes, vec![Route::Meeting { id: second }]);
+        assert_eq!(back_routes, vec![Route::Meeting { id: first.clone() }]);
+        assert_eq!(forward_routes, vec![Route::Meeting { id: second.clone() }]);
+
+        let snapshot = |visual: &gpui::VisualTestContext| {
+            let route = state.read_with(visual, |state, _| state.route().clone());
+            let (back, forward) = main.read_with(visual, |main, _| {
+                (
+                    main.back
+                        .iter()
+                        .map(|e| e.route.clone())
+                        .collect::<Vec<_>>(),
+                    main.forward
+                        .iter()
+                        .map(|e| e.route.clone())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            (route, back, forward)
+        };
+
+        // 7. Forward, Forward, Back at Forward boundary (Back=[Today], shown=Meetings,
+        // Forward=[first]): the redundant 2nd Forward is a boundary no-op and must not
+        // consume the following Back. Result must match settled step-by-step execution.
+        let run_boundary = |visual: &mut gpui::VisualTestContext, hold: bool| {
+            visual.update(|window, cx| {
+                state.update(cx, |state, cx| state.navigate(Route::Meetings, cx));
+                main.update(cx, |main, cx| {
+                    main.sync_route(window, cx);
+                    main.shown = ShellSnapshot::of(state.read(cx));
+                    main.back = VecDeque::from([plain(Route::Today)]);
+                    main.forward = VecDeque::from([meeting(first.clone())]);
+                });
+            });
+            visual.run_until_parked();
+            if hold {
+                let (release, gate) = futures::channel::oneshot::channel();
+                visual.update(|window, cx| {
+                    main.update(cx, |main, cx| {
+                        main.history_nav_gates.push_back(gate);
+                        main.navigate_history(true, window, cx);
+                        main.navigate_history(true, window, cx);
+                        main.navigate_history(false, window, cx);
+                    });
+                });
+                release.send(()).unwrap();
+                visual.run_until_parked();
+            } else {
+                for forward in [true, true, false] {
+                    visual.update(|window, cx| {
+                        main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
+                    });
+                    visual.run_until_parked();
+                }
+            }
+            snapshot(visual)
+        };
+        let settled_boundary = run_boundary(visual, false);
+        let held_boundary = run_boundary(visual, true);
+        assert_eq!(
+            held_boundary, settled_boundary,
+            "held Forward, Forward, Back at boundary must match settled execution"
+        );
+        assert_eq!(
+            held_boundary,
+            (
+                Route::Meetings,
+                vec![Route::Today],
+                vec![Route::Meeting { id: first.clone() }],
+            )
+        );
+
+        // 8. Deleted-only Back target followed by opposing Forward: skipping the deleted
+        // entry leaves the queued Forward free to run, matching settled execution.
+        let deleted = state.read_with(visual, |s, _| s.library().new_meeting_id().unwrap());
+        let run_deleted_then_forward = |visual: &mut gpui::VisualTestContext, hold: bool| {
+            visual.update(|window, cx| {
+                state.update(cx, |state, cx| state.navigate(Route::Today, cx));
+                main.update(cx, |main, cx| {
+                    main.sync_route(window, cx);
+                    main.shown = ShellSnapshot::of(state.read(cx));
+                    main.back = VecDeque::from([meeting(deleted.clone())]);
+                    main.forward = VecDeque::from([meeting(second.clone())]);
+                });
+            });
+            visual.run_until_parked();
+            if hold {
+                let (release, gate) = futures::channel::oneshot::channel();
+                visual.update(|window, cx| {
+                    main.update(cx, |main, cx| {
+                        main.history_nav_gates.push_back(gate);
+                        main.navigate_history(false, window, cx);
+                        main.navigate_history(true, window, cx);
+                    });
+                });
+                release.send(()).unwrap();
+                visual.run_until_parked();
+            } else {
+                for forward in [false, true] {
+                    visual.update(|window, cx| {
+                        main.update(cx, |main, cx| main.navigate_history(forward, window, cx));
+                    });
+                    visual.run_until_parked();
+                }
+            }
+            snapshot(visual)
+        };
+        let settled_deleted = run_deleted_then_forward(visual, false);
+        let held_deleted = run_deleted_then_forward(visual, true);
+        assert_eq!(
+            held_deleted, settled_deleted,
+            "held Back(deleted), Forward must match settled execution"
+        );
+        assert_eq!(
+            held_deleted,
+            (
+                Route::Meeting { id: second.clone() },
+                vec![Route::Today],
+                vec![]
+            )
+        );
+
+        // 9. Unrelated navigation while multiple directions are queued cancels both
+        // the pending lookup and all queued directions via the generation fence.
+        let (release_queued, queued_gate) = futures::channel::oneshot::channel();
+        visual.update(|window, cx| {
+            state.update(cx, |state, cx| state.navigate(Route::Today, cx));
+            main.update(cx, |main, cx| {
+                main.sync_route(window, cx);
+                main.shown = ShellSnapshot::of(state.read(cx));
+                main.back = VecDeque::from([plain(Route::Meetings), meeting(first.clone())]);
+                main.forward = VecDeque::from([meeting(second.clone())]);
+                main.history_nav_gates.push_back(queued_gate);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(false, window, cx);
+                main.navigate_history(true, window, cx);
+                assert!(main.pending_history_nav.is_some());
+                main.go(Route::Actions, cx);
+                main.sync_route(window, cx);
+                assert!(main.pending_history_nav.is_none());
+            });
+        });
+        release_queued.send(()).unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Actions,
+            "unrelated navigation must cancel both the pending lookup and queued steps"
+        );
     }
 
     #[gpui::test]

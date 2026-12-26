@@ -2416,9 +2416,11 @@ mod tests {
         let subscriptions = Arc::new(AtomicUsize::new(0));
         let stream_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let token = Arc::new(());
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
 
         struct SilentStream {
             dropped: Arc<std::sync::atomic::AtomicBool>,
+            polled: std::sync::mpsc::Sender<()>,
             _token: Arc<()>,
         }
         impl Drop for SilentStream {
@@ -2431,6 +2433,7 @@ mod tests {
                 unreachable!("reader must use next_event_within")
             }
             fn next_event_within(&mut self, timeout: Duration) -> Result<EventPoll, IpcError> {
+                let _ = self.polled.send(());
                 std::thread::sleep(timeout);
                 Ok(EventPoll::Timeout)
             }
@@ -2439,6 +2442,7 @@ mod tests {
         struct SilentTransport {
             subscriptions: Arc<AtomicUsize>,
             stream_dropped: Arc<std::sync::atomic::AtomicBool>,
+            polled: std::sync::mpsc::Sender<()>,
             token: Arc<()>,
         }
         impl Transport for SilentTransport {
@@ -2446,6 +2450,7 @@ mod tests {
                 self.subscriptions.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(SilentStream {
                     dropped: Arc::clone(&self.stream_dropped),
+                    polled: self.polled.clone(),
                     _token: Arc::clone(&self.token),
                 }))
             }
@@ -2457,13 +2462,19 @@ mod tests {
         let transport: Arc<dyn Transport> = Arc::new(SilentTransport {
             subscriptions: Arc::clone(&subscriptions),
             stream_dropped: Arc::clone(&stream_dropped),
+            polled: poll_tx,
             token: Arc::clone(&token),
         });
         let reader =
             EventReaderThread::spawn_with_poll(transport, None, Duration::from_millis(15)).unwrap();
         let _pending = reader.read_next().expect("queued read");
-        // Let several idle timeouts pass without reconnecting.
-        std::thread::sleep(Duration::from_millis(60));
+        // Wait deterministically for two polls so at least one idle Timeout has
+        // returned and looped back into the same stream without reconnecting.
+        for _ in 0..2 {
+            poll_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("silent stream poll timed out");
+        }
         assert_eq!(
             subscriptions.load(Ordering::SeqCst),
             1,

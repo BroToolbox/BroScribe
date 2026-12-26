@@ -3010,6 +3010,72 @@ mod tests {
             "expired/refused handoff must never restart the app"
         );
         assert!(!reload_pending.get());
+
+        // 6. Both FakeInstanceChannel::deliver and FakeInstanceChannel::request
+        // deliver `done` consistently through `finish_reload_handoff` and trigger restart.
+        use broscribe_platform::InstanceChannel as _;
+        use broscribe_platform::fakes::FakeInstanceChannel;
+        use broscribe_platform::shell::next_handoff_blocking;
+
+        let channel = Arc::new(FakeInstanceChannel::new());
+        let (sender, mut requests) = broscribe_platform::handoff_channel();
+        let _listener = channel.listen(sender).unwrap();
+
+        let delivered_reply = channel.deliver(HandoffRequest::ReloadLibrary).unwrap();
+        let handoff = next_handoff_blocking(&mut requests).expect("delivered handoff");
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            delivered_reply.try_recv(),
+            Ok(broscribe_platform::shell::HANDOFF_DONE)
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            3,
+            "FakeInstanceChannel::deliver must trigger reload restart"
+        );
+
+        let req_channel = Arc::clone(&channel);
+        let requester = std::thread::spawn(move || {
+            req_channel.request(
+                HandoffRequest::ReloadLibrary,
+                std::time::Duration::from_secs(2),
+            )
+        });
+        let handoff = next_handoff_blocking(&mut requests).expect("requested handoff");
+        cx.update(|cx| {
+            let restarted = restarted.clone();
+            finish_reload_handoff(
+                handoff,
+                false,
+                state.clone(),
+                imports.clone(),
+                reload_pending.clone(),
+                move |_| restarted.set(restarted.get() + 1),
+                cx,
+            );
+        });
+        assert_eq!(
+            requester.join().unwrap().unwrap(),
+            broscribe_platform::shell::HANDOFF_DONE
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            restarted.get(),
+            4,
+            "FakeInstanceChannel::request must match deliver and trigger reload restart"
+        );
     }
 
     #[gpui::test]

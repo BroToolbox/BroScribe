@@ -131,12 +131,13 @@ fn input_text(input: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-static QUEUE_SNAPSHOT_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static QUEUE_SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn read_queue_snapshot(queue: &Queue) -> Result<broscribe_core::queue::QueueSnapshot> {
     #[cfg(test)]
-    QUEUE_SNAPSHOT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    QUEUE_SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
     queue.snapshot()
 }
 
@@ -1524,7 +1525,7 @@ mod submission_tests {
             .unwrap();
 
         // Interactive read keeps the exact jobs-ahead count and scans `.queue/` once.
-        let before_interactive = QUEUE_SNAPSHOT_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let before_interactive = QUEUE_SNAPSHOT_CALLS.with(std::cell::Cell::get);
         let interactive = read_job(
             &lib,
             &job,
@@ -1534,7 +1535,7 @@ mod submission_tests {
         )
         .unwrap();
         assert_eq!(
-            QUEUE_SNAPSHOT_CALLS.load(std::sync::atomic::Ordering::SeqCst) - before_interactive,
+            QUEUE_SNAPSHOT_CALLS.with(std::cell::Cell::get) - before_interactive,
             1,
             "interactive read must compute rank via one queue snapshot"
         );
@@ -1550,7 +1551,7 @@ mod submission_tests {
 
         // Notification read returns Pending with 0 queue snapshots while
         // still validating generation_run and cancellation.
-        let before_notification = QUEUE_SNAPSHOT_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let before_notification = QUEUE_SNAPSHOT_CALLS.with(std::cell::Cell::get);
         let mut batch = GenerationBatchReader::new(&lib);
         let (read, title) =
             batch.read_for_notification(&job, &meeting, &GenerationTarget::Summary, Some("run-1"));
@@ -1570,7 +1571,7 @@ mod submission_tests {
         assert_eq!(read.unwrap(), JobRead::Superseded);
         assert_eq!(title, None);
         assert_eq!(
-            QUEUE_SNAPSHOT_CALLS.load(std::sync::atomic::Ordering::SeqCst) - before_notification,
+            QUEUE_SNAPSHOT_CALLS.with(std::cell::Cell::get) - before_notification,
             0,
             "notification reads must not call queue.snapshot()"
         );

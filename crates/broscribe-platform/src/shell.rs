@@ -314,9 +314,17 @@ pub fn next_handoff_blocking(requests: &mut HandoffReceiver) -> Option<Handoff> 
 
 /// Hands the request `line` names to the app through `sender` and waits up
 /// to `wait` for it to be handled; returns the answer line (no newline).
-/// Every [`InstanceChannel`] answers through this.
+/// Untracked (in-memory/fake) channels answer through this so [`Handoff::done_flushed`]
+/// resolves as [`HandoffDelivery::Delivered`] rather than dropping an unconfirmed ack.
 pub fn answer_request(line: &str, sender: &HandoffSender, wait: Duration) -> &'static str {
-    answer_request_with_ack(line, sender, wait).0
+    let Some(request) = HandoffRequest::parse(line) else {
+        return HANDOFF_REFUSED;
+    };
+    let (handoff, answered) = Handoff::new(request);
+    if sender.unbounded_send(handoff).is_err() {
+        return HANDOFF_REFUSED;
+    }
+    answered.recv_timeout(wait).unwrap_or(HANDOFF_REFUSED)
 }
 
 /// Like [`answer_request`], also returning a [`HandoffAck`] the listener
