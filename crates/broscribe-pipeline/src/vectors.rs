@@ -524,7 +524,8 @@ fn embed_pending(
             let stored = if accepted.is_empty() {
                 0
             } else {
-                VectorCache::open(tx.root())?.insert_owned(tx, &model, accepted)?
+                VectorCache::open_for_batch(tx.root(), &model, &accepted)?
+                    .insert_owned(tx, &model, accepted)?
             };
             Ok((stored, stale))
         })?;
