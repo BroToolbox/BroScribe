@@ -25,14 +25,19 @@ use broscribe_core::export::{
     ExportFormat, ExportSection, batch_export_filename, exports_translation,
 };
 use broscribe_core::index::Index;
-use broscribe_core::{Error, MeetingId, Result};
+use broscribe_core::library::MeetingLookup;
+use broscribe_core::schema::Meeting;
+use broscribe_core::{Error, Library, MeetingId, Result};
 use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
 
 use super::meeting_id;
 use crate::Ctx;
 use crate::cli::ExportArgs;
-use crate::query::{SearchFilters, export_doc_with_notes_options, search_query};
+use crate::query::{
+    SearchFilters, export_doc_with_notes_options, export_loaded_doc_with_notes_options,
+    search_query,
+};
 
 /// Exit code of a batch export stopped by Ctrl-C / SIGTERM after reporting
 /// what it finished.
@@ -259,6 +264,31 @@ fn validate_batch_options(a: &ExportArgs, format: ExportFormat) -> Result<Vec<Ex
     Ok(sections)
 }
 
+fn load_batch_meeting(
+    lib: &Library,
+    lookup: Option<&MeetingLookup<'_>>,
+    id: &MeetingId,
+    format: ExportFormat,
+) -> Result<Meeting> {
+    if let Some(lookup) = lookup {
+        let found = if format == ExportFormat::Srt {
+            lookup.load(id)
+        } else {
+            lookup.find_without_words(id).map(|(_, meeting)| meeting)
+        };
+        match found {
+            Ok(meeting) => return Ok(meeting),
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if format == ExportFormat::Srt {
+        lib.load_meeting(id)
+    } else {
+        lib.load_meeting_without_words(id)
+    }
+}
+
 fn run_batch(ctx: &mut Ctx<'_>, a: ExportArgs, out_dir: PathBuf) -> Result<()> {
     if ctx.request_library.is_some() {
         return Err(Error::InvalidInput(
@@ -393,10 +423,14 @@ fn run_batch(ctx: &mut Ctx<'_>, a: ExportArgs, out_dir: PathBuf) -> Result<()> {
         );
     }
 
+    let lookup = (!planned.is_empty())
+        .then(|| lib.meeting_lookup().ok())
+        .flatten();
     let batch = export_batch_each(&planned, &cancelled, |item| {
-        let doc = export_doc_with_notes_options(
+        let meeting = load_batch_meeting(&lib, lookup.as_ref(), &item.meeting_id, format)?;
+        let doc = export_loaded_doc_with_notes_options(
             &lib,
-            &item.meeting_id,
+            meeting,
             &a.include,
             format,
             !a.no_timestamps,
@@ -590,5 +624,152 @@ mod tests {
         assert_eq!(final_io_plus_cancel.failed.len(), 1);
         assert_eq!(final_io_plus_cancel.failed[0]["meeting_id"], "m-0000a2");
         assert!(final_io_plus_cancel.not_started.is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn batch_export_reuses_single_meeting_lookup_and_falls_back_on_moved_folder() {
+        use broscribe_core::config::Config;
+        use broscribe_core::library::{
+            reset_read_counters, scan_meeting_folders_count, transcript_reads,
+        };
+        use broscribe_core::ops;
+        use broscribe_core::schema::{Segment, Source, Word, now};
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps::fake(root);
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        Config::default().save(&paths.data_dir).unwrap();
+        let lib = Library::open(&paths.default_library_dir).unwrap();
+
+        let ids = [
+            MeetingId::parse("m-0000b1").unwrap(),
+            MeetingId::parse("m-0000b2").unwrap(),
+            MeetingId::parse("m-0000b3").unwrap(),
+        ];
+        ops::with_index(&lib, |tx, index| {
+            for id in &ids {
+                let mut m = Meeting::new(id.clone(), Source::Import, now());
+                m.title = Some(format!("Synthetic {id}"));
+                m.segments.push(Segment {
+                    id: 1,
+                    track: "t0".into(),
+                    speaker: None,
+                    start: 0.0,
+                    end: 1.5,
+                    text: "Synthetic exported speech.".into(),
+                    original_text: None,
+                    words: vec![Word {
+                        text: "Synthetic".into(),
+                        start: 0.0,
+                        end: 0.5,
+                    }],
+                    speech_overlap: Vec::new(),
+                });
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                index.upsert_meeting(tx, &m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let run_export = |dir: &Path, fmt: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let cli = crate::cli::Cli::try_parse_from([
+                "broscribe",
+                "export",
+                "--out-dir",
+                dir.to_str().unwrap(),
+                "--format",
+                fmt,
+            ])
+            .unwrap();
+            let crate::cli::Command::Export(args) = cli.command else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            Ctx::scoped(
+                &deps,
+                true,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| run(ctx, args),
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+
+        // 1. Markdown batch export performs a single folder scan and skips word timestamps.
+        let md_dir = root.join("export-md");
+        reset_read_counters();
+        let md_res = run_export(&md_dir, "md");
+        assert_eq!(md_res["status"], "complete", "{md_res}");
+        assert_eq!(md_res["exported"].as_array().unwrap().len(), 3, "{md_res}");
+        assert_eq!(
+            scan_meeting_folders_count(),
+            1,
+            "batch md export should scan library folders once, not once per meeting"
+        );
+        assert_eq!(
+            transcript_reads().1,
+            0,
+            "md batch export should keep word-free loading"
+        );
+
+        // 2. SRT batch export also performs a single folder scan and keeps word timestamps.
+        let srt_dir = root.join("export-srt");
+        reset_read_counters();
+        let srt_res = run_export(&srt_dir, "srt");
+        assert_eq!(srt_res["status"], "complete", "{srt_res}");
+        assert_eq!(
+            srt_res["exported"].as_array().unwrap().len(),
+            3,
+            "{srt_res}"
+        );
+        assert_eq!(
+            scan_meeting_folders_count(),
+            1,
+            "batch srt export should scan library folders once, not once per meeting"
+        );
+        assert_eq!(
+            transcript_reads().1,
+            3,
+            "srt batch export should load word timestamps"
+        );
+
+        // 3. Moved folder after lookup creation falls back to per-ID resolution.
+        let lookup = lib.meeting_lookup().unwrap();
+        let moved_id = &ids[0];
+        let old_dir = lib.meeting_dir(moved_id).unwrap();
+        let new_dir = old_dir
+            .parent()
+            .unwrap()
+            .join(format!("renamed-{}", moved_id.short_hex()));
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        let loaded =
+            load_batch_meeting(&lib, Some(&lookup), moved_id, ExportFormat::Markdown).unwrap();
+        assert_eq!(loaded.id, *moved_id);
+
+        // 4. Corrupt meeting returns its real error immediately without extra fallback scan.
+        let bad_id = &ids[1];
+        let bad_dir = lib.meeting_dir(bad_id).unwrap();
+        std::fs::write(
+            bad_dir.join(broscribe_core::paths::MEETING_JSON),
+            b"{corrupt-meeting",
+        )
+        .unwrap();
+        reset_read_counters();
+        let err =
+            load_batch_meeting(&lib, Some(&lookup), bad_id, ExportFormat::Markdown).unwrap_err();
+        assert_ne!(err.code(), "not_found");
+        assert_eq!(scan_meeting_folders_count(), 0);
     }
 }

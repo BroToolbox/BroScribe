@@ -195,7 +195,7 @@ pub(crate) fn people_rows(
     people
         .iter()
         .map(|p| {
-            let count = lib.voiceprint_count(&p.id);
+            let count = ops::voiceprint_summary(lib, &p.id).map(|summary| summary.1);
             if let Err(e) = &count {
                 tracing::warn!(code = e.code(), "reading voiceprints");
             }
@@ -360,11 +360,39 @@ pub(crate) fn export_doc_with_notes_options(
     translation: Option<&str>,
     saved_notes_revision: Option<&str>,
 ) -> Result<ExportDoc> {
-    let mut m = if format == ExportFormat::Srt {
+    let m = if format == ExportFormat::Srt {
         lib.load_meeting(meeting)?
     } else {
         lib.load_meeting_without_words(meeting)?
     };
+    export_loaded_doc_with_notes_options(
+        lib,
+        m,
+        include,
+        format,
+        timestamps,
+        include_saved_notes,
+        include_timed_notes,
+        translation,
+        saved_notes_revision,
+    )
+}
+
+/// Renders an already-loaded meeting with the same section, notes-approval and
+/// format checks as [`export_doc_with_notes_options`], so batch exports can
+/// reuse a single [`broscribe_core::library::MeetingLookup`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_loaded_doc_with_notes_options(
+    lib: &Library,
+    mut m: Meeting,
+    include: &[String],
+    format: ExportFormat,
+    timestamps: bool,
+    include_saved_notes: bool,
+    include_timed_notes: Option<bool>,
+    translation: Option<&str>,
+    saved_notes_revision: Option<&str>,
+) -> Result<ExportDoc> {
     if include.is_empty() || !include_saved_notes {
         m.notes_body = None;
     } else if saved_notes_revision.is_some_and(|seen| seen != ops::notes_body_revision(&m)) {
@@ -538,4 +566,97 @@ pub(crate) fn checked_instructions(mut text: String) -> Result<String> {
 /// applied before the agent or the library is asked.
 pub(crate) fn checked_title(text: &str) -> Result<String> {
     broscribe_core::ops::validate_title(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broscribe_core::schema::{
+        Person, Strength, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
+        now,
+    };
+
+    #[test]
+    fn people_rows_uses_cached_voiceprint_summary_and_falls_back_to_zero_on_corrupt_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let p1 = Person::new(
+            broscribe_core::PersonId::parse("p-0000a1").unwrap(),
+            "Alice Synthetic",
+        );
+        let p2 = Person::new(
+            broscribe_core::PersonId::parse("p-0000a2").unwrap(),
+            "Bruno Synthetic",
+        );
+        let make_vp = |id: &str| Voiceprint {
+            id: id.into(),
+            model: "synthetic-embed".into(),
+            dim: 2,
+            vector_b64: encode_vector(&[1.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Enrollment,
+                meeting_id: None,
+                sha256: None,
+                start: 0.0,
+                end: 2.0,
+                ranges: Vec::new(),
+                speaker_id: None,
+                speaker_track: None,
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: now(),
+        };
+        let mut vp1 = Voiceprints::empty(p1.id.clone());
+        vp1.embeddings.push(make_vp("vp-1"));
+        vp1.embeddings.push(make_vp("vp-2"));
+
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&p1)?;
+            tx.save_person(&p2)?;
+            tx.save_voiceprints(&vp1)?;
+            index.upsert_person(tx, &p1)?;
+            index.upsert_person(tx, &p2)
+        })
+        .unwrap();
+
+        let (people, _) = Index::read_people(&lib, || Ok(())).unwrap();
+        assert_eq!(people.len(), 2);
+
+        // First read populates the cached summary; second read matches.
+        for _ in 0..2 {
+            let rows = people_rows(&lib, &people).unwrap();
+            assert_eq!(rows[0].0["id"], p1.id.as_str());
+            assert_eq!(rows[0].1, 2);
+            assert_eq!(rows[0].0["voice_samples"], 2);
+            assert_eq!(rows[1].0["id"], p2.id.as_str());
+            assert_eq!(rows[1].1, 0);
+            assert_eq!(rows[1].0["voice_samples"], 0);
+        }
+
+        // Writing voiceprints for p2 invalidates the stat-checked summary entry.
+        let mut vp2 = Voiceprints::empty(p2.id.clone());
+        vp2.embeddings.push(make_vp("vp-3"));
+        lib.write(|tx| tx.save_voiceprints(&vp2)).unwrap();
+        let updated = people_rows(&lib, &people).unwrap();
+        assert_eq!(updated[0].1, 2);
+        assert_eq!(updated[1].1, 1);
+
+        // A corrupt voiceprints.json for p1 logs a warning and falls back to 0,
+        // preserving ordering and p2's count.
+        std::fs::write(
+            lib.person_dir(&p1.id)
+                .join(broscribe_core::paths::VOICEPRINTS_JSON),
+            b"{corrupt-voiceprints",
+        )
+        .unwrap();
+        let after_corrupt = people_rows(&lib, &people).unwrap();
+        assert_eq!(after_corrupt[0].0["id"], p1.id.as_str());
+        assert_eq!(after_corrupt[0].1, 0);
+        assert_eq!(after_corrupt[0].0["voice_samples"], 0);
+        assert_eq!(after_corrupt[1].0["id"], p2.id.as_str());
+        assert_eq!(after_corrupt[1].1, 1);
+    }
 }
