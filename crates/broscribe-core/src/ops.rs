@@ -671,6 +671,38 @@ struct ConfirmedOrigin {
     from_line: bool,
 }
 
+/// Merge-invariant origin key for a weak `Auto` voiceprint. Unlike
+/// `(PersonId, vp.id)`, every field survives `merge_people` unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WeakAutoKey {
+    pub meeting_id: MeetingId,
+    pub speaker_id: Option<SpeakerId>,
+    pub speaker_namespace: String,
+    pub model: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+impl WeakAutoKey {
+    /// Extracts the merge-invariant key of a weak `Auto` voiceprint.
+    pub fn of_voiceprint(vp: &Voiceprint) -> Option<Self> {
+        if vp.strength != Strength::Weak
+            || vp.source.kind != VoiceprintKind::Auto
+            || vp.source.line.is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            meeting_id: vp.source.meeting_id.clone()?,
+            speaker_id: vp.source.speaker_id,
+            speaker_namespace: vp.source.speaker_namespace.clone(),
+            model: vp.model.clone(),
+            start_ms: (vp.source.start * 1000.0).round() as i64,
+            end_ms: (vp.source.end * 1000.0).round() as i64,
+        })
+    }
+}
+
 /// Every person's samples for one embedding model and their source meetings.
 #[derive(Clone, Debug, Default)]
 pub struct PeopleSamples {
@@ -683,8 +715,8 @@ pub struct PeopleSamples {
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
     confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
     weak_meeting: Vec<Vec<Option<MeetingId>>>,
-    /// Per person, parallel to weak samples: stored voiceprint IDs.
-    weak_ids: Vec<Vec<String>>,
+    /// Per person, parallel to weak samples: merge-invariant key for weak `Auto` prints.
+    weak_auto_keys: Vec<Vec<Option<WeakAutoKey>>>,
     /// True when any profile or sample was skipped during loading due to a
     /// read/parse/owner-mismatch/decode error; suppresses new automatic
     /// promotions while still allowing saving and suggestions.
@@ -702,42 +734,43 @@ impl PeopleSamples {
         self.degraded
     }
 
-    /// Whether this loaded pool currently includes the weak sample `id` for `person`.
-    pub fn has_weak_sample(&self, person: &PersonId, id: &str) -> bool {
+    /// Whether this loaded pool currently includes a weak `Auto` sample with
+    /// `key` under `person`.
+    pub fn has_weak_auto(&self, person: &PersonId, key: &WeakAutoKey) -> bool {
         self.people
             .iter()
             .position(|p| p.person_id == *person)
-            .is_some_and(|i| self.weak_ids[i].iter().any(|existing| existing == id))
+            .is_some_and(|i| {
+                self.weak_auto_keys[i]
+                    .iter()
+                    .any(|existing| existing.as_ref() == Some(key))
+            })
     }
 
-    /// Removes specific weak samples `(person_id, voiceprint_id)` from this
-    /// pool in place (confirmed samples stay intact), dropping any person left
-    /// with no samples. Used by re-resolution sweeps so their own weak `Auto`
-    /// writes never teach later targets after an external reload.
-    pub fn exclude_weak_samples(&mut self, excluded: &BTreeSet<(PersonId, String)>) {
+    /// Removes weak `Auto` samples matching any merge-invariant key in
+    /// `excluded` across all loaded people (confirmed samples and unrelated
+    /// weak samples stay intact), dropping any person left with no samples.
+    /// Used by re-resolution sweeps so their own weak `Auto` writes never
+    /// teach later targets after a reload, including across profile merges.
+    pub fn exclude_weak_auto_samples(&mut self, excluded: &BTreeSet<WeakAutoKey>) {
         if excluded.is_empty() {
             return;
         }
         let mut i = 0;
         while i < self.people.len() {
-            let pid = &self.people[i].person_id;
-            let drop_ids: Vec<&str> = excluded
-                .iter()
-                .filter(|(p, _)| p == pid)
-                .map(|(_, id)| id.as_str())
-                .collect();
-            if !drop_ids.is_empty() {
-                let mut w = 0;
-                while w < self.people[i].weak.len() {
-                    if drop_ids.contains(&self.weak_ids[i][w].as_str()) {
-                        self.people[i].weak.remove(w);
-                        self.weak_norms[i].remove(w);
-                        self.weak_auto_meeting[i].remove(w);
-                        self.weak_meeting[i].remove(w);
-                        self.weak_ids[i].remove(w);
-                    } else {
-                        w += 1;
-                    }
+            let mut w = 0;
+            while w < self.people[i].weak.len() {
+                if self.weak_auto_keys[i][w]
+                    .as_ref()
+                    .is_some_and(|key| excluded.contains(key))
+                {
+                    self.people[i].weak.remove(w);
+                    self.weak_norms[i].remove(w);
+                    self.weak_auto_meeting[i].remove(w);
+                    self.weak_meeting[i].remove(w);
+                    self.weak_auto_keys[i].remove(w);
+                } else {
+                    w += 1;
                 }
             }
             if self.people[i].confirmed.is_empty() && self.people[i].weak.is_empty() {
@@ -747,7 +780,7 @@ impl PeopleSamples {
                 self.weak_auto_meeting.remove(i);
                 self.confirmed_origin.remove(i);
                 self.weak_meeting.remove(i);
-                self.weak_ids.remove(i);
+                self.weak_auto_keys.remove(i);
             } else {
                 i += 1;
             }
@@ -773,7 +806,7 @@ impl PeopleSamples {
             let mut confirmed_origin = Vec::new();
             let mut weak_meeting = Vec::new();
             let mut weak_auto_meeting = Vec::new();
-            let mut weak_ids = Vec::new();
+            let mut weak_auto_keys = Vec::new();
             for ((sample, &norm), source) in person
                 .confirmed
                 .iter()
@@ -786,20 +819,20 @@ impl PeopleSamples {
                     confirmed_origin.push(source.clone());
                 }
             }
-            for ((((sample, &norm), source), automatic), id) in person
+            for ((((sample, &norm), source), automatic), key) in person
                 .weak
                 .iter()
                 .zip(&self.weak_norms[i])
                 .zip(&self.weak_meeting[i])
                 .zip(&self.weak_auto_meeting[i])
-                .zip(&self.weak_ids[i])
+                .zip(&self.weak_auto_keys[i])
             {
                 if source.as_ref() != Some(meeting) {
                     samples.weak.push(sample.clone());
                     weak_norms.push(norm);
                     weak_meeting.push(source.clone());
                     weak_auto_meeting.push(automatic.clone());
-                    weak_ids.push(id.clone());
+                    weak_auto_keys.push(key.clone());
                 }
             }
             if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
@@ -809,7 +842,7 @@ impl PeopleSamples {
                 out.confirmed_origin.push(confirmed_origin);
                 out.weak_meeting.push(weak_meeting);
                 out.weak_auto_meeting.push(weak_auto_meeting);
-                out.weak_ids.push(weak_ids);
+                out.weak_auto_keys.push(weak_auto_keys);
             }
         }
         out
@@ -1319,7 +1352,7 @@ fn load_person_samples_inner(
         let mut auto_meeting = Vec::new();
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
-        let mut weak_ids = Vec::new();
+        let mut weak_auto_keys = Vec::new();
         for (vp_idx, vp) in profile.vps.embeddings.iter().enumerate() {
             // A profile may have been unreadable when a split, merge or
             // replay moved the audio. Check its reader evidence against
@@ -1361,7 +1394,7 @@ fn load_person_samples_inner(
                     samples.weak.push(v);
                     weak_norms.push(norm);
                     weak_meeting.push(vp.source.meeting_id.clone());
-                    weak_ids.push(vp.id.clone());
+                    weak_auto_keys.push(WeakAutoKey::of_voiceprint(vp));
                     auto_meeting.push(
                         matches!(
                             vp.source.kind,
@@ -1382,7 +1415,7 @@ fn load_person_samples_inner(
             out.weak_auto_meeting.push(auto_meeting);
             out.confirmed_origin.push(confirmed_origin);
             out.weak_meeting.push(weak_meeting);
-            out.weak_ids.push(weak_ids);
+            out.weak_auto_keys.push(weak_auto_keys);
         }
     }
     out.degraded = degraded;
@@ -1910,7 +1943,11 @@ fn centroid_span(meeting: &Meeting, speaker: SpeakerId, c: &schema::Centroid) ->
 
 /// Candidate deterministic weak `Auto` sample ID computed strictly from model
 /// and timing metadata, without decoding the centroid vector.
-pub fn weak_sample_id(meeting: &Meeting, speaker: SpeakerId, person: &PersonId) -> Option<String> {
+pub(super) fn weak_sample_id(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: &PersonId,
+) -> Option<String> {
     let c = meeting.speaker(speaker).and_then(|s| s.centroid.as_ref())?;
     let (start, end) = centroid_span(meeting, speaker, c);
     Some(schema::voiceprint_id(
@@ -1921,6 +1958,22 @@ pub fn weak_sample_id(meeting: &Meeting, speaker: SpeakerId, person: &PersonId) 
         end,
         VoiceprintKind::Auto,
     ))
+}
+
+/// Merge-invariant key for the weak `Auto` sample of `speaker` on `meeting`,
+/// computed strictly from model and timing metadata without decoding the
+/// centroid vector.
+pub fn weak_auto_key(meeting: &Meeting, speaker: SpeakerId) -> Option<WeakAutoKey> {
+    let c = meeting.speaker(speaker).and_then(|s| s.centroid.as_ref())?;
+    let (start, end) = centroid_span(meeting, speaker, c);
+    Some(WeakAutoKey {
+        meeting_id: meeting.id.clone(),
+        speaker_id: Some(speaker),
+        speaker_namespace: meeting.speaker_namespace.clone(),
+        model: c.model.clone(),
+        start_ms: (start * 1000.0).round() as i64,
+        end_ms: (end * 1000.0).round() as i64,
+    })
 }
 
 /// The weak sample an auto-name adds: the centroid and its exact contributing
