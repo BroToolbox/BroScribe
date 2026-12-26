@@ -2478,7 +2478,9 @@ impl MeetingView {
     }
 
     pub(super) fn update_find(&mut self, cx: &mut Context<Self>) {
-        self.find_query = fold_search_text(self.find_input.read(cx).value().trim());
+        let query = fold_search_text(self.find_input.read(cx).value().trim());
+        let same_query = query == self.find_query;
+        self.find_query = query;
         let previous = self
             .find_index
             .and_then(|ix| self.find_hits.get(ix))
@@ -2537,7 +2539,21 @@ impl MeetingView {
         }
         self.find_index = previous.and_then(|ix| self.find_hits.iter().position(|hit| *hit == ix));
         if self.find_index.is_none() {
-            self.step_find(true, cx);
+            if same_query
+                && let Some(prev) = previous
+                && !self.find_hits.is_empty()
+                && self.find_open
+            {
+                let index =
+                    self.find_hits.partition_point(|hit| *hit < prev) % self.find_hits.len();
+                self.find_index = Some(index);
+                let ix = self.find_hits[index];
+                self.following_transcript = false;
+                self.transcript_cursor = self.transcript_row(ix);
+                self.reveal_transcript_line(ix);
+            } else {
+                self.step_find(true, cx);
+            }
         }
         self.update_replacement(cx);
         cx.notify();

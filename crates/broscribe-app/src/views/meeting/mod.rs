@@ -4683,9 +4683,10 @@ impl MeetingView {
         self.notes.sync(&data.meeting, window, cx);
         // An async translation can arrive while the original is being edited.
         // Leave the original visible and focused until the editor closes.
+        let mut translation_changed = false;
         if self.line_edit.is_none() {
             let was_active = self.translation.active();
-            self.translation.refresh(&data);
+            translation_changed = self.translation.refresh(&data);
             if !was_active && self.translation.active() {
                 self.close_line_actions(Some(window), cx);
             }
@@ -4694,6 +4695,26 @@ impl MeetingView {
             self.last_neighbours = data.neighbours.clone();
         }
         self.data = Some(data);
+        if translation_changed && !self.transcript_rows.is_empty() {
+            self.snapshot_playback_away();
+            self.transcript_invalidated = true;
+            let scroll = self.transcript_list.logical_scroll_top();
+            let start = self.transcript_item(0);
+            let end = start + self.transcript_rows.len();
+            self.transcript_list
+                .splice_focusable(start..end, self.transcript_rows.iter().cloned().map(Some));
+            self.hint_transcript_row_heights();
+            self.place_transcript().scroll_to(scroll);
+            if scroll.offset_in_item > gpui::Pixels::ZERO
+                && scroll.item_ix >= start
+                && scroll.item_ix < end
+            {
+                // Re-arm GPUI's `PendingScroll::Absolute` clamp so a shrinking
+                // translated anchor row never overshoots its new measured height.
+                self.transcript_list
+                    .remeasure_items(scroll.item_ix..scroll.item_ix + 1);
+            }
+        }
         self.prune_hidden_line_clip(cx);
         // A job already running when the page opens: its end is a change too.
         self.job_display = self.job_display(cx);
@@ -14792,6 +14813,79 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn editing_away_current_find_match_advances_to_next_match_and_wraps(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Segment;
+
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let (handle, _app, lib, s, _dir) = open_edited(cx, |meeting, _| {
+            meeting.segments = vec![
+                Segment::new(1, "system", Some(s1), 0.0, 2.0, "Alpha misheard one"),
+                Segment::new(2, "system", Some(s2), 3.0, 5.0, "Beta misheard two"),
+                Segment::new(3, "system", Some(s1), 6.0, 8.0, "Gamma misheard three"),
+            ];
+        });
+        handle
+            .update(cx, |view, window, cx| {
+                view.open_find(window, cx);
+                view.find_input
+                    .update(cx, |input, cx| input.replace_all("misheard", window, cx));
+                view.update_find(cx);
+                assert_eq!(view.find_hits, vec![0, 1, 2]);
+                assert_eq!(view.find_index, Some(0));
+                // Step to match 2 (line 1).
+                view.step_find(true, cx);
+                assert_eq!(view.find_index, Some(1));
+                assert_eq!(view.find_hits[1], 1);
+            })
+            .unwrap();
+
+        // Correcting line 1 removes it from hits; reload advances to line 2 (not back to 0).
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            m.segments[1].text = "Beta corrected two".into();
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, _, _| {
+                assert_eq!(view.find_hits, vec![0, 2]);
+                assert_eq!(view.find_index, Some(1));
+                assert_eq!(view.transcript_cursor, view.transcript_row(2));
+            })
+            .unwrap();
+
+        // Correcting the last match (line 2) wraps cleanly back to the first surviving match (0).
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            m.segments[2].text = "Gamma corrected three".into();
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, window, cx| {
+                assert_eq!(view.find_hits, vec![0]);
+                assert_eq!(view.find_index, Some(0));
+                assert_eq!(view.transcript_cursor, view.transcript_row(0));
+                // Changing the query starts at the first match for the new query.
+                view.find_input
+                    .update(cx, |input, cx| input.replace_all("corrected", window, cx));
+                view.update_find(cx);
+                assert_eq!(view.find_hits, vec![1, 2]);
+                assert_eq!(view.find_index, Some(0));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

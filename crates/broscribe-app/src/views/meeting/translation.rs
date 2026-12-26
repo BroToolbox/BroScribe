@@ -78,7 +78,7 @@ impl Reading {
         self.any_stale
     }
 
-    pub(super) fn refresh(&mut self, data: &MeetingData) {
+    pub(super) fn refresh(&mut self, data: &MeetingData) -> bool {
         let mut any_stale = false;
         let built = View::new(&data.meeting, &self.language).ok().map(|view| {
             let mut lines = Vec::with_capacity(data.lines.len());
@@ -109,18 +109,15 @@ impl Reading {
             }
             (lines, folded)
         });
-        match built {
-            Some((lines, folded)) => {
-                self.lines = Some(lines);
-                self.folded = Some(folded);
-                self.any_stale = any_stale;
-            }
-            None => {
-                self.lines = None;
-                self.folded = None;
-                self.any_stale = false;
-            }
-        }
+        let (new_lines, new_folded, new_any_stale) = match built {
+            Some((lines, folded)) => (Some(lines), Some(folded), any_stale),
+            None => (None, None, false),
+        };
+        let changed = self.lines != new_lines;
+        self.lines = new_lines;
+        self.folded = new_folded;
+        self.any_stale = new_any_stale;
+        changed
     }
 }
 
@@ -139,7 +136,7 @@ impl MeetingView {
             return;
         }
         if let Some(data) = &self.data {
-            self.translation.refresh(data);
+            let _ = self.translation.refresh(data);
             if self.translation.active() {
                 // The editor or tab change owns focus on this path.
                 self.close_line_actions(None, cx);
@@ -188,7 +185,7 @@ impl MeetingView {
             return;
         };
         self.translation.language = language.to_owned();
-        self.translation.refresh(data);
+        let _ = self.translation.refresh(data);
         self.close_line_actions(Some(window), cx);
         self.transcript_copy_status = None;
         self.lookup_translation_providers(cx);
@@ -434,6 +431,12 @@ impl MeetingView {
                                 .await;
                             continue;
                         }
+                        JobState::Failed if job.claimable_state() => {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(3))
+                                .await;
+                            continue;
+                        }
                         JobState::Done => false,
                         JobState::Failed => true,
                     },
@@ -503,7 +506,7 @@ mod tests {
             .claim(&lib, &job_id, &FakeProcessProbe::new(4242))
             .unwrap()
             .unwrap()
-            .fail(&lib, "Synthetic refusal")
+            .fail_terminal(&lib, "Synthetic refusal")
             .unwrap();
         meeting.update_in(visual, |view, window, cx| {
             view.select_translation("fr", window, cx);
@@ -740,5 +743,274 @@ mod tests {
         });
         assert_eq!(find(visual, "brillant"), vec![0]);
         assert!(find(visual, "eclair").is_empty());
+    }
+
+    #[gpui::test]
+    fn translation_monitor_waits_through_retry_backoff_until_retry_succeeds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::i18n::Key;
+        use broscribe_core::queue::{JobState, Queue, TRANSLATE_KIND, translate_job_key};
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let (meeting, visual, _, lib, synthetic, _dir) =
+            super::super::tests::open_edited_rooted(cx, |_, _| {});
+        let queue = Queue::open(lib.root()).unwrap();
+        let key = translate_job_key(&synthetic.meeting, "fr");
+        let job_id = lib
+            .write(|tx| {
+                queue.restart_finished(
+                    tx,
+                    TRANSLATE_KIND,
+                    &key,
+                    serde_json::json!({"meeting_id": synthetic.meeting, "lang": "fr"}),
+                )
+            })
+            .unwrap();
+        let run = queue.get(&job_id).unwrap().generation_run;
+
+        // First attempt fails transiently and releases its lease: job stays claimable_state
+        // even while waiting out a future not_before backoff.
+        let lease = queue
+            .claim(&lib, &job_id, &FakeProcessProbe::new(4242))
+            .unwrap()
+            .unwrap();
+        lease.fail(&lib, "Transient timeout").unwrap();
+        lease.release(&lib).unwrap();
+        let job_path = lib
+            .root()
+            .join(".queue")
+            .join(job_id.as_str())
+            .join("job.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&job_path).unwrap()).unwrap();
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        raw.as_object_mut()
+            .unwrap()
+            .insert("not_before".into(), serde_json::json!(future));
+        std::fs::write(&job_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let failed_job = queue.get(&job_id).unwrap();
+        assert!(failed_job.claimable_state());
+        assert!(!failed_job.is_claimable());
+
+        meeting.update_in(visual, |view, window, cx| {
+            view.select_translation("fr", window, cx);
+            view.follow_translation(
+                super::Receipt {
+                    job_id: job_id.clone(),
+                    run,
+                },
+                window,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        visual.run_until_parked();
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(
+                view.translation.outcome(),
+                Some(Key::MeetingTranslationQueued),
+                "retryable failure must keep watching instead of reporting final failure"
+            );
+        });
+
+        // Expire the retry backoff so the worker can claim and publish the same run.
+        raw.as_object_mut().unwrap().remove("not_before");
+        std::fs::write(&job_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
+        updated.translations.insert(
+            "fr".into(),
+            TranscriptTranslation {
+                target_lang: "fr".into(),
+                provider: "fixture".into(),
+                destination: None,
+                model: None,
+                translated_at: broscribe_core::schema::now(),
+                source_fingerprint: broscribe_core::translation::source_fingerprint(&updated),
+                segments: updated
+                    .segments
+                    .iter()
+                    .map(|s| TranslatedSegment {
+                        segment_id: s.id,
+                        track: s.track.clone(),
+                        start: s.start,
+                        end: s.end,
+                        source_text_sha256: sha256_hex(s.text.as_bytes()),
+                        text: format!("Réessai {}", s.id),
+                    })
+                    .collect(),
+            },
+        );
+        lib.write(|tx| tx.save_meeting(&updated)).unwrap();
+        queue
+            .claim(&lib, &job_id, &FakeProcessProbe::new(4242))
+            .unwrap()
+            .unwrap()
+            .commit(&lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        visual.run_until_parked();
+        meeting.read_with(visual, |view, _| {
+            assert_eq!(view.translation.outcome(), None);
+            assert!(view.translation.active());
+            assert!(view.translation.text(0, "").starts_with("Réessai"));
+        });
+    }
+
+    #[gpui::test]
+    fn translation_reload_remeasures_shrinking_anchor_and_offscreen_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::Segment;
+        use gpui::px;
+
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let long_text = "Long synthetic original sentence that wraps across many visual lines in the transcript viewport. ".repeat(8);
+        let (meeting, visual, _app, lib, synthetic, _dir) =
+            super::super::tests::open_edited_rooted(cx, |m, _| {
+                m.segments = (0..30u32)
+                    .map(|ix| {
+                        let speaker = if ix % 2 == 0 { s1 } else { s2 };
+                        Segment::new(
+                            ix + 1,
+                            "system",
+                            Some(speaker),
+                            f64::from(ix) * 3.0,
+                            f64::from(ix) * 3.0 + 2.5,
+                            long_text.clone(),
+                        )
+                    })
+                    .collect();
+            });
+        // Pick French before any saved translation exists, then measure row 0.
+        meeting.update_in(visual, |view, w, cx| {
+            view.select_translation("fr", w, cx);
+            assert!(!view.translation.active());
+        });
+        kit::dialog_gate::draw(visual);
+        let item_0 = meeting.read_with(visual, |view, _| view.transcript_item(0));
+        assert!(
+            meeting.read_with(visual, |view, _| view
+                .transcript_list
+                .bounds_for_item(item_0)
+                .is_some()),
+            "row 0 should be measured initially"
+        );
+
+        // Scroll partway into long row 15 and focus it.
+        let anchor_row = 15usize;
+        let item_anchor = meeting.read_with(visual, |view, _| view.transcript_item(anchor_row));
+        meeting.update_in(visual, |view, w, cx| {
+            view.transcript_list.scroll_to(gpui::ListOffset {
+                item_ix: item_anchor,
+                offset_in_item: px(0.),
+            });
+            view.transcript_rows[anchor_row].focus(w, cx);
+            cx.notify();
+        });
+        kit::dialog_gate::draw(visual);
+        let orig_height = meeting
+            .read_with(visual, |view, _| {
+                view.transcript_list
+                    .bounds_for_item(item_anchor)
+                    .map(|b| b.size.height)
+            })
+            .expect("anchor row measured");
+        let partial_offset = (orig_height - px(10.)).max(px(80.));
+        meeting.update_in(visual, |view, _, cx| {
+            view.transcript_list.scroll_to(gpui::ListOffset {
+                item_ix: item_anchor,
+                offset_in_item: partial_offset,
+            });
+            cx.notify();
+        });
+        kit::dialog_gate::draw(visual);
+        assert_eq!(
+            meeting.read_with(visual, |view, _| view.transcript_list.logical_scroll_top()),
+            gpui::ListOffset {
+                item_ix: item_anchor,
+                offset_in_item: partial_offset,
+            }
+        );
+
+        // A compact saved translation arrives externally and reloads the meeting.
+        let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
+        updated.translations.insert(
+            "fr".into(),
+            TranscriptTranslation {
+                target_lang: "fr".into(),
+                provider: "fixture".into(),
+                destination: None,
+                model: None,
+                translated_at: broscribe_core::schema::now(),
+                source_fingerprint: broscribe_core::translation::source_fingerprint(&updated),
+                segments: updated
+                    .segments
+                    .iter()
+                    .map(|s| TranslatedSegment {
+                        segment_id: s.id,
+                        track: s.track.clone(),
+                        start: s.start,
+                        end: s.end,
+                        source_text_sha256: sha256_hex(s.text.as_bytes()),
+                        text: "Court.".into(),
+                    })
+                    .collect(),
+            },
+        );
+        lib.write(|tx| tx.save_meeting(&updated)).unwrap();
+        meeting.update_in(visual, |view, w, cx| view.reload(w, cx));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+
+        meeting.update_in(visual, |view, w, _| {
+            assert!(view.translation.active());
+            assert!(
+                view.transcript_rows[anchor_row].is_focused(w),
+                "focused row must stay focused after translation reload"
+            );
+            assert!(
+                view.transcript_list.bounds_for_item(item_0).is_none(),
+                "off-screen row 0 must drop its stale pre-translation measurement"
+            );
+            let new_height = view
+                .transcript_list
+                .bounds_for_item(item_anchor)
+                .expect("anchor row re-measured")
+                .size
+                .height;
+            assert!(
+                new_height < partial_offset,
+                "compact translation ({new_height:?}) should be shorter than partial offset ({partial_offset:?})"
+            );
+            let top = view.transcript_list.logical_scroll_top();
+            assert_eq!(top.item_ix, item_anchor, "scroll anchor item must be preserved");
+            assert!(
+                top.offset_in_item <= new_height,
+                "shrinking anchor offset ({:?}) must clamp to new row height ({:?})",
+                top.offset_in_item,
+                new_height
+            );
+        });
+
+        // An unchanged reload must not clear existing measured bounds.
+        meeting.update_in(visual, |view, w, cx| view.reload(w, cx));
+        visual.run_until_parked();
+        assert!(
+            meeting.read_with(visual, |view, _| view
+                .transcript_list
+                .bounds_for_item(item_anchor)
+                .is_some()),
+            "unchanged reload must not invalidate transcript row measurements"
+        );
     }
 }
