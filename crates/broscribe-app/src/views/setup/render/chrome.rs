@@ -489,6 +489,7 @@ impl SetupAssistant {
             _ if self.discard.is_some() => Key::SetupFrameAnswerDiscard,
             _ if self.saving() => Key::SetupFrameSaving,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameAnswerSystem,
+            Step::Permissions if self.capture.is_some() => Key::SetupFrameFinishAction,
             Step::Permissions => Key::SetupFrameAccessRequired,
             Step::Models => Key::SetupFrameCheckModel,
             Step::AudioCheck => Key::SetupFrameWaitAudio,

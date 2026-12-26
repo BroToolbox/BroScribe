@@ -688,13 +688,13 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
     }
 
     let lib = ctx.create_library(&config)?;
-    let name = me_name(&lib, &config, a.name.as_deref())?;
+    let name = if a.expected.as_deref().is_some_and(|e| e.self_id.is_some()) {
+        admit_me_name(a.name.as_deref())?.map(str::to_owned)
+    } else {
+        me_name(&lib, &config, a.name.as_deref())?
+    };
     let name = name.as_deref();
-    let expect =
-        (a.expected_name.is_some() || a.expected_emails.is_some()).then_some(MeExpectation {
-            name: a.expected_name.as_deref(),
-            emails: a.expected_emails.as_deref(),
-        });
+    let expect = a.expected.as_deref().map(MeExpectation::from_args);
     if let (Some(from), Some(speaker)) = (a.from.as_deref(), a.speaker.as_deref()) {
         return voice_from_meeting(
             ctx,

@@ -5,7 +5,10 @@
 //! the saved library under the config lock before writing, then stops and
 //! restarts a previously running agent and verifies it opened the new root.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use broscribe_core::config::Config;
@@ -16,6 +19,7 @@ use broscribe_ipc::{AgentPing, Call, IpcError};
 use broscribe_platform::shell::HandoffRequest;
 use broscribe_platform::{
     AgentInstanceProbe, AgentServiceStatus, Autostart, InstanceChannel, ProcessProbe,
+    plain_verbatim,
 };
 use serde_json::Value;
 
@@ -23,7 +27,110 @@ use crate::ipc::{ANSWER_TIMEOUT, CallError, Client, Endpoint};
 
 const POLL: Duration = Duration::from_millis(250);
 const EXIT_POLL: Duration = Duration::from_millis(50);
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+const PHASE_PRE_COMMIT: u8 = 0;
+const PHASE_COMMITTING: u8 = 1;
+const PHASE_CANCELLED: u8 = 2;
+const PHASE_WITHDRAWN: u8 = 3;
+
+/// Atomic gate making pre-commit cancellation or readiness withdrawal
+/// mutually exclusive with committing `config.toml` and restarting the agent.
+#[derive(Clone, Debug)]
+pub struct SwitchPhaseGate(Arc<AtomicU8>);
+
+impl Default for SwitchPhaseGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SwitchPhaseGate {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(PHASE_PRE_COMMIT)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_committing_for_test() -> Self {
+        Self(Arc::new(AtomicU8::new(PHASE_COMMITTING)))
+    }
+
+    pub fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == PHASE_COMMITTING
+    }
+
+    /// Cancels the switch if it has not yet entered commit. Returns `false`
+    /// once commit has started.
+    pub fn try_cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            PHASE_PRE_COMMIT,
+            PHASE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(PHASE_CANCELLED) => true,
+            Err(PHASE_WITHDRAWN) => self
+                .0
+                .compare_exchange(
+                    PHASE_WITHDRAWN,
+                    PHASE_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Withdraws the in-flight attempt before commit so the caller can return
+    /// to `Waiting` while new local activity or drafts finish. Returns `false`
+    /// once commit has started (or if already cancelled).
+    pub fn try_withdraw(&self) -> bool {
+        match self.0.compare_exchange(
+            PHASE_PRE_COMMIT,
+            PHASE_WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(PHASE_WITHDRAWN) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn check_pre_commit(&self) -> std::result::Result<(), SwitchError> {
+        match self.0.load(Ordering::Acquire) {
+            PHASE_CANCELLED => Err(SwitchError::cancelled(Error::Service {
+                code: "cancelled",
+                message: "library switch cancelled".into(),
+            })),
+            PHASE_WITHDRAWN => Err(SwitchError::withdrawn(Error::LibraryBusy(
+                "library switch paused while local work finishes".into(),
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn enter_commit(&self) -> std::result::Result<(), SwitchError> {
+        match self.0.compare_exchange(
+            PHASE_PRE_COMMIT,
+            PHASE_COMMITTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(PHASE_CANCELLED) => Err(SwitchError::cancelled(Error::Service {
+                code: "cancelled",
+                message: "library switch cancelled".into(),
+            })),
+            Err(PHASE_WITHDRAWN) => Err(SwitchError::withdrawn(Error::LibraryBusy(
+                "library switch paused while local work finishes".into(),
+            ))),
+            Err(_) => Ok(()),
+        }
+    }
+}
 
 /// Platform capabilities used to coordinate a library switch with the agent.
 pub struct SwitchDeps<'a> {
@@ -47,6 +154,9 @@ pub struct SwitchRequest<'a> {
     /// app's switch-readiness handoff (CLI path). The initiating UI passes
     /// `None` so it never waits on its own handoff.
     pub coordinate_app: Option<&'a dyn InstanceChannel>,
+    /// Optional atomic phase gate shared with the UI to fence pre-commit
+    /// cancel/withdrawal against commit entry.
+    pub phase_gate: Option<SwitchPhaseGate>,
 }
 
 /// Result of a completed library switch (before any UI relaunch/handoff).
@@ -58,28 +168,85 @@ pub struct SwitchOutcome {
     pub had_app: bool,
 }
 
+/// Classification of a library-switch failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchErrorKind {
+    /// Pre-commit busy/admission timeout (agent busy, queued/deferred jobs,
+    /// standalone job lease, startup lock busy, or acquisition timeout).
+    RetryableBusy,
+    /// Cancelled before commit; `config.toml` is unchanged.
+    Cancelled,
+    /// Withdrawn before commit because local UI readiness became busy.
+    Withdrawn,
+    /// Non-retryable pre-commit refusal (e.g., saved library changed,
+    /// mismatched agent root, agent not installed, invalid folder).
+    Refused,
+    /// `config.toml` was published (including a post-rename `sync_dir` error)
+    /// or a post-commit agent stop/start/verification step failed.
+    PartialAfterCommit,
+}
+
 /// Failure during a library switch, distinguishing partial outcomes where
 /// `config.toml` already points to the new library.
 #[derive(Debug)]
 pub struct SwitchError {
     pub error: Error,
     pub config_saved: bool,
+    pub kind: SwitchErrorKind,
 }
 
 impl SwitchError {
-    fn before_commit(error: Error) -> Self {
+    pub fn retryable_busy(error: Error) -> Self {
         Self {
             error,
             config_saved: false,
+            kind: SwitchErrorKind::RetryableBusy,
         }
     }
 
-    fn after_commit(error: Error) -> Self {
+    pub fn cancelled(error: Error) -> Self {
+        Self {
+            error,
+            config_saved: false,
+            kind: SwitchErrorKind::Cancelled,
+        }
+    }
+
+    pub fn withdrawn(error: Error) -> Self {
+        Self {
+            error,
+            config_saved: false,
+            kind: SwitchErrorKind::Withdrawn,
+        }
+    }
+
+    pub fn refused(error: Error) -> Self {
+        Self {
+            error,
+            config_saved: false,
+            kind: SwitchErrorKind::Refused,
+        }
+    }
+
+    pub fn after_commit(error: Error) -> Self {
         Self {
             error,
             config_saved: true,
+            kind: SwitchErrorKind::PartialAfterCommit,
         }
     }
+}
+
+fn check_external_cancel(
+    check_cancelled: &mut dyn FnMut() -> Result<()>,
+) -> std::result::Result<(), SwitchError> {
+    check_cancelled().map_err(|err| {
+        if err.code() == "cancelled" {
+            SwitchError::cancelled(err)
+        } else {
+            SwitchError::refused(err)
+        }
+    })
 }
 
 /// Coordinates a library switch with the running (or absent) recording agent
@@ -93,27 +260,31 @@ pub fn switch_library(
 ) -> std::result::Result<SwitchOutcome, SwitchError> {
     let data = request.data_dir;
     let old = request.old_library;
+    let gate = request.phase_gate.unwrap_or_default();
     let deadline = Instant::now() + request.timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let wait_error = || {
-        Error::LibraryBusy("the app or agent did not become idle before the switch timeout".into())
+        Error::LibraryBusy(
+            "the app or BroScribe Agent did not become idle before the switch timeout".into(),
+        )
     };
 
-    let (held, app_lock, startup, had_app) = loop {
-        check_cancelled().map_err(SwitchError::before_commit)?;
-        if remaining().is_zero() {
-            return Err(SwitchError::before_commit(wait_error()));
+    let (held, held_pid, app_lock, startup, had_app) = loop {
+        gate.check_pre_commit()?;
+        check_external_cancel(check_cancelled)?;
+        let budget = remaining();
+        if budget.is_zero() {
+            return Err(SwitchError::retryable_busy(wait_error()));
         }
         let (app_lock, had_app) = if let Some(channel) = request.coordinate_app {
-            let app_lock =
-                AppInstanceLock::try_acquire(data).map_err(SwitchError::before_commit)?;
+            let app_lock = AppInstanceLock::try_acquire(data).map_err(SwitchError::refused)?;
             if app_lock.is_none() {
                 match channel
                     .request(
                         HandoffRequest::LibrarySwitchStatus,
-                        remaining().min(Duration::from_secs(2)),
+                        budget.min(Duration::from_secs(2)),
                     )
-                    .map_err(SwitchError::before_commit)?
+                    .map_err(SwitchError::refused)?
                     .as_str()
                 {
                     "ready" => {}
@@ -122,7 +293,7 @@ pub fn switch_library(
                         continue;
                     }
                     _ => {
-                        return Err(SwitchError::before_commit(Error::Unsupported(
+                        return Err(SwitchError::refused(Error::Unsupported(
                             "the running app does not support library switching from the CLI"
                                 .into(),
                         )));
@@ -136,37 +307,51 @@ pub fn switch_library(
         };
 
         let mut held = connect_daemon(data, remaining().min(Duration::from_secs(2)))
-            .map_err(SwitchError::before_commit)?;
+            .map_err(SwitchError::refused)?;
+        let mut held_pid = None;
         let mut startup = None;
         if let Some(client) = &mut held {
             let state = client
                 .call(Call::Status)
                 .map_err(call_error)
-                .map_err(SwitchError::before_commit)?;
+                .map_err(SwitchError::refused)?;
             let busy = library_switch_busy(&state);
             let service = deps
                 .autostart
                 .agent_status()
-                .map_err(SwitchError::before_commit)?;
+                .map_err(SwitchError::refused)?;
             if busy || service == AgentServiceStatus::NotInstalled {
                 if !busy {
-                    return Err(SwitchError::before_commit(Error::Unsupported(
-                        "install BroScribe Agent before switching a manually launched agent".into(),
+                    return Err(SwitchError::refused(Error::Unsupported(
+                        "install BroScribe Agent before switching a manually launched BroScribe Agent"
+                            .into(),
                     )));
                 }
                 std::thread::sleep(POLL.min(remaining()));
                 continue;
             }
             let agent_library = state["library"].as_str().ok_or_else(|| {
-                SwitchError::before_commit(Error::Internal(
-                    "agent did not report its library".into(),
+                SwitchError::refused(Error::Internal(
+                    "BroScribe Agent did not report its library".into(),
                 ))
             })?;
-            if Path::new(agent_library).canonicalize().ok() != old.canonicalize().ok() {
-                return Err(SwitchError::before_commit(Error::InvalidInput(
-                    "the running agent uses a different library than this profile".into(),
+            let agent_root = Path::new(agent_library)
+                .canonicalize()
+                .map_err(|e| SwitchError::refused(Error::io_at(Path::new(agent_library), e)))?;
+            let expected_root = old
+                .canonicalize()
+                .map_err(|e| SwitchError::refused(Error::io_at(old, e)))?;
+            if agent_root != expected_root {
+                return Err(SwitchError::refused(Error::InvalidInput(
+                    "the running BroScribe Agent uses a different library than this profile".into(),
                 )));
             }
+            let acquire_budget = remaining();
+            if acquire_budget.is_zero() {
+                return Err(SwitchError::retryable_busy(wait_error()));
+            }
+            // Acquisition may wait for the 5 s library lock and dictation teardown.
+            client.set_timeout(acquire_budget.min(ACQUIRE_TIMEOUT));
             match client.call(Call::LibrarySwitchAcquire) {
                 Ok(_) => {}
                 Err(CallError::Remote(e))
@@ -175,35 +360,67 @@ pub fn switch_library(
                         IpcError::RECORDING_ACTIVE
                             | IpcError::BUSY
                             | IpcError::INSTALLING
-                            | "installing"
                             | "dictation_busy"
                     ) =>
                 {
+                    drop(held);
                     std::thread::sleep(POLL.min(remaining()));
                     continue;
                 }
-                Err(e) => return Err(SwitchError::before_commit(call_error(e))),
+                Err(CallError::NotSent(e))
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    // Dropping the connection releases any connection-bound lease.
+                    drop(held);
+                    if remaining().is_zero() {
+                        return Err(SwitchError::retryable_busy(wait_error()));
+                    }
+                    std::thread::sleep(POLL.min(remaining()));
+                    continue;
+                }
+                Err(CallError::Uncertain { .. }) => {
+                    drop(held);
+                    if remaining().is_zero() {
+                        return Err(SwitchError::retryable_busy(wait_error()));
+                    }
+                    std::thread::sleep(POLL.min(remaining()));
+                    continue;
+                }
+                Err(e) => return Err(SwitchError::refused(call_error(e))),
             }
+            let status_budget = remaining();
+            if status_budget.is_zero() {
+                return Err(SwitchError::retryable_busy(wait_error()));
+            }
+            client.set_timeout(status_budget.min(ANSWER_TIMEOUT));
             let after = client
                 .call(Call::Status)
                 .map_err(call_error)
-                .map_err(SwitchError::before_commit)?;
+                .map_err(SwitchError::refused)?;
             if jobs_busy(&after) {
                 drop(held);
                 std::thread::sleep(POLL.min(remaining()));
                 continue;
             }
+            let ping_budget = remaining();
+            if ping_budget.is_zero() {
+                return Err(SwitchError::retryable_busy(wait_error()));
+            }
+            client.set_timeout(ping_budget.min(ANSWER_TIMEOUT));
+            held_pid = Some(ping_pid(client).map_err(SwitchError::refused)?);
         } else {
             startup = Some(loop {
-                check_cancelled().map_err(SwitchError::before_commit)?;
+                gate.check_pre_commit()?;
+                check_external_cancel(check_cancelled)?;
                 if remaining().is_zero() {
-                    return Err(SwitchError::before_commit(Error::Service {
+                    return Err(SwitchError::retryable_busy(Error::Service {
                         code: IpcError::BUSY,
-                        message: "timed out waiting for the profile's agent startup lock".into(),
+                        message: "timed out waiting for the profile's BroScribe Agent startup lock"
+                            .into(),
                     }));
                 }
                 if let Some(guard) =
-                    DaemonStartupLock::try_acquire(data).map_err(SwitchError::before_commit)?
+                    DaemonStartupLock::try_acquire(data).map_err(SwitchError::refused)?
                 {
                     break guard;
                 }
@@ -213,19 +430,19 @@ pub fn switch_library(
                 .agent_instance
                 .is_held(data)
                 .map_err(|e| Error::io("checking the BroScribe Agent instance lock", e))
-                .map_err(SwitchError::before_commit)?
+                .map_err(SwitchError::refused)?
             {
-                return Err(SwitchError::before_commit(Error::Service {
+                return Err(SwitchError::refused(Error::Service {
                     code: "agent_unreachable",
-                    message: "an agent holds this profile's instance lock without a reachable endpoint; the library folder was not changed".into(),
+                    message: "a BroScribe Agent holds this profile's instance lock without a reachable endpoint; the library folder was not changed".into(),
                 }));
             }
         }
         // Also include jobs leased by a standalone worker.
-        if let Some(queue) = Queue::open_existing(old).map_err(SwitchError::before_commit)?
+        if let Some(queue) = Queue::open_existing(old).map_err(SwitchError::refused)?
             && queue
                 .snapshot()
-                .map_err(SwitchError::before_commit)?
+                .map_err(SwitchError::refused)?
                 .jobs
                 .iter()
                 .any(|job| queue.is_held(job, deps.process))
@@ -235,37 +452,69 @@ pub fn switch_library(
             std::thread::sleep(POLL.min(remaining()));
             continue;
         }
-        break (held, app_lock, startup, had_app);
+        break (held, held_pid, app_lock, startup, had_app);
     };
 
-    let new = open_target(request.target).map_err(SwitchError::before_commit)?;
+    gate.check_pre_commit()?;
+    check_external_cancel(check_cancelled)?;
+    if remaining().is_zero() {
+        return Err(SwitchError::retryable_busy(wait_error()));
+    }
+    let new = open_target(request.target).map_err(SwitchError::refused)?;
     let new_path = new
         .root()
         .canonicalize()
         .map_err(|e| Error::io_at(new.root(), e))
-        .map_err(SwitchError::before_commit)?;
-    let (saved_config, ()) = Config::update(data, |fresh| {
+        .map_err(SwitchError::refused)?;
+    let saved_path = plain_verbatim(&new_path);
+
+    let mut gate_error = None;
+    let update_result = Config::update_tracked(data, |fresh| {
         check_cancelled()?;
         if fresh.library.as_deref() != request.expected_saved_library {
             return Err(Error::LibraryBusy(
                 "the saved library changed while waiting".into(),
             ));
         }
-        fresh.library = Some(new_path.clone());
+        if let Err(err) = gate.enter_commit() {
+            gate_error = Some(err);
+            return Err(Error::Service {
+                code: "cancelled",
+                message: "library switch cancelled".into(),
+            });
+        }
+        fresh.library = Some(saved_path.clone());
         Ok(())
-    })
-    .map_err(SwitchError::before_commit)?;
+    });
+    let (saved_config, sync_err) = match update_result {
+        Ok((cfg, (), sync_err)) => (cfg, sync_err),
+        Err(err) => {
+            if let Some(gate_err) = gate_error {
+                return Err(gate_err);
+            }
+            if err.code() == "cancelled" {
+                return Err(SwitchError::cancelled(err));
+            }
+            return Err(SwitchError::refused(err));
+        }
+    };
     drop(startup);
     drop(app_lock);
+    if let Some(sync_err) = sync_err {
+        return Err(SwitchError::after_commit(sync_err));
+    }
 
     let had_agent = held.is_some();
     if let Some(mut client) = held {
-        let pid = ping_pid(&mut client).map_err(SwitchError::after_commit)?;
-        client.set_timeout(
-            remaining()
-                .min(SHUTDOWN_TIMEOUT)
-                .max(Duration::from_secs(2)),
-        );
+        let pid = held_pid.expect("pid captured before commit");
+        let shutdown_budget = remaining();
+        if shutdown_budget.is_zero() {
+            return Err(SwitchError::after_commit(Error::LibraryBusy(
+                "library saved, but the previous BroScribe Agent did not stop before the timeout"
+                    .into(),
+            )));
+        }
+        client.set_timeout(shutdown_budget.min(SHUTDOWN_TIMEOUT));
         client
             .call(Call::Shutdown)
             .map_err(call_error)
@@ -273,32 +522,49 @@ pub fn switch_library(
         drop(client);
         if !wait_exit(deps.process, pid, remaining()) {
             return Err(SwitchError::after_commit(Error::LibraryBusy(
-                "library saved, but the previous agent did not stop before the timeout".into(),
+                "library saved, but the previous BroScribe Agent did not stop before the timeout"
+                    .into(),
             )));
         }
-        if connect_daemon(data, Duration::from_secs(1))
+        let probe_budget = remaining();
+        if probe_budget.is_zero() {
+            return Err(SwitchError::after_commit(Error::LibraryBusy(
+                "library saved, but BroScribe Agent did not open it before the timeout".into(),
+            )));
+        }
+        if connect_daemon(data, probe_budget.min(Duration::from_secs(1)))
             .map_err(SwitchError::after_commit)?
             .is_none()
         {
             deps.autostart.start().map_err(SwitchError::after_commit)?;
         }
-        while !optional_status(data, remaining().min(ANSWER_TIMEOUT))
-            .map_err(SwitchError::after_commit)?
-            .and_then(|state| state["library"].as_str().map(PathBuf::from))
-            .and_then(|path| path.canonicalize().ok())
-            .is_some_and(|path| path == new_path)
-        {
-            if remaining().is_zero() {
+        loop {
+            let status_budget = remaining();
+            if status_budget.is_zero() {
                 return Err(SwitchError::after_commit(Error::LibraryBusy(
                     "library saved, but BroScribe Agent did not open it before the timeout".into(),
                 )));
             }
-            std::thread::sleep(POLL.min(remaining()));
+            if optional_status(data, status_budget.min(ANSWER_TIMEOUT))
+                .map_err(SwitchError::after_commit)?
+                .and_then(|state| state["library"].as_str().map(PathBuf::from))
+                .and_then(|path| path.canonicalize().ok())
+                .is_some_and(|path| path == new_path)
+            {
+                break;
+            }
+            let sleep_budget = remaining();
+            if sleep_budget.is_zero() {
+                return Err(SwitchError::after_commit(Error::LibraryBusy(
+                    "library saved, but BroScribe Agent did not open it before the timeout".into(),
+                )));
+            }
+            std::thread::sleep(POLL.min(sleep_budget));
         }
     }
 
     Ok(SwitchOutcome {
-        library_folder: new_path,
+        library_folder: saved_path,
         config: saved_config.into_effective(data),
         agent_switched: had_agent,
         had_app,
@@ -317,8 +583,10 @@ fn ping_pid(client: &mut Client) -> Result<u32> {
 }
 
 fn optional_status(data_dir: &Path, timeout: Duration) -> Result<Option<Value>> {
-    let Some(mut client) = connect_daemon(data_dir, timeout.max(Duration::from_millis(100)))?
-    else {
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let Some(mut client) = connect_daemon(data_dir, timeout)? else {
         return Ok(None);
     };
     match client.call(Call::Status) {
@@ -419,6 +687,26 @@ pub mod test_support {
         calls: Arc<Mutex<Vec<String>>>,
         alive: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
+        spawn_fake_switch_agent_with_busy(
+            data_dir,
+            library,
+            pid,
+            Arc::new(AtomicUsize::new(usize::from(busy_once))),
+            calls,
+            alive,
+        )
+    }
+
+    /// Like [`spawn_fake_switch_agent`], with a shared atomic counter of how
+    /// many `LibrarySwitchAcquire` calls return `BUSY` before succeeding.
+    pub fn spawn_fake_switch_agent_with_busy(
+        data_dir: PathBuf,
+        library: PathBuf,
+        pid: u32,
+        remaining_busy: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+        alive: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
         let ready = Arc::new(AtomicBool::new(false));
         let ready_bg = Arc::clone(&ready);
         let handle = std::thread::spawn(move || {
@@ -429,7 +717,6 @@ pub mod test_support {
             rt.block_on(async move {
                 let mut listener = Listener::bind(&data_dir).unwrap();
                 ready_bg.store(true, Ordering::Release);
-                let remaining_busy = Arc::new(AtomicUsize::new(usize::from(busy_once)));
                 let stopping = Arc::new(AtomicBool::new(false));
                 loop {
                     if stopping.load(Ordering::Acquire) {
@@ -624,8 +911,9 @@ mod tests {
                 old_library: old.root(),
                 expected_saved_library: Some(old.root()),
                 target: &new_dir,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_secs(15),
                 coordinate_app: None,
+                phase_gate: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -637,12 +925,10 @@ mod tests {
         )
         .unwrap();
 
+        let expected_saved = plain_verbatim(&new_dir.canonicalize().unwrap());
         assert!(outcome.agent_switched);
-        assert_eq!(outcome.library_folder, new_dir.canonicalize().unwrap());
-        assert_eq!(
-            Config::load(&data).unwrap().library,
-            Some(new_dir.canonicalize().unwrap())
-        );
+        assert_eq!(outcome.library_folder, expected_saved);
+        assert_eq!(Config::load(&data).unwrap().library, Some(expected_saved));
         let seen = calls.lock().unwrap().clone();
         assert!(seen.iter().any(|m| m == "library.switch_acquire"));
         assert!(seen.iter().any(|m| m == "daemon.stop"));
@@ -697,8 +983,9 @@ mod tests {
                 old_library: old.root(),
                 expected_saved_library: Some(old.root()),
                 target: &new_dir,
-                timeout: Duration::from_secs(3),
+                timeout: Duration::from_secs(15),
                 coordinate_app: None,
+                phase_gate: None,
             },
             SwitchDeps {
                 autostart: &autostart,
@@ -711,15 +998,112 @@ mod tests {
         .unwrap_err();
 
         assert!(err.config_saved);
+        assert_eq!(err.kind, SwitchErrorKind::PartialAfterCommit);
         assert_eq!(
             Config::load(&data).unwrap().library,
-            Some(new_dir.canonicalize().unwrap())
+            Some(plain_verbatim(&new_dir.canonicalize().unwrap()))
         );
         old_agent.join().unwrap();
     }
 
     #[test]
-    fn cancel_before_commit_leaves_saved_library_unchanged() {
+    fn cancel_mid_wait_leaves_saved_library_unchanged_and_never_stops_agent() {
+        use super::test_support::spawn_fake_switch_agent_with_busy;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let old = Library::open(dir.path().join("lib-a")).unwrap();
+        let new_dir = dir.path().join("lib-b");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        Config::update(&data, |c| {
+            c.library = Some(old.root().to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let busy = Arc::new(AtomicUsize::new(usize::MAX));
+        let agent = spawn_fake_switch_agent_with_busy(
+            data.clone(),
+            old.root().to_path_buf(),
+            44_001,
+            Arc::clone(&busy),
+            Arc::clone(&calls),
+            Arc::clone(&alive),
+        );
+
+        let gate = SwitchPhaseGate::new();
+        let cancel_gate = gate.clone();
+        let calls_watch = Arc::clone(&calls);
+        let canceller = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if calls_watch
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m == "library.switch_acquire")
+                {
+                    assert!(cancel_gate.try_cancel());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let autostart = ScriptedAutostart {
+            status: AgentServiceStatus::Running,
+            on_start: Arc::new(|| Ok(())),
+        };
+        let instance = FakeAgentInstanceProbe::default();
+        let process = AtomicProbe {
+            pid: 44_001,
+            alive: Arc::clone(&alive),
+        };
+        let err = switch_library(
+            SwitchRequest {
+                data_dir: &data,
+                old_library: old.root(),
+                expected_saved_library: Some(old.root()),
+                target: &new_dir,
+                timeout: Duration::from_secs(15),
+                coordinate_app: None,
+                phase_gate: Some(gate),
+            },
+            SwitchDeps {
+                autostart: &autostart,
+                agent_instance: &instance,
+                process: &process,
+            },
+            &mut || Ok(()),
+            &mut |p| Library::open(p),
+        )
+        .unwrap_err();
+        canceller.join().unwrap();
+
+        assert!(!err.config_saved);
+        assert_eq!(err.kind, SwitchErrorKind::Cancelled);
+        assert_eq!(err.error.code(), "cancelled");
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(old.root().to_path_buf())
+        );
+        let seen = calls.lock().unwrap().clone();
+        assert!(seen.iter().any(|m| m == "library.switch_acquire"));
+        assert!(!seen.iter().any(|m| m == "daemon.stop"));
+
+        if let Some(mut client) = connect_daemon(&data, Duration::from_secs(1)).unwrap() {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent.join().unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dir_sync_error_after_config_rename_reports_partial_after_commit() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -735,35 +1119,123 @@ mod tests {
         let autostart = FakeAutostart::default();
         let instance = FakeAgentInstanceProbe::default();
         let process = FakeProcessProbe::new(1);
+        broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::config::CONFIG_FILE));
         let err = switch_library(
             SwitchRequest {
                 data_dir: &data,
                 old_library: old.root(),
                 expected_saved_library: Some(old.root()),
                 target: &new_dir,
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(15),
                 coordinate_app: None,
+                phase_gate: None,
             },
             SwitchDeps {
                 autostart: &autostart,
                 agent_instance: &instance,
                 process: &process,
             },
-            &mut || {
-                Err(Error::Service {
-                    code: "cancelled",
-                    message: "cancelled".into(),
-                })
-            },
+            &mut || Ok(()),
             &mut |p| Library::open(p),
         )
         .unwrap_err();
 
-        assert!(!err.config_saved);
-        assert_eq!(err.error.code(), "cancelled");
+        assert!(err.config_saved);
+        assert_eq!(err.kind, SwitchErrorKind::PartialAfterCommit);
         assert_eq!(
             Config::load(&data).unwrap().library,
-            Some(old.root().to_path_buf())
+            Some(plain_verbatim(&new_dir.canonicalize().unwrap()))
         );
+    }
+
+    #[test]
+    fn admission_timeout_is_retryable_while_saved_library_changed_is_refused() {
+        use super::test_support::spawn_fake_switch_agent_with_busy;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let old = Library::open(dir.path().join("lib-a")).unwrap();
+        let new_dir = dir.path().join("lib-b");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        Config::update(&data, |c| {
+            c.library = Some(old.root().to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let busy = Arc::new(AtomicUsize::new(usize::MAX));
+        let agent = spawn_fake_switch_agent_with_busy(
+            data.clone(),
+            old.root().to_path_buf(),
+            45_001,
+            Arc::clone(&busy),
+            Arc::clone(&calls),
+            Arc::clone(&alive),
+        );
+        let autostart = ScriptedAutostart {
+            status: AgentServiceStatus::Running,
+            on_start: Arc::new(|| Ok(())),
+        };
+        let instance = FakeAgentInstanceProbe::default();
+        let process = AtomicProbe {
+            pid: 45_001,
+            alive: Arc::clone(&alive),
+        };
+
+        let timeout_err = switch_library(
+            SwitchRequest {
+                data_dir: &data,
+                old_library: old.root(),
+                expected_saved_library: Some(old.root()),
+                target: &new_dir,
+                timeout: Duration::from_millis(350),
+                coordinate_app: None,
+                phase_gate: None,
+            },
+            SwitchDeps {
+                autostart: &autostart,
+                agent_instance: &instance,
+                process: &process,
+            },
+            &mut || Ok(()),
+            &mut |p| Library::open(p),
+        )
+        .unwrap_err();
+        assert!(!timeout_err.config_saved);
+        assert_eq!(timeout_err.kind, SwitchErrorKind::RetryableBusy);
+
+        if let Some(mut client) = connect_daemon(&data, Duration::from_secs(1)).unwrap() {
+            let _ = client.call(Call::Shutdown);
+        }
+        agent.join().unwrap();
+
+        // A changed saved library under the config lock is non-retryable Refused.
+        let other = dir.path().join("lib-c");
+        std::fs::create_dir_all(&other).unwrap();
+        let refused_err = switch_library(
+            SwitchRequest {
+                data_dir: &data,
+                old_library: old.root(),
+                expected_saved_library: Some(&other),
+                target: &new_dir,
+                timeout: Duration::from_secs(15),
+                coordinate_app: None,
+                phase_gate: None,
+            },
+            SwitchDeps {
+                autostart: &FakeAutostart::default(),
+                agent_instance: &FakeAgentInstanceProbe::default(),
+                process: &FakeProcessProbe::new(1),
+            },
+            &mut || Ok(()),
+            &mut |p| Library::open(p),
+        )
+        .unwrap_err();
+        assert!(!refused_err.config_saved);
+        assert_eq!(refused_err.kind, SwitchErrorKind::Refused);
     }
 }

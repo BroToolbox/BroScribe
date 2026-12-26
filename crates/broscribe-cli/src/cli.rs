@@ -3619,12 +3619,38 @@ pub(crate) struct VoiceArgs {
     /// [`IdentitySpec`], so they never appear in argv (the app's path).
     #[arg(long, conflicts_with_all = ["name", "emails"])]
     pub spec_stdin: bool,
-    /// Expected current name of an existing Me person when updating via stdin.
+    /// Optional baseline expectations on `Me` when updating via stdin.
     #[arg(skip)]
-    pub expected_name: Option<String>,
-    /// Expected current e-mail addresses of an existing Me person when updating via stdin.
-    #[arg(skip)]
-    pub expected_emails: Option<Vec<String>>,
+    pub expected: Option<Box<MeExpectedArgs>>,
+}
+
+/// Optional baseline expectations on `Me` carried by `--spec-stdin` so Setup
+/// edits fail closed (`stale_person`) if People changed `Me` concurrently.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MeExpectedArgs {
+    pub self_id: Option<String>,
+    pub absent: bool,
+    pub name: Option<String>,
+    pub emails: Option<Vec<String>>,
+}
+
+impl MeExpectedArgs {
+    pub(crate) fn from_spec(
+        self_id: Option<String>,
+        absent: Option<bool>,
+        name: Option<String>,
+        emails: Option<Vec<String>>,
+    ) -> Option<Box<Self>> {
+        let absent = absent == Some(true);
+        (self_id.is_some() || absent || name.is_some() || emails.is_some()).then(|| {
+            Box::new(Self {
+                self_id,
+                absent,
+                name,
+                emails,
+            })
+        })
+    }
 }
 
 /// `setup voice --spec-stdin` input: who "Me" is.
@@ -3643,6 +3669,12 @@ pub(crate) struct IdentitySpec {
     /// Expected current e-mails of an existing Me person before adding to them.
     #[serde(default)]
     pub expected_emails: Option<Vec<String>>,
+    /// Expected ID of an existing Me person.
+    #[serde(default)]
+    pub expected_self_id: Option<String>,
+    /// When `Some(true)`, requires no Me person to exist yet.
+    #[serde(default)]
+    pub expected_absent: Option<bool>,
 }
 
 /// `setup --spec-stdin` input: who "Me" is and the contacts file to seed
@@ -3664,6 +3696,12 @@ pub(crate) struct SetupSpec {
     /// Expected current e-mails of an existing Me person before adding to them.
     #[serde(default)]
     pub expected_emails: Option<Vec<String>>,
+    /// Expected ID of an existing Me person.
+    #[serde(default)]
+    pub expected_self_id: Option<String>,
+    /// When `Some(true)`, requires no Me person to exist yet.
+    #[serde(default)]
+    pub expected_absent: Option<bool>,
     /// As `--people-file`.
     #[serde(default)]
     pub people_file: Option<PathBuf>,
@@ -3738,12 +3776,9 @@ pub(crate) struct SetupArgs {
         requires = "non_interactive"
     )]
     pub spec_stdin: bool,
-    /// Expected current name of an existing Me person when updating via stdin.
+    /// Optional baseline expectations on `Me` when updating via stdin.
     #[arg(skip)]
-    pub expected_name: Option<String>,
-    /// Expected current e-mails of an existing Me person when updating via stdin.
-    #[arg(skip)]
-    pub expected_emails: Option<Vec<String>>,
+    pub expected: Option<Box<MeExpectedArgs>>,
     /// Model profile.
     #[arg(long)]
     pub profile: Option<String>,

@@ -212,6 +212,13 @@ impl Shell {
             return;
         }
         let library_switch = ui::settings_window::hold_library_switch_for_quit(cx);
+        if library_switch.is_none() && ui::settings_window::library_switch_blocks_quit(cx) {
+            let _ = ui::settings_window::prepare_to_quit(
+                |_, cx| cx.defer(|cx| cx.dispatch_action(&menu::QuitApp)),
+                cx,
+            );
+            return;
+        }
         if self.daemon.read(cx).panel.recording.is_none() && library_switch.is_none() {
             finish(cx);
             return;
@@ -2077,17 +2084,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn r70_quit_can_leave_the_switch_for_next_launch(cx: &mut TestAppContext) {
+    fn r70_quit_now_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Quit now", false);
     }
 
     #[gpui::test]
-    fn r70_quit_can_leave_the_switch_and_recording_running(cx: &mut TestAppContext) {
+    fn r70_quit_and_keep_recording_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Quit and keep recording", true);
     }
 
     #[gpui::test]
-    fn r70_quit_can_stop_the_recording_and_leave_the_switch_pending(cx: &mut TestAppContext) {
+    fn r70_quit_stop_and_save_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Stop and save, then quit", true);
     }
 

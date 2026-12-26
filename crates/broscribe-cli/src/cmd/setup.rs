@@ -435,10 +435,23 @@ fn add_emails(person: &mut Person, emails: &[String]) -> bool {
     changed
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MeExpectation<'a> {
+    pub self_id: Option<&'a str>,
+    pub absent: bool,
     pub name: Option<&'a str>,
     pub emails: Option<&'a [String]>,
+}
+
+impl<'a> MeExpectation<'a> {
+    pub(super) fn from_args(args: &'a crate::cli::MeExpectedArgs) -> Self {
+        Self {
+            self_id: args.self_id.as_deref(),
+            absent: args.absent,
+            name: args.name.as_deref(),
+            emails: args.emails.as_deref(),
+        }
+    }
 }
 
 fn emails_match(current: &[String], expected: &[String]) -> bool {
@@ -486,6 +499,14 @@ pub(super) fn upsert_me_checked(
     let lib = tx.library().clone();
     let mut found = lib.self_person()?;
     if let Some(expect) = expect {
+        if expect.absent && found.is_some() {
+            return Err(stale_me_error());
+        }
+        if let Some(expected_id) = expect.self_id
+            && found.as_ref().is_none_or(|p| p.id.as_str() != expected_id)
+        {
+            return Err(stale_me_error());
+        }
         if name.is_some()
             && let Some(expected_name) = expect.name
             && found.as_ref().is_none_or(|p| p.name != expected_name)
@@ -1169,12 +1190,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
 
     // 4. Your voice: the Me person.
     let mut self_present = false;
-    if name.is_some() || !a.emails.is_empty() {
-        let expect =
-            (a.expected_name.is_some() || a.expected_emails.is_some()).then_some(MeExpectation {
-                name: a.expected_name.as_deref(),
-                emails: a.expected_emails.as_deref(),
-            });
+    if name.is_some() || !a.emails.is_empty() || a.expected.is_some() {
+        let expect = a.expected.as_deref().map(MeExpectation::from_args);
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
@@ -1657,6 +1674,41 @@ mod seed_tests {
         assert_eq!(unchanged.name, "Jordan Current");
         assert_eq!(unchanged.emails, ["current@example.test"]);
 
+        // Expected absence rejects first enrollment when a Me person was created concurrently.
+        let err = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                Some("First User"),
+                &["first@example.test".into()],
+                Some(MeExpectation {
+                    absent: true,
+                    ..Default::default()
+                }),
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "stale_person");
+        assert_eq!(lib.self_person().unwrap().unwrap().name, "Jordan Current");
+
+        // Wrong expected_self_id rejects even when name and emails are untouched.
+        let err = ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(
+                tx,
+                index,
+                None,
+                &[],
+                Some(MeExpectation {
+                    self_id: Some("p-wrong-id"),
+                    ..Default::default()
+                }),
+                false,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "stale_person");
+
         // Conflicting name edit is rejected with stale_person without overwriting.
         let err = ops::with_index(&lib, |tx, index| {
             upsert_me_checked(
@@ -1665,8 +1717,9 @@ mod seed_tests {
                 Some("Jordan Setup"),
                 &[],
                 Some(MeExpectation {
+                    self_id: Some(me.id.as_str()),
                     name: Some("Jordan Stale"),
-                    emails: None,
+                    ..Default::default()
                 }),
                 false,
             )
@@ -1683,8 +1736,9 @@ mod seed_tests {
                 None,
                 &["added@example.test".into()],
                 Some(MeExpectation {
-                    name: None,
+                    self_id: Some(me.id.as_str()),
                     emails: Some(&["old@example.test".into()]),
+                    ..Default::default()
                 }),
                 false,
             )
@@ -1704,8 +1758,9 @@ mod seed_tests {
                 None,
                 &["added@example.test".into()],
                 Some(MeExpectation {
-                    name: None,
+                    self_id: Some(me.id.as_str()),
                     emails: Some(&["current@example.test".into()]),
+                    ..Default::default()
                 }),
                 false,
             )

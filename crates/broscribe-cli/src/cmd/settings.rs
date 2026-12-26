@@ -884,6 +884,7 @@ pub(super) fn switch_library(
             target: path,
             timeout: total,
             coordinate_app: Some(channel.as_ref()),
+            phase_gate: None,
         },
         SwitchDeps {
             autostart: ctx.deps.autostart.as_ref(),
@@ -895,7 +896,7 @@ pub(super) fn switch_library(
             Library::open(std::path::absolute(target).map_err(|e| Error::io_at(target, e))?)
         },
     )
-    .map_err(|err| err.error)?;
+    .map_err(cli_switch_error)?;
 
     if outcome.had_app {
         loop {
@@ -946,6 +947,36 @@ pub(super) fn switch_library(
         }),
         |out| writeln!(out, "Library folder: {}", outcome.library_folder.display()),
     )
+}
+
+fn cli_switch_error(
+    err: broscribe_platform_native::library_switch::SwitchError,
+) -> broscribe_core::Error {
+    use broscribe_core::Error;
+
+    if !err.config_saved {
+        return err.error;
+    }
+    let text = err.error.to_string();
+    if text.to_ascii_lowercase().contains("library saved") {
+        return err.error;
+    }
+    let code = err.error.code();
+    match err.error {
+        Error::Io { context, source } => Error::Io {
+            context: format!("library saved, but failed during {context}"),
+            source,
+        },
+        Error::LibraryBusy(message) => Error::LibraryBusy(format!("library saved, but {message}")),
+        Error::Service { code, message } => Error::Service {
+            code,
+            message: format!("library saved, but {message}"),
+        },
+        other => Error::Service {
+            code,
+            message: format!("library saved, but {other}"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1105,5 +1136,36 @@ mod tests {
             models_dir_bytes(&symlink_models, None, &mut || Ok(())).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn cli_switch_error_preserves_saved_context_and_error_code() {
+        use broscribe_platform_native::library_switch::SwitchError;
+
+        let io_err = cli_switch_error(SwitchError::after_commit(Error::io(
+            "syncing config folder",
+            std::io::Error::other("injected sync error"),
+        )));
+        assert_eq!(io_err.code(), "io");
+        assert!(io_err.to_string().contains("library saved"), "{io_err}");
+
+        let busy_err = cli_switch_error(SwitchError::after_commit(Error::LibraryBusy(
+            "agent did not stop".into(),
+        )));
+        assert_eq!(busy_err.code(), "library_busy");
+        assert!(busy_err.to_string().contains("library saved"), "{busy_err}");
+
+        let svc_err = cli_switch_error(SwitchError::after_commit(Error::Service {
+            code: "agent_unreachable",
+            message: "agent failed to restart".into(),
+        }));
+        assert_eq!(svc_err.code(), "agent_unreachable");
+        assert!(svc_err.to_string().contains("library saved"), "{svc_err}");
+
+        let pre_err = cli_switch_error(SwitchError::refused(Error::LibraryBusy(
+            "the saved library changed while waiting".into(),
+        )));
+        assert_eq!(pre_err.code(), "library_busy");
+        assert!(!pre_err.to_string().contains("library saved"), "{pre_err}");
     }
 }

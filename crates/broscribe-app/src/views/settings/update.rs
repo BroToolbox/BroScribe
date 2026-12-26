@@ -1467,6 +1467,8 @@ pub struct UpdateView {
     status_valid_since: Instant,
     _task: Option<Task<()>>,
     _progress: Option<Task<()>>,
+    #[cfg(test)]
+    on_quit_for_test: Option<std::rc::Rc<dyn Fn()>>,
 }
 
 impl UpdateView {
@@ -1505,6 +1507,8 @@ impl UpdateView {
             status_valid_since: Instant::now(),
             _task: None,
             _progress: None,
+            #[cfg(test)]
+            on_quit_for_test: None,
         };
         this.refresh(cx);
         this
@@ -2893,7 +2897,13 @@ impl UpdateView {
         {
             match restart {
                 Restart::Relaunch => cx.restart(),
-                Restart::QuitForRunner => cx.quit(),
+                Restart::QuitForRunner => {
+                    #[cfg(test)]
+                    if let Some(on_quit) = &self.on_quit_for_test {
+                        on_quit();
+                    }
+                    cx.quit();
+                }
             }
         }
     }
@@ -8144,6 +8154,13 @@ exec sleep 60
         let restarts = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = restarts.clone();
         let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen_quits = quits.clone();
+        view.update(cx, |this, _| {
+            this.on_quit_for_test = Some(std::rc::Rc::new(move || {
+                seen_quits.set(seen_quits.get() + 1);
+            }));
+        });
 
         // Start a recording and test both Restart::Relaunch and Restart::QuitForRunner.
         daemon.update(cx, |d, cx| {
@@ -8163,9 +8180,10 @@ exec sleep 60
                 this.trigger_restart(restart, cx);
             });
             assert_eq!(restarts.get(), 0);
+            assert_eq!(quits.get(), 0);
         }
 
-        // Verify the rendered Settings -> Updates button is disabled while recording.
+        // Verify the rendered Settings -> Updates buttons are disabled while recording.
         cx.update(crate::ui::theme::init);
         view.update(cx, |this, cx| {
             this.restart = Some(Restart::Relaunch);
@@ -8186,15 +8204,42 @@ exec sleep 60
         });
         crate::test_support::click_id(visual, "updates-restart");
         assert_eq!(restarts.get(), 0);
+        assert_eq!(quits.get(), 0);
 
-        // Once recording ends, Restart proceeds.
+        view.update(visual, |this, cx| {
+            this.restart = Some(Restart::QuitForRunner);
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let node = &tree.nodes[tree.find("updates-quit")];
+            assert!(
+                !node.actions.iter().any(|a| a == "Click"),
+                "updates-quit must be disabled while recording: {:?}",
+                node.actions
+            );
+        });
+        crate::test_support::click_id(visual, "updates-quit");
+        assert_eq!(restarts.get(), 0);
+        assert_eq!(quits.get(), 0);
+
+        // Once recording ends, Restart proceeds (and Quit proceeds when selected).
         daemon.update(visual, |d, cx| {
             d.panel.recording = None;
             cx.notify();
         });
         view.update(visual, |this, cx| {
+            this.restart = Some(Restart::Relaunch);
             this.trigger_restart(Restart::Relaunch, cx);
         });
         assert_eq!(restarts.get(), 1);
+        assert_eq!(quits.get(), 0);
+
+        view.update(visual, |this, cx| {
+            this.restart = Some(Restart::QuitForRunner);
+            this.trigger_restart(Restart::QuitForRunner, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(quits.get(), 1);
     }
 }

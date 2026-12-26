@@ -187,6 +187,10 @@ pub fn hold_library_switch_for_quit(cx: &mut App) -> Option<LibrarySwitchQuit> {
         .then_some(LibrarySwitchQuit(view))
 }
 
+pub(crate) fn library_switch_blocks_quit(cx: &App) -> bool {
+    host_settings_entity(cx).is_some_and(|view| view.read(cx).library_switch_blocks_leave())
+}
+
 pub fn show_calendar(
     state: &Entity<AppState>,
     deps: &SetupDeps,
