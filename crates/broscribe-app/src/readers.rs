@@ -929,7 +929,7 @@ impl AppReaders {
                     AttachRequest {
                         session_id: session_id.clone(),
                         told,
-                        cancel,
+                        cancel: cancel.clone(),
                     },
                     app_id.clone(),
                     *pid,
@@ -937,6 +937,9 @@ impl AppReaders {
                 ));
                 cx.spawn(async move |this, cx| {
                     let prepared = preparing.await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     this.update(cx, |this, cx| {
                         this.attached(start, (anchor, elapsed_s), prepared, cx)
                     })
@@ -2950,5 +2953,85 @@ mod tests {
                     >= w[0].1.call_observation.snapshot_started_at_ms
         }));
         assert_eq!(batches[0].1.call_observation.state, CallState::Active);
+    }
+
+    #[gpui::test]
+    async fn cancelled_preparation_never_tears_down_same_generation_replacement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TwoPhaseLink {
+            cancelled_failures: AtomicUsize,
+            live_attaches: AtomicUsize,
+            refusals: Mutex<Vec<StartRefused>>,
+        }
+        impl ReaderLink for TwoPhaseLink {
+            fn attach(
+                &self,
+                _session_id: &str,
+                told: u64,
+                cancel: &CancelToken,
+            ) -> std::result::Result<u64, AttachFailure> {
+                if cancel.is_cancelled() {
+                    self.cancelled_failures.fetch_add(1, Ordering::SeqCst);
+                    Err(AttachFailure::Failed)
+                } else {
+                    self.live_attaches.fetch_add(1, Ordering::SeqCst);
+                    Ok(told + 1)
+                }
+            }
+            fn refuse(&self, refused: &StartRefused) {
+                self.refusals.lock().unwrap().push(refused.clone());
+            }
+        }
+
+        let dir = synthetic_data();
+        let reader = Arc::new(broscribe_platform::fakes::FakeAppUiReader::default());
+        reader.set_tree(4242, in_call());
+        let link = Arc::new(TwoPhaseLink {
+            cancelled_failures: AtomicUsize::new(0),
+            live_attaches: AtomicUsize::new(0),
+            refusals: Mutex::new(Vec::new()),
+        });
+        let (tx, _rx) = mpsc::channel(64);
+        let readers = cx.update(|cx| {
+            AppReaders::with_outgoing(
+                made(reader.clone()),
+                link.clone(),
+                dir.path().into(),
+                tx,
+                cx,
+            )
+        });
+
+        let start = Event::StartReader {
+            session_id: "synthetic-session".into(),
+            app_id: "meet-chrome".into(),
+            pid: 4242,
+            elapsed_s: 0.0,
+            reader_generation: 5,
+        };
+        // Attempt 1 starts preparing, then Lagged cancels it before its attach
+        // completes; the daemon re-announces the exact same (session, 5) pair.
+        readers.update(cx, |r, cx| {
+            r.handle_event(&start, cx).unwrap();
+            r.handle_event(&Event::Lagged { dropped: 1 }, cx).unwrap();
+            r.handle_event(&start, cx).unwrap();
+        });
+        cx.run_until_parked();
+
+        assert_eq!(link.cancelled_failures.load(Ordering::SeqCst), 1);
+        assert_eq!(link.live_attaches.load(Ordering::SeqCst), 1);
+        assert!(
+            link.refusals.lock().unwrap().is_empty(),
+            "cancelled attempt must not refuse the replacement"
+        );
+        let issued = readers.read_with(cx, |r, _| {
+            r.incarnations
+                .get("synthetic-session")
+                .and_then(|held| held.issued)
+        });
+        assert_eq!(issued, Some(6), "replacement incarnation must stay active");
     }
 }

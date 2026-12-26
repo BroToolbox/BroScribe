@@ -1117,18 +1117,23 @@ impl LibraryView {
                 }
             });
         view._subscriptions.push(shown);
-        // First show: nothing searched yet. Defer off-route queries when embedded.
-        if view.state.read(cx).search().generation() == 0 {
-            if view.is_visible(cx) {
+        if embedded {
+            // The window before this one may have closed under Settings, or the
+            // caller may immediately cover Meetings with Settings. Uncover now
+            // and defer any pending/initial search by one foreground turn so
+            // direct reopen into Settings runs 0 hidden Meetings searches.
+            let initial_query =
+                (view.state.read(cx).search().generation() == 0).then(|| view.filters(cx).query());
+            view.state.update(cx, |state, cx| {
+                state.uncover_search_for_window_open(initial_query, cx);
+            });
+        } else {
+            if view.state.read(cx).search().generation() == 0 {
                 view.search_now(cx);
-            } else {
-                view.state
-                    .update(cx, |state, cx| state.rerun_search_if_visible(cx));
             }
+            view.state
+                .update(cx, |state, cx| state.cover_search(false, cx));
         }
-        // The window before this one may have closed under Settings.
-        view.state
-            .update(cx, |state, cx| state.cover_search(false, cx));
         view.sync_with_window(Some(window), None, cx);
         view.check_transcription_models(false, cx);
         view

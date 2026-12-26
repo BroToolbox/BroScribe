@@ -101,6 +101,7 @@ impl Surface {
         if shell.toolbar_search.read(cx).is_composing() || shell.library.read(cx).is_composing(cx) {
             return;
         }
+        shell.cancel_history_nav();
         shell.history_target = None;
         shell.search.pending = None;
         shell
@@ -115,6 +116,7 @@ impl Surface {
                 route: route.clone(),
                 review_tab: None,
                 list: None,
+                meeting_dir: None,
             });
             shell.go(route, cx);
             shell.sync_route(window, cx);

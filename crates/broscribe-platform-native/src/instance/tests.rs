@@ -287,3 +287,133 @@ fn dropping_handoff_listener_after_socket_unlink_does_not_hang() {
         started.elapsed()
     );
 }
+
+#[test]
+fn done_flushed_resolves_after_listener_writes_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut requests) = handoff_channel();
+    let _listener = NativeInstanceChannel::new(dir.path())
+        .listen(sender)
+        .unwrap();
+    let client_dir = dir.path().to_path_buf();
+    let client = std::thread::spawn(move || {
+        NativeInstanceChannel::new(&client_dir)
+            .request(HandoffRequest::ReloadLibrary, Duration::from_secs(2))
+    });
+    let handoff = next_handoff_blocking(&mut requests).expect("received reload request");
+    assert_eq!(handoff.request, HandoffRequest::ReloadLibrary);
+    let broscribe_platform::HandoffDelivery::Pending(mut flushed) = handoff.done_flushed() else {
+        panic!("native listener provides tracked flush ack");
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(ok) = flushed.try_recv().unwrap() {
+            assert!(ok, "successful write must confirm flush");
+            break;
+        }
+        assert!(Instant::now() < deadline, "flush ack timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(client.join().unwrap().unwrap(), "done");
+}
+
+#[test]
+fn timed_out_handoff_reports_expired_without_confirming_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut requests) = handoff_channel();
+    let _listener = NativeInstanceChannel::new(dir.path())
+        .with_handle_wait(Duration::from_millis(30))
+        .listen(sender)
+        .unwrap();
+    let client_dir = dir.path().to_path_buf();
+    let client = std::thread::spawn(move || {
+        NativeInstanceChannel::new(&client_dir)
+            .request(HandoffRequest::ReloadLibrary, Duration::from_secs(2))
+    });
+    let handoff = next_handoff_blocking(&mut requests).expect("received reload request");
+    // Wait until the listener times out and sends `refused` to the client.
+    assert_eq!(
+        client.join().unwrap().unwrap(),
+        broscribe_platform::shell::HANDOFF_REFUSED
+    );
+    assert!(matches!(
+        handoff.done_flushed(),
+        broscribe_platform::HandoffDelivery::Expired
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_handoff_write_reports_unflushed() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut requests) = handoff_channel();
+    let _listener = NativeInstanceChannel::new(dir.path())
+        .listen(sender)
+        .unwrap();
+    let socket = unix::location(dir.path()).unwrap();
+    let mut client = UnixStream::connect(&socket.path).unwrap();
+    client.write_all(b"reload-library\n").unwrap();
+    let handoff = next_handoff_blocking(&mut requests).expect("received reload request");
+    // Disconnect the peer before answering so the listener's reply write fails.
+    drop(client);
+    let broscribe_platform::HandoffDelivery::Pending(mut flushed) = handoff.done_flushed() else {
+        panic!("native listener provides tracked flush ack");
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(ok) = flushed.try_recv().unwrap() {
+            assert!(!ok, "failed reply write must not confirm flush");
+            break;
+        }
+        assert!(Instant::now() < deadline, "flush ack timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_done_flushed_waits_for_delayed_client_read() {
+    use broscribe_platform_windows::{WinPipeStream, app_pipe_name};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sender, mut requests) = handoff_channel();
+    let _listener = NativeInstanceChannel::new(dir.path())
+        .listen(sender)
+        .unwrap();
+    let name = app_pipe_name(dir.path()).unwrap();
+    let mut client =
+        WinPipeStream::connect_named(&name, Instant::now() + Duration::from_secs(2)).unwrap();
+    client
+        .write_all_within(b"reload-library\n", Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    let handoff = next_handoff_blocking(&mut requests).expect("received reload request");
+    let broscribe_platform::HandoffDelivery::Pending(mut flushed) = handoff.done_flushed() else {
+        panic!("native listener provides tracked flush ack");
+    };
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        flushed.try_recv().unwrap(),
+        None,
+        "Windows listener must not acknowledge flush before the client reads and closes"
+    );
+    let reply = client
+        .read_line(
+            Duration::from_secs(2),
+            broscribe_platform::shell::HANDOFF_MAX_LINE,
+        )
+        .unwrap();
+    assert_eq!(reply, "done");
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(ok) = flushed.try_recv().unwrap() {
+            assert!(ok, "client read and close must confirm flush");
+            break;
+        }
+        assert!(Instant::now() < deadline, "flush ack timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

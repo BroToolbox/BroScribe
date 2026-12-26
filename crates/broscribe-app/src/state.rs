@@ -694,8 +694,18 @@ pub struct AppState {
     /// Meetings is not visible, so hidden text queries do not spawn cold
     /// `broscribe search` subprocesses off-route.
     search_refresh_pending: bool,
+    /// Initial query captured when an embedded `LibraryView` mounts before any
+    /// search has run, so deferred first-open searches keep `LibraryFilters`'s
+    /// default query options.
+    pending_initial_search: Option<SearchQuery>,
+    /// Deduplicates the one-turn microtask that flushes deferred reopen
+    /// searches after the caller finishes choosing the reopen destination.
+    search_reopen_flush_pending: bool,
     /// Settings covers the Meetings list; the route stays.
     search_covered: bool,
+    /// Once the shell or a `MainWindow` registers presence tracking, closed
+    /// windows also suppress Meetings searches until a main window reopens.
+    track_main_window: bool,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -716,6 +726,7 @@ pub struct AppState {
     clock: Clock,
     cli: CliRunner,
     daemon: Option<Entity<crate::daemon::DaemonClient>>,
+    _daemon_sub: Option<gpui::Subscription>,
     dictation: Option<Entity<crate::dictation::DictationController>>,
     agent_starter: Option<gpui::WeakEntity<crate::launch::AgentStarter>>,
     notifications: Option<gpui::WeakEntity<crate::notify::NotificationHost>>,
@@ -878,6 +889,11 @@ impl AppState {
                 .update(cx, |feed, cx| feed.set_local_items("imports", items, cx));
         })
         .detach();
+        let main_window = crate::ui::main_window_presence(cx);
+        cx.observe(&main_window, |state, _, cx| {
+            state.sync_main_window_presence(cx);
+        })
+        .detach();
         Self {
             paths: init.paths,
             launch_library_setting: init.config.library.clone(),
@@ -888,7 +904,10 @@ impl AppState {
             route_visit: 0,
             search: MeetingSearch::default(),
             search_refresh_pending: false,
+            pending_initial_search: None,
+            search_reopen_flush_pending: false,
             search_covered: false,
+            track_main_window: false,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -906,6 +925,7 @@ impl AppState {
             clock: Rc::new(broscribe_core::schema::now),
             cli: init.cli,
             daemon: None,
+            _daemon_sub: None,
             dictation: None,
             agent_starter: None,
             notifications: None,
@@ -2268,10 +2288,25 @@ impl AppState {
         self.activity.update(cx, |activity, cx| {
             activity.observe_daemon(&daemon, self.library.clone(), cx);
         });
+        let daemon_sub = cx.subscribe(
+            &daemon,
+            |state, _, event: &crate::daemon::DaemonEvent, cx| {
+                if matches!(event, crate::daemon::DaemonEvent::Received(_))
+                    && (state.local_jobs_allowed
+                        || state.deferred_wakeup.is_some()
+                        || state.worker.has_pending_starts()
+                        || matches!(state.jobs.worker, WorkerState::Restarting { .. }))
+                {
+                    state.set_local_jobs_allowed(false, cx);
+                }
+            },
+        );
         self.daemon = Some(daemon);
+        self._daemon_sub = Some(daemon_sub);
         // Installation is checked asynchronously. Fail closed until known.
         self.local_jobs_allowed = false;
         self.deferred_wakeup = None;
+        self.worker.clear_pending_starts();
         cx.emit(AppEvent::DaemonAttached);
     }
 
@@ -2306,13 +2341,34 @@ impl AppState {
         self.daemon.as_ref()
     }
 
+    fn daemon_connected(&self, cx: &App) -> bool {
+        self.daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.read(cx).connected)
+    }
+
+    fn can_run_local_worker(&self, cx: &App) -> bool {
+        self.local_jobs_allowed && !self.daemon_connected(cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_jobs_allowed(&self) -> bool {
+        self.local_jobs_allowed
+    }
+
     pub fn set_local_jobs_allowed(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        let allowed = allowed && !self.daemon_connected(cx);
         self.local_jobs_allowed = allowed;
         if allowed {
             self.process_jobs(cx);
         } else {
-            // The agent runs (and wakes) the queue now.
+            // The agent owns (or is taking over) the queue now.
             self.deferred_wakeup = None;
+            self.worker.clear_pending_starts();
+            if matches!(self.jobs.worker, WorkerState::Restarting { .. }) {
+                self.jobs.worker = WorkerState::Idle;
+                cx.notify();
+            }
         }
     }
 
@@ -2684,7 +2740,7 @@ impl AppState {
             watched
                 .into_iter()
                 .map(|(job, run, w)| {
-                    let (read, title) = reader.read_job_with_title(
+                    let (read, title) = reader.read_for_notification(
                         &job,
                         &w.meeting_id,
                         &w.target,
@@ -2711,10 +2767,16 @@ impl AppState {
                 continue;
             };
             let outcome = match read {
-                // An attempt failed but the scheduler runs it again: the
-                // job is not over.
+                // Still queued, running, or retrying: the job is not over.
                 Ok(JobRead::Pending(_) | JobRead::Retrying(_)) => continue,
                 Ok(JobRead::Cancelled | JobRead::Superseded) => {
+                    self.generation.finish(&job, run);
+                    continue;
+                }
+                // A deleted meeting revokes its jobs; end the watch silently.
+                Ok(JobRead::Failed(error))
+                    if error.as_deref() == Some(broscribe_core::queue::REVOKED) =>
+                {
                     self.generation.finish(&job, run);
                     continue;
                 }
@@ -2742,6 +2804,11 @@ impl AppState {
                             )
                         });
                     finished_result(watched.baseline, created, || failure)
+                }
+                // The job and its meeting are both gone (deleted): stop watching silently.
+                Err(Error::NotFound(_)) => {
+                    self.generation.finish(&job, run);
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!(code = e.code(), "reading a generation job");
@@ -2946,8 +3013,8 @@ impl AppState {
             }
             self.route = route;
             self.route_visit = self.route_visit.wrapping_add(1);
-            if self.search_refresh_pending && self.search_shown() {
-                self.rerun_search(cx);
+            if self.search_refresh_pending && self.search_shown(cx) {
+                self.flush_pending_search(cx);
                 return;
             }
             cx.notify();
@@ -2956,22 +3023,99 @@ impl AppState {
 
     // ---- search ----
 
-    fn search_shown(&self) -> bool {
-        !self.search_covered && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    fn search_shown(&self, cx: &App) -> bool {
+        !self.search_covered
+            && (!self.track_main_window || crate::ui::main_window_is_open(cx))
+            && matches!(self.route, Route::Meetings | Route::LibraryPerson { .. })
+    }
+
+    fn flush_pending_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self.pending_initial_search.take()
+            && self.search.generation() == 0
+        {
+            self.search_meetings(query, cx);
+        } else {
+            self.rerun_search(cx);
+        }
+    }
+
+    fn schedule_reopen_search_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.search_refresh_pending || self.search_reopen_flush_pending {
+            return;
+        }
+        self.search_reopen_flush_pending = true;
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |state, cx| {
+                state.search_reopen_flush_pending = false;
+                if state.search_refresh_pending && state.search_shown(cx) {
+                    state.flush_pending_search(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Enables main-window visibility gating for Meetings searches (called by
+    /// the desktop shell and `MainWindow::new`, leaving headless tests free to
+    /// test search behavior without mounting a window).
+    pub(crate) fn observe_main_window(&mut self, cx: &mut Context<Self>) {
+        self.track_main_window = true;
+        self.sync_main_window_presence(cx);
+    }
+
+    fn sync_main_window_presence(&mut self, cx: &mut Context<Self>) {
+        if !self.track_main_window {
+            if !crate::ui::main_window_is_open(cx) {
+                return;
+            }
+            self.track_main_window = true;
+        }
+        if crate::ui::main_window_is_open(cx) {
+            if self.search_refresh_pending && self.search_shown(cx) {
+                self.schedule_reopen_search_refresh(cx);
+            }
+        } else {
+            if self.search.generation() > 0 || self.search.loading().is_some() {
+                self.search_refresh_pending = true;
+            }
+            self.search.cancel();
+        }
+    }
+
+    /// Uncovers Meetings search when an embedded `LibraryView` mounts in a new
+    /// main window and defers any pending or initial search by one foreground
+    /// turn so reopening directly into Settings (`show_main_window` followed by
+    /// `settings_window::show`) covers Meetings before any hidden search runs.
+    pub(crate) fn uncover_search_for_window_open(
+        &mut self,
+        initial_query: Option<SearchQuery>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_covered = false;
+        if let Some(query) = initial_query
+            && self.search.generation() == 0
+        {
+            self.pending_initial_search = Some(query);
+            self.search_refresh_pending = true;
+        }
+        if self.search_refresh_pending && self.search_shown(cx) {
+            self.schedule_reopen_search_refresh(cx);
+        }
     }
 
     /// Settings covers or uncovers the Meetings list; a refresh that waited
     /// runs once it is shown again.
     pub(crate) fn cover_search(&mut self, covered: bool, cx: &mut Context<Self>) {
         self.search_covered = covered;
-        if self.search_refresh_pending && self.search_shown() {
-            self.rerun_search(cx);
+        if self.search_refresh_pending && self.search_shown(cx) {
+            self.flush_pending_search(cx);
         }
     }
 
     /// Starts a bounded, cancellable read of the first search page.
     pub fn search_meetings(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.start(query);
         self.run_search(job, cx);
     }
@@ -2988,6 +3132,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> PageJob {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.start(query);
         cx.notify();
         job
@@ -2996,6 +3141,7 @@ impl AppState {
     /// Refreshes at least as many meetings as are already listed.
     pub fn rerun_search(&mut self, cx: &mut Context<Self>) {
         self.search_refresh_pending = false;
+        self.pending_initial_search = None;
         let job = self.search.refresh();
         self.run_search(job, cx);
     }
@@ -3004,7 +3150,7 @@ impl AppState {
     /// under Settings so startup and background library churn avoid off-route
     /// Meetings queries and hidden CLI `broscribe search` subprocesses.
     pub(crate) fn rerun_search_if_visible(&mut self, cx: &mut Context<Self>) {
-        if !self.search_shown() {
+        if !self.search_shown(cx) {
             self.search.cancel();
             self.search_refresh_pending = true;
         } else {
@@ -3417,7 +3563,9 @@ impl AppState {
         if let Some(daemon) = &self.daemon {
             if daemon.read(cx).connected {
                 // The agent runs the queue and wakes its waiting jobs.
+                self.local_jobs_allowed = false;
                 self.deferred_wakeup = None;
+                self.worker.clear_pending_starts();
                 daemon.update(cx, |daemon, cx| {
                     daemon.send(broscribe_ipc::Call::KickQueue, cx)
                 });
@@ -3441,30 +3589,41 @@ impl AppState {
 
     /// Reads the queue off the main thread: reports crashed jobs, keeps the
     /// wake-up for jobs waiting for their time and, when `start`, starts
-    /// the worker if there is work. A `start` request made while a check is
-    /// in flight is honoured by that check.
+    /// the worker if there is work. A `start` request arriving while a check
+    /// is already in flight is tracked separately and runs one fresh pass if
+    /// the older snapshot did not start a worker.
     fn check_queue(&mut self, start: bool, cx: &mut Context<Self>) {
-        if !self.local_jobs_allowed
+        if !self.can_run_local_worker(cx)
             || self.worker.is_running()
             || (start && self.worker.crashes >= MAX_CONSECUTIVE_CRASHES)
         {
             return;
         }
-        self.worker.start_after_check |= start;
         if self.worker.checking {
+            self.worker.start_requested_during_check |= start;
             return;
         }
         self.worker.checking = true;
+        self.worker.start_after_check = start;
+        self.worker.start_requested_during_check = false;
         let now = (self.clock)();
         let library = self.library.clone();
         let task = self.cli.spawn(cx.background_executor(), async move {
             jobs::has_pending_jobs(&library, &*NativePlatform::process_probe(), now)
         });
+        #[cfg(test)]
+        let gate = self.worker.take_check_gate();
         cx.spawn(async move |this, cx| {
             let pending = task.await;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             this.update(cx, |state, cx| {
                 state.worker.checking = false;
                 let start = std::mem::take(&mut state.worker.start_after_check);
+                let retry_start = std::mem::take(&mut state.worker.start_requested_during_check);
+                let mut tried_spawn = false;
                 match pending {
                     Ok(check) => {
                         let mut recorded_crashed = false;
@@ -3477,15 +3636,23 @@ impl AppState {
                             state.resolve_job_meetings(cx);
                             cx.notify();
                         }
-                        if check.pending && start {
+                        if check.pending && (start || retry_start) && state.can_run_local_worker(cx)
+                        {
+                            tried_spawn = true;
                             state.start_worker(cx);
-                        } else if matches!(state.jobs.worker, WorkerState::Restarting { .. }) {
+                        }
+                        if !state.worker.is_running()
+                            && matches!(state.jobs.worker, WorkerState::Restarting { .. })
+                        {
                             state.jobs.worker = WorkerState::Idle;
                             cx.notify();
                         }
                         state.schedule_wakeup(check.wake_at, cx);
                     }
                     Err(e) => tracing::warn!(code = e.code(), "checking the queue"),
+                }
+                if retry_start && !tried_spawn && !state.worker.is_running() {
+                    state.process_jobs(cx);
                 }
             })
             .ok();
@@ -3499,11 +3666,7 @@ impl AppState {
     /// agent owning the queue). A due job gets [`DEFERRED_WAKEUP_MIN`], so a
     /// job no worker takes is never retried in a tight loop.
     fn schedule_wakeup(&mut self, at: Option<DateTime<FixedOffset>>, cx: &mut Context<Self>) {
-        let agent = self
-            .daemon
-            .as_ref()
-            .is_some_and(|daemon| daemon.read(cx).connected);
-        let at = at.filter(|_| self.local_jobs_allowed && !agent && !self.worker.is_running());
+        let at = at.filter(|_| self.can_run_local_worker(cx) && !self.worker.is_running());
         let Some(at) = at else {
             self.deferred_wakeup = None;
             return;
@@ -3527,7 +3690,7 @@ impl AppState {
     }
 
     fn start_worker(&mut self, cx: &mut Context<Self>) {
-        if !self.local_jobs_allowed || self.worker.is_running() {
+        if !self.can_run_local_worker(cx) || self.worker.is_running() {
             return;
         }
         self.worker.spawn();
@@ -3619,9 +3782,14 @@ impl AppState {
                     self.worker.crashes += 1;
                     let crashes = self.worker.crashes;
                     tracing::warn!(crashes, "queue worker crashed");
-                    if crashes < MAX_CONSECUTIVE_CRASHES {
+                    if crashes < MAX_CONSECUTIVE_CRASHES && self.can_run_local_worker(cx) {
                         self.jobs.worker = WorkerState::Restarting { crashes };
                         restart_after_crash = true;
+                    } else if crashes < MAX_CONSECUTIVE_CRASHES {
+                        self.jobs.worker = WorkerState::Idle;
+                        if self.daemon_connected(cx) {
+                            check_again = true;
+                        }
                     } else {
                         self.jobs.worker = WorkerState::Unavailable {
                             detail: detail.clone(),
@@ -3652,14 +3820,18 @@ impl AppState {
                 cx.background_executor().timer(CRASH_RESTART_DELAY).await;
                 this.update(cx, |state, cx| {
                     if matches!(state.jobs.worker, WorkerState::Restarting { .. }) {
-                        state.start_worker_if_pending(cx);
+                        if !state.can_run_local_worker(cx) {
+                            state.jobs.worker = WorkerState::Idle;
+                            cx.notify();
+                        }
+                        state.process_jobs(cx);
                     }
                 })
                 .ok();
             })
             .detach();
         } else if check_again {
-            self.start_worker_if_pending(cx);
+            self.process_jobs(cx);
         } else if finished {
             // Jobs it left waiting for their time: wake it up then.
             self.check_queue(false, cx);
@@ -5031,5 +5203,520 @@ license = "MIT"
             }),
             1
         );
+    }
+
+    #[gpui::test]
+    fn held_positive_queue_scan_and_installed_disconnect_never_start_local_worker(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use broscribe_core::queue::Queue;
+        use broscribe_ipc::{Call, Event, IpcError};
+        use broscribe_platform::AgentServiceStatus;
+        use broscribe_platform::fakes::FakeAutostart;
+
+        struct KickCounter(AtomicUsize);
+        impl crate::daemon::Transport for KickCounter {
+            fn subscribe(
+                &self,
+            ) -> std::result::Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                Err(IpcError::new("unused", "unused"))
+            }
+            fn call(&self, call: Call) -> std::result::Result<serde_json::Value, IpcError> {
+                if matches!(call, Call::KickQueue) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let transport = Arc::new(KickCounter(AtomicUsize::new(0)));
+        let daemon = cx.update(|cx| crate::daemon::DaemonClient::detached(transport.clone(), cx));
+        let service = Arc::new(FakeAutostart::default());
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+        let agent = cx.new(|cx| {
+            let mut starter = crate::launch::AgentStarter::with_autostart(
+                state.clone(),
+                daemon.clone(),
+                Some(service.clone()),
+                cx,
+            );
+            starter.set_endpoint_probe(|_| false);
+            starter
+        });
+        let launches = Rc::new(Cell::new(0_usize));
+        state.update(cx, |s, cx| {
+            let launches = launches.clone();
+            s.worker.set_launcher(move |_, _, _| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            });
+            s.attach_daemon(daemon.clone(), cx);
+            s.attach_agent_starter(&agent);
+        });
+
+        // Initial probe sees NotInstalled -> local fallback allowed.
+        agent.update(cx, |a, cx| a.refresh_service(cx));
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+        // Enqueue a job and hold a positive queue scan across daemon connect.
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "pending-1", serde_json::json!({})))
+            .unwrap();
+        let (release_scan, scan_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(scan_gate);
+            s.kick_jobs(cx);
+        });
+        while cx.dispatcher.tick(true) {}
+
+        // Service is installed and daemon connects before the held scan finishes.
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+        daemon.update(cx, |d, cx| d.received(Event::ShowMainWindow, cx));
+        release_scan.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            0,
+            "positive scan must not spawn after daemon connected"
+        );
+        assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+        // Daemon disconnects while service remains installed (Stopped): local worker stays forbidden.
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        assert_eq!(
+            agent.read_with(cx, |a, _| a.status().clone()),
+            crate::launch::AgentStartStatus::Stopped
+        );
+        state.update(cx, |s, cx| s.kick_jobs(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            0,
+            "stopped installed service must not fall back to local worker"
+        );
+
+        // Service is uninstalled while app stays open; window activation refreshes ownership.
+        *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+        agent.update(cx, |a, cx| a.refresh_service(cx));
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        assert_eq!(
+            launches.get(),
+            1,
+            "uninstalling service restores local fallback without restart"
+        );
+
+        // Crash retry timer routed through process_jobs kicks daemon instead of spawning locally
+        // if the daemon takes over during CRASH_RESTART_DELAY.
+        let tx = state.read_with(cx, |s, _| s.worker.sender());
+        tx.send(WorkerMsg::Crashed("exit 1".into()));
+        cx.run_until_parked();
+        daemon.update(cx, |d, cx| d.received(Event::ShowMainWindow, cx));
+        cx.executor().advance_clock(CRASH_RESTART_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            1,
+            "crash retry must not spawn after daemon connects"
+        );
+        assert_eq!(
+            state.read_with(cx, |s, _| s.jobs.worker.clone()),
+            WorkerState::Idle
+        );
+        let kicks_before_rerun = transport.0.load(Ordering::SeqCst);
+
+        // Post-worker rerun also routes through process_jobs.
+        daemon.update(cx, |d, cx| d.lost(None, cx));
+        cx.run_until_parked();
+        assert_eq!(launches.get(), 2);
+        state.update(cx, |s, cx| s.kick_jobs(cx)); // queues rerun on running worker
+        // Daemon connects directly without emitting an event (exercises live ownership check).
+        daemon.update(cx, |d, _| d.connected = true);
+        tx.send(WorkerMsg::Finished);
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            2,
+            "rerun must kick daemon instead of starting local worker"
+        );
+        assert!(transport.0.load(Ordering::SeqCst) > kicks_before_rerun);
+    }
+
+    #[gpui::test]
+    fn kick_during_empty_or_failed_queue_scan_triggers_fresh_pass_and_starts_worker(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use broscribe_core::queue::Queue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let launches = Rc::new(Cell::new(0_usize));
+        state.update(cx, |s, _| {
+            let launches = launches.clone();
+            s.worker.set_launcher(move |_, _, _| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            });
+        });
+
+        // 1. Held empty post-worker scan followed by enqueue + coalesced kicks.
+        let (release_empty, empty_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(empty_gate);
+            s.check_queue(false, cx);
+        });
+        // Complete the background empty-queue read before enqueueing new work.
+        while cx.dispatcher.tick(true) {}
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "late-job", serde_json::json!({})))
+            .unwrap();
+        state.update(cx, |s, cx| {
+            s.kick_jobs(cx);
+            s.kick_jobs(cx);
+        });
+        release_empty.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            1,
+            "kick arriving during an empty scan must trigger one fresh pass"
+        );
+
+        // Finish the worker and test the scan-error variant.
+        let tx = state.read_with(cx, |s, _| s.worker.sender());
+        tx.send(WorkerMsg::Finished);
+        cx.run_until_parked();
+        assert_eq!(launches.get(), 1);
+
+        // 2. Held failing queue scan followed by queue recovery + kick.
+        let queue_dir = lib.root().join(broscribe_core::paths::QUEUE_DIR);
+        std::fs::remove_dir_all(&queue_dir).unwrap();
+        std::fs::write(&queue_dir, b"not a directory").unwrap();
+        let (release_err, err_gate) = futures::channel::oneshot::channel();
+        state.update(cx, |s, cx| {
+            s.worker.push_check_gate(err_gate);
+            s.check_queue(false, cx);
+        });
+        while cx.dispatcher.tick(true) {}
+        std::fs::remove_file(&queue_dir).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "import", "after-err", serde_json::json!({})))
+            .unwrap();
+        state.update(cx, |s, cx| s.kick_jobs(cx));
+        release_err.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            2,
+            "kick arriving during a failing scan must still trigger one fresh pass"
+        );
+    }
+
+    #[gpui::test]
+    fn deleted_meeting_and_revoked_generation_watches_end_silently_while_transient_errors_retry(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
+        use broscribe_core::queue::{ENRICH_KIND, JOB_JSON, JobState, Queue, REVOKED};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        let lib = state.read_with(cx, |s, _| s.library().clone());
+        let notices = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = notices.clone();
+        state.update(cx, |s, _| {
+            s.set_generation_sink(Rc::new(move |notice, _, _| {
+                seen.borrow_mut()
+                    .push(notice.watched.meeting_id.to_string());
+            }));
+        });
+
+        // 1. Deleted meeting (both job and meeting folder absent) ends silently with zero warnings.
+        let deleted_id = lib.new_meeting_id().unwrap();
+        let deleted_job = crate::generation::GenerationTarget::Summary.job_id(&deleted_id);
+        let (log, _guard) = crate::test_support::LogCapture::start();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                deleted_job,
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: deleted_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.generations().is_empty()));
+        assert!(notices.borrow().is_empty());
+        assert!(
+            !log.text().contains("reading a generation job"),
+            "deleted meeting must not log repeated warnings: {}",
+            log.text()
+        );
+        // Subsequent check does zero meeting scans because the watch ended.
+        reset_read_counters();
+        state.update(cx, |s, cx| s.check_generations(cx));
+        cx.run_until_parked();
+        assert_eq!(scan_meeting_folders_count(), 0);
+
+        // 2. Revoked failed job (before folder cleanup) also ends silently without failure notice.
+        let revoked_id = lib.new_meeting_id().unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let revoked_job = lib
+            .write(|tx| {
+                let id =
+                    queue.enqueue(tx, ENRICH_KIND, revoked_id.as_str(), serde_json::json!({}))?;
+                let mut job = queue.get(&id)?;
+                job.state = JobState::Failed;
+                job.attempts = broscribe_core::queue::MAX_ATTEMPTS;
+                job.error = Some(REVOKED.into());
+                broscribe_core::fsutil::write_json_atomic(
+                    &queue.job_dir(&id).join(JOB_JSON),
+                    &job,
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                revoked_job,
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: revoked_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.generations().is_empty()));
+        assert!(notices.borrow().is_empty());
+
+        // 3. Transient unreadable job record stays watched so a later read can recover.
+        let transient_id = lib.new_meeting_id().unwrap();
+        let transient_job = crate::generation::GenerationTarget::Summary.job_id(&transient_id);
+        let bad_dir = queue.job_dir(&transient_job);
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(JOB_JSON), b"{corrupt").unwrap();
+        state.update(cx, |s, cx| {
+            s.watch_generation(
+                transient_job.clone(),
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: transient_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            state.read_with(cx, |s, _| s.generations().is_watching(&transient_job)),
+            "transient read errors must keep the watch active"
+        );
+
+        // 4. An unmounted/missing library root must stay retryable rather than
+        // being mistaken for a permanently deleted meeting.
+        let unmounted_dir = tempfile::tempdir().unwrap();
+        let unmounted_root = unmounted_dir.path().join("removable-lib");
+        let unmounted_lib = Library::open(&unmounted_root).unwrap();
+        let unmounted_id = unmounted_lib.new_meeting_id().unwrap();
+        let unmounted_job = crate::generation::GenerationTarget::Summary.job_id(&unmounted_id);
+        let unmounted_state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(unmounted_dir.path())).unwrap(),
+                    Config::default(),
+                    unmounted_lib,
+                    unmounted_dir.path().join("no-cli"),
+                ),
+                cx,
+            )
+        });
+        std::fs::remove_dir_all(&unmounted_root).unwrap();
+        unmounted_state.update(cx, |s, cx| {
+            s.watch_generation(
+                unmounted_job.clone(),
+                WatchedJob {
+                    generation_run: None,
+                    meeting_id: unmounted_id,
+                    target: crate::generation::GenerationTarget::Summary,
+                    baseline: None,
+                    failures_before: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            unmounted_state.read_with(cx, |s, _| s.generations().is_watching(&unmounted_job)),
+            "missing library root (unmounted volume) must keep the generation watch active"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_main_window_pauses_meetings_searches_and_reopen_refreshes_once(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_cli = Arc::clone(&search_calls);
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            library.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let mut init = crate::test_support::app_init(
+            paths,
+            Config::default(),
+            library,
+            dir.path().join("broscribe"),
+        );
+        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+            if req.full_joined().contains("search") {
+                calls_for_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({ "results": [], "next_cursor": null }))
+        });
+        cx.update(crate::ui::theme::init);
+        let state = cx.new(|cx| AppState::new(init, cx));
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+
+        // Open main window on Meetings and run a text search.
+        let window = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        state.update(cx, |s, cx| {
+            s.navigate(Route::Meetings, cx);
+            s.search_meetings(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+
+        // Close the main window while staying on Route::Meetings; multiple library
+        // changes must run zero searches.
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| crate::ui::main_window_is_open(cx)));
+        for _ in 0..3 {
+            state.update(cx, |s, cx| {
+                s.library_changed(
+                    &Changes {
+                        index: true,
+                        ..Changes::default()
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            1,
+            "closed main window must not rerun Meetings text searches"
+        );
+        assert!(state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Reopening the main window runs the deferred search exactly once.
+        let reopened = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            2,
+            "reopening the main window must run exactly one refresh"
+        );
+        assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
+
+        // Closing the window while a search is in flight cancels it, and
+        // closing under Settings still refreshes once on reopen when uncovered.
+        let _held = state.update(cx, |s, cx| {
+            let job = s.hold_search_query_for_test(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+            s.cover_search(true, cx);
+            job
+        });
+        assert!(state.read_with(cx, |s, _| s.search().loading().is_some()));
+        reopened
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            state.read_with(cx, |s, _| s.search().loading().is_none()),
+            "closing the last main window must cancel in-flight searches"
+        );
+        assert!(state.read_with(cx, |s, _| s.search_refresh_pending));
+        state.update(cx, |s, cx| {
+            s.library_changed(
+                &Changes {
+                    index: true,
+                    ..Changes::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+        let _reopened_after_settings = cx.add_window(|window, cx| {
+            crate::ui::MainWindow::new(state.clone(), deps.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            3,
+            "reopening after closing under Settings must uncover and refresh once"
+        );
+        assert!(!state.read_with(cx, |s, _| s.search_refresh_pending));
     }
 }

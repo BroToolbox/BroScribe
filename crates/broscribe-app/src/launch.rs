@@ -68,6 +68,28 @@ impl Args {
                 .map_or(HandoffRequest::Show, HandoffRequest::Dock)
         })
     }
+
+    /// Arguments preserved across `cx.restart()` on normal startup: keeps an
+    /// explicit `--dock-data-dir` profile (resolved to an absolute path) while
+    /// dropping one-shot launch flags (`--dock-action`, `--accessory`,
+    /// `--at-login`) and `--library` so a newly saved library takes effect.
+    pub fn restart_arguments(
+        &self,
+        resolved_data_dir: &std::path::Path,
+    ) -> Vec<std::ffi::OsString> {
+        if self
+            .dock_data_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.as_os_str().is_empty())
+        {
+            vec![
+                std::ffi::OsString::from("--dock-data-dir"),
+                resolved_data_dir.as_os_str().to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Logs to stderr (`RUST_LOG` filter, `info` by default). Also forwards the
@@ -617,6 +639,9 @@ impl AgentStartStatus {
     }
 }
 
+#[cfg(test)]
+type EndpointProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// The one "Start recording agent" request of the app, shared by every
 /// surface that offers it (recording panel, menu-bar item): single-flight,
 /// with its own pending / waiting / failed state.
@@ -628,6 +653,12 @@ pub struct AgentStarter {
     run: Option<Task<()>>,
     autostart: Option<Arc<dyn Autostart>>,
     probe: Option<Task<()>>,
+    probe_generation: u64,
+    installing: usize,
+    #[cfg(test)]
+    endpoint_probe: Option<EndpointProbe>,
+    #[cfg(test)]
+    probe_gates: std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>,
     _daemon: Subscription,
 }
 
@@ -647,14 +678,20 @@ impl AgentStarter {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&daemon, |this, daemon, event: &DaemonEvent, cx| {
-            if matches!(event, DaemonEvent::Received(_))
-                && this.status != AgentStartStatus::Starting
-                && this.status != AgentStartStatus::Idle
-                && daemon.read(cx).connected
-            {
-                this.run = None;
-                this.set_status(AgentStartStatus::Idle, cx);
+            if matches!(event, DaemonEvent::Received(_)) && daemon.read(cx).connected {
+                if this.probe.is_some() {
+                    this.invalidate_probe();
+                }
+                if this.status != AgentStartStatus::Starting
+                    && this.status != AgentStartStatus::Idle
+                {
+                    this.run = None;
+                    this.set_status(AgentStartStatus::Idle, cx);
+                }
             } else if matches!(event, DaemonEvent::Disconnected) {
+                this.invalidate_probe();
+                this.state
+                    .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
                 this.refresh_service(cx);
             }
         });
@@ -665,49 +702,134 @@ impl AgentStarter {
             run: None,
             autostart,
             probe: None,
+            probe_generation: 0,
+            installing: 0,
+            #[cfg(test)]
+            endpoint_probe: None,
+            #[cfg(test)]
+            probe_gates: std::collections::VecDeque::new(),
             _daemon: subscription,
         }
+    }
+
+    fn invalidate_probe(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.probe = None;
+    }
+
+    /// Revokes local worker fallback and cancels any in-flight ownership probe
+    /// while Setup is installing and starting the recording agent.
+    pub(crate) fn begin_install(&mut self, cx: &mut Context<Self>) {
+        self.installing += 1;
+        self.invalidate_probe();
+        self.state
+            .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+    }
+
+    /// Balances [`Self::begin_install`] and re-probes service ownership.
+    pub(crate) fn end_install(&mut self, cx: &mut Context<Self>) {
+        self.installing = self.installing.saturating_sub(1);
+        if self.installing == 0 {
+            self.refresh_service(cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_endpoint_probe(
+        &mut self,
+        probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) {
+        self.endpoint_probe = Some(Arc::new(probe));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_probe_gate(&mut self, gate: futures::channel::oneshot::Receiver<()>) {
+        self.probe_gates.push_back(gate);
     }
 
     pub fn status(&self) -> &AgentStartStatus {
         &self.status
     }
 
-    /// Read the service after the stream resolves or the user returns from
-    /// System Settings. Results of explicit operations keep their own state.
+    /// Read the service and endpoint ownership after launch, disconnect or
+    /// window activation. Results of explicit operations keep their own state.
     pub fn refresh_service(&mut self, cx: &mut Context<Self>) {
         let Some(service) = self.autostart.clone() else {
             return;
         };
-        if self.daemon.read(cx).connected
-            || self.probe.is_some()
-            || !matches!(
-                self.status,
-                AgentStartStatus::Idle
-                    | AgentStartStatus::Stopped
-                    | AgentStartStatus::NotInstalled
-                    | AgentStartStatus::NeedsApproval
-            )
-        {
+        if self.daemon.read(cx).connected || self.status.is_pending() || self.installing > 0 {
             return;
         }
-        let read = cx
-            .background_executor()
-            .spawn(async move { service.agent_status().ok() });
+        // Fail closed synchronously before any activation-driven queue scan
+        // runs, and supersede any older in-flight probe whose snapshot may
+        // predate an external service install or start.
+        self.invalidate_probe();
+        self.state
+            .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+        let generation = self.probe_generation;
+        let data_dir = self.state.read(cx).paths().data_dir.clone();
+        let admission = self.state.read(cx).cli().admission();
+        #[cfg(test)]
+        let endpoint_probe = self.endpoint_probe.clone();
+        #[cfg(test)]
+        let gate = self.probe_gates.pop_front();
+        let read = cx.background_executor().spawn(async move {
+            let _admission = admission;
+            let (service_status, installed) = match service.agent_status() {
+                Ok(status) => (Some(status), Ok(status != AgentServiceStatus::NotInstalled)),
+                Err(error) => (None, Err(error)),
+            };
+            let running = if matches!(installed, Ok(false)) {
+                #[cfg(test)]
+                if let Some(probe) = endpoint_probe {
+                    probe(&data_dir)
+                } else {
+                    probe_daemon_endpoint(&data_dir)
+                }
+                #[cfg(not(test))]
+                {
+                    probe_daemon_endpoint(&data_dir)
+                }
+            } else {
+                false
+            };
+            (service_status, installed, running)
+        });
         self.probe = Some(cx.spawn(async move |this, cx| {
-            let read = read.await;
+            let (service_status, installed, running) = read.await;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             this.update(cx, |this, cx| {
-                this.probe = None;
-                if this.daemon.read(cx).connected {
+                if this.probe_generation != generation {
                     return;
                 }
-                let status = match read {
-                    Some(AgentServiceStatus::NotInstalled) => AgentStartStatus::NotInstalled,
-                    Some(AgentServiceStatus::Stopped) => AgentStartStatus::Stopped,
-                    Some(AgentServiceStatus::NeedsApproval) => AgentStartStatus::NeedsApproval,
-                    _ => AgentStartStatus::Idle,
-                };
-                this.set_status(status, cx);
+                this.probe = None;
+                let connected = this.daemon.read(cx).connected;
+                let allowed = !this.status.is_pending()
+                    && this.installing == 0
+                    && crate::daemon::local_fallback_allowed(installed, running || connected);
+                this.state
+                    .update(cx, |state, cx| state.set_local_jobs_allowed(allowed, cx));
+                if connected {
+                    return;
+                }
+                if matches!(
+                    this.status,
+                    AgentStartStatus::Idle
+                        | AgentStartStatus::Stopped
+                        | AgentStartStatus::NotInstalled
+                        | AgentStartStatus::NeedsApproval
+                ) {
+                    let status = match service_status {
+                        Some(AgentServiceStatus::NotInstalled) => AgentStartStatus::NotInstalled,
+                        Some(AgentServiceStatus::Stopped) => AgentStartStatus::Stopped,
+                        Some(AgentServiceStatus::NeedsApproval) => AgentStartStatus::NeedsApproval,
+                        _ => AgentStartStatus::Idle,
+                    };
+                    this.set_status(status, cx);
+                }
             })
             .ok();
         }));
@@ -752,7 +874,9 @@ impl AgentStarter {
         if self.status.is_pending() {
             return false;
         }
-        self.probe = None;
+        self.invalidate_probe();
+        self.state
+            .update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
         self.set_status(AgentStartStatus::Starting, cx);
         let state = self.state.clone();
         let service = self.autostart.clone();
@@ -800,13 +924,17 @@ impl AgentStarter {
             };
             let waiting = this
                 .update(cx, |this, cx| {
-                    let status = if this.daemon.read(cx).connected {
+                    let connected = this.daemon.read(cx).connected;
+                    let status = if connected {
                         AgentStartStatus::Idle
                     } else {
                         status
                     };
                     let waiting = status == AgentStartStatus::WaitingForAgent;
                     this.set_status(status, cx);
+                    if !waiting && !connected {
+                        this.refresh_service(cx);
+                    }
                     waiting
                 })
                 .unwrap_or(false);
@@ -825,6 +953,9 @@ impl AgentStarter {
                         },
                         cx,
                     );
+                    if !this.daemon.read(cx).connected {
+                        this.refresh_service(cx);
+                    }
                 }
             })
             .ok();
@@ -849,6 +980,15 @@ fn start_outcome(result: std::result::Result<Value, CliError>) -> AgentStartStat
         Ok(reply) if reply["installed"].as_bool() == Some(false) => AgentStartStatus::NotInstalled,
         Ok(_) => AgentStartStatus::WaitingForAgent,
     }
+}
+
+fn probe_daemon_endpoint(data_dir: &std::path::Path) -> bool {
+    broscribe_platform_native::ipc::Client::connect_daemon(
+        &broscribe_platform_native::ipc::Endpoint::new(data_dir),
+        std::time::Duration::from_secs(2),
+    )
+    .map(|client| client.is_some())
+    .unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -951,6 +1091,53 @@ mod tests {
                 .at_login
         );
         assert!(Args::try_parse_from(["broscribe-app", "--at-login"]).is_err());
+    }
+
+    #[test]
+    fn restart_arguments_keep_only_explicit_profile_and_drop_one_shot_flags() {
+        let resolved = Path::new("/synthetic/resolved-profile");
+
+        let plain = Args::try_parse_from(["broscribe-app"]).unwrap();
+        assert!(plain.restart_arguments(resolved).is_empty());
+
+        let with_library_and_accessory = Args::try_parse_from([
+            "broscribe-app",
+            "--accessory",
+            "--at-login",
+            "--library",
+            "/synthetic/old-lib",
+        ])
+        .unwrap();
+        assert!(
+            with_library_and_accessory
+                .restart_arguments(resolved)
+                .is_empty()
+        );
+
+        let with_profile = Args::try_parse_from([
+            "broscribe-app",
+            "--dock-data-dir",
+            "./relative-profile",
+            "--dock-action",
+            "review-queue",
+            "--library",
+            "/synthetic/old-lib",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_profile.restart_arguments(resolved),
+            vec![
+                std::ffi::OsString::from("--dock-data-dir"),
+                resolved.as_os_str().to_owned(),
+            ]
+        );
+
+        assert!(Args::try_parse_from(["broscribe-app", "--dock-data-dir", ""]).is_err());
+        let with_empty_profile = Args {
+            dock_data_dir: Some(PathBuf::new()),
+            ..plain
+        };
+        assert!(with_empty_profile.restart_arguments(resolved).is_empty());
     }
 
     #[test]
@@ -1587,6 +1774,248 @@ mod tests {
                 assert_eq!(starter.status(), &AgentStartStatus::NotInstalled);
                 assert!(!starter.status().is_failure());
             });
+        }
+
+        #[gpui::test]
+        fn stale_probe_and_running_endpoint_never_grant_local_fallback(cx: &mut TestAppContext) {
+            use broscribe_platform::fakes::FakeAutostart;
+
+            let dir = tempfile::tempdir().unwrap();
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init(
+                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        Config::default(),
+                        Library::open(dir.path().join("lib")).unwrap(),
+                        dir.path().join("no-cli"),
+                    ),
+                    cx,
+                )
+            });
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "offline",
+                    ),
+                    cx,
+                )
+            });
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            let service = Arc::new(FakeAutostart::default());
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+            let endpoint_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe_flag = endpoint_running.clone();
+            let starter = cx.new(|cx| {
+                let mut starter = AgentStarter::with_autostart(
+                    state.clone(),
+                    daemon.clone(),
+                    Some(service.clone()),
+                    cx,
+                );
+                starter.set_endpoint_probe(move |_| probe_flag.load(Ordering::SeqCst));
+                starter
+            });
+
+            // 1. A probe started before install must be ignored once install begins.
+            let (release_probe, probe_gate) = futures::channel::oneshot::channel();
+            starter.update(cx, |a, cx| {
+                a.push_probe_gate(probe_gate);
+                a.refresh_service(cx);
+            });
+            while cx.dispatcher.tick(true) {}
+            starter.update(cx, |a, cx| a.begin_install(cx));
+            release_probe.send(()).unwrap();
+            cx.run_until_parked();
+            assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+            // 2. While uninstalled, a live daemon endpoint still forbids local fallback.
+            endpoint_running.store(true, Ordering::SeqCst);
+            starter.update(cx, |a, cx| a.end_install(cx));
+            cx.run_until_parked();
+            assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+
+            // 3. Once the endpoint is absent and service is NotInstalled, fallback is allowed.
+            endpoint_running.store(false, Ordering::SeqCst);
+            starter.update(cx, |a, cx| a.refresh_service(cx));
+            cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+        }
+
+        #[gpui::test]
+        fn activation_suspends_stale_grant_and_supersedes_inflight_probes(cx: &mut TestAppContext) {
+            use broscribe_core::queue::Queue;
+            use broscribe_platform::fakes::FakeAutostart;
+
+            let dir = tempfile::tempdir().unwrap();
+            let library = Library::open(dir.path().join("lib")).unwrap();
+            let queue = Queue::open(library.root()).unwrap();
+            library
+                .write(|tx| {
+                    queue.enqueue(tx, "import", "activation-job", serde_json::json!({}))?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let launches = Arc::new(AtomicUsize::new(0));
+            let launch_count = launches.clone();
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(
+                    crate::test_support::app_init(
+                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        Config::default(),
+                        library,
+                        dir.path().join("no-cli"),
+                    ),
+                    cx,
+                );
+                state.worker_mut().set_launcher(move |_, _, tx| {
+                    launch_count.fetch_add(1, Ordering::SeqCst);
+                    tx.send(crate::jobs::WorkerMsg::Finished);
+                    Ok(())
+                });
+                state
+            });
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "offline",
+                    ),
+                    cx,
+                )
+            });
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            let service = Arc::new(FakeAutostart::default());
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+            let endpoint_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe_flag = endpoint_running.clone();
+            let starter = cx.new(|cx| {
+                let mut starter = AgentStarter::with_autostart(
+                    state.clone(),
+                    daemon.clone(),
+                    Some(service.clone()),
+                    cx,
+                );
+                starter.set_endpoint_probe(move |_| probe_flag.load(Ordering::SeqCst));
+                starter
+            });
+
+            // Start with an already-granted fallback (previous activation saw no agent).
+            starter.update(cx, |a, cx| a.refresh_service(cx));
+            cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+            // 1. Hold the activation probe, run the exact window-activation sequence
+            // (`refresh_service` then `window_activated`), and ensure 0 launches happen
+            // while the probe is pending even though the queue still has pending work.
+            let (release_probe1, gate1) = futures::channel::oneshot::channel();
+            starter.update(cx, |a, cx| {
+                a.push_probe_gate(gate1);
+                a.refresh_service(cx);
+            });
+            assert!(
+                !state.read_with(cx, |s, _| s.local_jobs_allowed()),
+                "activation must synchronously suspend the prior fallback grant"
+            );
+            state.update(cx, |s, cx| s.window_activated(cx));
+            while cx.dispatcher.tick(true) {}
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "window_activated must not launch a local worker while the ownership probe is held"
+            );
+
+            // 2. While probe #1 (which sampled NotInstalled) is still held, the agent is
+            // installed externally (Stopped) and a second activation arrives. The newer
+            // probe supersedes probe #1 so releasing probe #1 must never grant fallback.
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+            let (release_probe2, gate2) = futures::channel::oneshot::channel();
+            starter.update(cx, |a, cx| {
+                a.push_probe_gate(gate2);
+                a.refresh_service(cx);
+            });
+            state.update(cx, |s, cx| s.window_activated(cx));
+            release_probe1.send(()).unwrap();
+            while cx.dispatcher.tick(true) {}
+            assert!(
+                !state.read_with(cx, |s, _| s.local_jobs_allowed()),
+                "superseded NotInstalled probe must not grant fallback"
+            );
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            release_probe2.send(()).unwrap();
+            cx.run_until_parked();
+            assert!(!state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+            // 3. Once uninstalled again with no running endpoint, a fresh activation
+            // probe grants fallback and launches the local worker once.
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
+            starter.update(cx, |a, cx| a.refresh_service(cx));
+            state.update(cx, |s, cx| s.window_activated(cx));
+            cx.run_until_parked();
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
+            assert_eq!(launches.load(Ordering::SeqCst), 2);
+        }
+
+        #[gpui::test]
+        fn failed_agent_start_reprobes_ownership_while_keeping_failure_status(
+            cx: &mut TestAppContext,
+        ) {
+            use broscribe_platform::fakes::FakeAutostart;
+
+            let dir = tempfile::tempdir().unwrap();
+            let service = Arc::new(FakeAutostart::default());
+            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
+            let service_for_cli = Arc::clone(&service);
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init_fake(
+                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        Config::default(),
+                        Library::open(dir.path().join("lib")).unwrap(),
+                        move |request, _| {
+                            if request.joined() == "daemon start" {
+                                *service_for_cli.agent_status.lock().unwrap() =
+                                    Some(AgentServiceStatus::NotInstalled);
+                            }
+                            cli_result_raw(3, b"")
+                        },
+                    ),
+                    cx,
+                )
+            });
+            let daemon = cx.update(|cx| {
+                DaemonClient::detached(
+                    crate::test_support::FakeTransport::unreachable(
+                        crate::daemon::AGENT_UNREACHABLE,
+                        "offline",
+                    ),
+                    cx,
+                )
+            });
+            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
+            let starter = cx.new(|cx| {
+                let mut starter = AgentStarter::with_autostart(
+                    state.clone(),
+                    daemon.clone(),
+                    Some(service.clone()),
+                    cx,
+                );
+                starter.set_endpoint_probe(|_| false);
+                starter
+            });
+
+            // Start fails (`daemon start` exits non-zero); if the service was removed
+            // meanwhile, the post-failure re-probe restores fallback without wiping
+            // the explicit Failed status.
+            starter.update(cx, |a, cx| assert!(a.start(cx)));
+            cx.run_until_parked();
+            starter.read_with(cx, |a, _| {
+                assert!(matches!(a.status(), AgentStartStatus::Failed(_)));
+            });
+            assert!(state.read_with(cx, |s, _| s.local_jobs_allowed()));
         }
     }
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request};
+use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request_with_ack};
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_unix::{
     PeerCredentials, SocketLocation, check_private_dir, ensure_private_dir,
@@ -170,8 +170,10 @@ fn serve(
 fn answer(mut stream: UnixStream, sender: &HandoffSender, handle_wait: Duration) -> io::Result<()> {
     stream.set_nonblocking(true)?;
     let line = read_line(&mut stream, Instant::now() + REQUEST_WAIT)?;
-    let answer = answer_request(&line, sender, handle_wait);
-    write_line(&mut stream, answer, Instant::now() + REQUEST_WAIT)
+    let (answer, ack) = answer_request_with_ack(&line, sender, handle_wait);
+    write_line(&mut stream, answer, Instant::now() + REQUEST_WAIT)?;
+    ack.flushed();
+    Ok(())
 }
 
 /// Sends `word` to the running app and reads its answer, all before

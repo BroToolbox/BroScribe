@@ -1049,6 +1049,7 @@ mod tests {
                 route: Route::Meetings,
                 review_tab: None,
                 list: Some(main.library.read(cx).place(cx)),
+                meeting_dir: None,
             });
         });
         press(visual, TOGGLES[1]);
