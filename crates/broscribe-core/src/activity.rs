@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use chrono::{DateTime, FixedOffset, Local, TimeDelta, TimeZone};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::cleanup::Holder;
@@ -26,6 +26,20 @@ pub const SCHEDULED_STORAGE_ROW: &str = "scheduled-storage";
 pub const RECENT_FOR: TimeDelta = TimeDelta::minutes(10);
 pub const DISCARD_NEEDS_CONFIRMATION: &str = "Discard needs confirmation";
 
+/// Earliest representable local instant on `date` in `tz`, stepping forward
+/// minute by minute within that calendar day so a spring-forward gap at
+/// midnight (`00:00 -> 01:00`) resolves to the day's first valid time without
+/// crossing into the next day.
+pub fn local_day_start_in<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> Option<DateTime<FixedOffset>> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    (0..1440).find_map(|minute| {
+        let candidate = midnight.checked_add_signed(TimeDelta::minutes(minute))?;
+        tz.from_local_datetime(&candidate)
+            .earliest()
+            .map(|dt| dt.fixed_offset())
+    })
+}
+
 /// Local calendar-day "Done today" retention boundary anchored strictly to
 /// `completed_at`'s local date: keeps a user-visible completion until at least
 /// `completed_at + RECENT_FOR` and until the earliest representable local
@@ -39,15 +53,7 @@ pub fn done_today_expiry_in<Tz: TimeZone>(
     let next_midnight = completed_local
         .date_naive()
         .succ_opt()
-        .and_then(|next_day| {
-            let midnight = next_day.and_hms_opt(0, 0, 0)?;
-            (0..=1440).find_map(|minute| {
-                let candidate = midnight.checked_add_signed(TimeDelta::minutes(minute))?;
-                tz.from_local_datetime(&candidate)
-                    .earliest()
-                    .map(|dt| dt.fixed_offset())
-            })
-        });
+        .and_then(|next_day| local_day_start_in(next_day, tz));
     next_midnight.map_or(min_expiry, |midnight| min_expiry.max(midnight))
 }
 

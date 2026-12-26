@@ -443,7 +443,7 @@ fn check_policy_library(ctx: &Ctx<'_>, config: &Config) -> Result<()> {
             .as_deref()
             .unwrap_or(&ctx.paths.default_library_dir),
     )?;
-    if open != configured {
+    if !broscribe_platform::same_path(&open, &configured) {
         return Err(Error::Service {
             code: "retention_library_mismatch",
             message: "Settings name a different library. Run the command on the configured library before changing retention.".into(),
@@ -454,7 +454,7 @@ fn check_policy_library(ctx: &Ctx<'_>, config: &Config) -> Result<()> {
         let matches = status["library"].as_str().is_some_and(|library| {
             !library.contains(char::REPLACEMENT_CHARACTER)
                 && std::path::Path::new(library).is_absolute()
-                && std::path::absolute(library).is_ok_and(|agent| agent == open)
+                && broscribe_platform::same_path(std::path::Path::new(library), &open)
         });
         if !matches {
             return Err(Error::Service {

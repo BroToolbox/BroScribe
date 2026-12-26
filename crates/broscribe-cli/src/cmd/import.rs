@@ -1,7 +1,7 @@
 //! `import` (file, folder, manifest) and `identity calibrate`, through the
 //! pipeline. Progress goes to stderr; results to stdout.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use broscribe_core::config::Config;
 use broscribe_core::render::format_hms;
@@ -356,6 +356,50 @@ fn manifest_has_audio(entry: &manifest::ManifestMeeting, file_ok: impl Fn(&Path)
     }
 }
 
+fn utf8_recording_paths(recordings: &[PathBuf]) -> Result<Vec<String>> {
+    recordings
+        .iter()
+        .map(|path| {
+            path.to_str().map(str::to_owned).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "Recording path is not valid UTF-8: {}",
+                    path.display()
+                ))
+            })
+        })
+        .collect()
+}
+
+fn preview_json_payload(
+    kind: &str,
+    recordings: &[PathBuf],
+    skipped: &[PathBuf],
+    issues: Value,
+    import_kind: ImportKind,
+    mcp: bool,
+    transcribe_only: bool,
+) -> Result<(Value, Vec<String>)> {
+    let count = recordings.len();
+    let recording_paths = utf8_recording_paths(recordings)?;
+    let mut value = json!({
+        "dry_run": true, "kind": kind, "count": count, "recordings": recording_paths,
+        "import_kind": import_kind, "diarize": import_kind.is_meeting(), "issues": issues,
+    });
+    if mcp {
+        value["skipped_count"] = json!(skipped.len());
+        return Ok((value, Vec::new()));
+    }
+    let skipped_display: Vec<String> = skipped
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    value["skipped"] = json!(skipped_display);
+    if transcribe_only {
+        value["transcribe_only"] = json!(true);
+    }
+    Ok((value, skipped_display))
+}
+
 fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs, import_kind: ImportKind) -> Result<()> {
     use broscribe_core::import_files::{folder_media, is_media};
 
@@ -413,22 +457,22 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs, import_kind: ImportKind) -> Result
         }
     };
     let count = recordings.len();
-    let mut value = json!({
-        "dry_run": true, "kind": kind, "count": count, "recordings": recordings,
-        "import_kind": import_kind, "diarize": import_kind.is_meeting(), "issues": issues,
-    });
+    let (value, skipped_display) = preview_json_payload(
+        kind,
+        &recordings,
+        &skipped,
+        issues.clone(),
+        import_kind,
+        mcp,
+        a.transcribe_only,
+    )?;
     if mcp {
-        value["skipped_count"] = json!(skipped.len());
         return ctx.emit_json(value);
-    }
-    value["skipped"] = json!(skipped);
-    if a.transcribe_only {
-        value["transcribe_only"] = json!(true);
     }
     ctx.emit(value, |out| {
         writeln!(out, "{kind}: {count} recording(s)")?;
-        for path in skipped {
-            writeln!(out, "Skipped: {}", path.display())?;
+        for path in &skipped_display {
+            writeln!(out, "Skipped: {path}")?;
         }
         if let Some(issues) = issues.as_array() {
             for issue in issues {
@@ -982,5 +1026,147 @@ mod tests {
             rows(["Sam Test", "Sam Test <a@example.com>"]),
             [(Some("a@example.com".to_owned()), Some(id))]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_handles_non_utf8_skipped_and_rejects_non_utf8_media_without_panicking() {
+        use clap::Parser as _;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps::fake(root);
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+
+        // Always verify payload construction directly (works on APFS as well as Linux).
+        let valid_rec = PathBuf::from("/synthetic/meeting.wav");
+        let bad_skipped = PathBuf::from(OsString::from_vec(b"/synthetic/notes-\xff.txt".to_vec()));
+        let bad_media = PathBuf::from(OsString::from_vec(b"/synthetic/rec-\xff.wav".to_vec()));
+
+        let (cli_val, skipped_display) = preview_json_payload(
+            "folder",
+            std::slice::from_ref(&valid_rec),
+            std::slice::from_ref(&bad_skipped),
+            json!([]),
+            ImportKind::Meeting,
+            false,
+            false,
+        )
+        .expect("CLI payload must handle non-UTF-8 skipped entry without panicking");
+        assert_eq!(cli_val["count"], 1);
+        assert_eq!(cli_val["recordings"], json!(["/synthetic/meeting.wav"]));
+        assert_eq!(skipped_display.len(), 1);
+        assert!(skipped_display[0].contains("notes-"));
+        assert_eq!(cli_val["skipped"], json!(skipped_display));
+
+        let (mcp_val, mcp_skipped) = preview_json_payload(
+            "folder",
+            std::slice::from_ref(&valid_rec),
+            std::slice::from_ref(&bad_skipped),
+            json!([]),
+            ImportKind::Meeting,
+            true,
+            false,
+        )
+        .expect("MCP payload must handle non-UTF-8 skipped entry without panicking");
+        assert_eq!(mcp_val["count"], 1);
+        assert_eq!(mcp_val["skipped_count"], 1);
+        assert!(mcp_val.get("skipped").is_none());
+        assert!(mcp_skipped.is_empty());
+
+        for mcp in [false, true] {
+            let err = preview_json_payload(
+                "folder",
+                std::slice::from_ref(&bad_media),
+                &[],
+                json!([]),
+                ImportKind::Meeting,
+                mcp,
+                false,
+            )
+            .expect_err("non-UTF-8 media path must return invalid_input");
+            assert_eq!(err.code(), "invalid_input", "mcp={mcp}: {err}");
+        }
+
+        let run_preview = |folder: &Path, json_mode: bool, mcp: bool| {
+            let args = match crate::cli::Cli::try_parse_from([
+                "broscribe",
+                "import",
+                "--dry-run",
+                folder.to_str().unwrap(),
+            ])
+            .unwrap()
+            .command
+            {
+                crate::cli::Command::Import(a) => a,
+                other => panic!("{other:?}"),
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = Ctx::scoped(
+                &deps,
+                json_mode,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    if mcp {
+                        ctx.request_library = Some(paths.default_library_dir.clone());
+                    }
+                    preview(ctx, &args, ImportKind::Meeting)
+                },
+            );
+            (res, String::from_utf8_lossy(&out).into_owned())
+        };
+
+        // 1. Valid recording alongside a non-UTF-8 skipped entry succeeds on CLI
+        //    (both text and JSON) and MCP without panicking.
+        let skipped_dir = root.join("with-skipped");
+        std::fs::create_dir_all(&skipped_dir).unwrap();
+        let valid_wav = skipped_dir.join("meeting.wav");
+        std::fs::write(&valid_wav, b"RIFF0000WAVE").unwrap();
+        let non_utf8_note = skipped_dir.join(OsString::from_vec(b"notes-\xff.txt".to_vec()));
+        if std::fs::write(&non_utf8_note, b"synthetic").is_ok() {
+            let (res, text) = run_preview(&skipped_dir, false, false);
+            res.expect("text preview must tolerate non-UTF-8 skipped entries");
+            assert!(text.contains("folder: 1 recording(s)"), "{text}");
+            assert!(text.contains("Skipped:"), "{text}");
+
+            let (res, json_out) = run_preview(&skipped_dir, true, false);
+            res.expect("JSON preview must tolerate non-UTF-8 skipped entries");
+            let parsed: Value = serde_json::from_str(&json_out).unwrap();
+            assert_eq!(parsed["count"], 1, "{parsed}");
+            assert_eq!(parsed["recordings"], json!([valid_wav.to_str().unwrap()]));
+            assert_eq!(parsed["skipped"].as_array().unwrap().len(), 1, "{parsed}");
+
+            let (res, mcp_out) = run_preview(&skipped_dir, true, true);
+            res.expect("MCP preview must tolerate non-UTF-8 skipped entries");
+            let parsed: Value = serde_json::from_str(&mcp_out).unwrap();
+            assert_eq!(parsed["count"], 1, "{parsed}");
+            assert_eq!(parsed["skipped_count"], 1, "{parsed}");
+            assert!(parsed.get("skipped").is_none(), "{parsed}");
+        }
+
+        // 2. A non-UTF-8 media filename returns structured `invalid_input` rather
+        //    than panicking inside `serde_json::json!`.
+        let media_dir = root.join("with-bad-media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let non_utf8_wav = media_dir.join(OsString::from_vec(b"rec-\xff.wav".to_vec()));
+        if std::fs::write(&non_utf8_wav, b"RIFF0000WAVE").is_ok() {
+            for (json_mode, mcp) in [(false, false), (true, false), (true, true)] {
+                let (res, _) = run_preview(&media_dir, json_mode, mcp);
+                let error = res.expect_err("non-UTF-8 media path must return invalid_input");
+                assert_eq!(
+                    error.code(),
+                    "invalid_input",
+                    "json={json_mode} mcp={mcp}: {error}"
+                );
+            }
+        }
     }
 }

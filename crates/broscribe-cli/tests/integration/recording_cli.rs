@@ -288,6 +288,53 @@ fn retention_policy_refuses_an_agent_on_another_library() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn retention_policy_accepts_symlinked_library_matching_canonical_agent_path() {
+    use broscribe_core::config::{Config, Retention};
+    use broscribe_ipc::{Call, Response};
+
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let paths =
+        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+    let real_lib = tmp.path().join("real-library");
+    let link_lib = tmp.path().join("linked-library");
+    broscribe_core::Library::open(&real_lib).unwrap();
+    std::os::unix::fs::symlink(&real_lib, &link_lib).unwrap();
+    Config::update(&paths.data_dir, |config| {
+        config.library = Some(link_lib.clone());
+        Ok(())
+    })
+    .unwrap();
+    let canonical_real = real_lib.canonicalize().unwrap();
+    let server = spawn_agent(&deps, move |mut listener| async move {
+        // `retention policy` checks the agent both before and after the preview.
+        for _ in 0..2 {
+            let (_, mut writer, request) = next_request(&mut listener).await;
+            assert_eq!(request.call, Call::Status);
+            writer
+                .write_line(
+                    Response::ok(request.id, serde_json::json!({"library": canonical_real}))
+                        .to_line()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let (code, result) = command(&deps, &["retention", "policy", "processed", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["changed"], true, "{result}");
+    assert_eq!(
+        Config::load(&paths.data_dir).unwrap().retention,
+        Retention::DeleteImmediately {
+            wait_until_named: false
+        }
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn app_show_and_record_prompt_commands_use_the_agent_and_report_json() {
     use broscribe_ipc::{Call, Response};
@@ -1315,6 +1362,48 @@ fn stopping_refuses_an_idle_login_job_with_an_unknown_profile() {
     let (code, result) = command(&deps, &["daemon", "stop"]);
     assert_stop_unverified(code, &result);
     assert_eq!(login_job.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn stopping_refuses_a_registered_login_job_with_an_unknown_profile_before_stopping_agent() {
+    use broscribe_ipc::{Call, Response};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let home = temp_home();
+    let mut deps = fixture(home.path());
+    let login_job = fake_login_job(
+        &mut deps,
+        LoginJob::Registered {
+            serves_profile: None,
+        },
+    );
+    let pid = std::process::id().wrapping_add(1);
+    let shutdown_received = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = shutdown_received.clone();
+    let server = spawn_agent(&deps, move |mut listener| async move {
+        let (mut reader, mut writer, request) = next_request(&mut listener).await;
+        assert_eq!(request.call, Call::Ping);
+        writer
+            .write_line(
+                Response::ok(request.id, ping_value(pid, false))
+                    .to_line()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Client must close immediately without sending ShutdownIfIdle/Shutdown.
+        if let Ok(Some(_line)) = reader.read_line().await {
+            shutdown_bg.store(true, Ordering::SeqCst);
+        }
+    });
+    let (code, result) = command(&deps, &["daemon", "stop"]);
+    server.join().unwrap();
+    assert_stop_unverified(code, &result);
+    assert!(
+        !shutdown_received.load(Ordering::SeqCst),
+        "running agent must not receive a shutdown RPC when login job profile is unverified"
+    );
+    assert_eq!(login_job.stops.load(Ordering::SeqCst), 0);
 }
 
 #[test]
