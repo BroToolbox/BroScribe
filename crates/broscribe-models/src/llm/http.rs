@@ -132,9 +132,12 @@ impl JsonEndpoint {
 pub struct OpenAiHttpProvider {
     http: JsonEndpoint,
     /// Set after the server rejects `response_format: json_schema` with 400/422
-    /// and falls back to `json_object`, so subsequent chunks/retries skip the
-    /// failed `json_schema` upload.
+    /// and a fallback request validates, so subsequent calls skip `json_schema`.
     json_schema_unsupported: AtomicBool,
+    /// Set after a request omitting `temperature` succeeds and validates
+    /// following a 400/422 rejection (e.g. reasoning models that forbid
+    /// `temperature: 0`).
+    temperature_unsupported: AtomicBool,
 }
 
 pub fn http_endpoint_is_local(base_url: &str) -> Result<bool> {
@@ -200,6 +203,7 @@ impl OpenAiHttpProvider {
                 MAX_REPLY_BYTES,
             )?,
             json_schema_unsupported: AtomicBool::new(false),
+            temperature_unsupported: AtomicBool::new(false),
         })
     }
 
@@ -374,12 +378,19 @@ fn error_kind(e: &ureq::Error) -> &'static str {
     }
 }
 
-/// Request body; `structured` asks for `response_format: json_schema`.
-pub fn request_body(model: &str, prompt: &str, schema: &Value, structured: bool) -> Value {
-    if structured {
+/// Request body; `structured` asks for `response_format: json_schema`, and
+/// `include_temperature` sets `temperature: 0` (omitted for models that reject
+/// explicit temperature values).
+pub fn request_body(
+    model: &str,
+    prompt: &str,
+    schema: &Value,
+    structured: bool,
+    include_temperature: bool,
+) -> Value {
+    let mut body = if structured {
         json!({
             "model": model,
-            "temperature": 0,
             "messages": [{"role": "user", "content": prompt}],
             "response_format": {
                 "type": "json_schema",
@@ -392,11 +403,14 @@ pub fn request_body(model: &str, prompt: &str, schema: &Value, structured: bool)
         );
         json!({
             "model": model,
-            "temperature": 0,
             "messages": [{"role": "user", "content": content}],
             "response_format": {"type": "json_object"}
         })
+    };
+    if include_temperature {
+        body["temperature"] = json!(0);
     }
+    body
 }
 
 /// The JSON reply in `choices[0].message.content`, with the response's
@@ -467,42 +481,58 @@ impl OpenAiHttpProvider {
     ) -> Result<Completion> {
         let started = std::time::Instant::now();
         let use_structured = !self.json_schema_unsupported.load(Ordering::Relaxed);
-        let body = |ending: &str, structured| {
+        let use_temperature = !self.temperature_unsupported.load(Ordering::Relaxed);
+        let body = |ending: &str, structured, include_temperature| {
             request_body(
                 &self.http.model,
                 &format!("{prompt}{ending}"),
                 schema,
                 structured,
+                include_temperature,
             )
         };
-        let mut used_fallback = false;
-        let text = match self
-            .http
-            .post(|ending| body(ending, use_structured), timeout, scope)?
-        {
-            Ok(text) => text,
-            // Servers without structured outputs reject `json_schema`.
-            // Re-run `provider_dispatch` inside `post` before retrying.
-            Err(400 | 422) if use_structured => {
-                let left = timeout.saturating_sub(started.elapsed());
-                match self.http.post(|ending| body(ending, false), left, scope)? {
-                    Ok(text) => {
-                        used_fallback = true;
-                        text
-                    }
-                    Err(status) => {
-                        return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
-                    }
+        let mut attempts = Vec::with_capacity(3);
+        attempts.push((use_structured, use_temperature));
+        if use_temperature {
+            attempts.push((use_structured, false));
+        }
+        if use_structured {
+            attempts.push((false, false));
+        }
+        let mut succeeded = None;
+        for (idx, &(structured, include_temperature)) in attempts.iter().enumerate() {
+            let left = if idx == 0 {
+                timeout
+            } else {
+                timeout.saturating_sub(started.elapsed())
+            };
+            match self.http.post(
+                |ending| body(ending, structured, include_temperature),
+                left,
+                scope,
+            )? {
+                Ok(text) => {
+                    succeeded = Some((text, structured, include_temperature));
+                    break;
+                }
+                // Reasoning models reject `temperature: 0` with 400/422, and
+                // servers without structured outputs reject `json_schema`.
+                // Every resend goes through `post` (consent + cancellation).
+                Err(400 | 422) if idx + 1 < attempts.len() => continue,
+                Err(status) => {
+                    return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
                 }
             }
-            Err(status) => {
-                return Err(Error::Inference(format!("{}: HTTP {status}", self.http.id)));
-            }
-        };
+        }
+        let (text, structured, include_temperature) =
+            succeeded.expect("attempts is non-empty and terminates via break or return");
         let mut reply = reply_content(&self.http.id, &text, scope)?;
         check_reply(&mut reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.http.id)))?;
-        if used_fallback {
+        if !include_temperature {
+            self.temperature_unsupported.store(true, Ordering::Relaxed);
+        }
+        if !structured {
             self.json_schema_unsupported.store(true, Ordering::Relaxed);
         }
         Ok(reply)
@@ -982,10 +1012,12 @@ pub(crate) mod tests {
 
         for reject_status in [400u16, 422u16] {
             let (base, server) = serve_sequence(vec![
-                // Call 1: json_schema rejected -> fallback json_object succeeds
+                // Call 1: json_schema+temperature rejected -> json_schema without
+                // temperature rejected -> fallback json_object without temperature succeeds
+                (reject_status, String::new(), b"{}".to_vec()),
                 (reject_status, String::new(), b"{}".to_vec()),
                 (200, String::new(), ok_reply.clone()),
-                // Call 2 & Call 3 (e.g. map chunk 2 + reduce): must skip json_schema
+                // Call 2 & Call 3 (e.g. map chunk 2 + reduce): skip json_schema and temperature
                 (200, String::new(), ok_reply.clone()),
                 (200, String::new(), ok_reply.clone()),
             ]);
@@ -1012,15 +1044,116 @@ pub(crate) mod tests {
             let requests = server.join().unwrap();
             assert_eq!(
                 requests.len(),
-                4,
-                "status {reject_status}: 2 + 1 + 1 requests"
+                5,
+                "status {reject_status}: 3 + 1 + 1 requests"
             );
             assert!(requests[0].contains("\"json_schema\""));
-            assert!(requests[1].contains("\"json_object\""));
+            assert!(requests[0].contains("\"temperature\":0"));
+            assert!(requests[1].contains("\"json_schema\""));
+            assert!(!requests[1].contains("\"temperature\""));
             assert!(requests[2].contains("\"json_object\""));
-            assert!(!requests[2].contains("\"json_schema\""));
+            assert!(!requests[2].contains("\"temperature\""));
             assert!(requests[3].contains("\"json_object\""));
             assert!(!requests[3].contains("\"json_schema\""));
+            assert!(!requests[3].contains("\"temperature\""));
+            assert!(requests[4].contains("\"json_object\""));
+            assert!(!requests[4].contains("\"json_schema\""));
+            assert!(!requests[4].contains("\"temperature\""));
+        }
+    }
+
+    #[test]
+    fn reasoning_model_rejecting_temperature_keeps_json_schema_and_caches_omission() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}});
+        let ok_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"summary":"ok"}"#}}]
+        })
+        .to_string();
+
+        // Loopback server enforcing the reasoning-model rule: reject any body
+        // containing `temperature` with HTTP 400, accept `json_schema` without it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply_for_thread = ok_reply.clone();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut req_body = vec![0u8; len];
+                reader.read_exact(&mut req_body).unwrap();
+                let parsed: Value = serde_json::from_slice(&req_body).unwrap();
+                let has_temperature = parsed.get("temperature").is_some();
+                bodies.push(parsed);
+                let (status, body) = if has_temperature {
+                    (
+                        400,
+                        r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0"}}"#,
+                    )
+                } else {
+                    (200, reply_for_thread.as_str())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            bodies
+        });
+
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("synthetic-reasoning-model".into()),
+            base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            ..Default::default()
+        };
+        let p = OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+            .unwrap();
+        for chunk in 0..3 {
+            let out = p
+                .complete_json(
+                    &format!("synthetic chunk {chunk}"),
+                    &schema,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+        }
+        let bodies = server.join().unwrap();
+        assert_eq!(
+            bodies.len(),
+            4,
+            "2 requests on call 1 + 1 each on calls 2..3"
+        );
+        assert_eq!(bodies[0].get("temperature"), Some(&json!(0)));
+        assert_eq!(
+            bodies[0].pointer("/response_format/type"),
+            Some(&json!("json_schema"))
+        );
+        for (i, body) in bodies.iter().enumerate().skip(1) {
+            assert!(
+                body.get("temperature").is_none(),
+                "request {i} must omit temperature"
+            );
+            assert_eq!(
+                body.pointer("/response_format/type"),
+                Some(&json!("json_schema")),
+                "request {i} must keep json_schema"
+            );
         }
     }
 
@@ -1036,10 +1169,10 @@ pub(crate) mod tests {
 
         for (first_status, fallback_status) in [(400u16, 503u16), (422u16, 429u16)] {
             let (base, server) = serve_sequence(vec![
-                // Call 1: json_schema gets 400/422, fallback gets transient 503/429.
+                // Call 1: json_schema+temp gets 400/422, json_schema without temp gets 503/429.
                 (first_status, String::new(), b"{}".to_vec()),
                 (fallback_status, String::new(), b"{}".to_vec()),
-                // Call 2: must STILL try json_schema because fallback never succeeded.
+                // Call 2: must STILL try json_schema+temperature because fallback never succeeded.
                 (200, String::new(), ok_reply.clone()),
             ]);
             let cfg = ProviderConfig {
@@ -1068,15 +1201,19 @@ pub(crate) mod tests {
             let requests = server.join().unwrap();
             assert_eq!(requests.len(), 3);
             assert!(requests[0].contains("\"json_schema\""));
-            assert!(requests[1].contains("\"json_object\""));
+            assert!(requests[0].contains("\"temperature\":0"));
+            assert!(requests[1].contains("\"json_schema\""));
+            assert!(!requests[1].contains("\"temperature\""));
             assert!(
-                requests[2].contains("\"json_schema\""),
+                requests[2].contains("\"json_schema\"")
+                    && requests[2].contains("\"temperature\":0"),
                 "transient fallback failure ({first_status}->{fallback_status}) poisoned cache"
             );
         }
 
         // A 200 fallback reply that fails parsing/schema validation also must not poison cache.
         let (base, server) = serve_sequence(vec![
+            (400, String::new(), b"{}".to_vec()),
             (400, String::new(), b"{}".to_vec()),
             (200, String::new(), b"not-json".to_vec()),
             (200, String::new(), ok_reply),
@@ -1099,11 +1236,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(out.value, json!({"summary": "ok"}));
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[0].contains("\"json_schema\""));
-        assert!(requests[1].contains("\"json_object\""));
+        assert!(requests[1].contains("\"json_schema\""));
+        assert!(requests[2].contains("\"json_object\""));
         assert!(
-            requests[2].contains("\"json_schema\""),
+            requests[3].contains("\"json_schema\"") && requests[3].contains("\"temperature\":0"),
             "malformed 200 fallback reply poisoned cache"
         );
     }
