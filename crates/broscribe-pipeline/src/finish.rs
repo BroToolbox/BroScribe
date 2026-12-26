@@ -217,7 +217,7 @@ impl CachedPeopleSamples {
         if stale {
             let mut loaded = ops::load_person_samples_tracked(lib, &self.model)?;
             if fp.is_none() {
-                loaded.cacheable = false;
+                loaded.mark_degraded();
             }
             self.cached = Some((fp, loaded));
         }
@@ -1855,5 +1855,147 @@ pub(crate) mod unreadable_lookup_tests {
             1,
             "restoring a dangling meeting.json symlink target must be observed immediately"
         );
+    }
+
+    #[test]
+    fn cached_people_samples_invalidates_on_person_md_corruption_and_repair() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::schema::{
+            Assignment, Centroid, Person, Source, Speaker, Strength, Voiceprint, VoiceprintKind,
+            VoiceprintSource, Voiceprints, encode_vector,
+        };
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let ana = Person::new(lib.new_person_id(), "Ana Metadata");
+        let mut vps = Voiceprints::empty(ana.id.clone());
+        vps.embeddings.push(Voiceprint {
+            id: "vp-ana-enroll".into(),
+            model: "test-embed".into(),
+            dim: 4,
+            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+            strength: Strength::Confirmed,
+            source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0),
+            device: None,
+            created_at: broscribe_core::schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_voiceprints(&vps)
+        })
+        .unwrap();
+
+        let thresholds = Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+
+        // 1) Prime warm cache on healthy library (zero reader sources).
+        let mut cache = CachedPeopleSamples::new("test-embed");
+        let healthy = cache.get_or_reload(lib).unwrap();
+        assert!(!healthy.is_degraded());
+        assert_eq!(healthy.all().len(), 1);
+
+        // 2) Corrupt Ana's `person.md` in place with malformed YAML (still a
+        // regular file, voiceprints untouched). The SAME warm cache instance
+        // must invalidate, report degraded, omit Ana, and never auto-name Ana
+        // or write a weak sample during cached finish.
+        let person_md = lib
+            .person_dir(&ana.id)
+            .join(broscribe_core::paths::PERSON_MD);
+        let valid_person_md = std::fs::read(&person_md).unwrap();
+        std::fs::write(&person_md, "---\nid: [\n---\n").unwrap();
+
+        let degraded = cache.get_or_reload(lib).unwrap();
+        assert!(
+            degraded.is_degraded(),
+            "malformed person.md must invalidate warm cache and mark pool degraded"
+        );
+        assert!(
+            degraded.all().is_empty(),
+            "malformed person.md must omit the broken profile from the cached pool"
+        );
+
+        let make_meeting = || {
+            let mut m = Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                Source::Import,
+                broscribe_core::schema::now(),
+            );
+            let mut s = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+            s.centroid = Some(Centroid {
+                model: "test-embed".into(),
+                dim: 4,
+                vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
+                n_turns: 1,
+                ranges: vec![[0.0, 4.0]],
+            });
+            m.speakers.push(s);
+            m
+        };
+        let m1 = make_meeting();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m1)?;
+            tx.save_meeting(&m1)?;
+            let mut index = Index::open(tx.root())?;
+            finish_meeting_with_cache(
+                tx,
+                &mut index,
+                &m1.id,
+                "test-embed",
+                Some(&thresholds),
+                Some(&mut cache),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            lib.load_meeting(&m1.id).unwrap().speakers[0].assignment,
+            Assignment::None
+        );
+        assert!(
+            !lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|p| p.strength == Strength::Weak),
+            "cached finish must not write a weak sample while person.md is malformed"
+        );
+
+        // 3) File-level I/O error on `person.md` (directory) stays tolerant and degraded.
+        std::fs::remove_file(&person_md).unwrap();
+        std::fs::create_dir(&person_md).unwrap();
+        let unreadable = cache.get_or_reload(lib).unwrap();
+        assert!(unreadable.is_degraded());
+        assert!(unreadable.all().is_empty());
+        std::fs::remove_dir(&person_md).unwrap();
+
+        // 4) Repair `person.md` in place: the SAME cache instance reloads the
+        // healthy pool and restores automatic naming.
+        std::fs::write(&person_md, &valid_person_md).unwrap();
+        let repaired = cache.get_or_reload(lib).unwrap();
+        assert!(!repaired.is_degraded());
+        assert_eq!(repaired.all().len(), 1);
+
+        let m2 = make_meeting();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            let mut index = Index::open(tx.root())?;
+            finish_meeting_with_cache(
+                tx,
+                &mut index,
+                &m2.id,
+                "test-embed",
+                Some(&thresholds),
+                Some(&mut cache),
+            )
+        })
+        .unwrap();
+        let m2_after = lib.load_meeting(&m2.id).unwrap();
+        assert_eq!(m2_after.speakers[0].assignment, Assignment::Auto);
+        assert_eq!(m2_after.speakers[0].person_id.as_ref(), Some(&ana.id));
     }
 }

@@ -351,11 +351,12 @@ pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
 }
 
 /// Like [`evidence_fingerprint`], substituting deterministic unreadable-file
-/// markers when an individual optional `voiceprints.json` or reader-source
-/// `meeting.json` cannot be opened or read so live preview, Name, Clear and
-/// healthy Confirm stay usable while an unrelated profile is damaged, and old
-/// pickers immediately expire once repaired. Directory discovery and
-/// `.forgotten/` tombstone errors remain strictly fail-closed.
+/// markers when an individual optional `voiceprints.json`, `person.md` or
+/// reader-source `meeting.json` cannot be opened or read so live preview,
+/// Name, Clear and healthy Confirm stay usable while an unrelated profile is
+/// damaged, and old pickers immediately expire once repaired. Directory
+/// discovery (including meeting branches) and `.forgotten/` tombstone errors
+/// remain strictly fail-closed.
 pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<String> {
     evidence_fingerprint_inner(lib, false)
 }
@@ -431,7 +432,25 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
     for id in ids {
         let person = people_dir.join(&id);
         all.update(id.as_bytes());
-        all.update([u8::from(person.join(crate::paths::PERSON_MD).is_file())]);
+        let person_md = person.join(crate::paths::PERSON_MD);
+        match crate::learning::hash_file(&person_md) {
+            Ok(Some(digest)) => {
+                all.update(b"p");
+                all.update(digest);
+            }
+            Ok(None) => all.update(b"-"),
+            Err(error) if !strict => {
+                tracing::warn!(
+                    person = %id,
+                    code = error.code(),
+                    "marking unreadable person metadata in live evidence fingerprint"
+                );
+                all.update(b"!");
+                all.update(error.code().as_bytes());
+            }
+            Err(error) => return Err(error),
+        }
+        all.update([0]);
         let vp_path = person.join(crate::paths::VOICEPRINTS_JSON);
         match fs::read(&vp_path) {
             Ok(bytes) => {
@@ -470,53 +489,45 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<String> {
 
     // Include reader-source meeting files whenever any valid profile references
     // a Captions/UiActivity sample so rejecting a promoted reader sample
-    // immediately changes the shared live fingerprint.
+    // immediately changes the shared live fingerprint. Meeting-branch
+    // discovery stays strictly fail-closed so an inaccessible month cannot
+    // hide a rejection behind an accessible duplicate.
     if !reader_meetings.is_empty() {
         all.update(b"\x01readers\x01");
-        match lib.meeting_lookup_tolerant() {
-            Ok(lookup) => {
-                all.update([u8::from(lookup.has_skipped_error())]);
-                for meeting_id in reader_meetings {
-                    all.update(meeting_id.as_str().as_bytes());
-                    all.update([0]);
-                    let mut candidates: Vec<&Path> = lookup.candidate_dirs(&meeting_id).collect();
-                    candidates.sort();
-                    for cand in candidates {
-                        let rel = cand.strip_prefix(lib.root()).unwrap_or(cand);
-                        all.update(rel.as_os_str().as_encoded_bytes());
-                        all.update(b"=");
-                        let mpath = cand.join(crate::paths::MEETING_JSON);
-                        match crate::learning::hash_file(&mpath) {
-                            Ok(Some(digest)) => {
-                                all.update(b"m");
-                                all.update(digest);
-                            }
-                            Ok(None) => all.update(b"-"),
-                            Err(error) if !strict => {
-                                tracing::warn!(
-                                    meeting = %meeting_id,
-                                    code = error.code(),
-                                    "marking unreadable reader-source meeting in live evidence fingerprint"
-                                );
-                                all.update(b"!");
-                                all.update(error.code().as_bytes());
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        all.update([0]);
+        let lookup = lib.meeting_lookup_tolerant()?;
+        if let Some(error) = lookup.skipped_error() {
+            return Err(error);
+        }
+        for meeting_id in reader_meetings {
+            all.update(meeting_id.as_str().as_bytes());
+            all.update([0]);
+            let mut candidates: Vec<&Path> = lookup.candidate_dirs(&meeting_id).collect();
+            candidates.sort();
+            for cand in candidates {
+                let rel = cand.strip_prefix(lib.root()).unwrap_or(cand);
+                all.update(rel.as_os_str().as_encoded_bytes());
+                all.update(b"=");
+                let mpath = cand.join(crate::paths::MEETING_JSON);
+                match crate::learning::hash_file(&mpath) {
+                    Ok(Some(digest)) => {
+                        all.update(b"m");
+                        all.update(digest);
                     }
-                    all.update([1]);
+                    Ok(None) => all.update(b"-"),
+                    Err(error) if !strict => {
+                        tracing::warn!(
+                            meeting = %meeting_id,
+                            code = error.code(),
+                            "marking unreadable reader-source meeting in live evidence fingerprint"
+                        );
+                        all.update(b"!");
+                        all.update(error.code().as_bytes());
+                    }
+                    Err(error) => return Err(error),
                 }
+                all.update([0]);
             }
-            Err(error) if !strict => {
-                tracing::warn!(
-                    code = error.code(),
-                    "marking unreadable meeting directory in live evidence fingerprint"
-                );
-                all.update(b"L!");
-                all.update(error.code().as_bytes());
-            }
-            Err(error) => return Err(error),
+            all.update([1]);
         }
     }
 

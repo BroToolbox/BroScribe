@@ -596,21 +596,21 @@ pub fn request_all_with_search(
 }
 
 /// A fingerprint of every person's stored voice evidence (the bytes of each
-/// `voiceprints.json` and whether the person exists), compared under the
-/// lock of each reevaluation publication: any sample change (confirmation,
-/// enrollment, caption promotion, weak sync, forget) changes it. People are
-/// hashed in ID order and each file is streamed through one incremental
-/// hasher: deterministic, and never holds a whole library's evidence in
-/// memory.
+/// `person.md` and `voiceprints.json`), compared under the lock of each
+/// reevaluation publication: any profile or sample change (confirmation,
+/// enrollment, caption promotion, weak sync, forget, metadata repair) changes
+/// it. People are hashed in ID order and each file is streamed through one
+/// incremental hasher: deterministic, and never holds a whole library's
+/// evidence in memory.
 pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
     evidence_fingerprint_inner(lib, true)
         .map(|fp| fp.expect("strict evidence fingerprint always succeeds when Ok"))
 }
 
 /// Like [`evidence_fingerprint`], returning `Ok(None)` when an individual
-/// optional `voiceprints.json` file cannot be opened or read so tolerant
-/// callers can bypass caching and run a degraded load instead of aborting.
-/// Directory discovery failures still return `Err`.
+/// `person.md` or optional `voiceprints.json` file cannot be opened or read so
+/// tolerant callers can bypass caching and run a degraded load instead of
+/// aborting. Directory discovery failures still return `Err`.
 pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<Option<String>> {
     evidence_fingerprint_inner(lib, false)
 }
@@ -631,9 +631,27 @@ fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<Option<Stri
     for id in ids {
         let person = dir.join(&id);
         all.update(id.as_bytes());
-        all.update([u8::from(person.join(paths::PERSON_MD).is_file())]);
+        match hash_file(&person.join(paths::PERSON_MD)) {
+            Ok(Some(digest)) => {
+                all.update(b"p");
+                all.update(digest);
+            }
+            Ok(None) => all.update(b"-"),
+            Err(error) if !strict => {
+                tracing::warn!(
+                    person = %id,
+                    code = error.code(),
+                    "skipping unreadable person metadata while fingerprinting evidence"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
         match hash_file(&person.join(paths::VOICEPRINTS_JSON)) {
-            Ok(Some(digest)) => all.update(digest),
+            Ok(Some(digest)) => {
+                all.update(b"f");
+                all.update(digest);
+            }
             Ok(None) => all.update(b"-"),
             Err(error) if !strict => {
                 tracing::warn!(

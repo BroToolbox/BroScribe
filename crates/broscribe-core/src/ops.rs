@@ -683,6 +683,8 @@ pub struct PeopleSamples {
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
     confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
     weak_meeting: Vec<Vec<Option<MeetingId>>>,
+    /// Per person, parallel to weak samples: stored voiceprint IDs.
+    weak_ids: Vec<Vec<String>>,
     /// True when any profile or sample was skipped during loading due to a
     /// read/parse/owner-mismatch/decode error; suppresses new automatic
     /// promotions while still allowing saving and suggestions.
@@ -698,6 +700,58 @@ impl PeopleSamples {
     /// Whether one or more profiles or samples were skipped during loading.
     pub fn is_degraded(&self) -> bool {
         self.degraded
+    }
+
+    /// Whether this loaded pool currently includes the weak sample `id` for `person`.
+    pub fn has_weak_sample(&self, person: &PersonId, id: &str) -> bool {
+        self.people
+            .iter()
+            .position(|p| p.person_id == *person)
+            .is_some_and(|i| self.weak_ids[i].iter().any(|existing| existing == id))
+    }
+
+    /// Removes specific weak samples `(person_id, voiceprint_id)` from this
+    /// pool in place (confirmed samples stay intact), dropping any person left
+    /// with no samples. Used by re-resolution sweeps so their own weak `Auto`
+    /// writes never teach later targets after an external reload.
+    pub fn exclude_weak_samples(&mut self, excluded: &BTreeSet<(PersonId, String)>) {
+        if excluded.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.people.len() {
+            let pid = &self.people[i].person_id;
+            let drop_ids: Vec<&str> = excluded
+                .iter()
+                .filter(|(p, _)| p == pid)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            if !drop_ids.is_empty() {
+                let mut w = 0;
+                while w < self.people[i].weak.len() {
+                    if drop_ids.contains(&self.weak_ids[i][w].as_str()) {
+                        self.people[i].weak.remove(w);
+                        self.weak_norms[i].remove(w);
+                        self.weak_auto_meeting[i].remove(w);
+                        self.weak_meeting[i].remove(w);
+                        self.weak_ids[i].remove(w);
+                    } else {
+                        w += 1;
+                    }
+                }
+            }
+            if self.people[i].confirmed.is_empty() && self.people[i].weak.is_empty() {
+                self.people.remove(i);
+                self.confirmed_norms.remove(i);
+                self.weak_norms.remove(i);
+                self.weak_auto_meeting.remove(i);
+                self.confirmed_origin.remove(i);
+                self.weak_meeting.remove(i);
+                self.weak_ids.remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Evaluation pool excluding all evidence from the held-out meeting,
@@ -719,6 +773,7 @@ impl PeopleSamples {
             let mut confirmed_origin = Vec::new();
             let mut weak_meeting = Vec::new();
             let mut weak_auto_meeting = Vec::new();
+            let mut weak_ids = Vec::new();
             for ((sample, &norm), source) in person
                 .confirmed
                 .iter()
@@ -731,18 +786,20 @@ impl PeopleSamples {
                     confirmed_origin.push(source.clone());
                 }
             }
-            for (((sample, &norm), source), automatic) in person
+            for ((((sample, &norm), source), automatic), id) in person
                 .weak
                 .iter()
                 .zip(&self.weak_norms[i])
                 .zip(&self.weak_meeting[i])
                 .zip(&self.weak_auto_meeting[i])
+                .zip(&self.weak_ids[i])
             {
                 if source.as_ref() != Some(meeting) {
                     samples.weak.push(sample.clone());
                     weak_norms.push(norm);
                     weak_meeting.push(source.clone());
                     weak_auto_meeting.push(automatic.clone());
+                    weak_ids.push(id.clone());
                 }
             }
             if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
@@ -752,6 +809,7 @@ impl PeopleSamples {
                 out.confirmed_origin.push(confirmed_origin);
                 out.weak_meeting.push(weak_meeting);
                 out.weak_auto_meeting.push(weak_auto_meeting);
+                out.weak_ids.push(weak_ids);
             }
         }
         out
@@ -1049,6 +1107,14 @@ impl TrackedPeopleSamples {
             None => self.cacheable = false,
         }
     }
+
+    /// Marks this loaded snapshot degraded and non-cacheable (for example when
+    /// a fingerprint pre-check hit an unreadable `person.md` or `voiceprints.json`).
+    pub fn mark_degraded(&mut self) {
+        self.degraded = true;
+        self.cacheable = false;
+        self.samples.degraded = true;
+    }
 }
 
 /// Every person's stored samples for embedding `model` (confirmed and weak);
@@ -1253,6 +1319,7 @@ fn load_person_samples_inner(
         let mut auto_meeting = Vec::new();
         let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
+        let mut weak_ids = Vec::new();
         for (vp_idx, vp) in profile.vps.embeddings.iter().enumerate() {
             // A profile may have been unreadable when a split, merge or
             // replay moved the audio. Check its reader evidence against
@@ -1294,6 +1361,7 @@ fn load_person_samples_inner(
                     samples.weak.push(v);
                     weak_norms.push(norm);
                     weak_meeting.push(vp.source.meeting_id.clone());
+                    weak_ids.push(vp.id.clone());
                     auto_meeting.push(
                         matches!(
                             vp.source.kind,
@@ -1314,6 +1382,7 @@ fn load_person_samples_inner(
             out.weak_auto_meeting.push(auto_meeting);
             out.confirmed_origin.push(confirmed_origin);
             out.weak_meeting.push(weak_meeting);
+            out.weak_ids.push(weak_ids);
         }
     }
     out.degraded = degraded;
@@ -1841,11 +1910,7 @@ fn centroid_span(meeting: &Meeting, speaker: SpeakerId, c: &schema::Centroid) ->
 
 /// Candidate deterministic weak `Auto` sample ID computed strictly from model
 /// and timing metadata, without decoding the centroid vector.
-pub(super) fn weak_sample_id(
-    meeting: &Meeting,
-    speaker: SpeakerId,
-    person: &PersonId,
-) -> Option<String> {
+pub fn weak_sample_id(meeting: &Meeting, speaker: SpeakerId, person: &PersonId) -> Option<String> {
     let c = meeting.speaker(speaker).and_then(|s| s.centroid.as_ref())?;
     let (start, end) = centroid_span(meeting, speaker, c);
     Some(schema::voiceprint_id(

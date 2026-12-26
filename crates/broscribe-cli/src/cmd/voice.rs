@@ -2004,8 +2004,13 @@ mod tests {
         });
 
         // 1) Healthy close pair (0.91 vs 0.89): Suggested ("Ana Example?"), not Named.
-        let (names_ok, me_ok) =
-            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        let (names_ok, me_ok) = display_unsaved_names(
+            &lib,
+            "fake-model",
+            Some(&thresholds),
+            std::slice::from_ref(&s1),
+        )
+        .unwrap();
         assert_eq!(
             names_ok.get(&s1.id).map(String::as_str),
             Some("Ana Example?")
@@ -2020,8 +2025,13 @@ mod tests {
         let bia_vp_saved = fs::read(&bia_vp_path).unwrap();
         fs::write(&bia_vp_path, "{corrupt json").unwrap();
 
-        let (names_deg, me_deg) =
-            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        let (names_deg, me_deg) = display_unsaved_names(
+            &lib,
+            "fake-model",
+            Some(&thresholds),
+            std::slice::from_ref(&s1),
+        )
+        .unwrap();
         assert_eq!(
             names_deg.get(&s1.id).map(String::as_str),
             Some("Ana Example?"),
@@ -2059,8 +2069,13 @@ mod tests {
         fs::write(&bia_vp_path, bia_vp_saved).unwrap();
         lib.write(|tx| tx.delete_person_dir_listed(&bia.id, &[]))
             .unwrap();
-        let (names_clear, me_clear) =
-            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        let (names_clear, me_clear) = display_unsaved_names(
+            &lib,
+            "fake-model",
+            Some(&thresholds),
+            std::slice::from_ref(&s1),
+        )
+        .unwrap();
         assert_eq!(
             names_clear.get(&s1.id).map(String::as_str),
             Some("Ana Example")
