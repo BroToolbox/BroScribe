@@ -6240,11 +6240,22 @@ mod tests {
             Strength::Confirmed,
         );
         vp.source.set_speaker(&m, sid(1));
+        let other_vp = Voiceprint {
+            id: "vp-ana-keep-other".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.0, 1.0]),
+            source: schema::VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 2.0),
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        };
         lib.write(|tx| {
-            tx.upsert_voiceprints(&ana.id, vec![vp.clone()])?;
-            let kept = std::collections::BTreeMap::from([identity_checks::saved_voice_entry(
-                &vp, "rev-1",
-            )]);
+            tx.upsert_voiceprints(&ana.id, vec![vp.clone(), other_vp.clone()])?;
+            let kept = std::collections::BTreeMap::from([
+                identity_checks::saved_voice_entry(&vp, "rev-1"),
+                identity_checks::saved_voice_entry(&other_vp, "rev-2"),
+            ]);
             identity_checks::write_kept(tx, &ana.id, &kept)
         })
         .unwrap();
@@ -6268,9 +6279,10 @@ mod tests {
         };
 
         // 1) Deterministic pre-rename failure during `split_transcript_line`
-        // AFTER `save_voiceprints` wrote reduced prints: merge recovery rolls
-        // back both `voiceprints.json` and the Keep decision.
-        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+        // AFTER BOTH `save_voiceprints` and `clear_sample_kept_checks` mutated
+        // profile files: merge recovery rolls back both `voiceprints.json` and
+        // the Keep decision.
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
         let err = super::super::with_index(&lib, |tx, idx| {
             split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
         })
@@ -6280,10 +6292,11 @@ mod tests {
         assert_eq!(std::fs::read(&kept_path).unwrap(), kept_before);
         assert_eq!(lib.load_meeting(&m.id).unwrap(), meeting_before);
 
-        // 2) Real `split_transcript_line` interrupted with a failing rollback
+        // 2) Real `split_transcript_line` interrupted AFTER BOTH `voiceprints.json`
+        // AND `identity-checks.json` were mutated, with a failing rollback
         // (leaving the real op's `.pending-line-merge.json` on disk as after a
         // crash): reopening recovers both voiceprints and the Keep decision.
-        crate::fsutil::fail_next_dir_sync_for(Some(crate::paths::VOICEPRINTS_JSON));
+        crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
         crate::Library::fail_next_merge_recovery();
         let err2 = super::super::with_index(&lib, |tx, idx| {
             split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
@@ -6291,7 +6304,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(err2.code(), "io");
         assert!(crate::Library::transcript_merge_pending(lib.root()).unwrap());
-        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp.clone()]
+        );
+        let kept_mid = std::fs::read_to_string(&kept_path).unwrap();
+        assert!(
+            !kept_mid.contains(&vp.id),
+            "Keep decision for split sample was removed before pre-rename interruption"
+        );
         lib.write(|_| Ok(())).unwrap();
         assert!(!crate::Library::transcript_merge_pending(lib.root()).unwrap());
         assert_eq!(lib.load_voiceprints(&ana.id).unwrap(), prints_before);
@@ -6306,8 +6327,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome.followup_warnings, ["meeting_save_incomplete"]);
-        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
-        assert!(!kept_path.exists());
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp.clone()]
+        );
+        assert!(
+            !std::fs::read_to_string(&kept_path)
+                .unwrap()
+                .contains(&vp.id)
+        );
         let mut edit = edit.expect("undo receipt retained on late failure");
 
         // 4) Single-meeting non-line-merge replay (Undo of split): pre-rename
@@ -6316,8 +6344,15 @@ mod tests {
         crate::fsutil::fail_next_dir_sync_for(Some(super::super::IDENTITY_CHECKS_FILE));
         let replay_err = edit.replay_checked(&lib, false, || Ok(())).unwrap_err();
         assert_eq!(replay_err.code(), "io");
-        assert!(lib.load_voiceprints(&ana.id).unwrap().embeddings.is_empty());
-        assert!(!kept_path.exists());
+        assert_eq!(
+            lib.load_voiceprints(&ana.id).unwrap().embeddings,
+            vec![other_vp]
+        );
+        assert!(
+            !std::fs::read_to_string(&kept_path)
+                .unwrap()
+                .contains(&vp.id)
+        );
 
         crate::library::FAIL_AFTER_MEETING_JSON.set(true);
         let warning = edit

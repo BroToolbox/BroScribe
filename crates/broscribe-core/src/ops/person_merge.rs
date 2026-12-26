@@ -993,7 +993,8 @@ fn strip_cleared_merge_samples(meetings: &[Meeting], prints: &mut Voiceprints) {
 
         // Compute deterministic legacy weak-sample IDs at most once per meeting
         // and only when an ID-less legacy Auto sample in this namespace exists,
-        // skipping malformed centroids and excluding colliding IDs.
+        // using model/timing metadata directly (no vector decode) so a damaged
+        // centroid still collides and never makes an ambiguous print unique.
         let needs_legacy_ids = prints.embeddings.iter().any(|print| {
             print.source.line.is_none()
                 && print.source.meeting_id.as_ref() == Some(&meeting.id)
@@ -1005,9 +1006,9 @@ fn strip_cleared_merge_samples(meetings: &[Meeting], prints: &mut Voiceprints) {
             let mut counts: HashMap<String, usize> = HashMap::new();
             let mut by_speaker: Vec<(crate::SpeakerId, String)> = Vec::new();
             for sp in &meeting.speakers {
-                if let Ok(Some(sample)) = super::weak_sample(meeting, sp.id, &keep) {
-                    *counts.entry(sample.id.clone()).or_default() += 1;
-                    by_speaker.push((sp.id, sample.id));
+                if let Some(id) = super::weak_sample_id(meeting, sp.id, &keep) {
+                    *counts.entry(id.clone()).or_default() += 1;
+                    by_speaker.push((sp.id, id));
                 }
             }
             by_speaker

@@ -1024,6 +1024,31 @@ impl TrackedPeopleSamples {
         }
         true
     }
+
+    /// Updates the stored snapshot for `meeting_id` after the caller itself
+    /// published that meeting under the write lock, so a sweep's own writes do
+    /// not trigger a reload that would feed new weak samples into later targets.
+    pub fn refresh_reader_source(&mut self, lib: &Library, meeting_id: &MeetingId) {
+        let Some(slot) = self
+            .reader_sources
+            .iter_mut()
+            .find(|(id, _)| id == meeting_id)
+        else {
+            return;
+        };
+        let Ok(lookup) = lib.meeting_lookup_tolerant() else {
+            self.cacheable = false;
+            return;
+        };
+        if lookup.has_skipped_error() {
+            self.cacheable = false;
+            return;
+        }
+        match snapshot_candidate_dirs(lookup.candidate_dirs(meeting_id)) {
+            Some(snapshot) => slot.1 = snapshot,
+            None => self.cacheable = false,
+        }
+    }
 }
 
 /// Every person's stored samples for embedding `model` (confirmed and weak);
@@ -1039,10 +1064,20 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
 
 /// Strict variant of [`load_person_samples`] for background re-resolution
 /// sweeps that could withdraw existing automatic names: fails on an unreadable
-/// `voiceprints.json` or an undecodable sample rather than scoring against an
-/// incomplete pool.
+/// `voiceprints.json`, an owner mismatch, or an undecodable sample rather than
+/// scoring against an incomplete pool.
 pub fn load_person_samples_strict(lib: &Library, model: &str) -> Result<PeopleSamples> {
     load_person_samples_inner(lib, model, None, false, true).map(|tracked| tracked.samples)
+}
+
+/// Like [`load_person_samples_strict`], also recording bracketed source-meeting
+/// stamps for any `Captions`/`UiActivity` voiceprints so multi-turn re-resolve
+/// sweeps invalidate if a source meeting is edited without touching voice files.
+pub fn load_person_samples_strict_tracked(
+    lib: &Library,
+    model: &str,
+) -> Result<TrackedPeopleSamples> {
+    load_person_samples_inner(lib, model, None, true, true)
 }
 
 /// Like [`load_person_samples`], validating `Captions`/`UiActivity`
@@ -1076,10 +1111,20 @@ fn load_person_samples_inner(
         vps: Voiceprints,
     }
 
+    let (people, skipped_people) = lib.list_people_with_skipped()?;
+    for s in &skipped_people {
+        let person = s
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        tracing::warn!(person, "skipping unreadable person file");
+    }
     let mut profiles: Vec<LoadedProfile> = Vec::new();
     let mut reader_checks: BTreeMap<MeetingId, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut degraded = false;
-    for person in lib.list_people()? {
+    let mut degraded = !skipped_people.is_empty();
+    for person in people {
         let mut vps = match lib.load_voiceprints(&person.id) {
             Ok(vps) => vps,
             Err(error) if !strict => {
@@ -1371,6 +1416,21 @@ fn apply_degraded_policy(
         res.assignment = Assignment::Suggested;
     }
     res
+}
+
+/// Resolves `centroid` against `pool` with the same degraded-pool promotion
+/// gate used when publishing meetings (downgrading new automatic matches to
+/// `Suggested` when any profile or sample was skipped during loading).
+pub fn resolve_voice_in_pool(
+    centroid: &[f32],
+    pool: &PeopleSamples,
+    thresholds: Option<&Thresholds>,
+) -> Resolution {
+    apply_degraded_policy(
+        identity::resolve_voice(centroid, pool.all(), &[], thresholds, None, None),
+        pool.is_degraded(),
+        None,
+    )
 }
 
 /// Decodes `speaker_id`'s `model` centroid, resolves it against `load` (or
@@ -1767,6 +1827,37 @@ pub fn voice_matches(
         .collect())
 }
 
+fn centroid_span(meeting: &Meeting, speaker: SpeakerId, c: &schema::Centroid) -> (f64, f64) {
+    c.ranges
+        .iter()
+        .fold(None::<(f64, f64)>, |span, &[a, b]| {
+            Some(match span {
+                None => (f64::from(a), f64::from(b)),
+                Some((start, end)) => (start.min(f64::from(a)), end.max(f64::from(b))),
+            })
+        })
+        .unwrap_or_else(|| speaker_span(meeting, speaker))
+}
+
+/// Candidate deterministic weak `Auto` sample ID computed strictly from model
+/// and timing metadata, without decoding the centroid vector.
+pub(super) fn weak_sample_id(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+    person: &PersonId,
+) -> Option<String> {
+    let c = meeting.speaker(speaker).and_then(|s| s.centroid.as_ref())?;
+    let (start, end) = centroid_span(meeting, speaker, c);
+    Some(schema::voiceprint_id(
+        person,
+        &c.model,
+        schema::VoiceprintOrigin::of_meeting(meeting),
+        start,
+        end,
+        VoiceprintKind::Auto,
+    ))
+}
+
 /// The weak sample an auto-name adds: the centroid and its exact contributing
 /// clean-turn ranges, or the speaker's own segments for an older centroid
 /// without ranges (deterministic ID). `None` without a centroid or
@@ -1782,16 +1873,7 @@ pub fn weak_sample(
     let Some(vector) = identity::usable_vector(&c.vector_b64, c.dim)? else {
         return Ok(None);
     };
-    let (start, end) = c
-        .ranges
-        .iter()
-        .fold(None::<(f64, f64)>, |span, &[a, b]| {
-            Some(match span {
-                None => (f64::from(a), f64::from(b)),
-                Some((start, end)) => (start.min(f64::from(a)), end.max(f64::from(b))),
-            })
-        })
-        .unwrap_or_else(|| speaker_span(meeting, speaker));
+    let (start, end) = centroid_span(meeting, speaker, c);
     let mut sample = new_voiceprint(
         person,
         &c.model,

@@ -6480,9 +6480,29 @@ fn degraded_voice_pool_suppresses_auto_promotion_for_close_pair_and_recovers_aft
         "degraded resolution must not teach weak Auto samples"
     );
 
-    // 3) Repair Bia: healthy pool restores normal behavior (0.91 vs 0.89 stays
+    // 3) Corrupt competitor Bia's `person.md` (folder-level skipped person)
+    // while `voiceprints.json` is valid: pool MUST also be degraded so Ana
+    // cannot auto-promote over the skipped competitor.
+    std::fs::write(&bia_vp_path, &bia_vp_saved).unwrap();
+    let bia_md_path = lib.person_dir(&bia).join(crate::paths::PERSON_MD);
+    let bia_md_saved = std::fs::read(&bia_md_path).unwrap();
+    std::fs::write(&bia_md_path, "---\nunterminated frontmatter").unwrap();
+    let degraded_md = load_person_samples(&lib, MODEL).unwrap();
+    assert!(
+        degraded_md.is_degraded(),
+        "skipped person.md profile must mark voice pool degraded"
+    );
+    let mut r_md = m.clone();
+    resolve_meeting(&mut r_md, MODEL, &degraded_md, Some(&thresholds), None).unwrap();
+    assert_eq!(
+        r_md.speaker(sid(1)).unwrap().assignment,
+        Assignment::Suggested,
+        "skipped person.md competitor must suppress new Auto promotion"
+    );
+    std::fs::write(&bia_md_path, bia_md_saved).unwrap();
+
+    // 4) Repair Bia: healthy pool restores normal behavior (0.91 vs 0.89 stays
     // Suggested, while an uncontested clear match on basis(2) promotes to Auto).
-    std::fs::write(&bia_vp_path, bia_vp_saved).unwrap();
     let repaired = load_person_samples(&lib, MODEL).unwrap();
     assert!(!repaired.is_degraded());
     let mut r3 = m.clone();

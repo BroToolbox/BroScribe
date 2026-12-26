@@ -806,6 +806,157 @@ fn merge_people_preserves_agreeing_live_reader_strips_hidden_member_and_tolerate
 }
 
 #[test]
+fn merge_people_preserves_ambiguous_legacy_auto_when_colliding_centroid_is_malformed() {
+    // Two speakers on different tracks share the exact same model and [0, 4]
+    // window. S1 loses Auto(source) on remap (rejected keep); S2 keeps
+    // Auto(keep) but has damaged centroid base64. Metadata-based candidate ID
+    // counting still detects the collision so the ambiguous ID-less legacy Auto
+    // print survives on both initial merge and resumed merge.
+    let build_collision_meeting = |s2_span: (f64, f64)| {
+        let mut s1 = Speaker::new(sid(1), "t0");
+        s1.assignment = Assignment::Auto;
+        s1.person_id = Some(pid(ANA));
+        s1.rejected_person_ids.push(pid(BIA));
+        s1.centroid = Some(Centroid {
+            model: MODEL.into(),
+            dim: DIM,
+            vector_b64: schema::encode_vector(&basis(0)),
+            n_turns: 1,
+            ranges: vec![[0.0, 4.0]],
+        });
+        let mut s2 = Speaker::new(sid(2), "t1");
+        s2.assignment = Assignment::Auto;
+        s2.person_id = Some(pid(BIA));
+        s2.centroid = Some(Centroid {
+            model: MODEL.into(),
+            dim: DIM,
+            vector_b64: "!!!malformed-base64!!!".into(),
+            n_turns: 1,
+            ranges: vec![[s2_span.0 as f32, s2_span.1 as f32]],
+        });
+        let mut m = meeting(MA, 1, vec![s1, s2]);
+        m.segments = vec![
+            schema::Segment::new(0, "t0", Some(sid(1)), 0.0, 4.0, "Track zero speech."),
+            schema::Segment::new(
+                1,
+                "t1",
+                Some(sid(2)),
+                s2_span.0,
+                s2_span.1,
+                "Track one speech.",
+            ),
+        ];
+        m
+    };
+
+    let make_legacy_auto = |m: &Meeting| {
+        let mut vp = weak_sample(m, sid(1), &pid(ANA)).unwrap().unwrap();
+        vp.source.speaker_id = None;
+        vp.source.speaker_track = None;
+        vp
+    };
+
+    // 1) Initial merge with colliding [0, 4] damaged S2 centroid: legacy Auto
+    // print is ambiguous across tracks and MUST be preserved.
+    let m_collide = build_collision_meeting((0.0, 4.0));
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_collide.clone()],
+    );
+    let legacy = make_legacy_auto(&m_collide);
+    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy]))
+        .unwrap();
+    let pair = PersonPair::new(pid(ANA), pid(BIA));
+    let req = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib, |tx, index| merge_people(tx, index, &req, MODEL, None)).unwrap();
+    assert_eq!(
+        lib.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(),
+        1,
+        "ambiguous legacy Auto sample must survive when colliding speaker centroid is damaged"
+    );
+
+    // 2) Resumed merge (real `.merge-pending.json` left by an interrupted merge)
+    // with the same colliding damaged S2 centroid also preserves the ambiguous
+    // legacy Auto print.
+    let (_tmp_r, lib_r) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_collide.clone()],
+    );
+    let legacy_r = make_legacy_auto(&m_collide);
+    lib_r
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy_r]))
+        .unwrap();
+    let req_r = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_r, &pair, MODEL).unwrap().revision,
+    };
+    crate::library::FAIL_AFTER_MEETING_JSON.set(true);
+    assert!(
+        with_index(&lib_r, |tx, index| {
+            merge_people(tx, index, &req_r, MODEL, None)
+        })
+        .is_err()
+    );
+    assert!(
+        pending_person_merge(&lib_r).unwrap().is_some(),
+        "interrupted merge leaves real `.merge-pending.json` on disk"
+    );
+    with_index(&lib_r, |tx, index| {
+        merge_people(tx, index, &req_r, MODEL, None)
+    })
+    .unwrap();
+    assert!(pending_person_merge(&lib_r).unwrap().is_none());
+    assert_eq!(
+        lib_r.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(),
+        1,
+        "resumed merge must also preserve ambiguous legacy Auto sample on damaged collision"
+    );
+
+    // 3) Counter-check: when damaged S2 has a non-colliding [5, 9] window,
+    // S1's legacy Auto ID is genuinely unique and IS stripped cleanly.
+    let m_unique = build_collision_meeting((5.0, 9.0));
+    let (_tmp_u, lib_u) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), Vec::new()),
+            (Person::new(pid(BIA), "Bia Example"), Vec::new()),
+        ],
+        vec![m_unique.clone()],
+    );
+    let legacy_u = make_legacy_auto(&m_unique);
+    lib_u
+        .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![legacy_u]))
+        .unwrap();
+    let req_u = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(&lib_u, &pair, MODEL).unwrap().revision,
+    };
+    with_index(&lib_u, |tx, index| {
+        merge_people(tx, index, &req_u, MODEL, None)
+    })
+    .unwrap();
+    assert!(
+        lib_u
+            .load_voiceprints(&pid(BIA))
+            .unwrap()
+            .embeddings
+            .is_empty(),
+        "non-colliding legacy Auto sample must still be stripped when unrelated centroid is damaged"
+    );
+}
+
+#[test]
 fn duplicates_rank_by_score_then_distinct_meetings_and_exclusions_survive_rebuild() {
     let voice = |x: f32| vec![x, (1.0 - x * x).sqrt()];
     let a = meeting(MA, 1, vec![named(1, ANA), named(2, BIA)]);

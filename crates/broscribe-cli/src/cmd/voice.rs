@@ -1675,39 +1675,14 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         )?;
         if let Some(lib) = &lib {
             let model = models.embedder.model_id();
-            let pool = ops::load_person_samples(lib, model)?;
-            let people = lib.people_lookup()?;
-            let me = lib.self_person()?.map(|person| person.id);
-            for speaker in &analysis.speakers {
-                if let Some(centroid) = &speaker.centroid {
-                    // Display uses the same promotion gate as the resolver
-                    // that publishes names.
-                    let resolution = identity::resolve_voice(
-                        &centroid.vector()?,
-                        pool.all(),
-                        &[],
-                        config.thresholds(model).as_ref(),
-                        None,
-                        None,
-                    );
-                    me_result.observe(
-                        me.as_ref(),
-                        resolution.person_id.as_ref(),
-                        &resolution.assignment,
-                    );
-                    if resolution.assignment != schema::Assignment::None
-                        && let Some(person) = resolution.person_id
-                        && let Some(name) = people.display_name(&person)
-                    {
-                        let suffix = if resolution.assignment == schema::Assignment::Suggested {
-                            "?"
-                        } else {
-                            ""
-                        };
-                        names.insert(speaker.id, format!("{name}{suffix}"));
-                    }
-                }
-            }
+            let (resolved_names, resolved_me) = display_unsaved_names(
+                lib,
+                model,
+                config.thresholds(model).as_ref(),
+                &analysis.speakers,
+            )?;
+            names = resolved_names;
+            me_result = resolved_me;
         }
         (analysis.segments, analysis.duration_s, None)
     };
@@ -1742,6 +1717,46 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
         }
         Ok(())
     })
+}
+
+fn display_unsaved_names(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&broscribe_core::config::Thresholds>,
+    speakers: &[schema::Speaker],
+) -> Result<(
+    std::collections::BTreeMap<broscribe_core::SpeakerId, String>,
+    TryMe,
+)> {
+    let mut names = std::collections::BTreeMap::new();
+    let mut me_result = TryMe::None;
+    let pool = ops::load_person_samples(lib, model)?;
+    let people = lib.people_lookup()?;
+    let me = lib.self_person()?.map(|person| person.id);
+    for speaker in speakers {
+        if let Some(centroid) = &speaker.centroid {
+            // Display uses the same degraded-pool promotion gate as the
+            // resolver that publishes names.
+            let resolution = ops::resolve_voice_in_pool(&centroid.vector()?, &pool, thresholds);
+            me_result.observe(
+                me.as_ref(),
+                resolution.person_id.as_ref(),
+                &resolution.assignment,
+            );
+            if resolution.assignment != schema::Assignment::None
+                && let Some(person) = resolution.person_id
+                && let Some(name) = people.display_name(&person)
+            {
+                let suffix = if resolution.assignment == schema::Assignment::Suggested {
+                    "?"
+                } else {
+                    ""
+                };
+                names.insert(speaker.id, format!("{name}{suffix}"));
+            }
+        }
+    }
+    Ok((names, me_result))
 }
 
 pub(super) fn mic_test(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -1944,5 +1959,112 @@ mod tests {
             assert_eq!(lang.as_deref(), Some("pt-BR"));
             assert_eq!(terms, ["TermOne", "Ana Synthetic"]);
         }
+    }
+
+    #[test]
+    fn unsaved_setup_display_suppresses_auto_name_and_recognised_me_when_pool_degraded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut ana = schema::Person::new(lib.new_person_id(), "Ana Example");
+        ana.is_self = true;
+        let bia = schema::Person::new(lib.new_person_id(), "Bia Example");
+        let v_ana = vec![0.91_f32, (1.0 - 0.91_f32 * 0.91_f32).sqrt()];
+        let v_bia = vec![0.89_f32, (1.0 - 0.89_f32 * 0.89_f32).sqrt()];
+        let make_vp = |id: &str, v: &[f32]| schema::Voiceprint {
+            id: id.into(),
+            model: "fake-model".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(v),
+            source: schema::VoiceprintSource::new(schema::VoiceprintKind::Enrollment, 0.0, 2.0),
+            device: None,
+            strength: schema::Strength::Confirmed,
+            created_at: schema::now(),
+        };
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_person(&bia)?;
+            tx.upsert_voiceprints(&ana.id, vec![make_vp("vp-ana", &v_ana)])?;
+            tx.upsert_voiceprints(&bia.id, vec![make_vp("vp-bia", &v_bia)])
+        })
+        .unwrap();
+
+        let thresholds = broscribe_core::config::Thresholds {
+            suggest: Some(0.70),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            ..Default::default()
+        };
+        let mut s1 = schema::Speaker::new(broscribe_core::SpeakerId::new(1).unwrap(), "mic");
+        s1.centroid = Some(schema::Centroid {
+            model: "fake-model".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[1.0, 0.0]),
+            n_turns: 1,
+            ranges: vec![[0.0, 2.0]],
+        });
+
+        // 1) Healthy close pair (0.91 vs 0.89): Suggested ("Ana Example?"), not Named.
+        let (names_ok, me_ok) =
+            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        assert_eq!(
+            names_ok.get(&s1.id).map(String::as_str),
+            Some("Ana Example?")
+        );
+        assert_eq!(me_ok, TryMe::Suggested);
+
+        // 2) Corrupt competitor Bia's voiceprints.json: unsaved display MUST
+        // stay Suggested (matching saved `resolve_meeting`) and never set Named.
+        let bia_vp_path = lib
+            .person_dir(&bia.id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON);
+        let bia_vp_saved = fs::read(&bia_vp_path).unwrap();
+        fs::write(&bia_vp_path, "{corrupt json").unwrap();
+
+        let (names_deg, me_deg) =
+            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        assert_eq!(
+            names_deg.get(&s1.id).map(String::as_str),
+            Some("Ana Example?"),
+            "degraded pool must not show unqualified Auto name"
+        );
+        assert_eq!(
+            me_deg,
+            TryMe::Suggested,
+            "degraded pool must not report recognised_me = true"
+        );
+
+        // Compare against saved meeting resolution on the exact same degraded pool.
+        let mut saved_meeting = schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            schema::Source::Recording,
+            schema::now(),
+        );
+        saved_meeting.speakers.push(s1.clone());
+        let pool_deg = ops::load_person_samples(&lib, "fake-model").unwrap();
+        ops::resolve_meeting(
+            &mut saved_meeting,
+            "fake-model",
+            &pool_deg,
+            Some(&thresholds),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            saved_meeting.speakers[0].assignment,
+            schema::Assignment::Suggested
+        );
+
+        // 3) Repair Bia and remove Bia's voiceprint cleanly: uncontested healthy
+        // Me promotes to Named and unqualified "Ana Example".
+        fs::write(&bia_vp_path, bia_vp_saved).unwrap();
+        lib.write(|tx| tx.delete_person_dir_listed(&bia.id, &[]))
+            .unwrap();
+        let (names_clear, me_clear) =
+            display_unsaved_names(&lib, "fake-model", Some(&thresholds), &[s1.clone()]).unwrap();
+        assert_eq!(
+            names_clear.get(&s1.id).map(String::as_str),
+            Some("Ana Example")
+        );
+        assert_eq!(me_clear, TryMe::Named);
     }
 }

@@ -1877,6 +1877,10 @@ fn record_live_evidence_tolerates_voiceprints_io_error_and_invalidates_rejected_
         "confirmed caption voiceprints.json bytes stayed identical"
     );
     let after_reject = source.current().unwrap();
+    assert_ne!(
+        after_reject.fingerprint, primed.fingerprint,
+        "rejecting a promoted reader sample must rotate the shared live fingerprint"
+    );
     assert!(
         !after_reject.people.iter().any(|p| p.person_id == ana.id),
         "primed live cache must invalidate and drop rejected reader sample"
@@ -1889,15 +1893,21 @@ fn record_live_evidence_tolerates_voiceprints_io_error_and_invalidates_rejected_
     );
 
     // 2) Replace unrelated Ana's voiceprints.json with a directory (file-level
-    // open/read I/O error): LibraryEvidence still serves Bia's healthy voice
-    // without retaining a degraded cache, and recovers cleanly once repaired.
+    // open/read I/O error): LibraryEvidence keeps a deterministic stable
+    // fingerprint while unchanged (so alternating windows don't drop Bia's
+    // healthy suggestion), never caches degraded data, rotates on forget or
+    // repair, and recovers cleanly once repaired.
     std::fs::remove_file(&ana_vp_path).unwrap();
     std::fs::create_dir(&ana_vp_path).unwrap();
     let degraded = source.current().unwrap();
     let degraded_again = source.current().unwrap();
     assert_ne!(
+        degraded.fingerprint, after_reject.fingerprint,
+        "unreadable voiceprints.json must rotate live fingerprint"
+    );
+    assert_eq!(
         degraded.fingerprint, degraded_again.fingerprint,
-        "consecutive degraded loads must not reuse a stale fingerprint"
+        "unchanged unreadable profile keeps stable deterministic fingerprint"
     );
     assert_eq!(
         SuggestionPool::new(&degraded, &session)

@@ -32,8 +32,9 @@ pub struct SpeakerModels<'a> {
 /// The voice evidence suggestions are computed with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Evidence {
-    /// [`evidence_fingerprint`] of the library when loaded (stored samples,
-    /// people and forget tombstones).
+    /// [`evidence_fingerprint_tolerant`] of the library when loaded (stored
+    /// samples, unreadable-profile markers, reader-source meetings, people and
+    /// forget tombstones).
     pub fingerprint: String,
     /// Every person's stored samples for the embedder's model.
     pub people: Vec<PersonSamples>,
@@ -85,7 +86,6 @@ pub struct LibraryEvidence {
     data_dir: Option<PathBuf>,
     model: String,
     current: Option<CachedLibraryEvidence>,
-    uncached_generation: u64,
 }
 
 impl LibraryEvidence {
@@ -96,7 +96,6 @@ impl LibraryEvidence {
             data_dir,
             model: model.into(),
             current: None,
-            uncached_generation: 0,
         }
     }
 }
@@ -118,13 +117,10 @@ impl EvidenceSource for LibraryEvidence {
             self.lib.self_person()?.map(|p| p.id)
         };
         let forget_fences = forget_fences(&self.lib)?;
-        let reusable = match (&fingerprint, &self.current) {
-            (Some(fp), Some(cached)) => {
-                cached.evidence.fingerprint == *fp
-                    && cached.tracked.reader_sources_current(&self.lib)
-            }
-            _ => false,
-        };
+        let reusable = self.current.as_ref().is_some_and(|cached| {
+            cached.evidence.fingerprint == fingerprint
+                && cached.tracked.reader_sources_current(&self.lib)
+        });
         if reusable {
             let cached = self.current.as_ref().expect("reusable cached evidence");
             if cached.evidence.thresholds == thresholds
@@ -154,17 +150,7 @@ impl EvidenceSource for LibraryEvidence {
         let tracked = ops::load_person_samples_tracked(&self.lib, &self.model)?;
         let people = tracked.samples.all().to_vec();
         let person_ids = self.lib.list_people()?.into_iter().map(|p| p.id).collect();
-        let retain = fingerprint.is_some() && tracked.cacheable && !tracked.degraded;
-        let fingerprint = match fingerprint {
-            Some(fp) => fp,
-            None => {
-                // Distinct per degraded load so `Driver::refresh` always prunes
-                // session samples when tombstones/people change while a voice
-                // file is unreadable.
-                self.uncached_generation = self.uncached_generation.wrapping_add(1);
-                format!("degraded-{}", self.uncached_generation)
-            }
-        };
+        let retain = tracked.cacheable && !tracked.degraded;
         let evidence = Arc::new(Evidence {
             fingerprint,
             people,
