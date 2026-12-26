@@ -294,7 +294,14 @@ impl Manager {
                 "The target app identifier is too long.",
             ));
         }
-        if let Some(tag) = params
+        if params.mode == DictationMode::Literal {
+            if params.ai_rewrite || params.translate_to.is_some() {
+                return Err(IpcError::new(
+                    IpcError::INVALID_REQUEST,
+                    "Literal dictation cannot be translated or rewritten.",
+                ));
+            }
+        } else if let Some(tag) = params
             .translate_to
             .as_deref()
             .or_else(|| config.dictation.translation_target())
@@ -550,6 +557,12 @@ impl Manager {
             return Err(IpcError::new(
                 "dictation_processing",
                 "The dictation is already being written.",
+            ));
+        }
+        if active.params.mode == DictationMode::Literal && translate_to.is_some() {
+            return Err(IpcError::new(
+                IpcError::INVALID_REQUEST,
+                "Literal dictation cannot be translated.",
             ));
         }
         active.params.translate_to = translate_to;
@@ -1335,6 +1348,7 @@ impl Manager {
             dictation_id: active.id.clone(),
             seq: worker.next_seq,
         };
+        let literal = active.params.mode == DictationMode::Literal;
         let (ai_rewrite, translate_to) =
             (active.params.ai_rewrite, active.params.translate_to.clone());
         active.final_sent = !recording;
@@ -1353,6 +1367,11 @@ impl Manager {
             crate::audio_check::write_wav(wav.as_file_mut(), &samples, rate)?;
             let request = if recording {
                 WorkerRequest::TranscribeChunk {
+                    fence,
+                    wav: wav.path().into(),
+                }
+            } else if literal {
+                WorkerRequest::FinishLiteral {
                     fence,
                     wav: wav.path().into(),
                 }
@@ -1612,11 +1631,13 @@ impl Worker {
         self.pending = Some(match request {
             WorkerRequest::Warmup => Pending::Warmup,
             WorkerRequest::TranscribeChunk { fence, .. } => Pending::Chunk(fence.clone()),
-            WorkerRequest::Finish { fence, .. } => Pending::Finish(fence.clone()),
+            WorkerRequest::Finish { fence, .. } | WorkerRequest::FinishLiteral { fence, .. } => {
+                Pending::Finish(fence.clone())
+            }
             _ => unreachable!("control requests do not wait for replies"),
         });
         self.next_seq += u64::from(request.fence().is_some());
-        let timeout = if matches!(request, WorkerRequest::Finish { .. }) {
+        let timeout = if matches!(self.pending, Some(Pending::Finish(_))) {
             RECOGNITION_TIMEOUT
         } else {
             WORKER_TIMEOUT
@@ -2699,6 +2720,54 @@ mod tests {
         assert!(entry.audio_file.is_none());
         assert!(entry.audio_expires_at.is_none());
         assert_eq!(fixture.manager.store.list().unwrap(), vec![*entry]);
+    }
+
+    #[test]
+    fn literal_skips_default_translation_and_refuses_explicit_transforms() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        Config::update(fixture.data.path(), |c| {
+            c.dictation.translate =
+                broscribe_core::dictation_config::DictationTranslateMode::Language("fr".into());
+            Ok(())
+        })
+        .unwrap();
+        let manager = &fixture.manager;
+        let (send, _events) = async_mpsc::channel(32);
+        let start = |ai_rewrite, translate_to| {
+            manager.start(
+                manager.reserve(Some(OWNER)).unwrap(),
+                OWNER,
+                send.clone(),
+                DictationStart {
+                    mode: DictationMode::Literal,
+                    ai_rewrite,
+                    translate_to,
+                    ..Default::default()
+                },
+                || false,
+            )
+        };
+        assert_eq!(
+            start(true, None).unwrap_err().code,
+            IpcError::INVALID_REQUEST
+        );
+        assert_eq!(
+            start(false, Some("de".into())).unwrap_err().code,
+            IpcError::INVALID_REQUEST
+        );
+        let id = start(false, None).unwrap().dictation_id;
+        assert_eq!(
+            manager
+                .set_translate(OWNER, &id, Some("de".into()))
+                .unwrap_err()
+                .code,
+            IpcError::INVALID_REQUEST
+        );
+        fixture.finish(&id);
+        assert!(matches!(
+            lock(&fixture.requests).as_slice(),
+            [WorkerRequest::FinishLiteral { .. }]
+        ));
     }
 
     #[test]

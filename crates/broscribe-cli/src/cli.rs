@@ -1954,6 +1954,13 @@ pub(crate) enum SettingsCmd {
         #[command(subcommand)]
         action: Option<CalendarSettingsCmd>,
     },
+    /// Report or set literal dictation for each desktop shortcut.
+    DictationLiteral {
+        #[arg(long)]
+        hold: Option<OnOff>,
+        #[arg(long)]
+        toggle: Option<OnOff>,
+    },
     /// Report or change how many dictations stay in Recents and how long
     /// their audio is kept.
     DictationRetention {
@@ -5422,6 +5429,9 @@ pub(crate) enum DictateCmd {
     Status,
     /// Capture one dictation and print its saved text.
     Start {
+        /// Keep the raw recognition, skipping cleanup, corrections, translation and AI rewrite.
+        #[arg(long, conflicts_with_all = ["ai", "translate"])]
+        literal: bool,
         #[arg(long)]
         ai: bool,
         #[arg(long)]

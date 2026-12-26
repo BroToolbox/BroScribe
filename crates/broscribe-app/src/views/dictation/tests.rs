@@ -572,6 +572,23 @@ fn popup_says_each_state_and_keeps_the_notch_black_in_both_themes(cx: &mut TestA
 }
 
 #[gpui::test]
+fn literal_toggle_popup_shows_its_mode_instead_of_a_language_picker(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), |c| {
+        quiet(c);
+        c.dictation.toggle_literal = true;
+    });
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    cx.update(crate::ui::theme::init);
+    fakes.monitor.emit(broscribe_platform::HotkeyAction::Toggle);
+    cx.run_until_parked();
+    let (_, vcx) = popup(&fakes, true, cx);
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    assert_eq!(text(vcx, "dictation-popup-literal"), "Literal");
+    assert!(!has(vcx, "dictation-popup-translate"));
+}
+
+#[gpui::test]
 fn the_translate_chip_searches_languages_and_escape_closes_the_list_first(cx: &mut TestAppContext) {
     let rows = language_rows(&["pt-BR".into()], &["fr".into()], "", Locale::EnUs, 9);
     assert_eq!(rows[0], LanguageRow::DontTranslate);
@@ -664,7 +681,7 @@ fn popup_with(
     cx.update(crate::ui::theme::init);
     fakes.controller.update(cx, |ctl, cx| {
         ctl.start(
-            crate::dictation::Origin::Shortcut(broscribe_ipc::dictation::DictationMode::Toggle),
+            crate::dictation::Origin::Shortcut(broscribe_platform::HotkeyKind::Toggle),
             cx,
         )
     });

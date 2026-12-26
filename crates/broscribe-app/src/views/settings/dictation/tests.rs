@@ -287,6 +287,26 @@ fn try_now_cancels_with_esc_even_with_every_shortcut_off(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn literal_preferences_save_independently_for_each_shortcut(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, visual, _) = open(
+        cx,
+        dir.path(),
+        Config::default(),
+        Rc::new(FakeOverlay::default()),
+    );
+    for (control, expected) in [
+        ("settings-dictation-literal-toggle", (false, true)),
+        ("settings-dictation-literal-hold", (true, true)),
+        ("settings-dictation-literal-toggle", (true, false)),
+    ] {
+        click_id(visual, control);
+        let config = saved(&state, visual).dictation;
+        assert_eq!((config.hold_literal, config.toggle_literal), expected);
+    }
+}
+
+#[gpui::test]
 fn muting_is_described_truthfully(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _, visual, _) = open(

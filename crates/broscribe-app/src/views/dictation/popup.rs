@@ -915,7 +915,7 @@ impl Render for DictationPopup {
                 )
             }
         };
-        let chip = (active && phase != Phase::Writing).then(|| {
+        let chip = (active && !session.literal && phase != Phase::Writing).then(|| {
             let words: SharedString = match &session.translate {
                 Some(tag) => tag.to_uppercase().into(),
                 None => i18n::t_in(locale, Key::DictationPopupOriginal).into(),
@@ -999,6 +999,16 @@ impl Render for DictationPopup {
                     .justify_center()
                     .child(signal),
             )
+            .when(active && session.literal, |bar| {
+                let label = i18n::t_in(locale, Key::DictationPopupLiteral);
+                bar.child(
+                    div()
+                        .id("dictation-popup-literal")
+                        .spoken(Role::Label, label)
+                        .text_role(TextRole::Caption)
+                        .child(label),
+                )
+            })
             .children(chip)
             .children(cancel);
         let body = if session.languages_open {

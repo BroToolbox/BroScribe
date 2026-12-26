@@ -11,9 +11,9 @@ use broscribe_core::dictation::{
 use broscribe_core::{Error, Result};
 use broscribe_ipc::Call;
 use broscribe_ipc::dictation::{
-    DictationEvent, DictationStart, DictationStarted, DictationState, DictationStatus,
-    DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT, TRANSFORMS_TIMEOUT,
-    WORKER_TIMEOUT,
+    DictationEvent, DictationMode, DictationStart, DictationStarted, DictationState,
+    DictationStatus, DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT,
+    TRANSFORMS_TIMEOUT, WORKER_TIMEOUT,
 };
 use broscribe_platform_native::ipc::{CallError, CancelToken, Client, Endpoint};
 use serde_json::Value;
@@ -26,11 +26,22 @@ use super::daemon::{call_error, connect};
 pub(super) fn run(ctx: &mut Ctx<'_>, action: DictateCmd) -> Result<()> {
     let call = match action {
         DictateCmd::Start {
+            literal,
             ai,
             translate,
             duration,
         } => {
-            let entry = start(ctx, &mut open(ctx)?, ai, translate, duration)?;
+            let params = DictationStart {
+                mode: if literal {
+                    DictationMode::Literal
+                } else {
+                    DictationMode::Toggle
+                },
+                ai_rewrite: ai,
+                translate_to: translate,
+                ..DictationStart::default()
+            };
+            let entry = start(ctx, &mut open(ctx)?, params, duration)?;
             if let DictationDeliveryRecord::SavedOnly {
                 reason: Some(reason),
             } = &entry.outcome
@@ -179,17 +190,12 @@ fn unload_unsupported(error: &broscribe_ipc::IpcError) -> bool {
 fn start(
     ctx: &Ctx<'_>,
     client: &mut Client,
-    ai: bool,
-    translate: Option<String>,
+    params: DictationStart,
     duration: Option<u64>,
 ) -> Result<DictationEntry> {
     let started: DictationStarted = from_value(
         client
-            .call(Call::DictationStart(DictationStart {
-                ai_rewrite: ai,
-                translate_to: translate,
-                ..DictationStart::default()
-            }))
+            .call(Call::DictationStart(params))
             .map_err(call_error)?,
     )?;
     let enter = Arc::new(AtomicBool::new(false));

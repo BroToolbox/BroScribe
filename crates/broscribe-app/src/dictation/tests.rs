@@ -104,6 +104,53 @@ fn shortcuts_follow_settings_and_release_every_registration_when_all_are_off(
 }
 
 #[gpui::test]
+fn literal_shortcuts_keep_their_start_mode_through_delivery(cx: &mut TestAppContext) {
+    use broscribe_core::dictation_config::DictationTranslateMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |c| {
+        quiet(c);
+        c.dictation.hold_literal = true;
+        c.dictation.translate = DictationTranslateMode::Language("fr".into());
+        c.dictation.trailing_space = true;
+    });
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    cx.run_until_parked();
+    let start = fakes.link.starts.lock().unwrap()[0].clone();
+    assert_eq!(start.mode, DictationMode::Literal);
+    assert!(!start.ai_rewrite && start.translate_to.is_none());
+    started(&fakes, cx);
+    edit_config(&state, cx, |c| c.dictation.hold_literal = false);
+    fakes.controller.update(cx, |ctl, cx| {
+        ctl.set_languages_open(true, cx);
+        ctl.set_translate(Some("ja".into()), cx);
+        assert!(!ctl.session().unwrap().languages_open);
+    });
+    fakes.monitor.emit(HotkeyAction::HoldUp);
+    cx.run_until_parked();
+    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+    let raw = "um, the the answer";
+    let saved = entry(dir.path(), raw);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Completed {
+            dictation_id: saved.id.clone(),
+            entry: Box::new(saved),
+        }),
+        cx,
+    );
+    let deliveries = fakes.output.take_deliveries();
+    assert_eq!(deliveries[0].text, raw);
+    assert!(!deliveries[0].options.trailing_space);
+
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    cx.run_until_parked();
+    let next = fakes.link.starts.lock().unwrap()[1].clone();
+    assert_eq!(next.mode, DictationMode::Hold);
+    assert_eq!(next.translate_to.as_deref(), Some("fr"));
+}
+
+#[gpui::test]
 fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     cx: &mut TestAppContext,
 ) {
@@ -1080,7 +1127,7 @@ fn the_popup_closes_after_the_result_and_never_outlives_a_quick_end(cx: &mut Tes
     // A dictation that ends before the deferred open never shows one.
     let before = cx.update(|cx| cx.windows().len());
     fakes.controller.update(cx, |ctl, cx| {
-        ctl.start(Origin::Shortcut(DictationMode::Toggle), cx);
+        ctl.start(Origin::Shortcut(HotkeyKind::Toggle), cx);
         ctl.cancel(cx);
     });
     cx.run_until_parked();

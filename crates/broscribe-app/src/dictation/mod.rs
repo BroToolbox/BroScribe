@@ -80,7 +80,7 @@ impl DictationPlatform {
 pub enum Origin {
     /// Try it, from the Dictation tab or Settings › Dictation.
     Test,
-    Shortcut(DictationMode),
+    Shortcut(HotkeyKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +141,8 @@ pub enum RecentsFailure {
 pub struct Session {
     serial: u64,
     pub origin: Origin,
+    /// Resolved before the start chime, independent of later settings edits.
+    pub literal: bool,
     target: Option<TargetApp>,
     pub phase: Phase,
     /// The latest preview of what was said.
@@ -683,14 +685,9 @@ impl DictationController {
             .as_ref()
             .filter(|s| s.is_active())
             .map(|s| s.origin);
-        let hold = Origin::Shortcut(DictationMode::Hold);
+        let hold = Origin::Shortcut(HotkeyKind::Hold);
         match (action, active) {
-            (HotkeyAction::Interrupted(kind), Some(Origin::Shortcut(mode))) => {
-                let current = match mode {
-                    DictationMode::Hold => HotkeyKind::Hold,
-                    DictationMode::Toggle => HotkeyKind::Toggle,
-                    DictationMode::Ai => HotkeyKind::AiToggle,
-                };
+            (HotkeyAction::Interrupted(kind), Some(Origin::Shortcut(current))) => {
                 if kind.is_some_and(|kind| kind != current) {
                     return;
                 }
@@ -712,10 +709,10 @@ impl DictationController {
                 self.finish(cx);
             }
             (HotkeyAction::Toggle, None) => {
-                self.start(Origin::Shortcut(DictationMode::Toggle), cx);
+                self.start(Origin::Shortcut(HotkeyKind::Toggle), cx);
             }
             (HotkeyAction::AiToggle, None) => {
-                self.start(Origin::Shortcut(DictationMode::Ai), cx);
+                self.start(Origin::Shortcut(HotkeyKind::AiToggle), cx);
             }
             (HotkeyAction::Toggle | HotkeyAction::AiToggle, Some(origin)) if origin != hold => {
                 self.finish(cx);
@@ -760,12 +757,19 @@ impl DictationController {
         };
         let config = self.config(cx).clone();
         let mode = match origin {
-            Origin::Test => DictationMode::Toggle,
-            Origin::Shortcut(mode) => mode,
+            Origin::Shortcut(HotkeyKind::Hold) if config.hold_literal => DictationMode::Literal,
+            Origin::Shortcut(HotkeyKind::Toggle) if config.toggle_literal => DictationMode::Literal,
+            Origin::Shortcut(HotkeyKind::Hold) => DictationMode::Hold,
+            Origin::Test | Origin::Shortcut(HotkeyKind::Toggle) => DictationMode::Toggle,
+            Origin::Shortcut(HotkeyKind::AiToggle) => DictationMode::Ai,
         };
+        let literal = mode == DictationMode::Literal;
         self.serial += 1;
         let serial = self.serial;
-        let translate = config.translation_target().map(str::to_owned);
+        let translate = config
+            .translation_target()
+            .filter(|_| !literal)
+            .map(str::to_owned);
         let target_app = match origin {
             Origin::Test => Some(TEST_TARGET.to_owned()),
             Origin::Shortcut(_) => target.as_ref().map(|target| target.app_name.clone()),
@@ -773,6 +777,7 @@ impl DictationController {
         self.session = Some(Session {
             serial,
             origin,
+            literal,
             target,
             phase: Phase::Arming,
             partial: String::new(),
@@ -1058,7 +1063,7 @@ impl DictationController {
         let Some(session) = self.session.as_mut().filter(|s| s.can_cancel()) else {
             return;
         };
-        let open = open && session.phase != Phase::Writing;
+        let open = open && !session.literal && session.phase != Phase::Writing;
         if session.languages_open == open {
             return;
         }
@@ -1091,7 +1096,7 @@ impl DictationController {
         let Some(session) = self
             .session
             .as_mut()
-            .filter(|s| s.can_cancel() && s.phase != Phase::Writing)
+            .filter(|s| !s.literal && s.can_cancel() && s.phase != Phase::Writing)
         else {
             return;
         };
@@ -1150,6 +1155,7 @@ impl DictationController {
         session.languages_open = false;
         session.picker_has_focus = false;
         let test = session.is_test();
+        let literal = session.literal;
         let target = session.target.clone();
         self.sync_cancel_hotkey();
         if matches!(
@@ -1173,7 +1179,7 @@ impl DictationController {
         let options = DeliveryOptions {
             paste,
             keep_clipboard: config.keep_clipboard,
-            trailing_space: config.trailing_space,
+            trailing_space: !literal && config.trailing_space,
             press_enter: paste && config.press_enter,
             expected_target: target,
         };
