@@ -863,7 +863,8 @@ fn update_sentence_end(current: bool, appended: &str) -> bool {
     }
 }
 
-/// Remove unambiguous spoken fillers and immediate single-word stutters.
+/// Remove spoken fillers and likely stutters. Pass the language used by
+/// the recognizer, or `None` if it is unknown or varies across the text.
 pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
     let language = language
         .and_then(|tag| tag.split('-').next())
@@ -876,12 +877,15 @@ pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
 
 fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || is_combining_mark(c);
+    let word_key = |word: &str| word.nfc().collect::<String>().to_lowercase();
     let mut cleaned = String::with_capacity(text.len());
     let mut previous: Option<(String, bool)> = None;
+    let mut restart = false;
     let mut capitalize = true;
     let mut sentence_end = false;
 
-    for chunk in text.split_whitespace() {
+    let mut chunks = text.split_whitespace().peekable();
+    while let Some(chunk) = chunks.next() {
         let rest = chunk.trim_start_matches(|c| !is_word(c));
         let word = rest.trim_end_matches(|c| !is_word(c));
         let prefix = &chunk[..chunk.len() - rest.len()];
@@ -897,9 +901,23 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
             }
         }
 
-        let lower = word.nfc().collect::<String>().to_lowercase();
+        let lower = word_key(word);
         let filler = match language {
-            Some("en") => matches!(lower.as_str(), "uh" | "um" | "erm" | "hmm"),
+            // Even English decodes can contain a Portuguese article or a
+            // German preposition. Require a pause or a restart ("go um go").
+            Some("en") if lower == "um" => {
+                let next = chunks.peek().copied();
+                let pause =
+                    |s: &str| s.starts_with([',', ';', ':', '.', '…', '!', '?', '-', '–', '—']);
+                pause(suffix)
+                    || suffix.starts_with(is_closing_punct)
+                    || next.is_some_and(pause)
+                    || (next.is_none() && cleaned.is_empty())
+                    || previous.as_ref().is_some_and(|(prev, _)| {
+                        next.is_some_and(|s| word_key(s.trim_end_matches(|c| !is_word(c))) == *prev)
+                    })
+            }
+            Some("en") => matches!(lower.as_str(), "uh" | "erm" | "hmm"),
             Some("pt") => {
                 matches!(lower.as_str(), "hum" | "ãh")
                     || (lower == "é" && (suffix.starts_with("...") || suffix.starts_with('…')))
@@ -925,6 +943,9 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
                     }
                 }
             }
+            // A discarded comma or ellipsis can also separate a restart.
+            // Retained punctuation has already cleared the previous word.
+            restart = previous.is_some();
             continue;
         }
 
@@ -932,16 +953,18 @@ fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
             !word.is_empty() && word.chars().all(is_word) && !word.chars().any(char::is_numeric);
         let is_title_case = word.chars().next().is_some_and(char::is_uppercase)
             && word.chars().skip(1).any(char::is_lowercase);
-        let repeatable = match language {
-            Some("en") => matches!(lower.as_str(), "that" | "had"),
-            Some("fr") => matches!(lower.as_str(), "nous" | "vous"),
-            None => matches!(lower.as_str(), "that" | "had" | "nous" | "vous"),
-            Some(_) => false,
-        };
+        // Most repetitions can be intentional, including emphasis ("muito
+        // muito") and grammatical pairs ("that that", "nous nous").
+        let stutter = (restart && !matches!(lower.as_str(), "that" | "had" | "nous" | "vous"))
+            || matches!(
+                (language, lower.as_str()),
+                (Some("en"), "the" | "i") | (Some("pt"), "eu") | (Some("fr"), "je")
+            );
+        restart = false;
         let same_word = previous
             .as_ref()
             .is_some_and(|(prev, prev_title)| prev == &lower && !(is_title_case && *prev_title));
-        if single_word && prefix.is_empty() && !repeatable && same_word {
+        if single_word && prefix.is_empty() && stutter && same_word {
             cleaned.push_str(suffix);
             sentence_end = update_sentence_end(sentence_end, suffix);
         } else {
@@ -1765,6 +1788,25 @@ mod tests {
     #[test]
     fn cleaner_preserves_meaning_and_numbers() {
         for (text, language, expected) in [
+            ("já já eu volto", Some("pt-BR"), "Já já eu volto"),
+            ("logo logo", Some("pt"), "Logo logo"),
+            ("muito muito bom", Some("pt"), "Muito muito bom"),
+            ("ja\u{301} já", None, "Ja\u{301} já"),
+            ("eu eu quero um café", None, "Eu eu quero um café"),
+            ("I said quero um café", Some("en"), "I said quero um café"),
+            ("go go go. no no.", Some("en"), "Go go go. No no."),
+            (
+                "I know that um that works.",
+                Some("en"),
+                "I know that that works.",
+            ),
+            ("eu vou hum vou sair", Some("pt"), "Eu vou sair"),
+            ("café um cafe\u{301}", Some("en"), "Café"),
+            ("Wait um — yes", Some("en"), "Wait — yes"),
+            ("eu vou é... vou sair", Some("pt"), "Eu vou sair"),
+            ("go uh um, go", Some("en"), "Go"),
+            ("the the 4 4", None, "The the 4 4"),
+            ("um um dois dois", Some("pt"), "Um um dois dois"),
             (
                 "um, the the answer is uh 3.14, 7 7. well, like this.",
                 Some("en"),

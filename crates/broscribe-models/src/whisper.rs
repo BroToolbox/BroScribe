@@ -12,7 +12,7 @@ use whisper_rs::{
     WhisperState, WhisperTokenId,
 };
 
-use crate::adapters::{Asr, AsrOutput, AsrToken};
+use crate::adapters::{Asr, AsrLanguage, AsrOutput, AsrToken};
 
 /// Registry `runtime` of whisper.cpp models.
 pub const RUNTIME: &str = "whisper";
@@ -88,8 +88,17 @@ impl Asr for WhisperAsr {
     }
 
     fn transcribe_with(&self, samples_16k: &[f32], language: Option<&str>) -> Result<AsrOutput> {
+        self.transcribe_with_language(samples_16k, language)
+            .map(|(output, _)| output)
+    }
+
+    fn transcribe_with_language(
+        &self,
+        samples_16k: &[f32],
+        language: Option<&str>,
+    ) -> Result<(AsrOutput, AsrLanguage)> {
         if samples_16k.is_empty() {
-            return Ok(AsrOutput::default());
+            return Ok((AsrOutput::default(), AsrLanguage::Unreported));
         }
         let language = language
             .and_then(language_or_detect)
@@ -141,13 +150,28 @@ impl Asr for WhisperAsr {
                 asm.push(bytes, data.t0, data.t1);
             }
         }
+        // A forced language also sets the state's language ID. Read the
+        // prediction only for auto mode, while we still own this decode.
+        let language = match (self.ctx.is_multilingual(), language) {
+            // English-only models never insert a language token, even
+            // when the requested code passes the vocabulary size check.
+            (false, _) => AsrLanguage::Unreported,
+            (true, Some(code)) => AsrLanguage::Accepted(code.to_owned()),
+            (true, None) => whisper_rs::get_lang_str(state.full_lang_id_from_state())
+                .map_or(AsrLanguage::Unreported, |code| {
+                    AsrLanguage::Detected(code.to_owned())
+                }),
+        };
         drop(state);
         let tokens = asm.finish();
         let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
-        Ok(AsrOutput {
-            text: text.trim().to_owned(),
-            tokens,
-        })
+        Ok((
+            AsrOutput {
+                text: text.trim().to_owned(),
+                tokens,
+            },
+            language,
+        ))
     }
 
     fn accepts_hotwords(&self) -> bool {
@@ -628,14 +652,17 @@ mod tests {
             let audio = en_wav(&p);
             let duration = audio.len() as f32 / SAMPLE_RATE as f32;
 
-            let auto = asr.transcribe(&audio).unwrap();
+            let (auto, language) = asr.transcribe_with_language(&audio, None).unwrap();
+            assert_eq!(language, AsrLanguage::Detected("en".into()));
             eprintln!(
                 "whisper: {} chars, {} tokens, {duration:.2} s",
                 auto.text.len(),
                 auto.tokens.len()
             );
             check(&auto, duration);
-            check(&asr.transcribe_with(&audio, Some("en")).unwrap(), duration);
+            let (forced, language) = asr.transcribe_with_language(&audio, Some("en")).unwrap();
+            assert_eq!(language, AsrLanguage::Accepted("en".into()));
+            check(&forced, duration);
 
             let many: Vec<String> = (0..500).map(|i| format!("Term{i}")).collect();
             asr.set_hotwords(&many).unwrap();
