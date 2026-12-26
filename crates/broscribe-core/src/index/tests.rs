@@ -3665,3 +3665,221 @@ fn pending_window_refs_and_load_window_text_preserve_order_and_duplicate_fallbac
     assert!(!m2_refs.is_empty());
     assert!(m2_refs.iter().all(|r| r.meeting_id == mid(M2)));
 }
+
+#[test]
+fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let db_path = Index::path(lib.root());
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+    let budget = |lib: &Library| reader(lib).search(&text("budget")).unwrap().len();
+    let integrity_ok = |path: &Path| {
+        let conn = Connection::open(path).unwrap();
+        let status: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "ok");
+    };
+    assert_eq!(budget(&lib), 3);
+
+    // 1. Zeroed header + stale WAL/SHM sidecars -> health reports Corrupt,
+    //    review_upgrade_pending and repair_scope succeed, repair_pending rebuilds.
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    fs::write(&wal_path, b"stale corrupt wal").unwrap();
+    fs::write(&shm_path, b"stale corrupt shm").unwrap();
+    let health = Index::health(lib.root()).unwrap();
+    assert_eq!(health.database, IndexDatabase::Corrupt);
+    assert!(health.rebuild && health.database.needs_rebuild());
+    assert!(!Index::review_upgrade_pending(lib.root()).unwrap());
+    assert!(Index::repair_scope(&lib).unwrap().health.rebuild);
+    assert!(Index::open(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    let report = lib.write(Index::repair_pending).unwrap();
+    assert_eq!(report.rebuilt.map(|r| (r.meetings, r.people)), Some((2, 3)));
+    assert_eq!(
+        Index::health(lib.root()).unwrap().database,
+        IndexDatabase::Ready
+    );
+    assert_eq!(budget(&lib), 3);
+    integrity_ok(&db_path);
+
+    // 2. Truncated file (partial first page & mid-file truncation).
+    let valid_bytes = fs::read(&db_path).unwrap();
+    assert!(valid_bytes.len() > 8192, "expected multi-page index");
+    for truncated_len in [512usize, 6000usize] {
+        fs::write(&db_path, &valid_bytes[..truncated_len]).unwrap();
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        if truncated_len == 512 {
+            assert_eq!(
+                Index::health(lib.root()).unwrap().database,
+                IndexDatabase::Corrupt
+            );
+        }
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Ready
+        );
+        assert_eq!(budget(&lib), 3);
+        integrity_ok(&db_path);
+    }
+
+    // 3. Corrupt middle pages (page 1 header/sqlite_master intact; middle
+    //    pages overwritten with 0xFF so clear/quick_check hits SQLITE_CORRUPT).
+    let valid_bytes = fs::read(&db_path).unwrap();
+    let page_size = u16::from_be_bytes([valid_bytes[16], valid_bytes[17]]) as usize;
+    let page_size = if page_size == 1 { 65536 } else { page_size };
+    assert!(valid_bytes.len() >= page_size * 4);
+    for corrupt_range in [
+        page_size..page_size * 3,
+        (valid_bytes.len() - page_size * 2)..(valid_bytes.len() - page_size),
+    ] {
+        let mut middle_corrupt = valid_bytes.clone();
+        for byte in &mut middle_corrupt[corrupt_range] {
+            *byte = 0xFF;
+        }
+        fs::write(&db_path, &middle_corrupt).unwrap();
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&shm_path);
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        assert_eq!(
+            Index::health(lib.root()).unwrap().database,
+            IndexDatabase::Ready
+        );
+        assert_eq!(budget(&lib), 3);
+        integrity_ok(&db_path);
+    }
+
+    // 4. Non-corruption error (unreadable permissions) must NEVER delete the DB
+    //    or clear pending repair marks.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+        m1.title = Some("Pending edit".into());
+        lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+        let before_pending = read_pending(lib.root()).unwrap();
+        assert!(before_pending.meetings.contains(&mid(M1)));
+
+        let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let can_still_read = fs::File::open(&db_path).is_ok();
+        if !can_still_read {
+            assert!(Index::health(lib.root()).is_err());
+            assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+            assert!(
+                crate::cleanup::present(&db_path).unwrap(),
+                "permission error must never delete broscribe.sqlite"
+            );
+            assert_eq!(read_pending(lib.root()).unwrap(), before_pending);
+        }
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_index_recovery_refuses_symlinks_and_non_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let foreign_dir = tempfile::tempdir().unwrap();
+    let foreign_db = foreign_dir.path().join("foreign.sqlite");
+    fs::write(&foreign_db, b"not a sqlite database - foreign file").unwrap();
+
+    // Mark a pending repair entry to verify failure never clears pending state.
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    m1.title = Some("Keep pending".into());
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    let pending_before = read_pending(lib.root()).unwrap();
+
+    // 1. Symlinked broscribe.sqlite pointing to corrupt foreign file.
+    let db_path = Index::path(lib.root());
+    fs::remove_file(&db_path).unwrap();
+    symlink(&foreign_db, &db_path).unwrap();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::review_upgrade_pending(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert!(fs::symlink_metadata(&db_path).unwrap().is_symlink());
+    assert_eq!(
+        fs::read(&foreign_db).unwrap(),
+        b"not a sqlite database - foreign file",
+        "foreign symlink target must never be unlinked or overwritten"
+    );
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+    // 2. Corrupt regular broscribe.sqlite alongside a symlinked -wal sidecar.
+    fs::remove_file(&db_path).unwrap();
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let foreign_wal = foreign_dir.path().join("foreign.wal");
+    fs::write(&foreign_wal, b"foreign wal").unwrap();
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    symlink(&foreign_wal, &wal_path).unwrap();
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(
+        db_path.is_file(),
+        "db must not be unlinked when -wal is symlink"
+    );
+    assert!(fs::symlink_metadata(&wal_path).unwrap().is_symlink());
+    assert_eq!(fs::read(&foreign_wal).unwrap(), b"foreign wal");
+    fs::remove_file(&wal_path).unwrap();
+
+    // 3. Directory at broscribe.sqlite path.
+    fs::remove_file(&db_path).unwrap();
+    fs::create_dir(&db_path).unwrap();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(db_path.is_dir());
+    fs::remove_dir(&db_path).unwrap();
+
+    // 4. Symlinked .index directory pointing outside the library.
+    let index_dir = lib.root().join(paths::INDEX_DIR);
+    fs::remove_dir_all(&index_dir).unwrap();
+    symlink(foreign_dir.path(), &index_dir).unwrap();
+    assert!(Index::health(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(fs::symlink_metadata(&index_dir).unwrap().is_symlink());
+    assert_eq!(
+        fs::read(&foreign_db).unwrap(),
+        b"not a sqlite database - foreign file"
+    );
+}
+
+#[test]
+fn writer_durability_uses_wal_synchronous_full_in_production() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prod_db = tmp.path().join("prod.sqlite");
+    let conn = Connection::open(&prod_db).unwrap();
+    configure_writer_durability(&conn, true).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    let sync: i64 = conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal"), "mode={mode}");
+    assert_eq!(sync, 2, "production WAL writer must use synchronous = FULL");
+
+    // Test / test-no-fsync configuration stays OFF for fast test runs.
+    let test_db = tmp.path().join("test.sqlite");
+    let test_conn = Connection::open(&test_db).unwrap();
+    configure_writer_durability(&test_conn, false).unwrap();
+    let test_sync: i64 = test_conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(test_sync, 0);
+
+    let (_lib_tmp, lib) = setup();
+    let opened = open_rw(lib.root()).unwrap();
+    let opened_sync: i64 = opened
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(opened_sync, 0, "test builds keep synchronous = OFF");
+}

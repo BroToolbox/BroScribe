@@ -230,6 +230,8 @@ pub enum IndexDatabase {
     /// Created alongside existing meetings or people (or without a schema)
     /// and never rebuilt: [`Index::open_readonly`] refuses it.
     Incomplete,
+    /// Damaged or not a readable SQLite database; must be removed and rebuilt.
+    Corrupt,
     /// A layout this version cannot read.
     Incompatible,
     /// An older layout (9 to 12) still to upgrade, or one upgraded in place
@@ -694,21 +696,74 @@ impl Index {
     fn rebuild_from_files(tx: &WriteTx<'_>, review_backfill: bool) -> Result<RebuildReport> {
         let unfinished = tx.finish_listed_saves(&read_pending(tx.root())?.meetings);
         let lib = tx.library();
-        let mut conn = open_rw(lib.root())?;
+        verify_regular_index_paths(lib.root())?;
+        let (mut report, conn) = match Self::rebuild_db_once(tx, review_backfill, &unfinished, true)
+        {
+            Ok(ok) => ok,
+            Err(RebuildAttemptError::Corrupt(err)) => {
+                tracing::warn!(error = %err, "retiring corrupt search index before rebuild");
+                retire_corrupt_index_files(lib.root())?;
+                Self::rebuild_db_once(tx, review_backfill, &unfinished, false).map_err(
+                    |e| match e {
+                        RebuildAttemptError::Corrupt(e) => db(e),
+                        RebuildAttemptError::Other(e) => e,
+                    },
+                )?
+            }
+            Err(RebuildAttemptError::Other(e)) => return Err(e),
+        };
+
+        // Shrink the 64 MiB writer SQLite page cache before opening
+        // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
+        // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
+        let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
+        for file in unfinished.into_values() {
+            // The scan above names a record or calendar branch it cannot read.
+            let known = report.skipped.iter().any(|s| s.error == file.error);
+            if !known || file.path.ends_with(paths::MEETING_MD) {
+                report.skipped.push(file);
+            }
+        }
+        report.vectors_pruned = prune_vectors_for(tx)?;
+        Ok(report)
+    }
+
+    fn rebuild_db_once(
+        tx: &WriteTx<'_>,
+        review_backfill: bool,
+        unfinished: &BTreeMap<MeetingId, SkippedFile>,
+        allow_corrupt_reset: bool,
+    ) -> std::result::Result<(RebuildReport, Connection), RebuildAttemptError> {
+        let lib = tx.library();
+        let mut conn = open_rw_raw(lib.root()).map_err(|e| match e {
+            OpenRwError::Io(e) => RebuildAttemptError::Other(e),
+            OpenRwError::Sqlite(e) => map_rebuild_sqlite(e),
+        })?;
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
-        let review_upgrade = review_upgrade_pending(&t)?;
-        match schema::stored_version(&t)? {
+            .map_err(map_rebuild_sqlite)?;
+        let review_upgrade = review_upgrade_pending_raw(&t).map_err(map_rebuild_sqlite)?;
+        match schema::stored_version_raw(&t).map_err(map_rebuild_sqlite)? {
             Some(INDEX_SCHEMA_VERSION) => {
-                schema::clear(&t)?;
-                schema::ensure_secondary_indexes(&t)?;
-                schema::renew_identity(&t).map_err(db)?;
+                schema::clear_raw(&t).map_err(map_rebuild_sqlite)?;
+                if allow_corrupt_reset {
+                    check_empty_integrity(&t)?;
+                }
+                schema::ensure_secondary_indexes_raw(&t).map_err(map_rebuild_sqlite)?;
+                schema::renew_identity(&t).map_err(map_rebuild_sqlite)?;
             }
-            None => schema::create(&t)?,
+            None => {
+                if allow_corrupt_reset {
+                    check_empty_integrity(&t)?;
+                }
+                schema::create_raw(&t).map_err(map_rebuild_sqlite)?;
+            }
             Some(_) => {
-                schema::drop_all(&t)?;
-                schema::create(&t)?;
+                schema::drop_all_raw(&t).map_err(map_rebuild_sqlite)?;
+                if allow_corrupt_reset {
+                    check_empty_integrity(&t)?;
+                }
+                schema::create_raw(&t).map_err(map_rebuild_sqlite)?;
             }
         }
 
@@ -719,10 +774,10 @@ impl Index {
             ..PendingRepair::default()
         };
         let mut people_names: HashMap<PersonId, (String, String)> = HashMap::new();
-        for id in person_ids_on_disk(lib)? {
+        for id in person_ids_on_disk(lib).map_err(RebuildAttemptError::Other)? {
             match lib.load_person(&id) {
                 Ok(person) => {
-                    write_person(&t, &person)?;
+                    write_person(&t, &person).map_err(RebuildAttemptError::Other)?;
                     people_names
                         .insert(person.id.clone(), (person.name.clone(), fold(&person.name)));
                     report.people += 1;
@@ -738,7 +793,7 @@ impl Index {
         }
 
         match manual_actions::load_resolved(lib) {
-            Ok(items) => write_manual_actions(&t, &items)?,
+            Ok(items) => write_manual_actions(&t, &items).map_err(RebuildAttemptError::Other)?,
             Err(error) => {
                 unindexed.manual_actions = true;
                 report.skipped.push(SkippedFile {
@@ -750,15 +805,16 @@ impl Index {
         let mut seen = HashSet::new();
         let before_scan = report.skipped.len();
         let dirs = if review_backfill {
-            lib.list_meeting_dirs()?
+            lib.list_meeting_dirs()
+                .map_err(RebuildAttemptError::Other)?
         } else {
-            scan_indexable_folders(lib, &mut report.skipped)?
+            scan_indexable_folders(lib, &mut report.skipped).map_err(RebuildAttemptError::Other)?
         };
         unindexed.rebuild = report.skipped.len() > before_scan;
 
         // Drop non-PK secondary indexes on meeting-derived tables before bulk
         // inserts and recreate them bottom-up inside this same transaction.
-        schema::drop_bulk_indexes(&t)?;
+        schema::drop_bulk_indexes(&t).map_err(RebuildAttemptError::Other)?;
 
         let workers = if dirs.len() >= 16 {
             std::thread::available_parallelism()
@@ -826,85 +882,84 @@ impl Index {
                     continue;
                 }
                 let utterances = item.meeting.segments.len();
-                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)?;
+                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)
+                    .map_err(RebuildAttemptError::Other)?;
                 report.meetings += 1;
                 report.utterances += utterances;
             }
         }
         // Recreate all secondary indexes bottom-up and populate utterances_fts
         // in one ordered bulk pass inside the same atomic transaction.
-        schema::create_bulk_indexes(&t)?;
+        schema::create_bulk_indexes(&t).map_err(RebuildAttemptError::Other)?;
         t.execute(
             "INSERT INTO utterances_fts(rowid, text) SELECT id, text FROM utterances",
             [],
         )
-        .map_err(db)?;
+        .map_err(map_rebuild_sqlite)?;
         if review_backfill && let Some(skipped) = report.skipped.first() {
             // Keep the existing keyword rows and revision together. The
             // schema still marks the backfill pending, so it can retry.
-            t.rollback().map_err(db)?;
-            return Err(Error::Service {
+            t.rollback().map_err(map_rebuild_sqlite)?;
+            return Err(RebuildAttemptError::Other(Error::Service {
                 code: "index_upgrade_incomplete",
                 message: format!(
                     "The index could not include {}. Check the file and retry.",
                     skipped.path.display()
                 ),
-            });
+            }));
         }
         // Listed before the marks that make the database complete and
         // current are committed: interrupted in between, the list still
         // names what was skipped (and an unreadable one still asks for a
         // rebuild).
-        unindexed.record_skipped(lib.root())?;
-        schema::clear_rebuild_required(&t)?;
+        unindexed
+            .record_skipped(lib.root())
+            .map_err(RebuildAttemptError::Other)?;
+        schema::clear_rebuild_required(&t).map_err(RebuildAttemptError::Other)?;
         if review_upgrade && !report.skipped.is_empty() {
-            schema::mark_review_rebuild_required(&t).map_err(db)?;
+            schema::mark_review_rebuild_required(&t).map_err(map_rebuild_sqlite)?;
         }
-        schema::set_complete(&t, true)?;
-        t.commit().map_err(db)?;
+        schema::set_complete(&t, true).map_err(RebuildAttemptError::Other)?;
+        t.commit().map_err(map_rebuild_sqlite)?;
         // Everything else was just read from the files: only what was
         // skipped stays pending.
-        write_pending(lib.root(), &unindexed)?;
+        write_pending(lib.root(), &unindexed).map_err(RebuildAttemptError::Other)?;
         tx.index_forget_all();
-
-        // Shrink the 64 MiB writer SQLite page cache before opening
-        // `vectors.sqlite`, keeping `conn` open so the WAL `-shm` stays live
-        // during `?mode=ro` `ATTACH` pruning even if concurrent readers close.
-        let _ = conn.execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
-        for file in unfinished.into_values() {
-            // The scan above names a record or calendar branch it cannot read.
-            let known = report.skipped.iter().any(|s| s.error == file.error);
-            if !known || file.path.ends_with(paths::MEETING_MD) {
-                report.skipped.push(file);
-            }
-        }
-        report.vectors_pruned = prune_vectors_for(tx)?;
-        Ok(report)
+        Ok((report, conn))
     }
 
     /// Whether an existing index needs its Review evidence backfilled. This
     /// probe never upgrades the schema or creates an index for a new library.
     pub fn review_upgrade_pending(lib_root: &Path) -> Result<bool> {
         let path = Self::path(lib_root);
-        if !path.is_file() {
+        if !crate::cleanup::present(&path)? {
             return Ok(false);
         }
-        let conn = open_reader(&path)?;
-        review_upgrade_pending(&conn)
+        verify_regular_index_paths(lib_root)?;
+        match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
+            Ok(pending) => Ok(pending),
+            Err(e) if is_corrupt_sqlite(&e) => Ok(false),
+            Err(e) => Err(db(e)),
+        }
     }
 
     /// Upgrades the Review layout, backfilling from canonical files when it
     /// lacks evidence. Another client may have finished while we waited.
     pub fn upgrade_review_evidence(tx: &WriteTx<'_>) -> Result<()> {
         let path = Self::path(tx.root());
-        if !path.is_file() {
+        if !crate::cleanup::present(&path)? {
             return Ok(());
         }
-        let conn = open_reader(&path)?;
-        if !review_upgrade_pending(&conn)? {
+        verify_regular_index_paths(tx.root())?;
+        let pending =
+            match open_reader_raw(&path).and_then(|conn| review_upgrade_pending_raw(&conn)) {
+                Ok(pending) => pending,
+                Err(e) if is_corrupt_sqlite(&e) => return Ok(()),
+                Err(e) => return Err(db(e)),
+            };
+        if !pending {
             return Ok(());
         }
-        drop(conn);
         Self::rebuild_from_files(tx, true)?;
         Ok(())
     }
@@ -1660,24 +1715,25 @@ fn attach_vectors(conn: &Connection, lib_root: &Path) -> bool {
 /// `query_only` once done upgrading). URI names are enabled for the
 /// read-only `ATTACH` of the vector cache only. A read-only snapshot may
 /// require opening with SQLite's read-only flag as well.
-fn open_reader(path: &Path) -> Result<Connection> {
+fn open_reader_raw(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))
-        .map_err(db)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+        .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     // Short-lived read connections use a 16 MiB page cache so concurrent UI
     // background queries don't each allocate 64 MiB private heap caches.
-    conn.execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")
-        .map_err(db)?;
+    conn.execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")?;
     // Closing the last connection would otherwise checkpoint the WAL into
     // the database and delete the `-wal` file: file changes the library
     // watcher reports as index changes, which make views read again.
     // Writers checkpoint when they close.
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(db)?;
-    schema::register_has_text(&conn).map_err(db)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    schema::register_has_text(&conn)?;
     Ok(conn)
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    open_reader_raw(path).map_err(db)
 }
 
 // Read-only inspection of the removed meetings' own cache ledgers for Copy
@@ -1775,13 +1831,110 @@ fn manually_removed_meetings(
     Ok(removed)
 }
 
+enum RebuildAttemptError {
+    Corrupt(rusqlite::Error),
+    Other(Error),
+}
+
+enum OpenRwError {
+    Io(Error),
+    Sqlite(rusqlite::Error),
+}
+
+fn is_corrupt_sqlite(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+fn map_rebuild_sqlite(e: rusqlite::Error) -> RebuildAttemptError {
+    if is_corrupt_sqlite(&e) {
+        RebuildAttemptError::Corrupt(e)
+    } else {
+        RebuildAttemptError::Other(db(e))
+    }
+}
+
+fn check_empty_integrity(conn: &Connection) -> std::result::Result<(), RebuildAttemptError> {
+    let status: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(map_rebuild_sqlite)?;
+    if status.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(RebuildAttemptError::Corrupt(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(status),
+            ),
+        ))
+    }
+}
+
+fn index_db_files(db_path: &Path) -> [PathBuf; 3] {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    [db_path.to_owned(), PathBuf::from(wal), PathBuf::from(shm)]
+}
+
+fn verify_regular_index_paths(lib_root: &Path) -> Result<Option<crate::cleanup::StoreRoot>> {
+    let Some(store) = crate::cleanup::StoreRoot::open(lib_root)? else {
+        return Ok(None);
+    };
+    let db_path = Index::path(lib_root);
+    for path in index_db_files(&db_path) {
+        store
+            .recheck(&path, fs::Metadata::is_file)
+            .map_err(|(bad, why)| crate::cleanup::unproven(&bad, why.words()))?;
+    }
+    Ok(Some(store))
+}
+
+fn is_windows_unlink_busy(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // PermissionDenied covers ERROR_ACCESS_DENIED (5); 32 is ERROR_SHARING_VIOLATION.
+        e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+fn retire_corrupt_index_files(lib_root: &Path) -> Result<()> {
+    let Some(store) = verify_regular_index_paths(lib_root)? else {
+        return Ok(());
+    };
+    let db_path = Index::path(lib_root);
+    let mut removed_any = false;
+    for path in index_db_files(&db_path) {
+        match store.remove_regular_file(&path) {
+            Ok(removed) => removed_any |= removed,
+            Err(Error::Io { source, .. }) if is_windows_unlink_busy(&source) => {
+                return Err(Error::LibraryBusy(format!("search index ({source})")));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if removed_any {
+        fsutil::sync_dir(&lib_root.join(paths::INDEX_DIR))?;
+    }
+    Ok(())
+}
+
 /// How the index database stands ([`Index::health`]). Never creates,
 /// upgrades or writes it: a reader connection with `query_only` reads the
 /// layout marks. Without a database, a library with nothing to index needs
 /// none.
 fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBackfill)> {
+    verify_regular_index_paths(lib_root)?;
     let path = Index::path(lib_root);
-    if !path.is_file() {
+    if !crate::cleanup::present(&path)? {
         let indexable = match Library::open_existing(lib_root) {
             Ok(lib) => has_indexable_files(&lib)?,
             // No people, meeting year or index folder: nothing to index.
@@ -1795,55 +1948,75 @@ fn database_state(lib_root: &Path) -> Result<(IndexDatabase, schema::PendingBack
         };
         return Ok((state, schema::PendingBackfill::default()));
     }
-    let conn = open_reader(&path)?;
-    conn.execute_batch("PRAGMA query_only = ON").map_err(db)?;
-    Ok(match schema::stored_version(&conn)? {
-        None => (
-            IndexDatabase::Incomplete,
-            schema::PendingBackfill::default(),
-        ),
-        Some(v) if v < schema::REVIEW_EVIDENCE_VERSION && schema::is_migratable(v) => {
-            (IndexDatabase::Outdated, schema::PendingBackfill::default())
+    match database_state_raw(lib_root, &path) {
+        Ok(state) => Ok(state),
+        Err(RebuildAttemptError::Corrupt(_)) => {
+            Ok((IndexDatabase::Corrupt, schema::PendingBackfill::default()))
         }
-        Some(v) if (schema::REVIEW_EVIDENCE_VERSION..=INDEX_SCHEMA_VERSION).contains(&v) => {
-            if !schema::is_complete(&conn)? {
-                (
-                    IndexDatabase::Incomplete,
-                    schema::PendingBackfill::default(),
-                )
-            } else if schema::review_rebuild_required(&conn)? {
-                (IndexDatabase::Outdated, schema::PendingBackfill::default())
-            } else {
-                let backfill = schema::PendingBackfill {
-                    meetings: if v < schema::NOTES_VERSION {
-                        conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
-                            row.get(0)
-                        })
-                        .map_err(db)?
-                    } else {
-                        schema::has_mark(&conn, schema::MEETINGS_BACKFILL)?
-                    },
-                    manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
-                        || schema::has_mark(&conn, schema::MANUAL_ACTIONS_BACKFILL)?)
-                        && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))?,
-                    people_crm: v < schema::PERSON_CRM_VERSION
-                        || schema::has_mark(&conn, schema::PEOPLE_CRM_BACKFILL)?,
-                };
-                (IndexDatabase::Ready, backfill)
-            }
-        }
-        Some(_) => (
-            IndexDatabase::Incompatible,
-            schema::PendingBackfill::default(),
-        ),
-    })
+        Err(RebuildAttemptError::Other(e)) => Err(e),
+    }
 }
 
-fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
-    match schema::stored_version(conn)? {
-        Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required(conn),
+fn database_state_raw(
+    lib_root: &Path,
+    path: &Path,
+) -> std::result::Result<(IndexDatabase, schema::PendingBackfill), RebuildAttemptError> {
+    let conn = open_reader_raw(path).map_err(map_rebuild_sqlite)?;
+    conn.execute_batch("PRAGMA query_only = ON")
+        .map_err(map_rebuild_sqlite)?;
+    Ok(
+        match schema::stored_version_raw(&conn).map_err(map_rebuild_sqlite)? {
+            None => (
+                IndexDatabase::Incomplete,
+                schema::PendingBackfill::default(),
+            ),
+            Some(v) if v < schema::REVIEW_EVIDENCE_VERSION && schema::is_migratable(v) => {
+                (IndexDatabase::Outdated, schema::PendingBackfill::default())
+            }
+            Some(v) if (schema::REVIEW_EVIDENCE_VERSION..=INDEX_SCHEMA_VERSION).contains(&v) => {
+                if !schema::is_complete_raw(&conn).map_err(map_rebuild_sqlite)? {
+                    (
+                        IndexDatabase::Incomplete,
+                        schema::PendingBackfill::default(),
+                    )
+                } else if schema::review_rebuild_required_raw(&conn).map_err(map_rebuild_sqlite)? {
+                    (IndexDatabase::Outdated, schema::PendingBackfill::default())
+                } else {
+                    let backfill = schema::PendingBackfill {
+                        meetings: if v < schema::NOTES_VERSION {
+                            conn.query_row("SELECT EXISTS(SELECT 1 FROM meetings)", [], |row| {
+                                row.get(0)
+                            })
+                            .map_err(map_rebuild_sqlite)?
+                        } else {
+                            schema::has_mark_raw(&conn, schema::MEETINGS_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?
+                        },
+                        manual_actions: (v < schema::MANUAL_ACTIONS_VERSION
+                            || schema::has_mark_raw(&conn, schema::MANUAL_ACTIONS_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?)
+                            && canonical_file_present(&lib_root.join(paths::ACTIONS_JSON))
+                                .map_err(RebuildAttemptError::Other)?,
+                        people_crm: v < schema::PERSON_CRM_VERSION
+                            || schema::has_mark_raw(&conn, schema::PEOPLE_CRM_BACKFILL)
+                                .map_err(map_rebuild_sqlite)?,
+                    };
+                    (IndexDatabase::Ready, backfill)
+                }
+            }
+            Some(_) => (
+                IndexDatabase::Incompatible,
+                schema::PendingBackfill::default(),
+            ),
+        },
+    )
+}
+
+fn review_upgrade_pending_raw(conn: &Connection) -> rusqlite::Result<bool> {
+    match schema::stored_version_raw(conn)? {
+        Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required_raw(conn),
         Some(v) if schema::is_migratable(v) => {
-            Ok(v < schema::REVIEW_EVIDENCE_VERSION || schema::review_rebuild_required(conn)?)
+            Ok(v < schema::REVIEW_EVIDENCE_VERSION || schema::review_rebuild_required_raw(conn)?)
         }
         _ => Ok(false),
     }
@@ -1982,37 +2155,47 @@ fn skipped_folder(root: &Path, error: Error) -> SkippedFile {
     }
 }
 
+fn configure_writer_durability(conn: &Connection, durable: bool) -> rusqlite::Result<()> {
+    if durable {
+        // Sync every WAL commit before retiring `.index/pending.json` entries.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+    } else {
+        conn.execute_batch("PRAGMA synchronous = OFF")?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+    }
+    Ok(())
+}
+
 /// A writable connection in WAL mode, creating `.index/` and the file if needed.
-fn open_rw(lib_root: &Path) -> Result<Connection> {
+fn open_rw_raw(lib_root: &Path) -> std::result::Result<Connection, OpenRwError> {
+    verify_regular_index_paths(lib_root).map_err(OpenRwError::Io)?;
     let dir = lib_root.join(paths::INDEX_DIR);
-    fsutil::create_dir_durable(&dir)?;
+    fsutil::create_dir_durable(&dir).map_err(OpenRwError::Io)?;
     let conn = Connection::open_with_flags(
         Index::path(lib_root),
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(db)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    .map_err(OpenRwError::Sqlite)?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(OpenRwError::Sqlite)?;
     conn.execute_batch(&format!(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
     ))
-    .map_err(db)?;
-    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-    {
-        conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;
-        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-            .map_err(db)?;
-    }
-    #[cfg(not(any(test, all(debug_assertions, feature = "test-no-fsync"))))]
-    {
-        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-            .map_err(db)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL")
-            .map_err(db)?;
-    }
-    schema::register_has_text(&conn).map_err(db)?;
+    .map_err(OpenRwError::Sqlite)?;
+    let durable = !cfg!(any(test, all(debug_assertions, feature = "test-no-fsync")));
+    configure_writer_durability(&conn, durable).map_err(OpenRwError::Sqlite)?;
+    schema::register_has_text(&conn).map_err(OpenRwError::Sqlite)?;
     Ok(conn)
+}
+
+fn open_rw(lib_root: &Path) -> Result<Connection> {
+    open_rw_raw(lib_root).map_err(|e| match e {
+        OpenRwError::Io(e) => e,
+        OpenRwError::Sqlite(e) => db(e),
+    })
 }
 
 use crate::fold;
