@@ -939,6 +939,24 @@ fn embed_one_source_hints(
     Ok((people, labelled))
 }
 
+/// Per-job error encountered while recording a bounded `ReembedUnavailable`
+/// attempt, kept separate from whole-batch failures so the worker does not
+/// trigger its group-wide `fail_job` fallback over unrelated or already-written
+/// jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AccountingError {
+    Busy,
+    Failed { code: &'static str, message: String },
+}
+
+/// Worker-facing result of [`resume_batches_for_worker`], pairing the batch
+/// summary (completed work, retention, search) with any per-job unavailable
+/// accounting errors.
+pub(crate) struct ResumeOutcome {
+    pub summary: BatchSummary,
+    pub accounting_errors: BTreeMap<JobId, AccountingError>,
+}
+
 /// Finishes every batch an earlier `import --manifest` left unfinished:
 /// enrollment, any requested re-embedding, and resolution over each batch's
 /// own jobs. A batch with a meeting another live process is still analyzing
@@ -947,6 +965,23 @@ pub fn resume_batches(
     env: &Env<'_>,
     embedder: &dyn broscribe_models::SpeakerEmbedder,
 ) -> Result<BatchSummary> {
+    let outcome = resume_batches_for_worker(env, embedder)?;
+    if let Some((_, err)) = outcome.accounting_errors.into_iter().next() {
+        return Err(match err {
+            AccountingError::Busy => Error::LibraryBusy("queue".into()),
+            AccountingError::Failed { code, message } => Error::Service { code, message },
+        });
+    }
+    Ok(outcome.summary)
+}
+
+/// Worker entry point for [`resume_batches`]: returns completed batch work and
+/// per-job unavailable-accounting errors separately so `manifest_jobs` surfaces
+/// accounting write errors without invoking its group-wide `fail_job` fallback.
+pub(crate) fn resume_batches_for_worker(
+    env: &Env<'_>,
+    embedder: &dyn broscribe_models::SpeakerEmbedder,
+) -> Result<ResumeOutcome> {
     let queue = Queue::open(env.lib.root())?;
     let mut summary = BatchSummary::default();
     let mut unavailable: BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>> = BTreeMap::new();
@@ -981,8 +1016,12 @@ pub fn resume_batches(
     if let Some(hook) = BEFORE_FAIL_UNAVAILABLE.take() {
         hook();
     }
-    fail_unavailable_reembeds(env, &queue, &unavailable, &stale_only_batches, &mut summary)?;
-    Ok(summary)
+    let accounting_errors =
+        fail_unavailable_reembeds(env, &queue, &unavailable, &stale_only_batches, &mut summary);
+    Ok(ResumeOutcome {
+        summary,
+        accounting_errors,
+    })
 }
 
 fn same_job_revision(a: &Job, b: &Job) -> bool {
@@ -994,6 +1033,20 @@ fn same_job_revision(a: &Job, b: &Job) -> bool {
         && a.updated_at == b.updated_at
         && a.generation_run == b.generation_run
         && a.lease == b.lease
+}
+
+/// Whether `batch` lists any job this profile cannot run (matching
+/// `finish_batch`'s profile gate). Checked only for peers whose vote is
+/// missing, avoiding per-job reads when every peer already voted.
+fn peer_has_foreign_profile_job(queue: &Queue, lib: &Library, batch: &BatchFile) -> Result<bool> {
+    for member in &batch.jobs {
+        match queue.get(member) {
+            Ok(job) if !lib.can_run_job(&job) => return Ok(true),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 /// Re-verifies under the charging locks that a stale-only peer batch still has
@@ -1044,15 +1097,20 @@ fn peer_still_stale_only(
 /// explicit reruns. Revalidates batch membership, live ownership, coherent
 /// per-batch agreement on one job revision and verified checkpoint mark, and
 /// live stale-peer evidence atomically inside the charging library write.
+///
+/// Per-job accounting write errors are captured per `JobId` (after re-reading
+/// the job to reflect any write that landed before a failed directory sync)
+/// instead of aborting the loop or triggering the worker's group-wide fallback.
 fn fail_unavailable_reembeds(
     env: &Env<'_>,
     queue: &Queue,
     unavailable: &BTreeMap<JobId, BTreeMap<String, UnavailableCandidate>>,
     stale_only_batches: &BTreeMap<String, Vec<StaleCheckpoint>>,
     summary: &mut BatchSummary,
-) -> Result<()> {
+) -> BTreeMap<JobId, AccountingError> {
+    let mut accounting_errors = BTreeMap::new();
     if unavailable.is_empty() {
-        return Ok(());
+        return accounting_errors;
     }
     let lib = env.lib;
     for (id, votes) in unavailable {
@@ -1068,8 +1126,9 @@ fn fail_unavailable_reembeds(
             continue;
         }
         let error = Error::InvalidInput(first.job_error.clone());
-        let recorded = lib.write(|tx| {
-            queue.fail_if_unchanged(tx, &first.job, env.probe, &error.to_string(), |current| {
+        let error_text = error.to_string();
+        let attempt = lib.write(|tx| {
+            queue.fail_if_unchanged(tx, &first.job, env.probe, &error_text, |current| {
                 let batches = list_batches(queue)?;
                 if batches
                     .iter()
@@ -1095,18 +1154,16 @@ fn fail_unavailable_reembeds(
                     if !b.sealed || !b.phase1_complete {
                         continue;
                     }
-                    let mut foreign_profile = false;
-                    for member in &b.jobs {
-                        match queue.get(member) {
-                            Ok(job) if !lib.can_run_job(&job) => {
-                                foreign_profile = true;
-                                break;
-                            }
-                            Ok(_) | Err(Error::NotFound(_)) => {}
-                            Err(e) => return Err(e),
+                    if let Some(vote) = votes.get(&b.id) {
+                        if vote.checkpoint_mark != live_mark
+                            || !same_job_revision(&vote.job, current)
+                        {
+                            return Ok(false);
                         }
+                        agreed_eligible = true;
+                        continue;
                     }
-                    if foreign_profile {
+                    if peer_has_foreign_profile_job(queue, lib, b)? {
                         continue;
                     }
                     if let Some(observed_stale) = stale_only_batches.get(&b.id)
@@ -1114,22 +1171,43 @@ fn fail_unavailable_reembeds(
                     {
                         continue;
                     }
-                    let Some(vote) = votes.get(&b.id) else {
-                        return Ok(false);
-                    };
-                    if vote.checkpoint_mark != live_mark || !same_job_revision(&vote.job, current) {
-                        return Ok(false);
-                    }
-                    agreed_eligible = true;
+                    return Ok(false);
                 }
                 Ok(agreed_eligible)
             })
-        })?;
-        if recorded {
-            summary.failed.push(job_failure(&first.job, &error));
+        });
+        match attempt {
+            Ok(true) => summary.failed.push(job_failure(&first.job, &error)),
+            Ok(false) => {}
+            Err(Error::LibraryBusy(_)) => {
+                accounting_errors.insert(id.clone(), AccountingError::Busy);
+            }
+            Err(err) => {
+                // Re-read the job after an ambiguous write failure (e.g.
+                // atomic rename succeeded before directory sync failed) so
+                // `summary.failed` reflects what actually persisted.
+                if let Ok(stored) = queue.get(id)
+                    && stored.state == JobState::Failed
+                    && stored.attempts == first.job.attempts.saturating_add(1)
+                    && stored.error.as_deref() == Some(error_text.as_str())
+                {
+                    summary.failed.push(job_failure(&first.job, &error));
+                }
+                let code = err.code();
+                let message = err.to_string();
+                tracing::warn!(
+                    job = %id,
+                    code,
+                    "recording unavailable re-embed attempt failed: {message}"
+                );
+                summary.notes.push(format!(
+                    "job {id}: recording unavailable re-embed attempt failed: {message}"
+                ));
+                accounting_errors.insert(id.clone(), AccountingError::Failed { code, message });
+            }
         }
     }
-    Ok(())
+    accounting_errors
 }
 
 #[derive(Clone)]

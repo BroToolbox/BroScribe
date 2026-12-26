@@ -2170,10 +2170,10 @@ impl Queue {
     /// Records one bounded failure attempt for `observed` under the caller's
     /// library write transaction, cleanup fence and queue lock, only while the
     /// job is still runnable in this profile, has no live holder or live
-    /// sibling import job, still matches the observed state, input, attempt
-    /// count, generation token, lease and update timestamp, and satisfies
-    /// `allow`. Clears any dead stale lease before writing `Failed`. Returns
-    /// `Ok(true)` when the failure was recorded.
+    /// sibling import job, still matches the observed state, input, error,
+    /// attempt count, generation token, lease, start time and update
+    /// timestamp, and satisfies `allow`. Clears any dead stale lease before
+    /// writing `Failed`. Returns `Ok(true)` when the failure was recorded.
     pub fn fail_if_unchanged<F>(
         &self,
         tx: &mut WriteTx<'_>,

@@ -78,7 +78,9 @@ use crate::analyze::centroid_of;
 use crate::audio::{
     KeptSamples, Samples as _, TARGET_RATE, decode_meeting_ranges, decode_meeting_track,
 };
-use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
+use crate::batch::{
+    AccountingError, BatchSummary, MeetingFailure, job_batch_active, resume_batches_for_worker,
+};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
 use crate::confirm::{
@@ -1625,8 +1627,9 @@ fn manifest_jobs(
     // loading only the speaker embedder (not VAD/ASR/diarizer).
     let ran = models
         .embedder_for(provider, &env.config.profile.speaker_embedding)
-        .and_then(|embedder| resume_batches(env, embedder));
-    if let Ok(batch) = &ran {
+        .and_then(|embedder| resume_batches_for_worker(env, embedder));
+    if let Ok(resumed) = &ran {
+        let batch = &resumed.summary;
         summary.batches_resolved = true;
         summary.retention.extend(batch.retention.iter().cloned());
         for publication in &batch.search {
@@ -1641,27 +1644,41 @@ fn manifest_jobs(
         let result = match &ran {
             // Another process holds the library or a job: its turn.
             Err(Error::LibraryBusy(_)) => Ok(Outcome::Busy),
-            // Models that do not load, or a resolve that fails, are
-            // recorded on every checkpointed job still waiting (an
-            // attempt each), so a failure that repeats ends at
-            // [`MAX_ATTEMPTS`] instead of looping on every worker run.
+            // Models that do not load, or a whole-batch resolve error, are
+            // recorded on every checkpointed job still waiting (an attempt
+            // each), so a failure that repeats ends at [`MAX_ATTEMPTS`]
+            // instead of looping on every worker run.
             Err(e) => {
                 let message = format!("resolving the manifest batch failed: {e}");
                 fail_job(env, queue, &job.id, &message).and(Err(Error::Internal(message)))
             }
-            Ok(batch) => match queue.get(&job.id) {
-                // A job the batch removed: resolved, unless the batch
-                // reports its entry failed (and gave it up).
-                Err(Error::NotFound(_)) => match batch_failure(batch, job) {
-                    Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
-                    None => Ok(Outcome::Done("resolved".into())),
-                },
-                Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
-                Ok(j) if j.state == JobState::Failed => {
-                    Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+            Ok(resumed) => match resumed.accounting_errors.get(&job.id) {
+                // Per-job unavailable-accounting errors are surfaced directly
+                // without invoking the group-wide `fail_job` fallback (which
+                // could double-charge a post-rename dir_sync failure or charge
+                // deferred/restarted peers).
+                Some(AccountingError::Busy) => Ok(Outcome::Busy),
+                Some(AccountingError::Failed { code, message }) => Err(Error::Service {
+                    code,
+                    message: format!("recording unavailable re-embed failure failed: {message}"),
+                }),
+                None => {
+                    let batch = &resumed.summary;
+                    match queue.get(&job.id) {
+                        // A job the batch removed: resolved, unless the batch
+                        // reports its entry failed (and gave it up).
+                        Err(Error::NotFound(_)) => match batch_failure(batch, job) {
+                            Some(f) => Err(Error::Internal(format!("{} ({})", f.message, f.code))),
+                            None => Ok(Outcome::Done("resolved".into())),
+                        },
+                        Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
+                        Ok(j) if j.state == JobState::Failed => {
+                            Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+                        }
+                        Ok(_) => Ok(Outcome::Busy),
+                        Err(e) => Err(e),
+                    }
                 }
-                Ok(_) => Ok(Outcome::Busy),
-                Err(e) => Err(e),
             },
         };
         report(queue, job, result, emit, summary);
