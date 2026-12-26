@@ -24,22 +24,21 @@ use crate::{Ctx, to_value};
 pub(super) const PULL_STOP_NOTICE: &str = "Stopping the download before its next read: what it staged is \
      removed and an earlier install is kept; press Ctrl-C again to quit now.";
 
-/// Sets `cancel` once stdin reaches end of file or cannot be read (`models
-/// pull --cancel-on-stdin-eof`: the app keeps the pipe open while the pull
-/// runs and closes it to cancel). Anything written to stdin is ignored.
-pub(super) fn cancel_at_stdin_eof(cancel: Arc<AtomicBool>) {
+/// The public EOF switch ignores input. On the desktop control pipe only
+/// an explicit byte cancels; losing the parent preserves resumable sources.
+pub(super) fn watch_pull_stdin(cancel: Arc<AtomicBool>, pause: Option<Arc<AtomicBool>>) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut buf = [0u8; 256];
-        loop {
+        let signal = loop {
             match stdin.read(&mut buf) {
-                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) | Err(_) => break pause.unwrap_or(cancel),
+                Ok(_) if pause.is_some() => break cancel,
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
             }
-        }
-        cancel.store(true, Ordering::SeqCst);
+        };
+        signal.store(true, Ordering::SeqCst);
     });
 }
 
@@ -612,6 +611,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let mut rows = Vec::new();
             for e in &registry.models {
                 let health = store.doctor(e, false)?;
+                let (resume_bytes, partial_bytes) = store.resume_bytes(e);
                 rows.push(json!({
                     "id": e.id,
                     "display_name": e.display_name,
@@ -627,6 +627,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "license": e.license,
                     "license_verified": e.license_verified,
                     "bytes": e.total_bytes(),
+                    "resume_bytes": resume_bytes,
+                    "partial_bytes": partial_bytes,
                     "disk_bytes": store.disk_bytes(e).ok(),
                     "download_hosts": e.files.iter().filter_map(|file| {
                         let (_, rest) = file.url.split_once("://")?;
@@ -746,6 +748,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             expect_license,
             force,
             cancel_on_stdin_eof,
+            pause_on_stdin_eof,
         } => {
             let entry = registry.require(&id)?;
             if !supports_this_platform(entry) {
@@ -766,18 +769,25 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             // `from_env` carries the pull's finite default deadline. The
             // cancel flag is checked while waiting for the model's lock,
             // before every read and before the install; a read already
-            // blocked ends at the deadline or the per-read timeout. A stopped
-            // pull removes what it staged and keeps an earlier install.
+            // blocked ends at the deadline or the per-read timeout. Explicit
+            // cancellation drops checkpoints and keeps the earlier install.
             let cancel = match &ctx.request_cancel {
                 Some(cancel) => Arc::clone(cancel),
                 None => {
                     let cancel = Arc::new(AtomicBool::new(false));
-                    if cancel_on_stdin_eof {
-                        cancel_at_stdin_eof(Arc::clone(&cancel));
+                    if cancel_on_stdin_eof || pause_on_stdin_eof {
+                        opts.pause = pause_on_stdin_eof.then(|| Arc::new(AtomicBool::new(false)));
+                        watch_pull_stdin(Arc::clone(&cancel), opts.pause.clone());
                     }
+                    // A desktop child can receive the OS session-end signal
+                    // before its parent closes the pipe. Only the byte cancels.
+                    let (signal, notice) = match &opts.pause {
+                        Some(pause) => (pause, "Pausing the download at the next read."),
+                        None => (&cancel, PULL_STOP_NOTICE),
+                    };
                     super::enrich::watch_interrupts(
-                        Arc::clone(&cancel),
-                        PULL_STOP_NOTICE,
+                        Arc::clone(signal),
+                        notice,
                         ctx.background_notes(),
                     );
                     cancel

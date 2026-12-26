@@ -424,6 +424,7 @@ struct DownloadModel {
     id: String,
     name: Option<String>,
     bytes: u64,
+    partial_bytes: u64,
     installed: bool,
     /// The unverified licence that was accepted for it.
     accepted_license: Option<String>,
@@ -438,6 +439,7 @@ impl DownloadModel {
             id: row.id.clone(),
             name: list.registry_name(&row.id).map(str::to_owned),
             bytes: row.bytes,
+            partial_bytes: row.partial_bytes,
             installed: row.installed(),
             accepted_license: None,
         }
@@ -451,6 +453,7 @@ impl DownloadModel {
                 id: LINUX_OCR_MODEL_ID.into(),
                 name: Some(LINUX_OCR_NAME.into()),
                 bytes: LINUX_OCR_MODEL_BYTES,
+                partial_bytes: 0,
                 installed: false,
                 accepted_license: None,
             },
@@ -848,15 +851,17 @@ impl ModelDownloads {
                 Some(refuse(list.registry_name(&row.id), code, String::new()))
             })
         });
-        let needed = missing.iter().map(|row| row.bytes).sum();
+        let total: u64 = missing.iter().map(|row| row.bytes).sum();
+        let cached: u64 = missing.iter().map(|row| row.partial_bytes).sum();
+        let needed = broscribe_platform::model_disk_required(total, cached);
         let first = (missing.first()).and_then(|row| list.registry_name(&row.id));
         let first = first.map(str::to_owned);
         let models_dir = app.paths().data_dir.join("models");
         let check = move || {
             let free = system.free_disk_bytes(&models_dir).ok();
-            broscribe_platform::model_download_low_disk(needed, free).then(|| {
+            free.is_some_and(|n| n < needed).then(|| {
                 let free = free.unwrap_or_default();
-                let why = format!("{needed} bytes to download, {free} bytes free on this disk");
+                let why = format!("{needed} bytes needed, {free} bytes free on this disk");
                 refuse(first.as_deref(), "disk_low", why)
             })
         };
@@ -951,7 +956,11 @@ impl ModelDownloads {
                     .update(cx, |this, _| this.pull = Some(pull.clone()))
                     .is_err()
                 {
-                    pull.cancel();
+                    if stop.load(Ordering::SeqCst) {
+                        pull.cancel();
+                    } else {
+                        pull.disconnect();
+                    }
                     return;
                 }
                 while let Some(pct) = progress.next().await {
@@ -5136,18 +5145,18 @@ impl SetupAssistant {
             return false;
         }
         let model = DownloadModel::linux_ocr(self.state.read(cx).model_catalog().read(cx).list());
-        if model.installed || self.low_disk(model.bytes) {
+        if model.installed || self.low_disk(model.bytes, model.partial_bytes) {
             return false;
         }
         let state = self.state.clone();
         (self.download(cx).clone()).update(cx, |downloads, cx| downloads.retry_linux_ocr(state, cx))
     }
 
-    fn low_disk(&self, needed: u64) -> bool {
-        broscribe_platform::model_download_low_disk(
-            needed,
-            self.machine.as_ref().and_then(|info| info.free_disk),
-        )
+    fn low_disk(&self, total: u64, cached: u64) -> bool {
+        self.machine
+            .as_ref()
+            .and_then(|info| info.free_disk)
+            .is_some_and(|free| free < broscribe_platform::model_disk_required(total, cached))
     }
 
     fn models_ready(&self, purpose: CapturePurpose, cx: &App) -> bool {
@@ -6814,7 +6823,10 @@ impl SetupAssistant {
                                 rows.into_iter().filter(|row| !row.installed()).collect();
                             missing.is_empty()
                                 || (!downloads.running()
-                                    && !self.low_disk(missing.iter().map(|row| row.bytes).sum())
+                                    && !self.low_disk(
+                                        missing.iter().map(|row| row.bytes).sum(),
+                                        missing.iter().map(|row| row.partial_bytes).sum(),
+                                    )
                                     && missing.into_iter().all(setup_can_download))
                         }))));
         model_can_continue

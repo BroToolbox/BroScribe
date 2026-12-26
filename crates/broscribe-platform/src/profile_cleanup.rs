@@ -441,7 +441,7 @@ fn read_marker<T: serde::de::DeserializeOwned>(marker: &Path) -> Result<Option<T
     if !meta.is_file() || is_reparse(&meta) || meta.len() > LIMIT {
         return Ok(None);
     }
-    let file = match std::fs::File::open(marker) {
+    let file = match crate::open_regular_nofollow(std::fs::File::options().read(true), marker) {
         Ok(file) => file,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
@@ -468,7 +468,7 @@ fn safe(path: &str) -> bool {
 
 /// The staging record of the model folder `model`, if cleanup accepts it as
 /// that model's own.
-fn staging_record(model: &Path) -> Result<Option<ModelPartialEntries>> {
+pub fn staging_record(model: &Path) -> Result<Option<ModelPartialEntries>> {
     let Some(id) = model.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
     };
@@ -564,7 +564,9 @@ fn model_shape(root: &Path) -> Result<Option<Shape>> {
     };
     let mut shape = Shape {
         files: Vec::new(),
-        dirs: vec![".partial".into()],
+        // A crash can leave these empty after the ownership record is gone.
+        // The files inside still require an inventory.
+        dirs: vec![".partial".into(), ".partial/.resume".into()],
         trees: Vec::new(),
         models: Vec::new(),
         meetings: Vec::new(),
@@ -758,17 +760,19 @@ pub fn clean_profile_receipts(root: &Path, profile: &str, apply: bool) -> Result
 
 /// The model operations that share the cache ownership inventory.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ModelCleanup {
+pub enum ModelCleanup<'a> {
     Inspect,
     Remove,
     RestartDownload,
+    /// Preserve inventoried source pairs within the current size of each slot.
+    ResumeDownload(&'a [u64]),
     CheckInstall,
 }
 
 /// Plans model cache changes using the install and staging inventories.
 /// A download refuses unknown entries before changing anything. Removing a
 /// download leaves unknown entries alone. Callers serialize writes per model.
-pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
+pub fn clean_model(root: &Path, mode: ModelCleanup<'_>) -> Result<(bool, Cleanup)> {
     let Some(mut shape) = model_shape(root)? else {
         return Ok((false, Cleanup::default()));
     };
@@ -799,7 +803,7 @@ pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
     if mode == ModelCleanup::Inspect {
         return Ok((has_files, plan.0));
     }
-    if mode != ModelCleanup::Remove
+    if !matches!(mode, ModelCleanup::Remove | ModelCleanup::RestartDownload)
         && let Some(path) = plan.0.kept.first()
     {
         let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
@@ -821,9 +825,39 @@ pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
 
     // Without a marker the folder holds no usable install, only what an
     // interrupted install had moved out of staging.
-    if mode == ModelCleanup::RestartDownload && verified {
+    // Explicit discard may run after an unrelated file appeared during
+    // the download. Only discard inventoried staging files in that case.
+    if mode == ModelCleanup::RestartDownload
+        || (matches!(mode, ModelCleanup::ResumeDownload(_)) && verified)
+    {
         let staging = root.join(".partial");
         plan.1.retain(|(path, _)| path.starts_with(&staging));
+    }
+    if let ModelCleanup::ResumeDownload(sizes) = mode
+        && let Some(entries) = staging_record(root)?
+    {
+        let staging = root.join(".partial");
+        // Free obsolete slots and oversized files before the first transfer.
+        // A new revision may need this space for a different file.
+        let mut keep = Vec::new();
+        for (slot, &limit) in sizes.iter().enumerate() {
+            let json = staging.join(".resume").join(format!("{slot}.json"));
+            let part = json.with_extension("part");
+            if entries.sources.contains(&format!(".resume/{slot}.json"))
+                && entries.sources.contains(&format!(".resume/{slot}.part"))
+                && regular_path(&json, false)
+                && std::fs::symlink_metadata(&part)
+                    .is_ok_and(|m| m.is_file() && !is_reparse(&m) && m.len() <= limit)
+            {
+                keep.extend([json, part]);
+            }
+        }
+        // Keep the inventory and the common parent directories too.
+        if !keep.is_empty() {
+            keep.push(staging.join(MODEL_PARTIAL_RECORD));
+            plan.1
+                .retain(|(path, _)| !keep.iter().any(|file| file.starts_with(path)));
+        }
     }
     // Keep ownership records until their payloads are gone, including when
     // a locked file causes removal to be retried.

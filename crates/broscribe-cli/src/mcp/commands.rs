@@ -702,6 +702,7 @@ mod tests {
                         expect_license: None,
                         force: true,
                         cancel_on_stdin_eof: false,
+                        pause_on_stdin_eof: false,
                     },
                 },
             ),

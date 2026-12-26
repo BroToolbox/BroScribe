@@ -965,7 +965,7 @@ enum How {
 
 mod bound;
 use bound::{Dir, Kind, Stamp};
-pub use bound::{FileIdentity, FileVersion};
+pub use bound::{FileIdentity, FileVersion, PinnedDirectory};
 
 #[derive(Clone, Debug, Serialize)]
 enum Content {

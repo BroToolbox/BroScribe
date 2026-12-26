@@ -427,6 +427,7 @@ impl Server {
                         expect_license: None,
                         force: p.force,
                         cancel_on_stdin_eof: false,
+                        pause_on_stdin_eof: false,
                     },
                 },
             ),

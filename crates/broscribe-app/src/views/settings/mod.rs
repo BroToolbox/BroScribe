@@ -8094,7 +8094,7 @@ mod tests {
         });
         click(vcx, "transcription-download-all", Role::Button);
         click(vcx, "license-accept", Role::Button);
-        refused(vcx, "Not enough free space. 1.5 GB needed, 900 MB free");
+        refused(vcx, "Not enough free space. 1.6 GB needed, 900 MB free");
         // The profile changes with its list, and still needs Clover.
         page.list(vcx, "C-1", true);
         click(vcx, "transcription-download-all", Role::Button);
@@ -12264,18 +12264,16 @@ mod tests {
         use crate::test_support::{ps_str, write_cli};
         let dir = tempfile::tempdir().unwrap();
         let cancelled = r#"{"error":{"code":"cancelled","message":"the pull was cancelled"}}"#;
-        // The synthetic CLI cancels only through the published flag: it
-        // waits for stdin to close, then answers `cancelled`.
         let cli = write_cli(
             &dir.path().join("synthetic-cli"),
             "case \"$*\" in\n\
-             *'models pull synthetic-model --cancel-on-stdin-eof'*)\n\
+             *'models pull synthetic-model --pause-on-stdin-eof'*)\n\
              cat >/dev/null\n\
              echo '{\"error\":{\"code\":\"cancelled\",\"message\":\"the pull was cancelled\"}}'\n\
              exit 1;;\n\
              *) echo '{}';;\nesac\n",
             &format!(
-                "if($all -clike '*models pull synthetic-model --cancel-on-stdin-eof*')\
+                "if($all -clike '*models pull synthetic-model --pause-on-stdin-eof*')\
                  {{fx_drain_stdin;fx_echo {};exit 1}}else{{fx_echo '{{}}'}}",
                 ps_str(cancelled)
             ),

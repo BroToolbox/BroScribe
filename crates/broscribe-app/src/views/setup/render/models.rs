@@ -178,11 +178,10 @@ impl SetupAssistant {
                     .into_any_element();
             }
         };
-        let needed = rows
-            .iter()
-            .filter(|row| !row.installed())
-            .map(|row| row.bytes)
-            .sum::<u64>();
+        let missing = || rows.iter().filter(|row| !row.installed());
+        let total: u64 = missing().map(|row| row.bytes).sum();
+        let cached: u64 = missing().map(|row| row.resume_bytes).sum();
+        let needed = total.saturating_sub(cached);
         let free = self.machine.as_ref().and_then(|info| info.free_disk);
         let bytes = |n| crate::ui::format::bytes_in(i18n::locale(cx), n);
         if self
@@ -219,21 +218,24 @@ impl SetupAssistant {
                 ),
             ));
         }
-        if self.low_disk(needed)
-            && let Some(free) = free
+        let required = broscribe_platform::model_disk_required(
+            total,
+            missing().map(|row| row.partial_bytes).sum(),
+        );
+        if let Some(free) = free
+            && free < required
         {
             body = body.child(kit::status_line(
                 "setup-download-space",
                 Failed,
                 i18n::fmt(
                     Key::SetupStepsSpaceLow,
-                    &[("needed", &bytes(needed)), ("free", &bytes(free))],
+                    &[("needed", &bytes(required)), ("free", &bytes(free))],
                     cx,
                 ),
                 cx,
             ));
         }
-        let missing = || rows.iter().filter(|row| !row.installed());
         for model in missing().filter(|row| !row.platform_supported) {
             let error = crate::jobs::CliError::answered("unsupported", "");
             let why = DownloadFailure::new(list.registry_name(&model.id), error);

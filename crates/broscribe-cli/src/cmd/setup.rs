@@ -1057,7 +1057,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             None => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 if a.cancel_on_stdin_eof {
-                    super::models::cancel_at_stdin_eof(Arc::clone(&cancel));
+                    super::models::watch_pull_stdin(Arc::clone(&cancel), None);
                 }
                 super::enrich::watch_interrupts(
                     Arc::clone(&cancel),
@@ -1463,6 +1463,7 @@ mod tests {
 #[derive(serde::Serialize)]
 pub(super) struct ModelSpace {
     download_bytes: u64,
+    required_free_bytes: u64,
     free_bytes: Option<u64>,
     memory_bytes: Option<u64>,
     low_disk: bool,
@@ -1476,8 +1477,8 @@ impl ModelSpace {
             return Err(Error::Service {
                 code: "disk_low",
                 message: format!(
-                    "{} bytes to download, {} bytes free on this disk",
-                    self.download_bytes,
+                    "{} bytes needed, {} bytes free on this disk",
+                    self.required_free_bytes,
                     self.free_bytes.unwrap_or_default()
                 ),
             });
@@ -1493,6 +1494,8 @@ pub(super) fn model_space<'a>(
 ) -> Result<ModelSpace> {
     let store = ModelStore::new(data_dir);
     let mut download_bytes = 0u64;
+    let mut cached = 0u64;
+    let mut occupied = 0u64;
     let mut unverified_licences = Vec::new();
     for m in entries {
         if !m.license_verified {
@@ -1500,6 +1503,9 @@ pub(super) fn model_space<'a>(
         }
         if force || store.doctor(m, false)? != broscribe_models::Health::Installed {
             download_bytes = download_bytes.saturating_add(m.total_bytes());
+            let (saved, disk) = store.resume_bytes(m);
+            cached = cached.saturating_add(saved);
+            occupied = occupied.saturating_add(disk);
         }
     }
     let system = broscribe_platform_native::NativePlatform::system_info();
@@ -1510,11 +1516,13 @@ pub(super) fn model_space<'a>(
         .unwrap_or(data_dir);
     let free_bytes = system.free_disk_bytes(disk_root).ok();
     let memory_bytes = Some(system.memory_bytes()).filter(|bytes| *bytes > 0);
+    let required_free_bytes = broscribe_platform::model_disk_required(download_bytes, occupied);
     Ok(ModelSpace {
-        download_bytes,
+        required_free_bytes,
+        download_bytes: download_bytes.saturating_sub(cached),
         free_bytes,
         memory_bytes,
-        low_disk: broscribe_platform::model_download_low_disk(download_bytes, free_bytes),
+        low_disk: free_bytes.is_some_and(|free| free < required_free_bytes),
         low_memory: broscribe_platform::model_download_low_memory(memory_bytes),
         unverified_licences,
     })

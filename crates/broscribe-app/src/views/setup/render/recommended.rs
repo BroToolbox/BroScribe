@@ -360,7 +360,8 @@ impl SetupAssistant {
         let x11_available = broscribe_platform_native::NativePlatform::window_titles_available();
         let running = downloads.running();
         let ocr_running = downloads.is_linux_ocr() && running;
-        let low_disk = self.low_disk(size);
+        let cached = row.map_or(0, |row| row.partial_bytes);
+        let low_disk = self.low_disk(size, cached);
         let mut section = kit::stack()
             .items_start()
             .pt_2()
@@ -388,6 +389,10 @@ impl SetupAssistant {
                 cx,
             ));
         } else if low_disk {
+            let bytes = crate::ui::format::bytes_in(
+                i18n::locale(cx),
+                broscribe_platform::model_disk_required(size, cached),
+            );
             section = section.child(kit::status_line(
                 "setup-linux-ocr-state",
                 kit::StatusKind::Attention,

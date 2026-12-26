@@ -425,7 +425,7 @@ function Read-StagingRecord($folder) {
 
 function Read-ModelShape($folder) {
   $id = [IO.Path]::GetFileName($folder)
-  $model = @{ files = @(); dirs = @('.partial'); atomic = @('.verified', '.partial/.entries.json'); literal = $true }
+  $model = @{ files = @(); dirs = @('.partial', '.partial/.resume'); atomic = @('.verified', '.partial/.entries.json'); literal = $true }
   $record = Read-ModelRecord ([IO.Path]::Combine($folder, '.verified')) $id
   $badPath = $modelBadPath
   if ($record -and !((@($record.files | ForEach-Object { $_.path }) + @($record.sources | ForEach-Object { $_.file })) -match $badPath)) {
