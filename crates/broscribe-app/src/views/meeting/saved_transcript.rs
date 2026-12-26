@@ -3108,7 +3108,8 @@ impl MeetingView {
                     export::remember_export_dir(data_dir, library, saved_path, bg).await
                 {
                     let _ = this.update(cx, |this, cx| {
-                        this.state.update(cx, |s, cx| s.set_config(config, cx));
+                        this.state
+                            .update(cx, |s, cx| s.apply_saved_config(config, cx));
                     });
                 }
             }
