@@ -10,7 +10,7 @@ use crate::{Error, Result};
 #[doc(hidden)]
 pub mod native;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HotkeyKind {
     Hold,
     Toggle,
@@ -24,6 +24,20 @@ pub enum HotkeyAction {
     Toggle,
     AiToggle,
     Cancel,
+    /// An established registration was lost. Finish privately, never deliver.
+    Interrupted(Option<HotkeyKind>),
+    /// Re-read the desktop's asynchronous registration result.
+    RegistrationChanged,
+}
+
+/// Some desktops choose their own shortcuts after registration. An accepted
+/// shortcut can lack a human-readable description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DesktopShortcuts {
+    #[default]
+    Pending,
+    Active(Vec<(HotkeyKind, Option<String>)>),
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -203,12 +217,21 @@ pub struct HotkeyRegistrationReport {
 
 /// Owns native registrations. Keep and drop on the UI thread that started it.
 pub trait HotkeySubscription {
+    fn desktop_shortcuts(&self) -> Option<DesktopShortcuts> {
+        None
+    }
+
     fn set_bindings(&self, bindings: HotkeyBindings) -> Result<HotkeyRegistrationReport>;
     /// Enable global Escape handling for the duration of a dictation only.
     fn set_cancel_active(&self, active: bool) -> Result<()>;
 }
 
 pub trait GlobalHotkeyMonitor {
+    /// Whether preferred keys need confirmation from the desktop.
+    fn desktop_managed(&self) -> bool {
+        false
+    }
+
     fn capabilities(&self) -> HotkeyCapabilities;
     /// Read permission state without prompting.
     fn permissions(&self) -> HotkeyPermissions;

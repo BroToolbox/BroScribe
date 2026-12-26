@@ -23,10 +23,10 @@ use broscribe_ipc::dictation::{DictationEvent, DictationMode, DictationStart};
 use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::overlay::{OverlayCapability, RecordingOverlay};
 use broscribe_platform::{
-    CopyReason, CuePlayer, DeliveryOptions, DeliveryOutcome, DictationOutput, GlobalHotkeyMonitor,
-    HostPlatform, HotkeyAction, HotkeyBindings, HotkeyCallback, HotkeyCapabilities, HotkeyKind,
-    HotkeyPermissions, HotkeyRegistrationIssue, HotkeySubscription, PermissionState, SettingsPane,
-    SystemSettingsOpener, TargetApp,
+    CopyReason, CuePlayer, DeliveryOptions, DeliveryOutcome, DesktopShortcuts, DictationOutput,
+    GlobalHotkeyMonitor, HostPlatform, HotkeyAction, HotkeyBindings, HotkeyCallback,
+    HotkeyCapabilities, HotkeyKind, HotkeyPermissions, HotkeyRegistrationIssue, HotkeySubscription,
+    PermissionState, SettingsPane, SystemSettingsOpener, TargetApp,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -103,6 +103,8 @@ pub enum Failure {
     Meeting,
     /// A meeting recording took the microphone before any text was heard.
     MeetingStopped,
+    ShortcutInterrupted,
+    ShortcutSaved,
     /// Processing failed; the text heard so far is in Recent.
     KeptInRecent,
     Delivery,
@@ -204,7 +206,15 @@ pub enum Notice {
     Accessibility,
     Microphone,
     ShortcutsUnavailable,
+    ShortcutInterrupted,
     ShortcutTaken(shortcuts::Shortcut),
+}
+
+// Both producers use one FIFO. A completion cannot overtake a portal
+// interruption already queued while the UI was handling other events.
+enum Input {
+    Hotkey(HotkeyAction),
+    Link(u64, LinkEvent),
 }
 
 pub struct DictationController {
@@ -220,7 +230,7 @@ pub struct DictationController {
     refused: Option<HotkeyBindings>,
     hotkey_issues: Vec<HotkeyRegistrationIssue>,
     hotkeys_unavailable: bool,
-    hotkey_tx: mpsc::UnboundedSender<HotkeyAction>,
+    input_tx: mpsc::UnboundedSender<Input>,
     /// Whether the global Escape shortcut is armed.
     cancel_armed: bool,
     /// Settings › Dictation is recording a shortcut: shortcut actions wait.
@@ -231,6 +241,8 @@ pub struct DictationController {
     session: Option<Session>,
     serial: u64,
     last_failure: Option<Failure>,
+    /// Retain the notice independently of a later agent failure until next start.
+    shortcut_interrupted: bool,
     recents: Option<Vec<DictationEntry>>,
     recents_failure: Option<RecentsFailure>,
     recents_generation: u64,
@@ -242,7 +254,7 @@ pub struct DictationController {
     #[cfg(test)]
     delivery_hold: Option<futures::channel::oneshot::Receiver<()>>,
     _watch: Subscription,
-    _hotkey_loop: Task<()>,
+    _input_loop: Task<()>,
 }
 
 /// The audio level or the live preview changed. Only the popup shows them, so
@@ -257,10 +269,16 @@ impl DictationController {
         platform: DictationPlatform,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (hotkey_tx, mut actions) = mpsc::unbounded::<HotkeyAction>();
-        let hotkey_loop = cx.spawn(async move |this, cx| {
-            while let Some(action) = actions.next().await {
-                if this.update(cx, |this, cx| this.hotkey(action, cx)).is_err() {
+        let (input_tx, mut inputs) = mpsc::unbounded();
+        let input_loop = cx.spawn(async move |this, cx| {
+            while let Some(input) = inputs.next().await {
+                if this
+                    .update(cx, |this, cx| match input {
+                        Input::Hotkey(action) => this.hotkey(action, cx),
+                        Input::Link(serial, event) => this.link_event(serial, event, cx),
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -279,12 +297,13 @@ impl DictationController {
             refused: None,
             hotkey_issues: Vec::new(),
             hotkeys_unavailable: false,
-            hotkey_tx,
+            input_tx,
             cancel_armed: false,
             recording_shortcut: false,
             session: None,
             serial: 0,
             last_failure: None,
+            shortcut_interrupted: false,
             recents: None,
             recents_failure: None,
             recents_generation: 0,
@@ -295,7 +314,7 @@ impl DictationController {
             #[cfg(test)]
             delivery_hold: None,
             _watch: watch,
-            _hotkey_loop: hotkey_loop,
+            _input_loop: input_loop,
         };
         this.sync_shortcuts(cx);
         this.refresh_recents(cx);
@@ -374,6 +393,33 @@ impl DictationController {
             && !self.notices(cx).contains(&bar.notice)
         {
             self.close_permission_bar(cx);
+        }
+    }
+
+    pub fn desktop_shortcuts(&self) -> Option<DesktopShortcuts> {
+        if self.hotkeys_unavailable && self.platform.monitor.desktop_managed() {
+            return Some(DesktopShortcuts::Unavailable);
+        }
+        self.hotkeys.as_ref()?.desktop_shortcuts()
+    }
+
+    /// The portal can lose a release and has no temporary Escape binding.
+    /// Tie the stop control to the recording it was drawn for.
+    pub fn desktop_stop_id(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        (!session.is_test()
+            && matches!(session.phase, Phase::Arming | Phase::Listening)
+            && self.desktop_shortcuts().is_some())
+        .then_some(session.serial)
+    }
+
+    pub fn try_or_stop(&mut self, stop_id: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(serial) = stop_id {
+            if self.desktop_stop_id() == Some(serial) {
+                self.finish(cx);
+            }
+        } else {
+            self.try_it(cx);
         }
     }
 
@@ -481,9 +527,9 @@ impl DictationController {
         let report = match &self.hotkeys {
             Some(hotkeys) => hotkeys.set_bindings(wanted),
             None => {
-                let actions = self.hotkey_tx.clone();
+                let actions = self.input_tx.clone();
                 let callback: HotkeyCallback = Arc::new(move |action| {
-                    let _ = actions.unbounded_send(action);
+                    let _ = actions.unbounded_send(Input::Hotkey(action));
                 });
                 self.platform
                     .monitor
@@ -498,7 +544,9 @@ impl DictationController {
         };
         match report {
             Ok(report) => {
-                if report.failed.is_empty() {
+                // The portal's synchronous refusals are local validation
+                // errors. Retrying them on focus would tear down good keys.
+                if report.failed.is_empty() || self.platform.monitor.desktop_managed() {
                     self.registered = Some(wanted);
                     self.refused = None;
                 } else {
@@ -600,7 +648,13 @@ impl DictationController {
         if self.last_failure == Some(Failure::Microphone) {
             notices.push(Notice::Microphone);
         }
-        if self.hotkeys_unavailable && shortcuts::any_enabled(config) {
+        if self.session.is_none() && self.shortcut_interrupted {
+            notices.push(Notice::ShortcutInterrupted);
+        }
+        if (self.hotkeys_unavailable
+            || self.desktop_shortcuts() == Some(DesktopShortcuts::Unavailable))
+            && shortcuts::any_enabled(config)
+        {
             notices.push(Notice::ShortcutsUnavailable);
         }
         for issue in &self.hotkey_issues {
@@ -617,6 +671,10 @@ impl DictationController {
     }
 
     fn hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        if action == HotkeyAction::RegistrationChanged {
+            cx.notify();
+            return;
+        }
         if self.recording_shortcut {
             return;
         }
@@ -627,6 +685,26 @@ impl DictationController {
             .map(|s| s.origin);
         let hold = Origin::Shortcut(DictationMode::Hold);
         match (action, active) {
+            (HotkeyAction::Interrupted(kind), Some(Origin::Shortcut(mode))) => {
+                let current = match mode {
+                    DictationMode::Hold => HotkeyKind::Hold,
+                    DictationMode::Toggle => HotkeyKind::Toggle,
+                    DictationMode::Ai => HotkeyKind::AiToggle,
+                };
+                if kind.is_some_and(|kind| kind != current) {
+                    return;
+                }
+                let Some(session) = self.session.as_mut().filter(|s| s.can_cancel()) else {
+                    return;
+                };
+                self.shortcut_interrupted = true;
+                if session.commands.is_none() {
+                    // The start chime has not yet opened the microphone.
+                    self.fail(Failure::ShortcutInterrupted, cx);
+                } else if session.phase != Phase::Writing {
+                    self.finish(cx);
+                }
+            }
             (HotkeyAction::HoldDown, None) => {
                 self.start(hold, cx);
             }
@@ -713,6 +791,7 @@ impl DictationController {
             delivering: false,
         });
         self.last_failure = None;
+        self.shortcut_interrupted = false;
         self.sync_cancel_hotkey();
         self.close_permission_bar(cx);
         self.close_popup(cx);
@@ -780,6 +859,9 @@ impl DictationController {
         let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
             return;
         };
+        if !session.is_active() {
+            return;
+        }
         if session.finish_requested {
             // Let go before the microphone opened: nothing to write.
             self.end(cx);
@@ -794,14 +876,11 @@ impl DictationController {
             commands,
         } = self.platform.link.start(params);
         session.commands = Some(commands);
-        cx.spawn(async move |this, cx| {
+        let tx = self.input_tx.clone();
+        cx.background_spawn(async move {
             while let Some(event) = events.next().await {
                 let closed = matches!(event, LinkEvent::Closed(_));
-                if this
-                    .update(cx, |this, cx| this.link_event(serial, event, cx))
-                    .is_err()
-                    || closed
-                {
+                if tx.unbounded_send(Input::Link(serial, event)).is_err() || closed {
                     break;
                 }
             }
@@ -883,13 +962,18 @@ impl DictationController {
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Preempted { dictation_id, .. }) => {
-                self.preempted(serial, dictation_id, cx);
+                self.interrupted(serial, dictation_id, false, cx);
                 return;
             }
             LinkEvent::Dictation(DictationEvent::Cancelled { .. }) => {
                 // Finished with nothing recognised (a cancel ends the session
                 // before its echo arrives).
-                self.fail(Failure::NoSound, cx);
+                let failure = if self.shortcut_interrupted {
+                    Failure::ShortcutInterrupted
+                } else {
+                    Failure::NoSound
+                };
+                self.fail(failure, cx);
                 return;
             }
             LinkEvent::TranslateAccepted(target) => {
@@ -1054,6 +1138,10 @@ impl DictationController {
             return;
         }
         self.fresh = Some(entry.id.clone());
+        if self.shortcut_interrupted {
+            self.interrupted(serial, entry.id, true, cx);
+            return;
+        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1166,9 +1254,15 @@ impl DictationController {
         cx.notify();
     }
 
-    /// A meeting took the microphone. Says the text is in Recent only when
-    /// the agent saved it (the entry has the dictation's ID).
-    fn preempted(&mut self, serial: u64, id: DictationId, cx: &mut Context<Self>) {
+    /// Only promise a result when the agent saved it and it is still there.
+    /// Updating the reason never recreates an expired or removed entry.
+    fn interrupted(
+        &mut self,
+        serial: u64,
+        id: DictationId,
+        shortcut: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = self.session.as_mut() {
             session.delivering = true;
             session.phase = Phase::Writing;
@@ -1177,16 +1271,29 @@ impl DictationController {
         }
         self.sync_cancel_hotkey();
         let store = self.store();
-        let saved = cx.background_spawn(async move { store.get(&id) });
+        let saved = cx.background_spawn(async move {
+            if shortcut
+                && let Err(error) = store.record_delivery(
+                    &id,
+                    DictationDeliveryRecord::SavedOnly {
+                        reason: Some("shortcut_interrupted".into()),
+                    },
+                )
+            {
+                tracing::warn!(code = error.code(), "recording interrupted dictation");
+            }
+            store.get(&id)
+        });
         cx.spawn(async move |this, cx| {
             let saved = matches!(saved.await, Ok(Some(_)));
             let _ = this.update(cx, |this, cx| {
                 if this.session.as_ref().is_some_and(|s| s.serial == serial) {
                     this.fail(
-                        if saved {
-                            Failure::Meeting
-                        } else {
-                            Failure::MeetingStopped
+                        match (shortcut, saved) {
+                            (true, true) => Failure::ShortcutSaved,
+                            (true, false) => Failure::ShortcutInterrupted,
+                            (false, true) => Failure::Meeting,
+                            (false, false) => Failure::MeetingStopped,
                         },
                         cx,
                     );

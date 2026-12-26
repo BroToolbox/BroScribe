@@ -220,6 +220,39 @@ fn the_tab_shows_readiness_with_the_hosts_shortcuts_or_says_they_are_off(cx: &mu
 }
 
 #[gpui::test]
+fn desktop_shortcuts_show_the_assignment_and_offer_stop_without_a_release(cx: &mut TestAppContext) {
+    use broscribe_platform::HotkeyAction;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dictation_state(cx, dir.path(), quiet);
+    let fakes = attach_dictation(&state, Rc::new(FakeOverlay::default()), cx);
+    *fakes.monitor.desktop_shortcuts.lock().unwrap() = Some(DesktopShortcuts::Pending);
+    let vcx = mount(&state, cx);
+    assert_eq!(
+        text(vcx, "dictation-status-heading"),
+        "Waiting for the desktop"
+    );
+    *fakes.monitor.desktop_shortcuts.lock().unwrap() = Some(DesktopShortcuts::Active(vec![(
+        HotkeyKind::Hold,
+        Some("Super+K".into()),
+    )]));
+    fakes.monitor.emit(HotkeyAction::RegistrationChanged);
+    vcx.run_until_parked();
+    assert_eq!(text(vcx, "dictation-shortcut-0"), "Hold to talk Super+K");
+    assert_eq!(
+        text(vcx, "dictation-shortcut-1"),
+        "Press to start and stop Not assigned"
+    );
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    vcx.run_until_parked();
+    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    assert_eq!(text(vcx, "dictation-try"), "Stop");
+    click_id(vcx, "dictation-try");
+    fakes.monitor.emit(HotkeyAction::HoldUp);
+    vcx.run_until_parked();
+    assert_eq!(fakes.link.session().1, [LinkCommand::Finish]);
+}
+
+#[gpui::test]
 fn try_it_tests_in_the_app_without_pasting_and_lists_the_result(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = dictation_state(cx, dir.path(), quiet);

@@ -262,6 +262,98 @@ fn copy_only_and_our_own_window_never_paste_or_press_enter(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn portal_interruption_finishes_once_without_delivering_or_recreating_text(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), |c| {
+        quiet(c);
+        c.dictation.press_enter = true;
+        c.dictation.ai_enabled = true;
+    });
+    let data = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let store = DictationStore::new(&data);
+    for action in [
+        HotkeyAction::HoldDown,
+        HotkeyAction::Toggle,
+        HotkeyAction::AiToggle,
+    ] {
+        assert!(fakes.monitor.emit(action));
+        cx.run_until_parked();
+        let id = started(&fakes, cx);
+        let events = fakes.link.session().0;
+        if action == HotkeyAction::Toggle {
+            // An unrelated reassignment does not end this toggle. Losing the
+            // portal during processing must still suppress the delivery.
+            fakes
+                .monitor
+                .emit(HotkeyAction::Interrupted(Some(HotkeyKind::Hold)));
+            cx.run_until_parked();
+            assert!(commands(&fakes).is_empty());
+            fakes.monitor.emit(action);
+            send(
+                &fakes,
+                LinkEvent::Dictation(DictationEvent::Processing { dictation_id: id }),
+                cx,
+            );
+        }
+        let saved = entry(&data, "Synthetic interrupted words.");
+        let id = saved.id.clone();
+        let removed = action == HotkeyAction::AiToggle;
+        if removed {
+            assert!(store.remove(&id).unwrap());
+        }
+        // No UI turn between the interruption and completion.
+        for _ in 0..2 {
+            assert!(fakes.monitor.emit(HotkeyAction::Interrupted(None)));
+        }
+        events
+            .unbounded_send(LinkEvent::Dictation(DictationEvent::Completed {
+                dictation_id: id.clone(),
+                entry: Box::new(saved),
+            }))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+        assert!(fakes.output.take_deliveries().is_empty());
+        if removed {
+            assert!(store.get(&id).unwrap().is_none());
+            assert_eq!(
+                phase(&fakes, cx),
+                Some(Phase::Failed(Failure::ShortcutInterrupted))
+            );
+        } else {
+            assert_eq!(
+                phase(&fakes, cx),
+                Some(Phase::Failed(Failure::ShortcutSaved))
+            );
+            let saved = store.get(&id).unwrap().unwrap();
+            assert_eq!(saved.text, "Synthetic interrupted words.");
+            assert_eq!(
+                saved.outcome,
+                DictationDeliveryRecord::SavedOnly {
+                    reason: Some("shortcut_interrupted".into()),
+                }
+            );
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+    // A second, independent failure must not hide the interruption.
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    fakes.monitor.emit(HotkeyAction::Interrupted(None));
+    send(&fakes, LinkEvent::Closed(None), cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Failed(Failure::Failed)));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(fakes.controller.read_with(cx, |ctl, cx| {
+        ctl.notices(cx).contains(&Notice::ShortcutInterrupted)
+    }));
+}
+
+#[gpui::test]
 fn delivery_explanations_survive_reopening_the_history(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, fakes) = setup(cx, dir.path(), quiet);
