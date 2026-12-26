@@ -756,6 +756,9 @@ fn journals(data_dir: &Path) -> Part<JournalCounts> {
         if !dir.join(journal::MANIFEST_FILE).is_file() {
             continue;
         }
+        if matches!(lifecycle::retained_journal_is_finished(&dir), Ok(true)) {
+            continue;
+        }
         match journal::load_manifest(&dir) {
             Ok(manifest) => counts.add(&manifest),
             Err(e) => *counts.unreadable.entry(e.code()).or_insert(0) += 1,
@@ -1917,5 +1920,108 @@ mod tests {
         ] {
             assert!(!text.contains(private), "{private} leaked: {text}");
         }
+    }
+
+    #[test]
+    fn journals_skips_proven_finished_retained_sessions_and_keeps_unproven_ones() {
+        use broscribe_capture::journal::{ChunkEntry, Segment};
+        use chrono::Utc;
+
+        let data = tempfile::tempdir().unwrap();
+        let root = lifecycle::journal_root(data.path());
+
+        let write_stopped_session = |id: &str| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(dir.join("mic")).unwrap();
+            let manifest = SessionManifest {
+                version: lifecycle::SESSION_MANIFEST_VERSION,
+                session_id: id.into(),
+                state: SessionState::Stopped,
+                owner_pid: 0,
+                started_at: Utc::now(),
+                stopped_at: Some(Utc::now()),
+                stopped_ns: Some(1_000_000),
+                stop_reason: Some("user".into()),
+                chunk_seconds: 5.0,
+                meta: Default::default(),
+                mic: TrackJournal {
+                    checkpoint_mark: None,
+                    segments: vec![Segment {
+                        index: 0,
+                        generation: 0,
+                        device: None,
+                        device_id: None,
+                        sample_rate: 16_000,
+                        started_ns: 0,
+                    }],
+                    chunks: vec![ChunkEntry {
+                        seq: 0,
+                        segment: 0,
+                        host_start_ns: 0,
+                        frames: Some(16_000),
+                        after_gap: true,
+                        recovered: false,
+                        owned: true,
+                        file_id: None,
+                        mark: None,
+                    }],
+                    dropped_frames: 42,
+                },
+                system: TrackJournal::default(),
+                pauses: Vec::new(),
+                track_pauses: Vec::new(),
+                languages: Vec::new(),
+                bookmarks: Vec::new(),
+                notes: Vec::new(),
+                participants: Vec::new(),
+            };
+            broscribe_core::fsutil::write_json_atomic(&dir.join(journal::MANIFEST_FILE), &manifest)
+                .unwrap();
+            // Non-audio bytes verify diagnostics never decodes audio chunks.
+            std::fs::write(dir.join("mic/000000.f32"), b"not-decoded-audio").unwrap();
+            dir
+        };
+
+        // 1. Proven-finished session (matching saved marker) is excluded.
+        let finished = write_stopped_session("s-finished");
+        let finished_mark = broscribe_core::ledger::capture_mark(&finished).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(
+            &finished.join(lifecycle::SAVED_JOURNAL),
+            &finished_mark,
+        )
+        .unwrap();
+
+        let Part::Available(counts) = journals(data.path()) else {
+            panic!("expected available journal counts");
+        };
+        assert_eq!(counts.sessions, 0);
+        assert_eq!(counts.stopped, 0);
+        assert_eq!(counts.mic.chunks, 0);
+        assert_eq!(counts.mic.dropped_frames, 0);
+        assert!(counts.unreadable.is_empty());
+
+        // 2. Unfinished session (no marker) is counted.
+        let _pending = write_stopped_session("s-pending");
+        // 3. Mismatched saved marker (proof from `finished` placed in another session)
+        //    is treated conservatively as pending.
+        let mismatched = write_stopped_session("s-mismatched");
+        broscribe_core::cleanup::write_journal_metadata(
+            &mismatched.join(lifecycle::SAVED_JOURNAL),
+            &finished_mark,
+        )
+        .unwrap();
+        // 4. Unreadable saved marker is treated conservatively as pending.
+        let corrupt_marker = write_stopped_session("s-corrupt-marker");
+        std::fs::write(corrupt_marker.join(lifecycle::SAVED_JOURNAL), b"{corrupt").unwrap();
+
+        let Part::Available(counts) = journals(data.path()) else {
+            panic!("expected available journal counts");
+        };
+        assert_eq!(counts.sessions, 3);
+        assert_eq!(counts.stopped, 3);
+        assert_eq!(counts.mic.chunks, 3);
+        assert_eq!(counts.mic.gaps, 3);
+        assert_eq!(counts.mic.dropped_frames, 126);
+        assert!(counts.unreadable.is_empty());
     }
 }

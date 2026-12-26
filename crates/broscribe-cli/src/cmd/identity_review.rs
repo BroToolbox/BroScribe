@@ -34,6 +34,17 @@ pub(super) fn review(ctx: &mut Ctx<'_>) -> Result<()> {
     })
 }
 
+fn identify_publications(outcome: &ops::IdentifyOutcome) -> Vec<TranscriptRevision> {
+    let mut latest = std::collections::BTreeMap::new();
+    for named in &outcome.named {
+        if let Some(target) = &named.retention {
+            let revision = target.revision().clone();
+            latest.insert(revision.meeting().clone(), revision);
+        }
+    }
+    latest.into_values().collect()
+}
+
 pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -41,6 +52,11 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
     let outcome = ops::with_index(&lib, |tx, index| {
         ops::identify_batch(tx, index, &batch, model, config.thresholds(model).as_ref())
     })?;
+    let publications = identify_publications(&outcome);
+    super::retain_publications(ctx, &lib, &publications);
+    if !outcome.named.is_empty() {
+        super::kick_recheck(ctx);
+    }
     ctx.emit(json!(outcome), |out| {
         writeln!(
             out,
@@ -97,6 +113,9 @@ pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
     let outcome = ops::with_index(&lib, |tx, index| {
         ops::merge_people(tx, index, &spec, model, config.thresholds(model).as_ref())
     })?;
+    if ops::voiceprint_summary(&lib, &outcome.keep).is_ok_and(|summary| summary.1 > 0) {
+        super::kick_recheck(ctx);
+    }
     ctx.emit(json!(outcome), |out| {
         writeln!(
             out,
@@ -373,7 +392,7 @@ fn apply_session_command(
         SessionCommand::Redo => matches!(history.redo.last(), Some(Edit::Bookmark(..))),
         _ => false,
     };
-    let (result, publication, warning) = session_command(
+    let (result, publications, warning) = session_command(
         lib,
         config,
         command,
@@ -382,7 +401,7 @@ fn apply_session_command(
         undo_limit,
         || ctx.check_request_cancelled(),
     )?;
-    super::retain_publications(ctx, lib, publication.as_slice());
+    super::retain_publications(ctx, lib, &publications);
     if !bookmark && let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!("note: the agent could not be notified: {e}"));
     }
@@ -403,7 +422,7 @@ fn session_command(
     check: impl FnOnce() -> Result<()>,
 ) -> Result<(
     serde_json::Value,
-    Option<TranscriptRevision>,
+    Vec<TranscriptRevision>,
     Option<&'static str>,
 )> {
     if matches!(command, SessionCommand::Undo | SessionCommand::Redo) {
@@ -428,7 +447,7 @@ fn session_command(
             Ok(warning) => {
                 to.push(edit);
                 let result = if redoing { "redone" } else { "undone" };
-                return Ok((json!(result), None, warning));
+                return Ok((json!(result), Vec::new(), warning));
             }
             Err(e) => {
                 if !matches!(e.code(), "identity_edit_changed" | "bookmark_changed") {
@@ -458,7 +477,7 @@ fn session_command(
         })?;
         let result = json!({ "meeting_id": meeting, "bookmark": mark, "removed": remove, "followup_warnings": warnings });
         remember(Edit::Bookmark(meeting, mark, copies, remove));
-        return Ok((result, None, None));
+        return Ok((result, Vec::new(), None));
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
@@ -475,7 +494,7 @@ fn session_command(
                             .map(|meeting| ops::SpeakerFence::of(&meeting)),
                     }
                 };
-            let mut publication = None;
+            let mut publications = Vec::new();
             let mut refresh = None;
             let mut value = match command {
                 SessionCommand::Rename { meeting, title } => {
@@ -636,7 +655,7 @@ fn session_command(
                         model,
                         &config.live,
                     )?;
-                    publication = Some(outcome.publication.clone());
+                    publications.push(outcome.publication.clone());
                     refresh = Some(meeting);
                     json!(outcome)
                 }
@@ -663,13 +682,10 @@ fn session_command(
                     json!(work(tx, index, &meeting, speaker, &fence)?)
                 }
                 SessionCommand::Identify { spec } => {
-                    json!(ops::identify_batch(
-                        tx,
-                        index,
-                        &spec,
-                        model,
-                        thresholds.as_ref()
-                    )?)
+                    let outcome =
+                        ops::identify_batch(tx, index, &spec, model, thresholds.as_ref())?;
+                    publications = identify_publications(&outcome);
+                    json!(outcome)
                 }
                 SessionCommand::Merge { spec } => {
                     json!(ops::merge_people(
@@ -695,10 +711,9 @@ fn session_command(
                     }
                     let outcome =
                         ops::name_and_queue(tx, index, &meeting, speaker, &person, model)?;
-                    publication = outcome
-                        .retention
-                        .as_ref()
-                        .map(|target| target.revision().clone());
+                    if let Some(target) = &outcome.retention {
+                        publications.push(target.revision().clone());
+                    }
                     json!(outcome)
                 }
                 SessionCommand::Unconfirm {
@@ -722,10 +737,9 @@ fn session_command(
                     if !outcome.separated.is_empty() {
                         refresh = Some(meeting);
                     }
-                    publication = outcome
-                        .retention
-                        .as_ref()
-                        .map(|target| target.revision().clone());
+                    if let Some(target) = &outcome.retention {
+                        publications.push(target.revision().clone());
+                    }
                     json!(outcome)
                 }
                 SessionCommand::RemoveSample { person, sample_id } => {
@@ -831,7 +845,7 @@ fn session_command(
                     value["followup_warnings"] = json!([warning]);
                 }
             }
-            Ok((value, publication))
+            Ok((value, publications))
         })
     })?;
     if let Some(edit) = edit {
@@ -1341,5 +1355,142 @@ mod tests {
                 .assignment,
             Assignment::None
         );
+    }
+
+    #[test]
+    fn identify_and_session_identify_apply_scoped_recording_retention() {
+        use broscribe_core::config::Retention;
+        use broscribe_core::ledger::{self, Kind, Owner};
+        use broscribe_core::schema::{
+            Centroid, Handling, Recording, RecordingState, Segment, sha256_hex,
+        };
+
+        for via_session in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let deps = crate::Deps::fake(root);
+            let paths =
+                broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+                    .unwrap();
+            let mut config = Config::default();
+            config.retention = Retention::DeleteImmediately {
+                wait_until_named: true,
+            };
+            config.save(&paths.data_dir).unwrap();
+
+            let lib = Library::open(&paths.default_library_dir).unwrap();
+            let model = config.profile.speaker_embedding.clone();
+            let now = broscribe_core::schema::now();
+            let centroid = Centroid::new(model.clone(), &[1.0, 0.0, 0.0, 0.0], 1);
+            let mut audios = Vec::new();
+            let mut ids = Vec::new();
+            for suffix in ["c1", "c2"] {
+                let id = MeetingId::parse(&format!("m-0000{suffix}")).unwrap();
+                let mut m = Meeting::new(id.clone(), Source::Import, now);
+                m.processing.status = ProcessingStatus::Done;
+                m.duration_s = 12.0;
+                let sid = SpeakerId::new(1).unwrap();
+                let mut sp = Speaker::new(sid, "t0");
+                sp.talk_s = 10.0;
+                sp.centroid = Some(centroid.clone());
+                m.speakers.push(sp);
+                m.segments.push(Segment {
+                    id: 1,
+                    track: "t0".into(),
+                    speaker: Some(sid),
+                    start: 0.0,
+                    end: 1.0,
+                    text: "Synthetic voice sample.".into(),
+                    original_text: None,
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                });
+                let bytes = format!("synthetic-audio-{suffix}").into_bytes();
+                let sha = sha256_hex(&bytes);
+                m.recording = Some(Recording {
+                    path: std::path::PathBuf::from("audio.m4a"),
+                    handling: Handling::Copy,
+                    original_path: None,
+                    sha256: sha,
+                    source_sha256: None,
+                    bytes: bytes.len() as u64,
+                    sources: Vec::new(),
+                    state: RecordingState::Available,
+                    retention_override: None,
+                    delete_after: None,
+                });
+                let dir = lib
+                    .write(|tx| {
+                        let dir = tx.create_meeting_dir(&m)?;
+                        let audio = dir.join("audio.m4a");
+                        std::fs::write(&audio, &bytes).unwrap();
+                        ledger::Store::library(tx.root()).record(
+                            &Owner::Meeting(id.clone()),
+                            &audio,
+                            Kind::Recording,
+                        )?;
+                        tx.save_meeting(&m)?;
+                        broscribe_core::index::Index::open(tx.root())?.upsert_meeting(tx, &m)?;
+                        Ok(dir)
+                    })
+                    .unwrap();
+                audios.push(dir.join("audio.m4a"));
+                ids.push(id);
+            }
+
+            let review = snapshot(&lib, &config).unwrap();
+            let group = review["identification"]
+                .as_array()
+                .unwrap()
+                .first()
+                .expect("two matching voices form a review group");
+            let occurrences: Vec<ops::IdentityOccurrence> =
+                serde_json::from_value(group["occurrences"].clone()).unwrap();
+            assert_eq!(occurrences.len(), 2);
+            let batch = ops::IdentifyBatch {
+                person: "Synthetic Named".into(),
+                occurrences,
+            };
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            Ctx::scoped(
+                &deps,
+                true,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    if via_session {
+                        let mut history = EditHistory::default();
+                        apply_session_command(
+                            ctx,
+                            &lib,
+                            &config,
+                            SessionCommand::Identify { spec: batch },
+                            &mut history,
+                            CLI_UNDO_LIMIT,
+                        )
+                        .unwrap();
+                    } else {
+                        identify(ctx, batch).unwrap();
+                    }
+                },
+            );
+
+            for (id, audio) in ids.iter().zip(&audios) {
+                assert!(
+                    !audio.exists(),
+                    "via_session={via_session}: recording for {id} should be deleted by retention"
+                );
+                assert_eq!(
+                    lib.load_meeting(id).unwrap().recording.unwrap().state,
+                    RecordingState::Deleted,
+                    "via_session={via_session}: {id}"
+                );
+            }
+        }
     }
 }

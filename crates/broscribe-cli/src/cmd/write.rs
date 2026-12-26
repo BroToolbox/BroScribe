@@ -1748,6 +1748,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
                 ))
             })?;
+            let _ = super::kick_agent(ctx);
             super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
             let speakers: Vec<SpeakerId> = outcome.group.speakers().collect();
             let message = format!(
@@ -1793,6 +1794,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             let (undone, publication) =
                 ops::with_index(&lib, |tx, index| undo_recording_name(tx, index, &mid, sid))?;
             super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+            super::kick_recheck(ctx);
             ctx.emit(
                 json!({"meeting_id": mid, "speaker_id": sid, "undone": undone}),
                 |out| {
