@@ -2040,7 +2040,19 @@ impl ProvidersView {
     /// Drops the API-key draft and the open consent question (leaving the
     /// page or closing the assistant); nothing typed or pending survives it.
     pub fn reset_drafts(&mut self, cx: &mut Context<Self>) {
-        self.http_form = None;
+        if let Some(form) = self.http_form.take()
+            && !form.provider.is_empty()
+            && matches!(
+                self.results
+                    .get(&(form.provider.clone(), ProviderControl::Key)),
+                Some(Err(ProviderText::Label(
+                    Key::SettingsProvidersSetupModelInvalid
+                        | Key::SettingsProvidersSetupAddressChanged
+                )))
+            )
+        {
+            self.results.remove(&(form.provider, ProviderControl::Key));
+        }
         self.consent_for = None;
         self.other_model = None;
         self.prefer_notice = None;
@@ -8140,6 +8152,104 @@ pub(crate) mod tests {
                 !tree.nodes.iter().any(|n| n.name.contains(stored)),
                 "Server B must no longer show API key stored after its delete finishes"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn cancelling_edit_http_form_clears_dialog_only_errors_but_preserves_command_results(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "http-a".into(),
+            ProviderConfig {
+                base_url: Some("https://api-a.example.test/v1".into()),
+                model: Some("model-a".into()),
+                ..Default::default()
+            },
+        );
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let init = crate::test_support::app_init_fake(paths, config, library, |_, _| {
+            Ok(serde_json::json!({ "providers": [] }))
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        let (view, visual) =
+            cx.add_window_view(|_, cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
+        visual.run_until_parked();
+
+        // Dialog-only validation and address-changed notices are cleared on reset_drafts.
+        for label in [
+            Key::SettingsProvidersSetupModelInvalid,
+            Key::SettingsProvidersSetupAddressChanged,
+        ] {
+            visual.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    let address = cx.new(|cx| InputState::new(window, cx));
+                    let _validation = cx.observe(&address, |_, _, _| {});
+                    this.http_form = Some(HttpForm {
+                        provider: "http-a".into(),
+                        generation: 1,
+                        name: None,
+                        address,
+                        model: cx.new(|cx| InputState::new(window, cx)),
+                        key: cx.new(|cx| InputState::new(window, cx)),
+                        baseline_address: "https://api-a.example.test/v1".into(),
+                        baseline_model: "model-a".into(),
+                        invalid_address: false,
+                        error: None,
+                        created: None,
+                        _validation,
+                    });
+                    this.tell(
+                        "http-a".into(),
+                        ProviderControl::Key,
+                        Err(ProviderText::Label(label)),
+                    );
+                    this.reset_drafts(cx);
+                    assert!(
+                        !this
+                            .results
+                            .contains_key(&("http-a".into(), ProviderControl::Key)),
+                        "dialog-only {label:?} must not leak onto the provider row"
+                    );
+                });
+            });
+        }
+
+        // Real command save outcomes stay visible on the row after reset_drafts.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let address = cx.new(|cx| InputState::new(window, cx));
+                let _validation = cx.observe(&address, |_, _, _| {});
+                this.http_form = Some(HttpForm {
+                    provider: "http-a".into(),
+                    generation: 2,
+                    name: None,
+                    address,
+                    model: cx.new(|cx| InputState::new(window, cx)),
+                    key: cx.new(|cx| InputState::new(window, cx)),
+                    baseline_address: "https://api-a.example.test/v1".into(),
+                    baseline_model: "model-a".into(),
+                    invalid_address: false,
+                    error: None,
+                    created: None,
+                    _validation,
+                });
+                this.tell(
+                    "http-a".into(),
+                    ProviderControl::Key,
+                    Ok(ProviderText::Label(Key::SettingsProvidersAddSaved)),
+                );
+                this.reset_drafts(cx);
+                assert!(
+                    this.results
+                        .contains_key(&("http-a".into(), ProviderControl::Key)),
+                    "row-level save outcome must stay intact"
+                );
+            });
         });
     }
 }

@@ -277,6 +277,8 @@ pub struct PanelModel {
     pub journal_issues: Vec<JournalIssue>,
     /// Whether the daemon currently reports a running background job.
     pub job_running: bool,
+    /// Whether the daemon currently reports waiting or deferred background jobs.
+    pub jobs_queued: bool,
     /// The live preview's ASR worker (loading, ready, restarting, gone).
     pub preview: PreviewState,
     pub lines: VecDeque<PreviewLine>,
@@ -442,6 +444,7 @@ impl PanelModel {
                 // The authoritative state: whatever was missed is in it,
                 // except live rows (the snapshot request brings those).
                 let job_running = state.jobs.running.is_some();
+                let jobs_queued = state.jobs.waiting > 0 || state.jobs.deferred > 0;
                 let mut changed = self.recording != recording
                     || self.access != state.access
                     || self.detection_enabled != state.detection_enabled
@@ -450,6 +453,7 @@ impl PanelModel {
                     || self.saved != state.saved
                     || self.journal_issues != state.journal_issues
                     || self.job_running != job_running
+                    || self.jobs_queued != jobs_queued
                     || self.missed_updates.is_some();
                 self.missed_updates = None;
                 self.elapsed_anchor = Some(now);
@@ -460,6 +464,7 @@ impl PanelModel {
                 self.saved = state.saved.clone();
                 self.journal_issues = state.journal_issues.clone();
                 self.job_running = job_running;
+                self.jobs_queued = jobs_queued;
                 self.preview = state.preview.clone();
                 // A later track snapshot supersedes a warning even if the
                 // client missed the track's recovery event.
@@ -599,6 +604,7 @@ impl PanelModel {
         self.elapsed_anchor = None;
         self.pending_meters = None;
         self.job_running = false;
+        self.jobs_queued = false;
         self.revision += 1;
     }
 

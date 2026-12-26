@@ -16,8 +16,9 @@ use broscribe_pipeline::vectors;
 use crate::Ctx;
 use crate::cli::{
     AgentsCmd, AppCmd, AudioCmd, CleanupCmd, Command, EnrichCmd, ExportSpec, IdentityCmd,
-    IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd, MeetingCmd,
-    PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec, TranscriptCmd,
+    IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd, MeExpectedArgs,
+    MeetingCmd, PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec,
+    TranscriptCmd,
 };
 
 pub(crate) mod actions;
@@ -402,8 +403,15 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 let mut args = args;
                 if args.spec_stdin {
                     let spec: SetupSpec = ctx.input_json("setup")?;
-                    (args.name, args.emails, args.people_file) =
-                        (spec.name, spec.emails, spec.people_file);
+                    args.name = spec.name;
+                    args.emails = spec.emails;
+                    args.expected = MeExpectedArgs::from_spec(
+                        spec.expected_self_id,
+                        spec.expected_absent,
+                        spec.expected_name,
+                        spec.expected_emails,
+                    );
+                    args.people_file = spec.people_file;
                 }
                 setup::setup(ctx, args)
             }
@@ -423,7 +431,14 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(SetupCmd::Voice(mut a)) => {
                 if a.spec_stdin {
                     let spec: IdentitySpec = ctx.input_json("setup voice")?;
-                    (a.name, a.emails) = (spec.name, spec.emails);
+                    a.name = spec.name;
+                    a.emails = spec.emails;
+                    a.expected = MeExpectedArgs::from_spec(
+                        spec.expected_self_id,
+                        spec.expected_absent,
+                        spec.expected_name,
+                        spec.expected_emails,
+                    );
                 }
                 voice::setup_voice(ctx, a)
             }

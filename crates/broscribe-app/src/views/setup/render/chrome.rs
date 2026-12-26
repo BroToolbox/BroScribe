@@ -449,7 +449,11 @@ impl SetupAssistant {
         }
     }
 
-    pub(super) fn activate_footer_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::views::setup) fn activate_footer_primary(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(action) = self.step_action(cx) {
             if self.discard.is_none() && action.disabled.is_none() {
                 self.step_action_focus.focus(window, cx);
@@ -485,9 +489,18 @@ impl SetupAssistant {
             _ if self.discard.is_some() => Key::SetupFrameAnswerDiscard,
             _ if self.saving() => Key::SetupFrameSaving,
             Step::Permissions if self.permission_request_pending => Key::SetupFrameAnswerSystem,
+            Step::Permissions if self.capture.is_some() => Key::SetupFrameFinishAction,
             Step::Permissions => Key::SetupFrameAccessRequired,
             Step::Models => Key::SetupFrameCheckModel,
             Step::AudioCheck => Key::SetupFrameWaitAudio,
+            Step::Storage
+                if matches!(
+                    self.retention.status(),
+                    Some(crate::views::settings::RetentionStatus::Saving)
+                ) =>
+            {
+                Key::SetupFrameSaving
+            }
             _ => Key::SetupFrameWaitStep,
         };
         i18n::t(key, cx)

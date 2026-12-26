@@ -21,6 +21,7 @@ mod calendar;
 mod cue;
 mod instance;
 pub mod ipc;
+pub mod library_switch;
 #[cfg(unix)]
 mod process_tree;
 mod trust;

@@ -690,3 +690,181 @@ fn a_retention_choice_says_when_kept_audio_could_not_be_removed(cx: &mut TestApp
     assert!(!audio.exists());
     assert!(!has(visual, "status-dictation-recent"));
 }
+
+fn combo_value(visual: &mut VisualTestContext, label: &str) -> String {
+    visual.update(|window, cx| {
+        crate::ui::a11y_tree::draw_and_read(window, cx);
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| node.role() == Some(Role::ComboBox) && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing combobox {label}"))
+            .value()
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+
+#[gpui::test]
+fn dictation_model_picker_lists_supported_custom_asr_rows_and_preserves_override(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.profile.asr = "meeting-asr".into();
+    config.dictation.asr_model = Some("unsupported-override".into());
+    let (state, _, visual, _) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+
+    let catalog = state.read_with(visual, |s, _| s.model_catalog().clone());
+    catalog.update(visual, |c, cx| {
+        *c.list_mut_for_tests() = crate::model_catalog::parse_models_list(&serde_json::json!({
+            "models": [
+                {
+                    "id": "meeting-asr",
+                    "display_name": "Meeting ASR",
+                    "roles": ["asr"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "bytes": 100,
+                    "state": "installed",
+                    "platform_supported": true
+                },
+                {
+                    "id": "custom-models-toml-asr",
+                    "display_name": "Custom Local ASR",
+                    "roles": ["asr"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "bytes": 200,
+                    "state": "installed",
+                    "platform_supported": true
+                },
+                {
+                    "id": "unsupported-asr",
+                    "display_name": "Unsupported Platform ASR",
+                    "roles": ["asr"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "bytes": 200,
+                    "state": "missing",
+                    "platform_supported": false
+                },
+                {
+                    "id": "unsupported-override",
+                    "display_name": "Saved Override ASR",
+                    "roles": ["asr"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "bytes": 200,
+                    "state": "missing",
+                    "platform_supported": false
+                },
+                {
+                    "id": "vad-only",
+                    "display_name": "VAD Only",
+                    "roles": ["vad"],
+                    "license": "MIT",
+                    "license_verified": true,
+                    "bytes": 50,
+                    "state": "installed",
+                    "platform_supported": true
+                }
+            ],
+            "profiles": []
+        }));
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw_twice(visual);
+
+    let model_label = "Speech model for dictation";
+    let selected = combo_value(visual, model_label);
+    assert!(
+        selected.contains("Saved Override ASR"),
+        "expected saved override in combobox value, got {selected:?}"
+    );
+    click_id(visual, "settings-dictation-model");
+    visual.run_until_parked();
+    let options: Vec<String> = visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        let list_ix = tree
+            .nodes
+            .iter()
+            .position(|node| node.role == "List" && node.name == model_label)
+            .expect("open dictation model list");
+        tree.subtree(list_ix)
+            .into_iter()
+            .filter(|&ix| tree.nodes[ix].role == "ListItem")
+            .map(|ix| tree.nodes[ix].name.clone())
+            .collect()
+    });
+    assert!(
+        options.iter().any(|n| n.contains("Custom Local ASR")),
+        "custom models.toml ASR row must appear: {options:?}"
+    );
+    assert!(
+        options.iter().any(|n| n.contains("Saved Override ASR")),
+        "saved unsupported override must remain selectable: {options:?}"
+    );
+    assert!(
+        !options
+            .iter()
+            .any(|n| n.contains("Unsupported Platform ASR")),
+        "platform-unsupported ASR row must be filtered out: {options:?}"
+    );
+    assert!(
+        !options.iter().any(|n| n.contains("VAD Only")),
+        "non-ASR rows must not appear: {options:?}"
+    );
+    assert_eq!(
+        options
+            .iter()
+            .filter(|n| n.contains("Meeting ASR") && !n.contains("Same as meetings"))
+            .count(),
+        0,
+        "meeting ASR model must stay deduplicated under Same as meetings"
+    );
+}
+
+#[gpui::test]
+fn dictation_translate_picker_displays_active_regional_tag_outside_preferred_and_recents(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.set_preferred_languages(["en", "fr"]).unwrap();
+    config.dictation.recent_translate_languages = vec!["de".into(), "es".into(), "it".into()];
+    config.dictation.translate = DictationTranslateMode::Language("pt-BR".into());
+    let (_, _, visual, _) = open(cx, dir.path(), config, Rc::new(FakeOverlay::default()));
+
+    let translate_label = "Translate dictation";
+    let shown = combo_value(visual, translate_label);
+    assert!(
+        shown.contains("Portuguese (Brazil)") || shown.contains("pt-BR"),
+        "active regional tag must be selected in picker, got {shown:?}"
+    );
+
+    // Case-insensitive match against an existing preferred tag still selects the exact option.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut config2 = Config::default();
+    config2.set_preferred_languages(["pt-BR"]).unwrap();
+    config2.dictation.translate = DictationTranslateMode::Language("PT-br".into());
+    let (_, _, visual2, _) = open(cx, dir2.path(), config2, Rc::new(FakeOverlay::default()));
+    let shown2 = combo_value(visual2, translate_label);
+    assert!(
+        shown2.contains("Portuguese (Brazil)"),
+        "case-insensitive active tag must map to the matching option, got {shown2:?}"
+    );
+
+    // Off and LastUsed stay distinct.
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut config3 = Config::default();
+    config3.dictation.translate = DictationTranslateMode::Off;
+    let (_, _, visual3, _) = open(cx, dir3.path(), config3, Rc::new(FakeOverlay::default()));
+    assert_eq!(combo_value(visual3, translate_label), "Don't translate");
+
+    let dir4 = tempfile::tempdir().unwrap();
+    let mut config4 = Config::default();
+    config4.dictation.translate = DictationTranslateMode::LastUsed;
+    let (_, _, visual4, _) = open(cx, dir4.path(), config4, Rc::new(FakeOverlay::default()));
+    assert_eq!(combo_value(visual4, translate_label), "Last used");
+}

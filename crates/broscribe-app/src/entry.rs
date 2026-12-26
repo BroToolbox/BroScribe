@@ -212,6 +212,13 @@ impl Shell {
             return;
         }
         let library_switch = ui::settings_window::hold_library_switch_for_quit(cx);
+        if library_switch.is_none() && ui::settings_window::library_switch_blocks_quit(cx) {
+            let _ = ui::settings_window::prepare_to_quit(
+                |_, cx| cx.defer(|cx| cx.dispatch_action(&menu::QuitApp)),
+                cx,
+            );
+            return;
+        }
         if self.daemon.read(cx).panel.recording.is_none() && library_switch.is_none() {
             finish(cx);
             return;
@@ -1352,7 +1359,7 @@ fn restart_reload_when_idle(
             true
         })
     };
-    let mut guards = Vec::with_capacity(3);
+    let mut guards = Vec::with_capacity(6);
     {
         let check = try_restart.clone();
         guards.push(cx.observe(&state, move |_, cx| {
@@ -1368,6 +1375,26 @@ fn restart_reload_when_idle(
     if let Some(daemon) = state.read(cx).daemon().cloned() {
         let check = try_restart.clone();
         guards.push(cx.observe(&daemon, move |_, cx| {
+            check(cx);
+        }));
+    }
+    if let Some(dictation) = state.read(cx).dictation().cloned() {
+        let check = try_restart.clone();
+        guards.push(cx.observe(&dictation, move |_, cx| {
+            check(cx);
+        }));
+    }
+    {
+        let downloads = state.read(cx).model_downloads().clone();
+        let check = try_restart.clone();
+        guards.push(cx.observe(&downloads, move |_, cx| {
+            check(cx);
+        }));
+    }
+    {
+        let catalog = state.read(cx).model_catalog().clone();
+        let check = try_restart.clone();
+        guards.push(cx.observe(&catalog, move |_, cx| {
             check(cx);
         }));
     }
@@ -1917,7 +1944,7 @@ mod tests {
         visual.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
         visual.run_until_parked();
         click(&mut visual, "Switch and restart");
-        assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+        assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
         cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
         cx.run_until_parked();
         let main = shell.borrow().as_ref().unwrap().window.unwrap();
@@ -1938,7 +1965,7 @@ mod tests {
         assert!(
             visual
                 .update(tree)
-                .contains("the next time BroScribe opens")
+                .contains("the library switch won't happen")
         );
         let cancel = choice == "Cancel switch and keep working";
         if cancel {
@@ -1966,7 +1993,7 @@ mod tests {
                 "Recording controls should return"
             );
             assert!(!visual.update(tree).contains("A library switch is pending"));
-            assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+            assert_eq!(Config::load(&data).unwrap().library, Some(prior.clone()));
             visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
             visual.run_until_parked();
 
@@ -2036,7 +2063,7 @@ mod tests {
         );
         assert_eq!(restarts.get(), 0);
         let saved = Config::load(&data).unwrap();
-        assert_eq!(saved.library, Some(if cancel { prior } else { target }));
+        assert_eq!(saved.library, Some(prior));
         if cancel {
             assert!(!saved.open_at_login());
         }
@@ -2057,23 +2084,227 @@ mod tests {
     }
 
     #[gpui::test]
-    fn r70_quit_can_leave_the_switch_for_next_launch(cx: &mut TestAppContext) {
+    fn r70_quit_now_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Quit now", false);
     }
 
     #[gpui::test]
-    fn r70_quit_can_leave_the_switch_and_recording_running(cx: &mut TestAppContext) {
+    fn r70_quit_and_keep_recording_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Quit and keep recording", true);
     }
 
     #[gpui::test]
-    fn r70_quit_can_stop_the_recording_and_leave_the_switch_pending(cx: &mut TestAppContext) {
+    fn r70_quit_stop_and_save_leaves_saved_library_unchanged(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Stop and save, then quit", true);
     }
 
     #[gpui::test]
     fn r71_quit_now_asks_about_a_recording_that_started_after_the_prompt(cx: &mut TestAppContext) {
         pending_library_switch_quit(cx, "Quit after recording starts", false);
+    }
+
+    #[gpui::test]
+    fn r70_quit_during_pre_commit_switching_withdraws_and_offers_cancel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use broscribe_ipc::Call;
+        use broscribe_platform::fakes::FakeAgentInstanceProbe;
+        use broscribe_platform::{AgentServiceStatus, Autostart};
+        use broscribe_platform_native::ipc::Endpoint;
+        use broscribe_platform_native::library_switch::test_support::{
+            FakeSwitchAgentControls, spawn_fake_switch_agent_controlled,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct QuitRequests(usize);
+        impl gpui::Global for QuitRequests {}
+
+        struct RunningAutostart;
+        impl Autostart for RunningAutostart {
+            fn is_enabled(&self) -> broscribe_core::Result<bool> {
+                Ok(true)
+            }
+            fn set_enabled(&self, _: bool) -> broscribe_core::Result<()> {
+                Ok(())
+            }
+            fn agent_status(&self) -> broscribe_core::Result<AgentServiceStatus> {
+                Ok(AgentServiceStatus::Running)
+            }
+            fn start(&self) -> broscribe_core::Result<()> {
+                Ok(())
+            }
+        }
+        struct AliveFlag {
+            pid: u32,
+            alive: Arc<AtomicBool>,
+        }
+        impl broscribe_platform::ProcessProbe for AliveFlag {
+            fn current_pid(&self) -> u32 {
+                1
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                pid == self.pid && self.alive.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = shell_agent();
+        let shell = shell_fixture(cx, dir.path(), agent, FakeNotifier::default());
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let restarts = Rc::new(std::cell::Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        let (data, prior, settings) = cx.update(|cx| {
+            cx.set_global(QuitRequests::default());
+            let mut slot = shell.borrow_mut();
+            let current = slot.as_mut().unwrap();
+            let data = current.state.read(cx).paths().data_dir.clone();
+            let prior = current.state.read(cx).library().root().to_path_buf();
+            Config::update(&data, |config| {
+                config.library = Some(prior.clone());
+                Ok(())
+            })
+            .unwrap();
+            let commands = shell.clone();
+            menu::install_app_menu(
+                Some(&current.state),
+                move |command, cx| {
+                    assert_eq!(command, AppCommand::Quit);
+                    commands.borrow_mut().as_mut().unwrap().request_quit(
+                        |cx| {
+                            cx.global_mut::<QuitRequests>().0 += 1;
+                            Shell::try_finish_quit(cx)
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            );
+            current.show_settings(Some(crate::state::SettingsPage::Storage), cx);
+            let main = current.window.unwrap();
+            let settings = main
+                .update(cx, |root, _, cx| {
+                    root.view()
+                        .clone()
+                        .downcast::<ui::MainWindow>()
+                        .unwrap()
+                        .read(cx)
+                        .settings_entity()
+                        .unwrap()
+                })
+                .unwrap();
+            (data, prior, settings)
+        });
+        let main = shell.borrow().as_ref().unwrap().window.unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
+        visual.run_until_parked();
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let acquired = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let fake_agent = spawn_fake_switch_agent_controlled(
+            data.clone(),
+            prior.clone(),
+            58_001,
+            FakeSwitchAgentControls {
+                hold_after_acquire: Some((Arc::clone(&acquired), Arc::clone(&release))),
+                ..Default::default()
+            },
+            Arc::clone(&calls),
+            Arc::clone(&alive),
+        );
+        let deps_factory: crate::views::settings::LibrarySwitchDepsFactory = Arc::new({
+            let alive = Arc::clone(&alive);
+            move || crate::views::settings::OwnedSwitchDeps {
+                autostart: Box::new(RunningAutostart),
+                agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+                process: Box::new(AliveFlag {
+                    pid: 58_001,
+                    alive: Arc::clone(&alive),
+                }),
+                timeout: Duration::from_secs(15),
+            }
+        });
+        settings.update(&mut visual, |view, cx| {
+            view.set_library_switch_deps_for_test(deps_factory);
+            view.select_library_for_test(target.clone(), cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !acquired.load(Ordering::Acquire) {
+            visual.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pre-commit acquire"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Before commit, status copy does not misleadingly claim Quit is blocked.
+        visual.update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            let a11y = window.debug_a11y_tree_json().unwrap();
+            assert!(
+                a11y.contains("Preparing to switch to"),
+                "expected pre-commit preparing copy, got: {a11y}"
+            );
+            assert!(
+                !a11y.contains("You can quit when it finishes."),
+                "pre-commit copy must not claim Quit is blocked: {a11y}"
+            );
+        });
+
+        // Trigger Quit during pre-commit Switching: prompt opens (not blocked),
+        // and choosing "Cancel switch and keep working" cancels cleanly without committing.
+        visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
+        visual.run_until_parked();
+        let click = |visual: &mut gpui::VisualTestContext, label: &str| {
+            let center = visual.update(|window, cx| {
+                window.activate_a11y_for_tests();
+                window.draw(cx).clear(cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.label() == Some(label))
+                    .expect(label)
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(center, gpui::Modifiers::none());
+            visual.run_until_parked();
+        };
+        click(&mut visual, "Cancel switch and keep working");
+        release.store(true, Ordering::Release);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            if settings.read_with(&visual, |view, _| view.library_switch_is_idle_for_test()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for cancelled pre-commit switch"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(restarts.get(), 0);
+        assert_eq!(visual.update(|_, cx| cx.global::<QuitRequests>().0), 0);
+        assert_eq!(Config::load(&data).unwrap().library, Some(prior));
+        assert!(!calls.lock().unwrap().iter().any(|m| m == "daemon.stop"));
+
+        if let Some(mut client) = broscribe_platform_native::ipc::Client::connect_daemon(
+            &Endpoint::new(&data),
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        {
+            let _ = client.call(Call::Shutdown);
+        }
+        fake_agent.join().unwrap();
     }
 
     #[gpui::test]

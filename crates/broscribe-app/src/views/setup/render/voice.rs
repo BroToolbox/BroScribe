@@ -666,7 +666,7 @@ impl SetupAssistant {
     }
 
     fn render_voice_identity(&self, cx: &Context<Self>) -> Div {
-        let locked = self.advancing || self.voice_job.is_some();
+        let locked = self.advancing || self.me_refreshing || self.voice_job.is_some();
         let name_error = match &self.identity_error {
             Some(IdentityError::Name(error)) => Some(error),
             _ => None,

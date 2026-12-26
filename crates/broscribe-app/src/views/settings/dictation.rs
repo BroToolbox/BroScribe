@@ -1052,7 +1052,21 @@ impl SettingsView {
                 .a11y_description(starred.then(|| in_yours.clone())),
             );
         }
-        let selected: String = String::from(config.translate.clone());
+        let selected: String = match &config.translate {
+            DictationTranslateMode::Language(tag) => {
+                if let Some(existing) = seen.iter().find(|s| s.eq_ignore_ascii_case(tag)) {
+                    existing.clone()
+                } else {
+                    seen.push(tag.clone());
+                    options.push(OptionItem::new(
+                        tag.clone(),
+                        crate::ui::format::language_display_name_in(locale, tag),
+                    ));
+                    tag.clone()
+                }
+            }
+            mode => String::from(mode.clone()),
+        };
         let translate_label = i18n::t_in(locale, Key::SettingsDictationTranslateTitle);
         let translate = Picker::new(
             "settings-dictation-translate",
@@ -1589,14 +1603,18 @@ impl SettingsView {
             ),
         )];
         let mut seen = vec![app.profile.asr.clone()];
-        for profile in &catalog.profiles {
-            if seen.contains(&profile.asr) {
+        for row in catalog
+            .rows
+            .iter()
+            .filter(|row| row.has_role(crate::model_catalog::ROLE_ASR) && row.platform_supported)
+        {
+            if seen.contains(&row.id) {
                 continue;
             }
-            seen.push(profile.asr.clone());
+            seen.push(row.id.clone());
             options.push(OptionItem::new(
-                profile.asr.clone(),
-                catalog.model_name_in(locale, &profile.asr),
+                row.id.clone(),
+                catalog.model_name_in(locale, &row.id),
             ));
         }
         if let Some(model) = config.asr_model.as_ref().filter(|m| !seen.contains(m)) {

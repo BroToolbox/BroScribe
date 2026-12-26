@@ -112,6 +112,11 @@ impl Client {
         }
     }
 
+    /// Updates the per-call deadline used for subsequent calls on this connection.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     /// A read-only call (or one the caller does not need to reconcile);
     /// transport failures are [`CallError::NotSent`].
     pub fn call(&mut self, call: Call) -> Result<Value, CallError> {

@@ -66,7 +66,9 @@ fn af_library_switch_reserves_app_startup_until_config_is_saved() {
     let _app = AppInstanceLock::try_acquire(&data).unwrap().unwrap();
     assert_eq!(
         Config::load(&data).unwrap().library,
-        Some(next.canonicalize().unwrap())
+        Some(broscribe_platform::plain_verbatim(
+            &next.canonicalize().unwrap()
+        ))
     );
 }
 
@@ -880,7 +882,7 @@ fn parity_library_switch_saves_the_new_root_when_offline() {
     assert_eq!(code, 0, "{value} {err}");
     assert_eq!(value["app_switched"], false);
     assert_eq!(value["agent_switched"], false);
-    let target = target.canonicalize().unwrap();
+    let target = broscribe_platform::plain_verbatim(&target.canonicalize().unwrap());
     assert_eq!(value["library_folder"], target.to_str().unwrap());
     let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()

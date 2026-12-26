@@ -14,13 +14,29 @@ fn download_progress_in(locale: i18n::Locale, model: &str, percent: &str) -> Str
 impl SettingsView {
     // ---- rendering ----
 
-    fn library_switch_status(&self, cx: &App) -> Option<Stateful<Div>> {
-        let text = match &self.library_switch {
+    fn library_switch_status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, cancellable) = match &self.library_switch {
             LibrarySwitch::Idle => return None,
-            LibrarySwitch::Opening => i18n::t(Key::SettingsModelsLibraryOpening, cx).to_owned(),
-            LibrarySwitch::Cancelling => {
-                i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned()
+            LibrarySwitch::Opening => (
+                i18n::t(Key::SettingsModelsLibraryOpening, cx).to_owned(),
+                false,
+            ),
+            LibrarySwitch::Switching { path, gate } => {
+                let committing = gate.is_committing();
+                let key = if committing {
+                    Key::SettingsModelsLibrarySwitching
+                } else {
+                    Key::SettingsModelsLibraryPreparing
+                };
+                (
+                    i18n::fmt(key, &[("name", &folder_name(path))], cx),
+                    !committing,
+                )
             }
+            LibrarySwitch::Cancelling => (
+                i18n::t(Key::SettingsModelsLibraryCanceling, cx).to_owned(),
+                false,
+            ),
             LibrarySwitch::Waiting(path) => {
                 let key = if self.has_unsaved_edits(cx)
                     || self.speaker_grouping_has_unresolved_failure()
@@ -30,15 +46,39 @@ impl SettingsView {
                 } else {
                     Key::SettingsModelsLibraryWaiting
                 };
-                i18n::fmt(key, &[("name", &folder_name(path))], cx)
+                (i18n::fmt(key, &[("name", &folder_name(path))], cx), true)
+            }
+            LibrarySwitch::Restarting(path) => {
+                let key = if self.has_unsaved_edits(cx)
+                    || self.speaker_grouping_has_unresolved_failure()
+                    || super::other_window_drafts(cx)
+                {
+                    Key::SettingsModelsLibraryEdits
+                } else {
+                    Key::SettingsModelsLibraryWaiting
+                };
+                (i18n::fmt(key, &[("name", &folder_name(path))], cx), false)
             }
         };
-        Some(kit::status_line(
-            "settings-library-switching",
-            StatusKind::Pending,
-            text,
-            cx,
-        ))
+        let status = kit::status_line("settings-library-switching", StatusKind::Pending, text, cx);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(kit::SPACE_2)
+                .child(div().flex_1().min_w_0().child(status))
+                .when(cancellable, |el| {
+                    el.child(
+                        Button::new("settings-library-switch-cancel")
+                            .label(i18n::t(Key::CommonCancel, cx))
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_library_switch(cx);
+                            })),
+                    )
+                }),
+        )
     }
 
     pub(super) fn render_language_picker_control(

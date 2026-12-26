@@ -1557,6 +1557,8 @@ struct PreparedVoice {
     reading: Clip,
     /// The input device recording 1 was made on (`--device`).
     device: Option<String>,
+    /// Current `Me` person ID observed on disk during prep (`None` if absent).
+    disk_me_id: Option<String>,
 }
 
 /// A `PhraseCheck` as `setup voice` reports it; a field missing from the
@@ -2074,9 +2076,42 @@ pub fn voice_args(
 /// The `--spec-stdin` identity of `setup` and `setup voice`: the name
 /// (omitted when empty, so a saved one stays) and the email addresses.
 pub fn identity_spec(name: &str, emails: &[String]) -> Vec<u8> {
+    identity_spec_with_expected(
+        (!name.is_empty()).then_some(name),
+        emails,
+        None,
+        None,
+        None,
+        false,
+    )
+}
+
+/// The `--spec-stdin` identity payload with optional expected baseline fields
+/// so edits to an existing Me (or first enrollment) fail closed if People
+/// changed Me meanwhile.
+pub(crate) fn identity_spec_with_expected(
+    name: Option<&str>,
+    emails: &[String],
+    expected_name: Option<&str>,
+    expected_emails: Option<&[String]>,
+    expected_self_id: Option<&str>,
+    expected_absent: bool,
+) -> Vec<u8> {
     let mut spec = serde_json::json!({ "emails": emails });
-    if !name.is_empty() {
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
         spec["name"] = name.into();
+    }
+    if let Some(expected_name) = expected_name {
+        spec["expected_name"] = expected_name.into();
+    }
+    if let Some(expected_emails) = expected_emails {
+        spec["expected_emails"] = serde_json::json!(expected_emails);
+    }
+    if let Some(expected_self_id) = expected_self_id {
+        spec["expected_self_id"] = expected_self_id.into();
+    }
+    if expected_absent {
+        spec["expected_absent"] = serde_json::json!(true);
     }
     spec.to_string().into_bytes()
 }
@@ -2217,13 +2252,105 @@ enum HelperRoute {
     Stopped,
 }
 
-/// Reads the active library's `Me` person and whether they have at least one
-/// saved voiceprint embedding owned by `Me` (even if the original reading audio
-/// was removed). If no readable `Me` exists while some profiles could not be
+struct MeProfileState {
+    id: broscribe_core::PersonId,
+    name: String,
+    emails: Vec<String>,
+    voice_saved: broscribe_core::Result<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MeIdentityBaseline {
+    id: broscribe_core::PersonId,
+    name: String,
+    emails: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MeProfileLoad {
+    Loading,
+    Unreadable,
+    Absent,
+    Present(MeIdentityBaseline),
+}
+
+impl MeProfileLoad {
+    fn baseline(&self) -> Option<&MeIdentityBaseline> {
+        match self {
+            Self::Present(baseline) => Some(baseline),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdentitySubmission {
+    full_name: String,
+    full_emails: Vec<String>,
+    edited_name: Option<String>,
+    added_emails: Vec<String>,
+    expected_name: Option<String>,
+    expected_emails: Option<Vec<String>>,
+    expected_self_id: Option<String>,
+    profile: MeProfileLoad,
+}
+
+impl IdentitySubmission {
+    fn spec_bytes(&self, disk_me_id: Option<Option<&str>>) -> Vec<u8> {
+        match &self.profile {
+            MeProfileLoad::Present(baseline) => identity_spec_with_expected(
+                self.edited_name.as_deref(),
+                &self.added_emails,
+                self.expected_name.as_deref(),
+                self.expected_emails.as_deref(),
+                Some(baseline.id.as_str()),
+                false,
+            ),
+            MeProfileLoad::Absent => identity_spec_with_expected(
+                (!self.full_name.is_empty()).then_some(self.full_name.as_str()),
+                &self.full_emails,
+                None,
+                None,
+                None,
+                true,
+            ),
+            MeProfileLoad::Loading | MeProfileLoad::Unreadable => match disk_me_id {
+                Some(Some(id)) => identity_spec_with_expected(
+                    self.edited_name.as_deref(),
+                    &self.added_emails,
+                    self.expected_name.as_deref(),
+                    self.expected_emails.as_deref(),
+                    Some(id),
+                    false,
+                ),
+                Some(None) => identity_spec_with_expected(
+                    (!self.full_name.is_empty()).then_some(self.full_name.as_str()),
+                    &self.full_emails,
+                    None,
+                    None,
+                    None,
+                    true,
+                ),
+                None => identity_spec_with_expected(
+                    self.edited_name.as_deref(),
+                    &self.added_emails,
+                    self.expected_name.as_deref(),
+                    self.expected_emails.as_deref(),
+                    self.expected_self_id.as_deref(),
+                    false,
+                ),
+            },
+        }
+    }
+}
+
+/// Reads the active library's `Me` person independently of their voiceprint
+/// summary so a corrupted/unreadable voiceprint file never hides a readable
+/// `Me` profile. If no readable `Me` exists while some profiles could not be
 /// read, returns an error so callers show unavailable instead of "not set up".
-pub(crate) fn read_me_voice_state(
+fn read_me_profile_state(
     library: &broscribe_core::Library,
-) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+) -> broscribe_core::Result<Option<MeProfileState>> {
     let (people, skipped) = library.list_people_with_skipped()?;
     let Some(me) = people.into_iter().find(|person| person.is_self) else {
         if !skipped.is_empty() {
@@ -2233,9 +2360,46 @@ pub(crate) fn read_me_voice_state(
         }
         return Ok(None);
     };
-    let (owner, count, _) = library.voiceprint_summary(&me.id)?;
-    Ok(Some((me.id.clone(), owner == me.id && count > 0)))
+    let voice_saved = library
+        .voiceprint_summary(&me.id)
+        .map(|(owner, count, _)| owner == me.id && count > 0);
+    Ok(Some(MeProfileState {
+        id: me.id,
+        name: me.name,
+        emails: me.emails,
+        voice_saved,
+    }))
 }
+
+/// Reads the active library's `Me` person and whether they have at least one
+/// saved voiceprint embedding owned by `Me` (even if the original reading audio
+/// was removed). If no readable `Me` exists while some profiles could not be
+/// read, returns an error so callers show unavailable instead of "not set up".
+pub(crate) fn read_me_voice_state(
+    library: &broscribe_core::Library,
+) -> broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>> {
+    match read_me_profile_state(library)? {
+        Some(me) => Ok(Some((me.id, me.voice_saved?))),
+        None => Ok(None),
+    }
+}
+
+fn is_helper_transport_failure(cause: &SetupCause) -> bool {
+    match cause {
+        SetupCause::Label(Key::AgentStatusStopped | Key::FeedbackAgentStartPrompt) => true,
+        SetupCause::Agent(error) => matches!(
+            error.code.as_str(),
+            crate::daemon::AGENT_UNREACHABLE
+                | crate::daemon::AGENT_UNCERTAIN
+                | crate::daemon::AGENT_NOT_OPERATIONAL
+                | broscribe_ipc::IpcError::SHUTTING_DOWN
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+type HelperRouteProbe = Arc<dyn Fn(&Path) -> Result<HelperRoute, SetupCause> + Send + Sync>;
 
 fn helper_route(data_dir: &Path) -> Result<HelperRoute, SetupCause> {
     let socket = Endpoint::new(data_dir);
@@ -2821,6 +2985,11 @@ pub struct SetupAssistant {
     measurements_open: bool,
     echo_choice: Option<String>,
     helper: Option<std::result::Result<HelperRoute, SetupCause>>,
+    /// Set when a daemon disconnect or state change arrives mid-capture or
+    /// during audio check; consumed once that operation settles.
+    helper_refresh_pending: bool,
+    #[cfg(test)]
+    helper_route_probe: Option<HelperRouteProbe>,
     permissions: Option<Result<Value, SetupCause>>,
     /// Only the newest permission read is shown.
     permissions_generation: u64,
@@ -2846,9 +3015,20 @@ pub struct SetupAssistant {
     profile_notice: Option<Outcome>,
 
     // Your voice
+    window: gpui::AnyWindowHandle,
     name: Entity<InputState>,
     emails: Entity<InputState>,
     saved_identity: (String, String),
+    me_profile: MeProfileLoad,
+    /// True while a profile refresh is in flight (blocks resubmitting after a
+    /// stale conflict before fresh People values have loaded).
+    me_refreshing: bool,
+    /// Explicit user-added email addresses preserved across a `stale_person`
+    /// refresh so reconciling with People never re-adds removed addresses.
+    pending_stale_emails: Option<Vec<String>>,
+    /// Original email baseline when the Emails field was edited without a
+    /// live window handle for input reconciliation.
+    email_edit_origin: Option<Vec<String>>,
     identity_error: Option<IdentityError>,
     identity_save_error: Option<Outcome>,
     voice_saved: Option<bool>,
@@ -3042,6 +3222,12 @@ impl SetupAssistant {
                     }
                     if this.step == Step::MeetingApps {
                         this.load_meeting_apps(cx);
+                    } else if matches!(this.step, Step::AudioCheck | Step::Voice | Step::TryIt) {
+                        if this.capture.is_none() && !this.audio_checking {
+                            this.load_devices(cx);
+                        } else {
+                            this.helper_refresh_pending = true;
+                        }
                     } else {
                         this.refresh_recording_access(cx);
                     }
@@ -3073,6 +3259,13 @@ impl SetupAssistant {
                         this.refresh_permissions(None, cx);
                     }
                     cx.notify();
+                } else if matches!(this.step, Step::AudioCheck | Step::Voice | Step::TryIt) {
+                    if this.capture.is_none() && !this.audio_checking {
+                        this.load_devices(cx);
+                        cx.notify();
+                    } else {
+                        this.helper_refresh_pending = true;
+                    }
                 }
             }));
         }
@@ -3176,6 +3369,9 @@ impl SetupAssistant {
             measurements_open: false,
             echo_choice: None,
             helper: None,
+            helper_refresh_pending: false,
+            #[cfg(test)]
+            helper_route_probe: None,
             permissions: None,
             permissions_generation: 0,
             permission_request_pending: false,
@@ -3195,12 +3391,17 @@ impl SetupAssistant {
             machine: None,
             models_expanded: false,
             profile_notice: None,
+            window: window.window_handle(),
             name,
             emails,
             saved_identity: (
                 config.setup.name.unwrap_or_default(),
                 config.setup.emails.join(", "),
             ),
+            me_profile: MeProfileLoad::Loading,
+            me_refreshing: false,
+            pending_stale_emails: None,
+            email_edit_origin: None,
             identity_error: None,
             identity_save_error: None,
             voice_saved: None,
@@ -3254,7 +3455,10 @@ impl SetupAssistant {
 
     /// Whether a step, a recording rule or "Set up later" is being saved.
     fn saving(&self) -> bool {
-        self.advancing || self.deferring || self.policy_saving
+        self.advancing
+            || self.deferring
+            || self.policy_saving
+            || (self.step == Step::Voice && self.me_refreshing)
     }
 
     /// Whether the step waits: for a check or a rule whose answer it shows, or
@@ -3394,6 +3598,13 @@ impl SetupAssistant {
                 // Not enrolled: moving on is a skip.
                 self.skip(cx);
             }
+            Step::Storage
+                if self.retention.is_in_progress()
+                    || self.retention.days_to_save(cx).is_some()
+                    || matches!(
+                        self.legacy_outcome,
+                        Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                    ) => {}
             step => {
                 let task = mark_step(&self.state, step.id(), cx);
                 self.advance_after(task, false, cx);
@@ -3853,6 +4064,9 @@ impl SetupAssistant {
     /// Reads (or, with `permission`, requests) the helper's audio
     /// permissions; only the newest read is shown, an error included.
     fn refresh_permissions(&mut self, permission: Option<&'static str>, cx: &mut Context<Self>) {
+        if permission.is_none() && self.permission_request_pending {
+            return;
+        }
         if permission.is_some() {
             self.permission_request_pending = true;
             cx.notify();
@@ -3908,13 +4122,71 @@ impl SetupAssistant {
 
     // ---- helper levels ----
 
+    /// Consumes a deferred helper-route refresh recorded while a capture or
+    /// audio check was active.
+    fn consume_pending_helper_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.capture.is_none()
+            && !self.audio_checking
+            && std::mem::take(&mut self.helper_refresh_pending)
+            && matches!(
+                self.step,
+                Step::Permissions | Step::Ready | Step::AudioCheck | Step::Voice | Step::TryIt
+            )
+        {
+            self.helper = None;
+            self.load_devices(cx);
+        }
+    }
+
     /// Feeds the helper's `setup_levels` events to the meters of the running
     /// helper capture or audio check; redraws only when what a meter shows
     /// changed (the helper sends at most 10 events a second).
     fn helper_event(&mut self, event: &DaemonEvent, cx: &mut Context<Self>) {
-        let DaemonEvent::Received(event) = event else {
-            return;
+        let event = match event {
+            DaemonEvent::Disconnected => {
+                if self.capture.is_none() && !self.audio_checking {
+                    self.helper_refresh_pending = false;
+                    self.helper = None;
+                    if matches!(
+                        self.step,
+                        Step::Permissions
+                            | Step::Ready
+                            | Step::AudioCheck
+                            | Step::Voice
+                            | Step::TryIt
+                    ) {
+                        self.load_devices(cx);
+                    }
+                    cx.notify();
+                } else {
+                    self.helper_refresh_pending = true;
+                }
+                return;
+            }
+            DaemonEvent::Received(event) => event,
         };
+        if matches!(event, broscribe_ipc::Event::State(_)) {
+            if self.capture.is_none() && !self.audio_checking {
+                if self.helper != Some(Ok(HelperRoute::Running)) {
+                    self.helper_refresh_pending = false;
+                    self.helper = None;
+                    if matches!(
+                        self.step,
+                        Step::Permissions
+                            | Step::Ready
+                            | Step::AudioCheck
+                            | Step::Voice
+                            | Step::TryIt
+                    ) {
+                        self.load_devices(cx);
+                    }
+                    cx.notify();
+                }
+            } else if self.helper != Some(Ok(HelperRoute::Running)) {
+                self.helper_refresh_pending = true;
+            }
+            return;
+        }
         let changed = match self.capture.as_mut() {
             Some(capture) => {
                 let applied = match capture.helper_session.as_deref() {
@@ -3954,6 +4226,7 @@ impl SetupAssistant {
         }
         if self.helper != Some(Ok(HelperRoute::Running)) {
             self.audio_check = Some(Err(SetupCause::Label(Key::FeedbackAgentStartAudioCheck)));
+            self.helper = None;
             self.load_devices(cx);
             cx.notify();
             return;
@@ -3987,12 +4260,23 @@ impl SetupAssistant {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.audio_checking = false;
+                let transport_failed = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_helper_transport_failure);
                 this.echo_choice = result
                     .as_ref()
                     .ok()
                     .filter(|r| r.unsaved().is_none())
                     .map(|r| r.recommendation.clone());
                 this.audio_check = Some(result);
+                if transport_failed {
+                    this.helper_refresh_pending = false;
+                    this.helper = None;
+                    this.load_devices(cx);
+                } else {
+                    this.consume_pending_helper_refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -4230,8 +4514,13 @@ impl SetupAssistant {
         self.devices_generation += 1;
         let generation = self.devices_generation;
         let recording_access = self.step == Step::Permissions;
-        let recheck_helper = matches!(self.step, Step::Permissions | Step::Ready);
+        let recheck_helper = matches!(
+            self.step,
+            Step::Permissions | Step::Ready | Step::AudioCheck | Step::Voice | Step::TryIt
+        );
         let known = (!recheck_helper).then(|| self.helper.clone()).flatten();
+        #[cfg(test)]
+        let probe = self.helper_route_probe.clone();
         let device_list = recording_access.then(|| {
             self.state
                 .read(cx)
@@ -4242,7 +4531,13 @@ impl SetupAssistant {
             .read(cx)
             .cli()
             .spawn(cx.background_executor(), async move {
-                let route = known.unwrap_or_else(|| helper_route(&data_dir));
+                let route = known.unwrap_or_else(|| {
+                    #[cfg(test)]
+                    if let Some(probe) = probe {
+                        return probe(&data_dir);
+                    }
+                    helper_route(&data_dir)
+                });
                 let devices = match &route {
                     Ok(HelperRoute::Native) => mic.devices().map_err(SetupCause::core),
                     Ok(_) => Ok(Vec::new()),
@@ -4313,6 +4608,7 @@ impl SetupAssistant {
                 },
                 cx,
             );
+            self.helper = None;
             self.load_devices(cx);
             cx.notify();
             return;
@@ -4381,11 +4677,21 @@ impl SetupAssistant {
                             this.captured_device = device;
                             this.captured(purpose, clip, cx);
                         }
-                        Err(e) => this.capture_failed_for(
-                            purpose,
-                            Outcome::Failure(Key::FeedbackAgentCapture, e),
-                            cx,
-                        ),
+                        Err(e) => {
+                            let transport_failed = is_helper_transport_failure(&e);
+                            this.capture_failed_for(
+                                purpose,
+                                Outcome::Failure(Key::FeedbackAgentCapture, e),
+                                cx,
+                            );
+                            if transport_failed {
+                                this.helper_refresh_pending = false;
+                                this.helper = None;
+                                this.load_devices(cx);
+                            } else {
+                                this.consume_pending_helper_refresh(cx);
+                            }
+                        }
                     }
                     cx.notify();
                 })
@@ -4535,6 +4841,7 @@ impl SetupAssistant {
             self.capture_error = Some(outcome);
         }
         self.sync_passage_language_from_config(cx);
+        self.consume_pending_helper_refresh(cx);
     }
 
     /// Stops the current capture and uses what was recorded.
@@ -4553,6 +4860,7 @@ impl SetupAssistant {
         }
         self.captured_device = c.device;
         self.captured(c.purpose, clip, cx);
+        self.consume_pending_helper_refresh(cx);
         cx.notify();
     }
 
@@ -4561,6 +4869,7 @@ impl SetupAssistant {
         self.capture_generation += 1;
         let discarded = self.discard_capture(cx);
         self.sync_passage_language_from_config(cx);
+        self.consume_pending_helper_refresh(cx);
         if discarded {
             cx.notify();
         }
@@ -4583,6 +4892,7 @@ impl SetupAssistant {
             CapturePurpose::Confirmation => self.submit_recordings(Some(clip), cx),
             CapturePurpose::TryIt => self.run_try(clip, cx),
         }
+        self.consume_pending_helper_refresh(cx);
     }
 
     // ---- Models ----
@@ -5038,19 +5348,29 @@ impl SetupAssistant {
         self.people_revision = self.state.read(cx).people_revision();
         if reset {
             self.me_exists = None;
+            self.me_profile = MeProfileLoad::Loading;
             self.voice_saved = None;
             self.voice_read_failed = false;
             cx.notify();
         }
         let task = cx
             .background_executor()
-            .spawn(async move { read_me_voice_state(&library) });
+            .spawn(async move { read_me_profile_state(&library) });
+        let window = self.window;
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.apply_me_exists_result(generation, result, cx);
-            })
-            .ok();
+            let mut result = Some(task.await);
+            let _ = window.update(cx, |_, window, cx| {
+                if let Some(res) = result.take() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_me_exists_result(generation, res, Some(window), cx);
+                    });
+                }
+            });
+            if let Some(res) = result.take() {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_me_exists_result(generation, res, None, cx);
+                });
+            }
         })
         .detach();
     }
@@ -5058,28 +5378,145 @@ impl SetupAssistant {
     fn apply_me_exists_result(
         &mut self,
         generation: u64,
-        result: broscribe_core::Result<Option<(broscribe_core::PersonId, bool)>>,
+        result: broscribe_core::Result<Option<MeProfileState>>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if self.voice_generation != generation {
             return;
         }
+        self.me_refreshing = false;
         match result {
-            Ok(Some((_, saved))) => {
+            Ok(Some(profile)) => {
                 self.me_exists = Some(true);
-                self.voice_saved = Some(saved);
-                self.voice_read_failed = false;
+                match profile.voice_saved {
+                    Ok(saved) => {
+                        self.voice_saved = Some(saved);
+                        self.voice_read_failed = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!(code = e.code(), "reading Me voiceprints");
+                        self.voice_saved = None;
+                        self.voice_read_failed = true;
+                    }
+                }
+                let name_clean =
+                    self.name.read(cx).value().as_ref() == self.saved_identity.0.as_str();
+                let emails_clean =
+                    self.emails.read(cx).value().as_ref() == self.saved_identity.1.as_str();
+                let next_emails_text = profile.emails.join(", ");
+                let stale_added = self.pending_stale_emails.take();
+                if let Some(explicit_added) = stale_added {
+                    // Reconcile after stale_person: preserve only the user's explicit
+                    // additions on top of People's refreshed addresses, never re-adding
+                    // addresses removed in People, and keep a conflicting name visible.
+                    if let Some(window) = window {
+                        if name_clean && self.saved_identity.0 != profile.name {
+                            let next = profile.name.clone();
+                            self.name
+                                .update(cx, |input, cx| input.set_value(next, window, cx));
+                        }
+                        let mut reconciled = profile.emails.clone();
+                        for addr in explicit_added {
+                            if !reconciled.iter().any(|e| e.eq_ignore_ascii_case(&addr)) {
+                                reconciled.push(addr);
+                            }
+                        }
+                        let reconciled_text = reconciled.join(", ");
+                        self.emails.update(cx, |input, cx| {
+                            input.set_value(reconciled_text, window, cx);
+                        });
+                        self.email_edit_origin = Some(profile.emails.clone());
+                    } else if let Some(prev) = self.me_profile.baseline() {
+                        let mut union = self
+                            .email_edit_origin
+                            .clone()
+                            .unwrap_or_else(|| prev.emails.clone());
+                        for addr in &profile.emails {
+                            if !union.iter().any(|e| e.eq_ignore_ascii_case(addr)) {
+                                union.push(addr.clone());
+                            }
+                        }
+                        self.email_edit_origin = Some(union);
+                    }
+                    self.saved_identity.0 = profile.name.clone();
+                    self.saved_identity.1 = next_emails_text;
+                    self.me_profile = MeProfileLoad::Present(MeIdentityBaseline {
+                        id: profile.id,
+                        name: profile.name,
+                        emails: profile.emails,
+                    });
+                } else {
+                    if let Some(window) = window {
+                        if name_clean {
+                            if self.saved_identity.0 != profile.name {
+                                let next = profile.name.clone();
+                                self.name
+                                    .update(cx, |input, cx| input.set_value(next, window, cx));
+                            }
+                            self.saved_identity.0 = profile.name.clone();
+                        }
+                        if emails_clean {
+                            if self.saved_identity.1 != next_emails_text {
+                                let next = next_emails_text.clone();
+                                self.emails
+                                    .update(cx, |input, cx| input.set_value(next, window, cx));
+                            }
+                            self.saved_identity.1 = next_emails_text;
+                            self.email_edit_origin = None;
+                        }
+                    }
+                    match &mut self.me_profile {
+                        MeProfileLoad::Present(baseline) => {
+                            baseline.id = profile.id;
+                            if name_clean {
+                                baseline.name = profile.name;
+                            }
+                            if emails_clean {
+                                baseline.emails = profile.emails;
+                            }
+                        }
+                        _ => {
+                            if !emails_clean {
+                                let mut origin: Vec<String> = self
+                                    .saved_identity
+                                    .1
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect();
+                                for addr in &profile.emails {
+                                    if !origin.iter().any(|e| e.eq_ignore_ascii_case(addr)) {
+                                        origin.push(addr.clone());
+                                    }
+                                }
+                                self.email_edit_origin = Some(origin);
+                            }
+                            self.me_profile = MeProfileLoad::Present(MeIdentityBaseline {
+                                id: profile.id,
+                                name: profile.name,
+                                emails: profile.emails,
+                            });
+                        }
+                    }
+                }
             }
             Ok(None) => {
                 self.me_exists = Some(false);
                 self.voice_saved = Some(false);
                 self.voice_read_failed = false;
+                self.me_profile = MeProfileLoad::Absent;
+                self.pending_stale_emails = None;
+                self.email_edit_origin = None;
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "checking for Me");
                 self.me_exists = None;
                 self.voice_saved = None;
                 self.voice_read_failed = true;
+                self.me_profile = MeProfileLoad::Unreadable;
+                self.pending_stale_emails = None;
             }
         }
         cx.notify();
@@ -5096,7 +5533,67 @@ impl SetupAssistant {
         self.identity_inputs(cx) != self.saved_identity
     }
 
+    fn begin_stale_person_refresh(&mut self, submitted_added: Vec<String>, cx: &mut Context<Self>) {
+        self.pending_stale_emails = Some(submitted_added);
+        self.me_refreshing = true;
+        self.refresh_me_exists(false, cx);
+    }
+
+    fn identity_submission(
+        &self,
+        full_name: String,
+        full_emails: Vec<String>,
+        cx: &App,
+    ) -> IdentitySubmission {
+        let name_clean = self.name.read(cx).value().as_ref() == self.saved_identity.0.as_str();
+        let emails_clean = self.emails.read(cx).value().as_ref() == self.saved_identity.1.as_str();
+        let edited_name = (!name_clean && !full_name.is_empty()).then(|| full_name.clone());
+        let baseline = self.me_profile.baseline();
+        let added_emails = if emails_clean {
+            Vec::new()
+        } else {
+            let fallback_baseline: Vec<String> = self
+                .saved_identity
+                .1
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let origin_emails = self
+                .email_edit_origin
+                .as_deref()
+                .or_else(|| baseline.map(|b| b.emails.as_slice()))
+                .unwrap_or(&fallback_baseline);
+            full_emails
+                .iter()
+                .filter(|addr| !origin_emails.iter().any(|b| b.eq_ignore_ascii_case(addr)))
+                .cloned()
+                .collect()
+        };
+        let expected_name = edited_name
+            .as_ref()
+            .and_then(|_| baseline.map(|b| b.name.clone()));
+        let expected_emails = (!added_emails.is_empty())
+            .then(|| baseline.map(|b| b.emails.clone()))
+            .flatten();
+        let expected_self_id = baseline.map(|b| b.id.to_string());
+        IdentitySubmission {
+            full_name,
+            full_emails,
+            edited_name,
+            added_emails,
+            expected_name,
+            expected_emails,
+            expected_self_id,
+            profile: self.me_profile.clone(),
+        }
+    }
+
     fn save_me(&mut self, cx: &mut Context<Self>) {
+        if self.me_refreshing {
+            return;
+        }
         let (name, emails) = match self.me_fields(cx) {
             Ok(fields) => fields,
             Err(error) => {
@@ -5106,25 +5603,66 @@ impl SetupAssistant {
             }
         };
         let inputs = self.identity_inputs(cx);
+        let submission = self.identity_submission(name, emails, cx);
+        if matches!(self.me_profile, MeProfileLoad::Present(_))
+            && submission.edited_name.is_none()
+            && submission.added_emails.is_empty()
+        {
+            self.identity_error = None;
+            self.identity_save_error = None;
+            self.saved_identity = inputs;
+            self.refresh_me_exists(false, cx);
+            self.skip(cx);
+            return;
+        }
         self.identity_error = None;
         self.identity_save_error = None;
         self.advancing = true;
         self.advance_generation += 1;
         let generation = self.advance_generation;
-        // The name and emails go on stdin, never in argv.
-        let task = self.state.read(cx).cli().run_with_stdin(
-            args(["setup", "--non-interactive", "--spec-stdin"]),
-            ChildKind::Command,
-            identity_spec(&name, &emails),
-            cx.background_executor(),
+        let needs_baseline = matches!(
+            self.me_profile,
+            MeProfileLoad::Loading | MeProfileLoad::Unreadable
         );
+        let library = self.state.read(cx).library().clone();
+        let cli = self.state.read(cx).cli().clone();
+        let submitted_added = submission.added_emails.clone();
+        let window = self.window;
+        let task = cx.background_executor().spawn(async move {
+            let resolved = if needs_baseline {
+                match read_me_profile_state(&library) {
+                    Ok(Some(profile)) => {
+                        return Err((
+                            Some(profile),
+                            SetupCause::Command(CliError::answered(
+                                "stale_person",
+                                "your profile changed in People while Setup was open; review the updated details and try again",
+                            )),
+                        ));
+                    }
+                    Ok(None) => Some(None),
+                    Err(err) => return Err((None, SetupCause::core(err))),
+                }
+            } else {
+                None
+            };
+            // The name and emails go on stdin, never in argv.
+            let spec = submission.spec_bytes(resolved);
+            cli.run_blocking_stdin(
+                &args(["setup", "--non-interactive", "--spec-stdin"]),
+                ChildKind::Command,
+                spec,
+            )
+            .map_err(|e| (None, SetupCause::Command(e)))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let Ok(reload) = this.update(cx, |this, cx| reload_config(&this.state, cx)) else {
                 return;
             };
             reload.await;
-            this.update(cx, |this, cx| {
+            let mut deferred_profile = None;
+            let _ = this.update(cx, |this, cx| {
                 if this.advance_generation != generation || this.step != Step::Voice {
                     return;
                 }
@@ -5132,18 +5670,48 @@ impl SetupAssistant {
                 match result {
                     Ok(_) => {
                         this.saved_identity = inputs;
+                        this.pending_stale_emails = None;
+                        this.email_edit_origin = None;
+                        this.refresh_me_exists(false, cx);
                         this.skip(cx);
                     }
-                    Err(e) => {
-                        this.identity_save_error = Some(Outcome::Failure(
-                            Key::FeedbackAgentSaveDetails,
-                            SetupCause::Command(e),
-                        ))
+                    Err((loaded_profile, cause)) => {
+                        let is_stale = matches!(
+                            &cause,
+                            SetupCause::Command(e) if e.code == "stale_person"
+                        );
+                        if let Some(profile) = loaded_profile {
+                            this.pending_stale_emails = Some(submitted_added);
+                            deferred_profile = Some((this.voice_generation, profile));
+                        } else if is_stale {
+                            this.begin_stale_person_refresh(submitted_added, cx);
+                        }
+                        this.identity_save_error =
+                            Some(Outcome::Failure(Key::FeedbackAgentSaveDetails, cause));
                     }
                 }
                 cx.notify();
-            })
-            .ok();
+            });
+            if let Some((voice_gen, profile)) = deferred_profile {
+                let mut profile_opt = Some(profile);
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(profile) = profile_opt.take() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_me_exists_result(
+                                voice_gen,
+                                Ok(Some(profile)),
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }
+                });
+                if let Some(profile) = profile_opt.take() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_me_exists_result(voice_gen, Ok(Some(profile)), None, cx);
+                    });
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -5341,6 +5909,10 @@ impl SetupAssistant {
     /// are valid again: they may have been edited while reading. Otherwise
     /// shows the field error and keeps both recordings until it is fixed.
     fn submit_recordings(&mut self, confirmation: Option<Clip>, cx: &mut Context<Self>) {
+        if self.me_refreshing {
+            self.confirmation_clip = confirmation;
+            return;
+        }
         if !self.first_recording_ready() {
             return;
         }
@@ -5371,6 +5943,11 @@ impl SetupAssistant {
         me: (String, Vec<String>),
         cx: &mut Context<Self>,
     ) {
+        if self.me_refreshing {
+            self.passage_clip = Some(passage);
+            self.confirmation_clip = confirmation;
+            return;
+        }
         // A new submission supersedes a running one; its child is killed
         // before the new one can start.
         let previous = self.cancel_voice_job_task(cx);
@@ -5393,6 +5970,11 @@ impl SetupAssistant {
         self.reading_feedback = None;
         self.identity_error = None;
         self.capture_error = None;
+        let submission = self.identity_submission(me.0, me.1, cx);
+        let profile_unknown = matches!(
+            submission.profile,
+            MeProfileLoad::Loading | MeProfileLoad::Unreadable
+        );
         // Recording 1's own device, whatever the picker shows now.
         let device = self.passage_device.clone();
         let prep = async move {
@@ -5413,6 +5995,19 @@ impl SetupAssistant {
             }
             let prepared = library.write(|_| {
                 let before = enrollment_ids(&library)?;
+                let disk_me_id = if profile_unknown {
+                    match read_me_profile_state(&library)? {
+                        Some(_) => {
+                            return Err(broscribe_core::Error::Service {
+                                code: "stale_person",
+                                message: "your profile changed in People while Setup was open; review the updated details and try again".into(),
+                            });
+                        }
+                        None => None,
+                    }
+                } else {
+                    library.self_person()?.map(|p| p.id.to_string())
+                };
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
@@ -5420,21 +6015,32 @@ impl SetupAssistant {
                     config.setup.voice_session = Some(token.clone());
                     Ok(())
                 })?;
-                Ok(Some(before))
+                Ok(Some((before, disk_me_id)))
             });
             match prepared {
                 Ok(None) => {
                     remove_dir(&dir);
                     Err(SetupCause::Label(Key::SetupCanceled))
                 }
-                Ok(Some(before)) => Ok(PreparedVoice {
+                Ok(Some((before, disk_me_id))) => Ok(PreparedVoice {
                     dir,
                     passage: passage_path,
                     confirm: confirmation.is_some().then_some(confirm_path),
                     before,
                     reading: passage,
                     device,
+                    disk_me_id,
                 }),
+                Err(broscribe_core::Error::Service {
+                    code: "stale_person",
+                    message,
+                }) => {
+                    remove_dir(&dir);
+                    Err(SetupCause::Command(CliError::answered(
+                        "stale_person",
+                        message,
+                    )))
+                }
                 Err(e) => {
                     remove_dir(&dir);
                     Err(SetupCause::core(e))
@@ -5463,7 +6069,7 @@ impl SetupAssistant {
             let abandoned_dir = prepared.as_ref().ok().map(|p| p.dir.clone());
             if this
                 .update(cx, |this, cx| {
-                    this.voice_prepared(generation, session, me, prepared, cx)
+                    this.voice_prepared(generation, session, submission, prepared, cx)
                 })
                 .is_err()
                 && let Some(dir) = abandoned_dir
@@ -5479,7 +6085,7 @@ impl SetupAssistant {
         &mut self,
         generation: u64,
         session: String,
-        me: (String, Vec<String>),
+        submission: IdentitySubmission,
         prepared: Result<PreparedVoice, SetupCause>,
         cx: &mut Context<Self>,
     ) {
@@ -5494,11 +6100,19 @@ impl SetupAssistant {
             before,
             reading,
             device,
+            disk_me_id,
         } = match prepared {
             Ok(p) => p,
             Err(e) => {
                 if current {
+                    let is_stale = matches!(
+                        &e,
+                        SetupCause::Command(err) if err.code == "stale_person"
+                    );
                     self.voice_job = None;
+                    if is_stale {
+                        self.begin_stale_person_refresh(submission.added_emails, cx);
+                    }
                     self.voice_outcome = Some(match e {
                         SetupCause::Label(Key::SetupCanceled) => VoiceOutcome::Cancelled,
                         cause => VoiceOutcome::Failed(Key::FeedbackAgentSaveVoice, cause),
@@ -5531,12 +6145,13 @@ impl SetupAssistant {
             // Only a submission with the phrase can come back inconclusive.
             job.reading = confirm.is_some().then_some(reading);
         }
-        // The Name / Email validated at submission, saved or not: the child
-        // upserts Me under its commit lock, so a first enrollment never
-        // fails for lack of it.
-        let (name, emails) = me;
+        // The Name / Email validated at submission, saved or not: for first
+        // enrollment the child receives the full identity with an absence fence;
+        // for an existing Me untouched fields are omitted and edits carry their
+        // baseline + self-ID fence.
         let a = voice_args(&passage, confirm.as_deref(), &session, device);
-        let spec = identity_spec(&name, &emails);
+        let submitted_added = submission.added_emails.clone();
+        let spec = submission.spec_bytes(Some(disk_me_id.as_deref()));
         let (over, ended) = run_end();
         let job = self.voice_job.as_mut().expect("prepared voice job");
         job.ended = Some(ended);
@@ -5550,8 +6165,10 @@ impl SetupAssistant {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| this.voice_done(generation, result, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.voice_done(generation, submitted_added, result, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -5559,6 +6176,7 @@ impl SetupAssistant {
     fn voice_done(
         &mut self,
         generation: u64,
+        submitted_added: Vec<String>,
         result: std::result::Result<Value, CliError>,
         cx: &mut Context<Self>,
     ) {
@@ -5591,9 +6209,16 @@ impl SetupAssistant {
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
             self.state.update(cx, crate::state::AppState::kick_jobs);
             self.saved_identity = self.identity_inputs(cx);
+            self.pending_stale_emails = None;
+            self.email_edit_origin = None;
             let task = mark_step(&self.state, Step::Voice.id(), cx);
             self.report(task, cx);
             self.load_me_exists(cx);
+        } else if matches!(
+            &outcome,
+            VoiceOutcome::Failed(_, SetupCause::Command(e)) if e.code == "stale_person"
+        ) {
+            self.begin_stale_person_refresh(submitted_added, cx);
         }
         self.voice_outcome = Some(outcome);
         self.sync_passage_language_from_config(cx);
@@ -6193,11 +6818,14 @@ impl SetupAssistant {
                                     && missing.into_iter().all(setup_can_download))
                         }))));
         model_can_continue
-            && (self.step != Step::Permissions || self.recording_access_can_continue(cx))
+            && (self.step != Step::Permissions
+                || (self.recording_access_can_continue(cx) && self.capture.is_none()))
             && !self.saving()
             && !self.preferred_languages_saving
+            && !(self.step == Step::Voice && self.me_refreshing)
             && !(self.step == Step::AudioCheck
                 && (self.model_action_busy(cx) || self.audio_checking))
+            && !(self.step == Step::Storage && self.retention.is_in_progress())
     }
 
     fn activate_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6205,7 +6833,23 @@ impl SetupAssistant {
             return;
         }
         self.continue_focus.focus(window, cx);
-        if self.skip_primary(cx) || self.has_unsaved_capture() {
+        if self.step == Step::Permissions {
+            self.continue_step(cx);
+        } else if self.step == Step::Storage {
+            if self.retention.days_to_save(cx).is_some() {
+                self.save_retention_days(window, cx);
+                return;
+            }
+            if self.retention.is_in_progress()
+                || matches!(
+                    self.legacy_outcome,
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                )
+            {
+                return;
+            }
+            self.continue_step(cx);
+        } else if self.skip_primary(cx) || self.has_unsaved_capture() {
             self.request_departure(Departure::Step(self.step.next()), window, cx);
         } else if self.step.completed(self.state.read(cx).config())
             && self.step == Step::AudioCheck
@@ -11155,7 +11799,7 @@ mod tests {
                 submit_with_phrase(this, window, cx);
                 let generation = this.voice_job.as_ref().unwrap().generation;
                 this.cancel_voice(cx);
-                this.voice_done(generation, Ok(unconfirmed_reply()), cx);
+                this.voice_done(generation, Vec::new(), Ok(unconfirmed_reply()), cx);
                 dropped(this);
             })
             .unwrap();
@@ -11192,7 +11836,7 @@ mod tests {
                     ended: None,
                     reading: None,
                 });
-                this.voice_done(generation, Ok(unconfirmed_reply()), cx);
+                this.voice_done(generation, Vec::new(), Ok(unconfirmed_reply()), cx);
                 assert_eq!(this.voice_outcome, Some(VoiceOutcome::Incomplete));
                 dropped(this);
                 assert_eq!(this.voice_stage(), VoiceStage::Start);
@@ -12075,7 +12719,11 @@ mod tests {
             let sent: Value = serde_json::from_slice(&std::fs::read(spec).unwrap()).unwrap();
             assert_eq!(
                 sent,
-                serde_json::json!({"name":"Ari Example","emails":["ari@example.org"]})
+                serde_json::json!({
+                    "name": "Ari Example",
+                    "emails": ["ari@example.org"],
+                    "expected_absent": true,
+                })
             );
             let argv = std::fs::read_to_string(args_path).unwrap();
             assert!(argv.contains("--spec-stdin"));
@@ -15233,7 +15881,7 @@ mod tests {
         // Out-of-order generation reply is ignored.
         view.update(visual, |this, cx| {
             let stale_gen = this.voice_generation.wrapping_sub(1);
-            this.apply_me_exists_result(stale_gen, Ok(None), cx);
+            this.apply_me_exists_result(stale_gen, Ok(None), None, cx);
             assert_eq!(this.voice_saved, Some(true));
         });
 
@@ -15265,6 +15913,990 @@ mod tests {
                 tree.read(tree.find("setup-ready-voice")).1,
                 i18n::t_in(Locale::EnUs, Key::SetupFrameVoiceSaved)
             );
+        });
+    }
+
+    #[gpui::test]
+    fn re_enrollment_seeds_clean_fields_from_self_person_and_fences_conflicting_edits(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::Person;
+
+        let dir = tempfile::tempdir().unwrap();
+        type SpecRecord = (Vec<String>, Value);
+        let seen_specs: Arc<Mutex<Vec<SpecRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_specs);
+        let mut config = Config::default();
+        config.setup.name = Some("Old Setup Name".into());
+        config.setup.emails = vec!["old@example.org".into()];
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let mut me = Person::new(lib.new_person_id(), "People Renamed");
+        me.is_self = true;
+        me.emails = vec!["new@example.org".into()];
+        lib.write(|tx| tx.save_person(&me)).unwrap();
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, config, lib.clone(), move |req, _| {
+                    let args: Vec<String> = req
+                        .args
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    if args.iter().any(|a| a == "--spec-stdin") {
+                        let parsed: Value = serde_json::from_slice(req.stdin.unwrap_or_default())
+                            .unwrap_or(Value::Null);
+                        seen_bg.lock().unwrap().push((args.clone(), parsed));
+                        if args.iter().any(|a| a == "voice") {
+                            return Ok(serde_json::json!({
+                                "committed": true,
+                                "person_id": "p-me",
+                                "model": "synthetic",
+                                "voiceprints": 3,
+                                "checks": { "warnings": [] }
+                            }));
+                        }
+                        return Ok(serde_json::json!({}));
+                    }
+                    if args.iter().any(|a| a == "--show-passage") {
+                        return Ok(serde_json::json!({
+                            "lang": "en",
+                            "passage": "Synthetic passage",
+                            "confirmation_phrase": "Synthetic phrase"
+                        }));
+                    }
+                    Ok(serde_json::json!({}))
+                }),
+                cx,
+            )
+        });
+        cx.update(crate::ui::theme::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        // Clean fields must show the current self person from People, not stale config.setup.
+        window
+            .read_with(visual, |this, cx| {
+                assert_eq!(this.name.read(cx).value().as_ref(), "People Renamed");
+                assert_eq!(this.emails.read(cx).value().as_ref(), "new@example.org");
+                assert!(!this.identity_dirty(cx));
+            })
+            .unwrap();
+
+        // Redoing voice reading without touching Name/Emails omits untouched fields.
+        let clip = Clip {
+            samples: vec![0.1; 16_000 * 12],
+            sample_rate: 16_000,
+            clipped: 0,
+        };
+        window
+            .update(visual, |this, _, cx| {
+                this.submit_voice(
+                    clip.clone(),
+                    None,
+                    ("People Renamed".into(), vec!["new@example.org".into()]),
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (args, spec) = specs.last().expect("voice spec sent");
+            assert!(args.iter().any(|a| a == "voice"));
+            assert!(
+                spec.get("name").is_none(),
+                "untouched name must be omitted: {spec}"
+            );
+            assert_eq!(
+                spec["emails"],
+                serde_json::json!([]),
+                "untouched emails must be omitted: {spec}"
+            );
+            assert!(spec.get("expected_name").is_none());
+            assert!(spec.get("expected_emails").is_none());
+            assert_eq!(spec["expected_self_id"], serde_json::json!(me.id.as_str()));
+        }
+
+        // Adding a new email without touching Name sends only the addition + expected_emails + expected_self_id.
+        window
+            .update(visual, |this, window, cx| {
+                this.emails.update(cx, |input, cx| {
+                    input.set_value("new@example.org, work@example.org", window, cx)
+                });
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (_, spec) = specs.last().expect("save_me spec sent");
+            assert!(
+                spec.get("name").is_none(),
+                "clean name must stay omitted: {spec}"
+            );
+            assert_eq!(spec["emails"], serde_json::json!(["work@example.org"]));
+            assert_eq!(
+                spec["expected_emails"],
+                serde_json::json!(["new@example.org"])
+            );
+            assert_eq!(spec["expected_self_id"], serde_json::json!(me.id.as_str()));
+        }
+
+        // Editing Name sends expected_name so a concurrent People rename is fenced at commit.
+        window
+            .update(visual, |this, window, cx| {
+                this.go_to(Step::Voice, cx);
+                this.name
+                    .update(cx, |input, cx| input.set_value("Setup Edited", window, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |this, _, cx| {
+                // Dirty name survives a People refresh while clean emails refresh.
+                let mut edited = lib.self_person().unwrap().unwrap();
+                edited.name = "Concurrent People Name".into();
+                edited.emails = vec!["concurrent@example.org".into()];
+                lib.write(|tx| tx.save_person(&edited)).unwrap();
+                this.refresh_me_exists(false, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, cx| {
+                assert_eq!(this.name.read(cx).value().as_ref(), "Setup Edited");
+                assert_eq!(
+                    this.emails.read(cx).value().as_ref(),
+                    "concurrent@example.org"
+                );
+            })
+            .unwrap();
+        window
+            .update(visual, |this, _, cx| this.save_me(cx))
+            .unwrap();
+        visual.run_until_parked();
+        {
+            let specs = seen_specs.lock().unwrap();
+            let (_, spec) = specs.last().expect("fenced name spec sent");
+            assert_eq!(spec["name"], serde_json::json!("Setup Edited"));
+            assert_eq!(spec["expected_name"], serde_json::json!("People Renamed"));
+            assert_eq!(spec["emails"], serde_json::json!([]));
+        }
+
+        // First enrollment (no Me person exists) sends the full identity without expected_* fences.
+        let dir2 = tempfile::tempdir().unwrap();
+        let first_specs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let first_bg = Arc::clone(&first_specs);
+        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let lib2 = Library::open(dir2.path().join("lib")).unwrap();
+        let state2 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths2,
+                    Config::default(),
+                    lib2,
+                    move |req, _| {
+                        if req.args.iter().any(|a| a == "--spec-stdin") {
+                            first_bg.lock().unwrap().push(
+                                serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap(),
+                            );
+                            return Ok(serde_json::json!({
+                                "committed": true,
+                                "person_id": "p-new",
+                                "model": "synthetic",
+                                "voiceprints": 3,
+                                "checks": { "warnings": [] }
+                            }));
+                        }
+                        Ok(serde_json::json!({}))
+                    },
+                ),
+                cx,
+            )
+        });
+        let window2 = cx
+            .add_window(|window, cx| SetupAssistant::new(state2.clone(), fake_deps(), window, cx));
+        let visual2 = &mut gpui::VisualTestContext::from_window(window2.into(), cx);
+        window2
+            .update(visual2, |this, window, cx| {
+                this.go_to(Step::Voice, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+                this.name
+                    .update(cx, |i, cx| i.set_value("First User", window, cx));
+                this.emails
+                    .update(cx, |i, cx| i.set_value("first@example.org", window, cx));
+            })
+            .unwrap();
+        visual2.run_until_parked();
+        window2
+            .update(visual2, |this, _, cx| {
+                this.submit_voice(
+                    clip,
+                    None,
+                    ("First User".into(), vec!["first@example.org".into()]),
+                    cx,
+                );
+            })
+            .unwrap();
+        visual2.run_until_parked();
+        let sent = first_specs.lock().unwrap();
+        let spec = sent.last().expect("first enrollment spec");
+        assert_eq!(spec["name"], serde_json::json!("First User"));
+        assert_eq!(spec["emails"], serde_json::json!(["first@example.org"]));
+        assert_eq!(spec["expected_absent"], serde_json::json!(true));
+        assert!(spec.get("expected_name").is_none());
+        assert!(spec.get("expected_emails").is_none());
+    }
+
+    #[gpui::test]
+    fn me_baseline_handles_corrupt_voiceprints_delayed_read_and_stale_person_retry(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::Person;
+
+        // Part 1: Readable Me with corrupt voiceprints.json still populates clean fields
+        // and fences edits with expected_self_id (never treated as missing Me).
+        let dir = tempfile::tempdir().unwrap();
+        let sent_specs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_bg = Arc::clone(&sent_specs);
+        let mut config = Config::default();
+        config.setup.name = Some("Stale Config Name".into());
+        config.setup.emails = vec!["stale@example.org".into()];
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let mut me = Person::new(lib.new_person_id(), "People Current");
+        me.is_self = true;
+        me.emails = vec!["a@example.org".into()];
+        lib.write(|tx| tx.save_person(&me)).unwrap();
+        std::fs::write(lib.person_dir(&me.id).join("voiceprints.json"), b"{corrupt").unwrap();
+
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, config, lib.clone(), move |req, _| {
+                    if req.args.iter().any(|a| a == "--spec-stdin") {
+                        sent_bg
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap());
+                    }
+                    Ok(serde_json::json!({}))
+                }),
+                cx,
+            )
+        });
+        cx.update(crate::ui::theme::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, cx| {
+                assert!(this.voice_read_failed, "voiceprint read failed");
+                assert_eq!(this.me_exists, Some(true), "readable Me must not be hidden");
+                assert_eq!(this.name.read(cx).value().as_ref(), "People Current");
+                assert_eq!(this.emails.read(cx).value().as_ref(), "a@example.org");
+            })
+            .unwrap();
+
+        // Part 2: Delayed initial read (me_profile == Loading) refuses to send an unfenced
+        // full identity from stale config when Me already exists on disk.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cli_calls = Arc::new(AtomicUsize::new(0));
+        let cli_bg = Arc::clone(&cli_calls);
+        let mut config2 = Config::default();
+        config2.setup.name = Some("Stale Config Name".into());
+        config2.setup.emails = vec!["stale@example.org".into()];
+        let paths2 = resolve_paths(&FakePaths::new(dir2.path())).unwrap();
+        let lib2 = Library::open(dir2.path().join("lib")).unwrap();
+        let mut me2 = Person::new(lib2.new_person_id(), "People Authoritative");
+        me2.is_self = true;
+        me2.emails = vec!["auth@example.org".into()];
+        lib2.write(|tx| tx.save_person(&me2)).unwrap();
+        let state2 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths2, config2, lib2.clone(), move |_, _| {
+                    cli_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({}))
+                }),
+                cx,
+            )
+        });
+        let window2 = cx
+            .add_window(|window, cx| SetupAssistant::new(state2.clone(), fake_deps(), window, cx));
+        let visual2 = &mut gpui::VisualTestContext::from_window(window2.into(), cx);
+        window2
+            .update(visual2, |this, window, cx| {
+                this.step = Step::Voice;
+                this.me_profile = MeProfileLoad::Loading;
+                this.me_exists = None;
+                this.emails.update(cx, |i, cx| {
+                    i.set_value("stale@example.org, extra@example.org", window, cx)
+                });
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual2.run_until_parked();
+        assert_eq!(
+            cli_calls.load(Ordering::SeqCst),
+            0,
+            "save_me must not send an unfenced identity while baseline was Loading and Me exists"
+        );
+        window2
+            .read_with(visual2, |this, cx| {
+                assert_eq!(this.name.read(cx).value().as_ref(), "People Authoritative");
+                assert!(this.identity_save_error.is_some());
+            })
+            .unwrap();
+
+        // Part 3: End-to-end stale_person retry after People removes address A:
+        // start [A], edit Setup to [A, B], remove A in People -> stale_person -> refresh
+        // reconciles to [B] -> retry persists ONLY [B] (never re-adding A).
+        let dir3 = tempfile::tempdir().unwrap();
+        let paths3 = resolve_paths(&FakePaths::new(dir3.path())).unwrap();
+        let lib3 = Library::open(dir3.path().join("lib")).unwrap();
+        let mut me3 = Person::new(lib3.new_person_id(), "Alex");
+        me3.is_self = true;
+        me3.emails = vec!["a@example.org".into()];
+        lib3.write(|tx| tx.save_person(&me3)).unwrap();
+        let lib3_cli = lib3.clone();
+        let state3 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths3,
+                    Config::default(),
+                    lib3.clone(),
+                    move |req, _| {
+                        if req.args.iter().any(|a| a == "--spec-stdin") {
+                            let spec: Value =
+                                serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap();
+                            let expected_id = spec["expected_self_id"].as_str();
+                            let expected_emails: Option<Vec<String>> =
+                                spec["expected_emails"].as_array().map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                });
+                            let add_emails: Vec<String> = spec["emails"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let res = lib3_cli.write(|tx| {
+                                let mut current = tx.library().self_person()?.unwrap();
+                                if let Some(id) = expected_id
+                                    && current.id.as_str() != id
+                                {
+                                    return Err(broscribe_core::Error::Service {
+                                        code: "stale_person",
+                                        message: "profile changed".into(),
+                                    });
+                                }
+                                if let Some(exp) = &expected_emails
+                                    && current.emails != *exp
+                                {
+                                    return Err(broscribe_core::Error::Service {
+                                        code: "stale_person",
+                                        message: "profile changed".into(),
+                                    });
+                                }
+                                for addr in &add_emails {
+                                    if !current.emails.iter().any(|e| e.eq_ignore_ascii_case(addr))
+                                    {
+                                        current.emails.push(addr.clone());
+                                    }
+                                }
+                                tx.save_person(&current)
+                            });
+                            return match res {
+                                Ok(()) => Ok(serde_json::json!({})),
+                                Err(err) => Err(CliError::answered(err.code(), err.to_string())),
+                            };
+                        }
+                        Ok(serde_json::json!({}))
+                    },
+                ),
+                cx,
+            )
+        });
+        let window3 = cx
+            .add_window(|window, cx| SetupAssistant::new(state3.clone(), fake_deps(), window, cx));
+        let visual3 = &mut gpui::VisualTestContext::from_window(window3.into(), cx);
+        window3
+            .update(visual3, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+            })
+            .unwrap();
+        visual3.run_until_parked();
+        window3
+            .update(visual3, |this, window, cx| {
+                assert_eq!(this.emails.read(cx).value().as_ref(), "a@example.org");
+                this.emails.update(cx, |i, cx| {
+                    i.set_value("a@example.org, b@example.org", window, cx)
+                });
+                // People removes a@example.org concurrently.
+                let mut edited = lib3.self_person().unwrap().unwrap();
+                edited.emails.clear();
+                lib3.write(|tx| tx.save_person(&edited)).unwrap();
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual3.run_until_parked();
+        window3
+            .read_with(visual3, |this, cx| {
+                assert!(this.identity_save_error.is_some());
+                assert!(!this.me_refreshing);
+                assert_eq!(
+                    this.emails.read(cx).value().as_ref(),
+                    "b@example.org",
+                    "refresh after stale_person must drop People-removed A and keep explicit addition B"
+                );
+            })
+            .unwrap();
+        // Retry now succeeds and persists ONLY [b@example.org].
+        window3
+            .update(visual3, |this, _, cx| {
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual3.run_until_parked();
+        assert_eq!(
+            lib3.self_person().unwrap().unwrap().emails,
+            vec!["b@example.org".to_owned()]
+        );
+
+        // Part 4: First-enrollment race — Me is absent when Setup prepares submission
+        // (`expected_absent: true`), then Me is created concurrently before commit ->
+        // CLI returns `stale_person`, Setup refreshes and does not overwrite the new Me.
+        let dir4 = tempfile::tempdir().unwrap();
+        let paths4 = resolve_paths(&FakePaths::new(dir4.path())).unwrap();
+        let lib4 = Library::open(dir4.path().join("lib")).unwrap();
+        let lib4_cli = lib4.clone();
+        let seen_absent_fence = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen_absent_fence);
+        let state4 = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    paths4,
+                    Config::default(),
+                    lib4.clone(),
+                    move |req, _| {
+                        if req.args.iter().any(|a| a == "--spec-stdin") {
+                            let spec: Value =
+                                serde_json::from_slice(req.stdin.unwrap_or_default()).unwrap();
+                            if spec["expected_absent"].as_bool() == Some(true) {
+                                seen_bg.fetch_add(1, Ordering::SeqCst);
+                                if lib4_cli.self_person().unwrap().is_some() {
+                                    return Err(CliError::answered(
+                                        "stale_person",
+                                        "profile already exists",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(serde_json::json!({}))
+                    },
+                ),
+                cx,
+            )
+        });
+        let window4 = cx
+            .add_window(|window, cx| SetupAssistant::new(state4.clone(), fake_deps(), window, cx));
+        let visual4 = &mut gpui::VisualTestContext::from_window(window4.into(), cx);
+        window4
+            .update(visual4, |this, _, cx| {
+                this.go_to(Step::Voice, cx);
+            })
+            .unwrap();
+        visual4.run_until_parked();
+        window4
+            .update(visual4, |this, window, cx| {
+                assert_eq!(this.me_exists, Some(false));
+                this.name
+                    .update(cx, |i, cx| i.set_value("New Setup Name", window, cx));
+                // Another window creates Me before Setup commits.
+                let mut created = Person::new(lib4.new_person_id(), "People Created");
+                created.is_self = true;
+                created.emails = vec!["created@example.org".into()];
+                lib4.write(|tx| tx.save_person(&created)).unwrap();
+                this.save_me(cx);
+            })
+            .unwrap();
+        visual4.run_until_parked();
+        assert_eq!(seen_absent_fence.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            lib4.self_person().unwrap().unwrap().name,
+            "People Created",
+            "concurrently created Me must not be overwritten"
+        );
+        window4
+            .read_with(visual4, |this, cx| {
+                assert!(this.identity_save_error.is_some());
+                assert_eq!(this.me_exists, Some(true));
+                assert_eq!(this.emails.read(cx).value().as_ref(), "created@example.org");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn load_devices_reprobes_helper_route_on_audio_check_voice_and_try_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let route = Arc::new(Mutex::new(Ok(HelperRoute::Stopped)));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe_fn: HelperRouteProbe = Arc::new({
+            let route = Arc::clone(&route);
+            let probes = Arc::clone(&probes);
+            move |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                route.lock().unwrap().clone()
+            }
+        });
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.helper_route_probe = Some(probe_fn);
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+        // Welcome preserves its cached route (does not re-probe when already cached).
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Welcome;
+                this.helper = Some(Ok(HelperRoute::Native));
+                let before = probes.load(Ordering::SeqCst);
+                this.load_devices(cx);
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Native)));
+                assert_eq!(probes.load(Ordering::SeqCst), before);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        // On AudioCheck, Voice, and TryIt, load_devices re-probes even when self.helper is cached.
+        for step in [Step::AudioCheck, Step::Voice, Step::TryIt] {
+            *route.lock().unwrap() = Ok(HelperRoute::Running);
+            window
+                .update(visual, |this, _, cx| {
+                    this.step = step;
+                    this.helper = Some(Ok(HelperRoute::Stopped));
+                    this.load_devices(cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            window
+                .read_with(visual, |this, _| {
+                    assert_eq!(this.helper, Some(Ok(HelperRoute::Running)), "{step:?}");
+                })
+                .unwrap();
+        }
+
+        // Recovery in start_audio_check clears stale Stopped route and re-probes Running.
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::AudioCheck;
+                this.helper = Some(Ok(HelperRoute::Stopped));
+                this.start_audio_check(cx);
+                assert!(this.helper.is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // Recovery in start_capture clears stale Stopped route and re-probes Running.
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                installed_voice_models(this, cx);
+                this.helper = Some(Ok(HelperRoute::Stopped));
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(this.helper.is_none());
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // DaemonEvent::Disconnected invalidates cached Running route and re-probes Stopped,
+        // then DaemonEvent::Received(Event::State) re-probes Running, while SetupLevels never re-probes.
+        *route.lock().unwrap() = Ok(HelperRoute::Stopped);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.helper_event(&DaemonEvent::Disconnected, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Stopped)));
+            })
+            .unwrap();
+
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        let state_event = DaemonEvent::Received(broscribe_ipc::Event::State(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "pid": 1,
+                "version": "0.6.0",
+                "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": dir.path().join("lib"),
+                "recording": null,
+                "preview": { "state": "off" },
+                "stopped": [],
+                "saved": [],
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "index": { "state": "current" },
+                "install": null,
+                "journal_issues": [],
+                "pending_notifications": []
+            }))
+            .unwrap(),
+        )));
+        window
+            .update(visual, |this, _, cx| {
+                this.helper_event(&state_event, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+
+        // Meter events (SetupLevels) do NOT re-probe.
+        let before_meter = probes.load(Ordering::SeqCst);
+        let levels = DaemonEvent::Received(broscribe_ipc::Event::SetupLevels {
+            session: None,
+            me: broscribe_ipc::SetupLevel {
+                peak_dbfs: -20.0,
+                rms_dbfs: -26.0,
+            },
+            others: None,
+        });
+        window
+            .update(visual, |this, _, cx| {
+                this.helper_event(&levels, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), before_meter);
+
+        // Window activation re-probes on Voice/TryIt/AudioCheck when idle,
+        // but does NOT disrupt an in-progress native capture.
+        *route.lock().unwrap() = Ok(HelperRoute::Stopped);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Stopped)));
+            })
+            .unwrap();
+
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Voice;
+                installed_voice_models(this, cx);
+                this.helper = Some(Ok(HelperRoute::Native));
+                this.start_capture(CapturePurpose::Passage, cx);
+                assert!(this.capture.is_some());
+            })
+            .unwrap();
+        let before_active = probes.load(Ordering::SeqCst);
+        *route.lock().unwrap() = Ok(HelperRoute::Running);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert_eq!(probes.load(Ordering::SeqCst), before_active);
+        // Event::State arriving mid-capture does NOT disrupt the running capture,
+        // and runs its deferred route refresh once capture settles.
+        window
+            .update(visual, |this, _, cx| {
+                this.helper_event(&state_event, cx);
+                assert!(this.helper_refresh_pending);
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Native)));
+                assert_eq!(probes.load(Ordering::SeqCst), before_active);
+                this.cancel_capture(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, _| {
+                assert!(!this.helper_refresh_pending);
+                assert_eq!(this.helper, Some(Ok(HelperRoute::Running)));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn permissions_primary_action_is_disabled_during_mic_check_and_resumes_after(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let requested: Arc<Mutex<Vec<Option<&'static str>>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_bg = Arc::clone(&requested);
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |perm| {
+                req_bg.lock().unwrap().push(perm);
+                let reply = if perm == Some("system_audio") {
+                    serde_json::json!({ "microphone": "granted", "system_audio": "granted" })
+                } else {
+                    serde_json::json!({ "microphone": "granted", "system_audio": "not_determined" })
+                };
+                Box::pin(futures::future::ready(Ok(reply)))
+            }));
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Permissions;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.permissions = Some(Ok(serde_json::json!({
+                    "microphone": "granted",
+                    "system_audio": "not_determined"
+                })));
+                // Start a helper-backed MicCheck capture while System Audio is still pending.
+                this.capture = Some(ActiveCapture::new(
+                    1,
+                    CapturePurpose::MicCheck,
+                    Some("helper-mic-check".into()),
+                    None,
+                ));
+                assert!(
+                    !this.primary_enabled(cx),
+                    "Permissions primary must be disabled while MicCheck is active"
+                );
+                assert!(
+                    !this.back_disabled(),
+                    "Back must never be trapped during MicCheck"
+                );
+                assert_eq!(
+                    this.next_permission(cx),
+                    Some(RecordingPermission::SystemAudio)
+                );
+            })
+            .unwrap();
+
+        // Neither Enter / footer primary activation nor button click departs or races permissions.
+        window
+            .update(visual, |this, window, cx| {
+                this.activate_footer_primary(window, cx);
+                this.activate_primary(window, cx);
+                assert!(this.discard.is_none());
+                assert!(this.capture.is_some());
+                assert_eq!(this.step, Step::Permissions);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "no permission request may race an active MicCheck capture"
+        );
+
+        // Once MicCheck finishes, primary re-enables and requests System Audio normally.
+        window
+            .update(visual, |this, window, cx| {
+                this.capture = None;
+                assert!(this.primary_enabled(cx));
+                this.activate_footer_primary(window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            *requested.lock().unwrap(),
+            vec![Some("system_audio")],
+            "primary action must request the advertised next permission once MicCheck ends"
+        );
+        window
+            .read_with(visual, |this, _| {
+                assert_eq!(this.step, Step::Permissions);
+                assert_eq!(this.permission_state("system_audio"), Some("granted"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn passive_permission_refresh_is_skipped_while_permission_prompt_is_pending(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(cx, dir.path());
+        cx.update(crate::ui::theme::init);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let window = cx.add_window(|window, cx| {
+            let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
+            view.permissions_reader = Some(Arc::new(move |perm| {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                if perm.is_some() {
+                    let rx = rx.lock().unwrap().take().expect("one prompt");
+                    Box::pin(async move { rx.await.unwrap() })
+                } else {
+                    Box::pin(futures::future::ready(Ok(serde_json::json!({
+                        "microphone": "not_determined",
+                        "system_audio": "not_determined"
+                    }))))
+                }
+            }));
+            view
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |this, _, cx| {
+                this.step = Step::Permissions;
+                this.helper = Some(Ok(HelperRoute::Running));
+                this.refresh_permissions(Some("microphone"), cx);
+                assert!(this.permission_request_pending);
+                let gen_after_prompt = this.permissions_generation;
+                // A passive refresh (as fired when install_helper / start_helper finishes)
+                // must return early without bumping permissions_generation.
+                this.refresh_permissions(None, cx);
+                assert_eq!(this.permissions_generation, gen_after_prompt);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tx.send(Ok(serde_json::json!({
+            "microphone": "granted",
+            "system_audio": "granted"
+        })))
+        .unwrap();
+        visual.run_until_parked();
+        window
+            .read_with(visual, |this, cx| {
+                assert!(!this.permission_request_pending);
+                assert_eq!(this.permission_state("microphone"), Some("granted"));
+                assert!(this.recording_access_can_continue(cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn storage_continue_holds_for_pending_retention_check_and_invalid_days(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        let mut init =
+            crate::test_support::app_init_fake(paths, Config::default(), library, move |req, _| {
+                if req.joined().contains("retention apply --dry-run") {
+                    let policy = req
+                        .args
+                        .last()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "dry_run": true,
+                        "policy": policy,
+                        "recordings": 2,
+                        "bytes": 1024,
+                        "kept_for_live_jobs": 0,
+                        "kept_for_live_jobs_bytes": 0,
+                        "enrollment_files_removed": 0,
+                        "unreadable": 0,
+                        "unreadable_people": 0
+                    }))
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            });
+        let gate = Arc::clone(&rx);
+        init.cli = init.cli.with_test_gate(move |args| {
+            if args.iter().any(|a| a == "--dry-run") {
+                gate.lock().unwrap().take()
+            } else {
+                None
+            }
+        });
+        let state = cx.new(|cx| AppState::new(init, cx));
+        cx.update(crate::ui::theme::init);
+        let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<SetupAssistant>>>> =
+            Default::default();
+        let slot = view_slot.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow().as_ref().unwrap().clone();
+        visual.update(|_, cx| {
+            view.update(cx, |this, cx| this.go_to(Step::Storage, cx));
+        });
+        visual.run_until_parked();
+
+        // 1. Typing invalid days and clicking Continue keeps Storage open with visible error.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.retention_days
+                    .update(cx, |input, cx| input.set_value("0", window, cx));
+                this.activate_primary(window, cx);
+                assert_eq!(this.step, Step::Storage);
+                assert_eq!(
+                    this.legacy_outcome,
+                    Some(Outcome::Invalid(Key::SettingsStorageRetentionDaysInvalid))
+                );
+                assert!(!this.back_disabled(), "Back must never be trapped");
+            });
+        });
+
+        // 2. Typing valid stricter days and clicking Continue starts the dry run and disables Continue.
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.retention_days
+                    .update(cx, |input, cx| input.set_value("14", window, cx));
+                this.activate_primary(window, cx);
+                assert_eq!(this.step, Step::Storage);
+                assert!(this.retention.is_in_progress());
+                assert!(!this.primary_enabled(cx));
+                assert!(!this.back_disabled(), "Back stays enabled during check");
+            });
+        });
+
+        // Complete the delayed dry run: confirmation dialog opens and Continue stays held.
+        tx.send(()).unwrap();
+        visual.run_until_parked();
+        view.read_with(visual, |this, cx| {
+            assert_eq!(this.step, Step::Storage);
+            assert!(this.retention.is_in_progress());
+            assert!(!this.primary_enabled(cx));
         });
     }
 }
