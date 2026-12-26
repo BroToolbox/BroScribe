@@ -284,6 +284,12 @@ impl DeferredSearch {
 pub struct WorkerSummary {
     pub done: usize,
     pub failed: usize,
+    /// Failures among the job IDs explicitly requested of [`work_jobs`] (or
+    /// [`work_job`]), excluding discovered manifest siblings. `broscribe-worker
+    /// run-one` checks this for its process exit status so a sibling failure
+    /// does not make the daemon reconcile a deferred target job as crashed.
+    #[serde(skip)]
+    pub requested_failed: usize,
     /// Jobs another process took before this one could.
     pub busy: usize,
     /// Meetings completed by import, final recording or reprocess jobs
@@ -292,7 +298,7 @@ pub struct WorkerSummary {
     #[serde(skip)]
     pub(crate) search: Vec<DeferredSearch>,
     #[serde(skip)]
-    retention: Vec<RetentionTarget>,
+    pub(crate) retention: Vec<RetentionTarget>,
     /// Meetings whose confirmation jobs completed successfully.
     pub named: Vec<MeetingId>,
     /// Meetings whose identities a reidentify job changed (or repaired);
@@ -623,6 +629,7 @@ pub fn work_queue(
             &job,
             &mut models,
             &mut tried,
+            None,
             false,
             emit,
             &mut summary,
@@ -673,9 +680,10 @@ pub fn work_jobs(
     let queue = Queue::open(env.lib.root())?;
     let mut models = WorkerModels::default();
     let mut summary = WorkerSummary::default();
+    let requested: HashSet<JobId> = ids.iter().cloned().collect();
     let mut swept = false;
     for (n, id) in ids.iter().enumerate() {
-        if n > 0 && (summary.failed > 0 || stop()) {
+        if n > 0 && (summary.requested_failed > 0 || stop()) {
             break;
         }
         let job = match queue.get(id) {
@@ -701,6 +709,7 @@ pub fn work_jobs(
             &job,
             &mut models,
             &mut HashSet::from([job.id.clone()]),
+            Some(&requested),
             n > 0,
             emit,
             &mut summary,
@@ -791,6 +800,7 @@ fn dispatch(
     job: &Job,
     models: &mut WorkerModels,
     tried: &mut HashSet<JobId>,
+    requested: Option<&HashSet<JobId>>,
     later: bool,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
@@ -800,7 +810,7 @@ fn dispatch(
     }
     if job.kind == MANIFEST_KIND {
         manifest_jobs(
-            env, provider, opts, models, queue, job, tried, emit, summary,
+            env, provider, opts, models, queue, job, tried, requested, emit, summary,
         );
         return;
     }
@@ -868,13 +878,14 @@ fn dispatch(
             summary.refreshed.push(id);
         }
     }
-    report(queue, job, result, emit, summary);
+    report(queue, job, result, requested, emit, summary);
 }
 
 fn report(
     queue: &Queue,
     job: &Job,
     result: Result<Outcome>,
+    requested: Option<&HashSet<JobId>>,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
@@ -899,6 +910,9 @@ fn report(
         }
         Err(e) => {
             summary.failed += 1;
+            if requested.is_none_or(|ids| ids.contains(&job.id)) {
+                summary.requested_failed += 1;
+            }
             let mut event = WorkerEvent::job(
                 WorkerEventKind::JobFailed,
                 job,
@@ -1572,6 +1586,7 @@ fn manifest_jobs(
     queue: &Queue,
     first: &Job,
     tried: &mut HashSet<JobId>,
+    requested: Option<&HashSet<JobId>>,
     emit: EventSink<'_>,
     summary: &mut WorkerSummary,
 ) {
@@ -1587,7 +1602,7 @@ fn manifest_jobs(
                 None,
                 None,
             ));
-            report(queue, first, Err(e), emit, summary);
+            report(queue, first, Err(e), requested, emit, summary);
             return;
         }
     }
@@ -1618,7 +1633,7 @@ fn manifest_jobs(
             }
             Err(e) => Err(e),
         };
-        report(queue, &job, result, emit, summary);
+        report(queue, &job, result, requested, emit, summary);
     }
     if checkpointed.is_empty() {
         return;
@@ -1660,7 +1675,9 @@ fn manifest_jobs(
                 Some(AccountingError::Busy) => Ok(Outcome::Busy),
                 Some(AccountingError::Failed { code, message }) => Err(Error::Service {
                     code,
-                    message: format!("recording unavailable re-embed failure failed: {message}"),
+                    message: format!(
+                        "could not record the unavailable re-embedding attempt: {message}"
+                    ),
                 }),
                 None => {
                     let batch = &resumed.summary;
@@ -1673,7 +1690,14 @@ fn manifest_jobs(
                         },
                         Ok(j) if j.state == JobState::Done => Ok(Outcome::Done("resolved".into())),
                         Ok(j) if j.state == JobState::Failed => {
-                            Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+                            if j.failure_attempt_after(job).is_some() {
+                                Err(Error::Internal(j.error.unwrap_or_else(|| "failed".into())))
+                            } else {
+                                // Unchanged pre-existing failure (e.g., a
+                                // deferred `Failed, 2` job waiting on a held
+                                // sibling): no new attempt was recorded here.
+                                Ok(Outcome::Busy)
+                            }
                         }
                         Ok(_) => Ok(Outcome::Busy),
                         Err(e) => Err(e),
@@ -1681,7 +1705,7 @@ fn manifest_jobs(
                 }
             },
         };
-        report(queue, job, result, emit, summary);
+        report(queue, job, result, requested, emit, summary);
     }
 }
 
@@ -8057,6 +8081,7 @@ mod follow_up_tests {
                 &job,
                 &mut models,
                 &mut tried,
+                None,
                 false,
                 &mut |_| {},
                 &mut summary,
@@ -8087,6 +8112,7 @@ mod follow_up_tests {
             &queue.get(&j_reprocess).unwrap(),
             &mut models,
             &mut tried,
+            None,
             false,
             &mut |_| {},
             &mut summary,
@@ -8123,6 +8149,7 @@ mod follow_up_tests {
                 &queue.get(&j_llm).unwrap(),
                 &mut models,
                 &mut tried,
+                None,
                 false,
                 &mut |_| {},
                 &mut summary,

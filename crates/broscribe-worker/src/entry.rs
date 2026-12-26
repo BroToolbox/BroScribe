@@ -260,10 +260,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             ) {
                 eprintln!("note: search vectors not updated ({})", e.code());
             }
-            if result.failed > 0 {
-                return Err(broscribe_core::Error::Internal("job failed".into()));
-            }
-            Ok(())
+            run_one_exit(&result)
         }
         Command::Retention => {
             broscribe_pipeline::retention::apply_current(
@@ -278,6 +275,17 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Maps a `run-one` [`WorkerSummary`] to its exit status: fail only when one of
+/// the requested job IDs failed, so a discovered manifest sibling failing
+/// cleanly inside the child does not cause the daemon scheduler to reconcile a
+/// deferred or succeeded selected job as crashed.
+fn run_one_exit(summary: &broscribe_pipeline::worker::WorkerSummary) -> Result<()> {
+    if summary.requested_failed > 0 {
+        return Err(broscribe_core::Error::Internal("job failed".into()));
+    }
+    Ok(())
 }
 
 /// Where a live worker failed.
@@ -605,5 +613,19 @@ mod tests {
                 reason: WorkerProblem::ModelMissing
             })
         );
+    }
+
+    #[test]
+    fn run_one_exit_ignores_sibling_only_failures_and_fails_on_requested_failure() {
+        let mut sibling_only = broscribe_pipeline::worker::WorkerSummary::default();
+        sibling_only.failed = 1;
+        sibling_only.requested_failed = 0;
+        sibling_only.busy = 1;
+        assert!(run_one_exit(&sibling_only).is_ok());
+
+        let mut selected_failed = broscribe_pipeline::worker::WorkerSummary::default();
+        selected_failed.failed = 1;
+        selected_failed.requested_failed = 1;
+        assert!(run_one_exit(&selected_failed).is_err());
     }
 }

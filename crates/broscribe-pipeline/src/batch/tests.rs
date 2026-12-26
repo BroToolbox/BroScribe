@@ -3377,7 +3377,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         )
         .unwrap();
         assert!(BEFORE_FAIL_UNAVAILABLE.take().is_none(), "hook ran");
-        assert_eq!(summary.failed, 1);
+        assert_eq!((summary.failed, summary.requested_failed), (1, 1));
         let failed_event = events
             .iter()
             .find(|e| {
@@ -3414,15 +3414,20 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         assert!(queue.job_dir(&job_id).join(HINTS_JSON).is_file());
     }
 
-    // (b) Same failing accounting write on `job_fail` alongside a second shared
-    // job `job_defer` deferred by a restored stale sibling `job_k`: `job_fail`
-    // surfaces its I/O error at 2 attempts, and `job_defer` keeps 0 attempts.
+    // (b) Same failing accounting write on `job_fail` alongside BOTH a second
+    // shared job `job_defer` deferred by a restored stale sibling `job_k` AND a
+    // third resolved meeting `job_ok`, with the deferred `job_defer` selected
+    // as the `work_job` target: `job_fail` surfaces its `(io)` error at 2
+    // attempts, `job_defer` keeps 0 attempts (`requested_failed == 0` so
+    // `broscribe-worker run-one` exits 0), and `job_ok`'s retention and search
+    // follow-ups stay intact on `WorkerSummary`.
     {
         let _reset = ResetDirSync;
         let fx = Fixture::new();
         let fail_wav = fx.wav("silent-fail.wav", &[(Some(0), 4.0)]);
         let defer_wav = fx.wav("shared-defer.wav", &[(Some(1), 4.0)]);
         let sibling_wav = fx.wav("sibling-k.wav", &[(Some(2), 4.0)]);
+        let ok_wav = fx.wav("resolved-ok.wav", &[(Some(3), 4.0)]);
 
         // Standalone failing job `job_fail` (1 prior attempt).
         let mut man_fail = manifest(Vec::new(), vec![entry(0, &fail_wav, 1, Vec::new())]);
@@ -3447,7 +3452,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
                 })
             })
             .unwrap();
-        // Spend 1 attempt on `job_fail` before creating the deferred peer batches.
+        // Spend 1 attempt on `job_fail` before creating the deferred and healthy batches.
         assert!(
             resume_batches(&fx.env(), models().embedder.as_ref())
                 .unwrap()
@@ -3491,6 +3496,12 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
             &BatchOptions::default(),
         )
         .unwrap_err();
+
+        // Healthy batch `batch-ok` that resolves cleanly in the same resume.
+        let mut man_ok = manifest(Vec::new(), vec![entry(3, &ok_wav, 1, Vec::new())]);
+        man_ok.id = "batch-ok".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_ok, &BatchOptions::default()).unwrap_err();
 
         let mid_defer = meeting_by_source(&fx.lib, "other-tool-1").id;
         fx.lib
@@ -3553,16 +3564,26 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         })));
 
         let mut events = Vec::new();
+        // Select the deferred job `job_defer` as the requested target.
         let summary = work_job(
             &fx.env(),
             &FakeModelProvider::default(),
             &worker_options(&fx),
-            &job_fail,
+            &job_defer,
             &mut |ev| events.push(ev.clone()),
         )
         .unwrap();
         assert!(BEFORE_FAIL_UNAVAILABLE.take().is_none(), "hook ran");
-        assert_eq!(summary.failed, 1, "only job_fail should fail: {summary:?}");
+        assert_eq!(
+            (summary.done, summary.failed, summary.requested_failed),
+            (1, 1, 0),
+            "only sibling job_fail fails while job_ok resolves and selected job_defer defers: {summary:?}"
+        );
+        assert!(summary.batches_resolved);
+        assert!(
+            !summary.retention.is_empty() && !summary.search.is_empty(),
+            "resolved sibling's retention and search work must survive another job's accounting error"
+        );
         assert!(
             events.iter().any(|e| {
                 e.job_id.as_deref() == Some(job_fail.as_str())
@@ -3570,6 +3591,13 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
                     && e.message.as_deref().is_some_and(|m| m.contains("(io)"))
             }),
             "expected surfaced (io) failure for job_fail: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_defer.as_str())
+                    && e.event == WorkerEventKind::JobFailed
+            }),
+            "deferred job_defer must not receive a JobFailed event: {events:?}"
         );
         let after_fail = queue.get(&job_fail).unwrap();
         assert_eq!(
@@ -3599,6 +3627,157 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
                 queue.get(&job_k).unwrap().attempts
             ),
             (JobState::Analyzed, 0)
+        );
+    }
+
+    // (c) Zero fault injection: selected deferred job `J` already at `Failed, 2`
+    // (waiting on a held sibling `K`) alongside an ordinary unavailable sibling
+    // `F` (missing recording): `J` is treated as waiting (`requested_failed == 0`,
+    // keeping `Failed, 2` and its actionable error), while `F` advances once.
+    {
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let fx = Fixture::new();
+        let defer_wav = fx.wav("defer-failed2.wav", &[(Some(0), 4.0)]);
+        let held_wav = fx.wav("held-sibling.wav", &[(Some(1), 4.0)]);
+        let missing_wav = fx.wav("missing-sibling.wav", &[(Some(2), 4.0)]);
+        let missing_copy = fx.input.join("missing-copy.wav");
+        std::fs::copy(&missing_wav, &missing_copy).unwrap();
+
+        let options = BatchOptions {
+            handling: Some(Handling::Reference),
+            ..Default::default()
+        };
+        let mut man_jk = manifest(
+            Vec::new(),
+            vec![
+                entry(0, &defer_wav, 1, Vec::new()),
+                entry(1, &held_wav, 1, Vec::new()),
+            ],
+        );
+        man_jk.id = "batch-jk".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man_jk, &BatchOptions::default()).unwrap_err();
+        let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&mid_j, |m| {
+                    for speaker in &mut m.speakers {
+                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                    }
+                    m.segments.clear();
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+        let job_k = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+        let other_probe = FakeProcessProbe::new(4242);
+        fx.probe.set_alive(4242, true);
+
+        let mut man_j_only = manifest(Vec::new(), vec![entry(0, &defer_wav, 1, Vec::new())]);
+        man_j_only.id = "batch-j-only".into();
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(
+            &fx.env(),
+            &mut models(),
+            &man_j_only,
+            &BatchOptions::default(),
+        )
+        .unwrap_err();
+        let mut batch_j_only = load_batch(&queue, &man_j_only.id).unwrap().unwrap();
+        batch_j_only.reembed.insert(mid_j.clone());
+        fsutil::write_json_atomic(&batch_path(&queue, &batch_j_only.id), &batch_j_only).unwrap();
+        let mut batch_jk = load_batch(&queue, &man_jk.id).unwrap().unwrap();
+        batch_jk.reembed.insert(mid_j);
+        fsutil::write_json_atomic(&batch_path(&queue, &batch_jk.id), &batch_jk).unwrap();
+
+        // Spend 2 attempts on J while batch-jk is temporarily parked, then
+        // restore batch-jk with sibling K held by another worker.
+        let saved_jk = std::fs::read(batch_path(&queue, &man_jk.id)).unwrap();
+        std::fs::remove_file(batch_path(&queue, &man_jk.id)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                resume_batches(&fx.env(), models().embedder.as_ref())
+                    .unwrap()
+                    .failed
+                    .len(),
+                1
+            );
+        }
+        std::fs::write(batch_path(&queue, &man_jk.id), saved_jk).unwrap();
+        let j_before = queue.get(&job_j).unwrap();
+        assert_eq!((j_before.state, j_before.attempts), (JobState::Failed, 2));
+        let j_orig_error = j_before.error.clone().unwrap();
+
+        let lease_k = queue.claim(&fx.lib, &job_k, &other_probe).unwrap().unwrap();
+
+        // Ordinary unavailable sibling F (missing referenced recording).
+        let mut man_f_init = manifest(Vec::new(), vec![entry(2, &missing_wav, 1, Vec::new())]);
+        man_f_init.id = "batch-f-init".into();
+        assert!(
+            import_manifest(&fx.env(), &mut models(), &man_f_init, &options)
+                .unwrap()
+                .failed
+                .is_empty()
+        );
+        let mid_f = meeting_by_source(&fx.lib, "other-tool-2").id;
+        fx.lib
+            .write(|tx| {
+                tx.update_meeting(&mid_f, |m| {
+                    for speaker in &mut m.speakers {
+                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+        std::fs::remove_file(&missing_wav).unwrap();
+        let mut man_f = manifest(Vec::new(), vec![entry(2, &missing_copy, 1, Vec::new())]);
+        man_f.id = "batch-f-unavail".into();
+        let f_init = import_manifest(&fx.env(), &mut models(), &man_f, &options).unwrap();
+        assert_eq!(
+            f_init.retry_reason,
+            Some(BatchRetryReason::ReembedUnavailable)
+        );
+        let job_f = JobId::for_key(MANIFEST_KIND, "other-tool-2");
+        assert_eq!(queue.get(&job_f).unwrap().attempts, 0);
+
+        let mut events = Vec::new();
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &worker_options(&fx),
+            &job_j,
+            &mut |ev| events.push(ev.clone()),
+        )
+        .unwrap();
+        lease_k.release(&fx.lib).unwrap();
+
+        assert_eq!(
+            (summary.failed, summary.requested_failed),
+            (1, 0),
+            "unchanged deferred Failed,2 J must not set requested_failed when sibling F fails: {summary:?}"
+        );
+        let j_after = queue.get(&job_j).unwrap();
+        assert_eq!(
+            (j_after.state, j_after.attempts, j_after.error),
+            (JobState::Failed, 2, Some(j_orig_error))
+        );
+        let f_after = queue.get(&job_f).unwrap();
+        assert_eq!((f_after.state, f_after.attempts), (JobState::Failed, 1));
+        assert!(
+            events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_f.as_str()) && e.event == WorkerEventKind::JobFailed
+            }),
+            "sibling F should emit JobFailed: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| {
+                e.job_id.as_deref() == Some(job_j.as_str()) && e.event == WorkerEventKind::JobFailed
+            }),
+            "unchanged deferred Failed,2 J must not emit JobFailed: {events:?}"
         );
     }
 }

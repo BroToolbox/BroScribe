@@ -1189,6 +1189,7 @@ fn fail_unavailable_reembeds(
                 if let Ok(stored) = queue.get(id)
                     && stored.state == JobState::Failed
                     && stored.attempts == first.job.attempts.saturating_add(1)
+                    && stored.generation_run == first.job.generation_run
                     && stored.error.as_deref() == Some(error_text.as_str())
                 {
                     summary.failed.push(job_failure(&first.job, &error));
