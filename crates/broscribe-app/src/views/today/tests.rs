@@ -441,7 +441,7 @@ mod cases {
 
         std::fs::write(&index, b"synthetic corrupt index").unwrap();
         refresh(visual);
-        assert_index_problem(visual, Key::TodayRecentUnreadable, Key::LibraryIndexRebuild);
+        assert_index_problem(visual, Key::LibraryIndexDamaged, Key::LibraryIndexRepair);
         assert!(library.load_meeting(&meeting.id).is_ok());
         std::fs::remove_file(&index).unwrap();
         library.write(|tx| Index::rebuild(tx)).unwrap();

@@ -47,8 +47,8 @@ const DEFAULT_F32_MIGRATION_BATCH: usize = 512;
 /// = 8,192 B + keys) would spill a 32 KiB overflow page per row, so fresh and
 /// compacted caches use 4 KiB pages above this cutoff.
 const WIDE_PAGE_MAX_PAYLOAD_BYTES: usize = 8_000;
-const WIDE_CACHE_PAGE_SIZE: u32 = 32_768;
-const NARROW_CACHE_PAGE_SIZE: u32 = 4_096;
+const LARGE_PAGE_SIZE: u32 = 32_768;
+const SMALL_PAGE_SIZE: u32 = 4_096;
 
 /// Minimum free disk headroom required alongside the current cache size
 /// before running [`VectorCache::compact_migrated_cache`] (1 GiB, matching
@@ -150,18 +150,56 @@ impl VectorCache {
         }
     }
 
-    /// Opens an existing cache read-write without creating `.index/` or a
-    /// fresh file if absent. Replays any hot rollback journal; returns
-    /// `Ok(None)` if the file does not exist.
+    /// Opens an existing initialized cache read-write without creating `.index/`
+    /// or initializing a zero-byte file. Replays any hot rollback journal;
+    /// returns `Ok(None)` when absent or empty (`page_count == 0`).
     fn open_existing(lib_root: &Path) -> Result<Option<Self>> {
         let path = Self::path(lib_root);
-        if !path.is_file() {
+        let len = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => return Ok(None),
+        };
+        if len == 0 {
             return Ok(None);
         }
-        match open_conn(&path, false, 0) {
-            Ok(conn) => Ok(Some(Self { conn })),
+        match open_existing_conn(&path) {
+            Ok(Some(conn)) => Ok(Some(Self { conn })),
+            Ok(None) => Ok(None),
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) && !path.is_file() => {
                 Ok(None)
+            }
+            Err(e) => Err(db(e)),
+        }
+    }
+
+    /// Checks which of `hashes` are already present for `model` without
+    /// creating or initializing an absent, zero-byte, empty, or corrupt cache.
+    /// Recreation of a corrupt cache is deferred to [`Self::open_for_batch`]
+    /// once the first accepted batch is ready so its page size fits the model.
+    pub fn present_if_initialized<'a>(
+        lib_root: &Path,
+        model: &str,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let path = Self::path(lib_root);
+        let len = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => return Ok(HashSet::new()),
+        };
+        if len == 0 {
+            return Ok(HashSet::new());
+        }
+        match open_existing_conn(&path) {
+            Ok(Some(conn)) => Self { conn }.present(model, hashes),
+            Ok(None) => Ok(HashSet::new()),
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+                ) || (e.sqlite_error_code() == Some(ErrorCode::CannotOpen)
+                    && !path.is_file()) =>
+            {
+                Ok(HashSet::new())
             }
             Err(e) => Err(db(e)),
         }
@@ -622,7 +660,7 @@ impl VectorCache {
                 }
             },
             || -> Result<rusqlite::Result<()>> {
-                if before_page_size < i64::from(WIDE_CACHE_PAGE_SIZE) {
+                if before_page_size < i64::from(LARGE_PAGE_SIZE) {
                     // 32 KiB WITHOUT ROWID pages hold <= 8,197 B inline; wider
                     // rows (e.g. 4,096-d f16 = 8,192 B + key) spill a 32 KiB
                     // overflow page each.
@@ -636,8 +674,8 @@ impl VectorCache {
                         Err(e) => return Ok(Err(e)),
                     };
                     if max_payload <= WIDE_PAGE_MAX_PAYLOAD_BYTES as i64
-                        && let Err(e) = conn
-                            .execute_batch(&format!("PRAGMA page_size = {WIDE_CACHE_PAGE_SIZE};"))
+                        && let Err(e) =
+                            conn.execute_batch(&format!("PRAGMA page_size = {LARGE_PAGE_SIZE};"))
                     {
                         return Ok(Err(e));
                     }
@@ -738,7 +776,7 @@ impl VectorCache {
                     }
                     Ok(CompactOutcome::Compacted)
                 }
-                Err(e) if is_windows_rename_busy(&e) => Ok(CompactOutcome::Deferred),
+                Err(e) if super::is_windows_sharing_violation(&e) => Ok(CompactOutcome::Deferred),
                 Err(e) => Err(Error::io_at(&live_path, e)),
             }
         });
@@ -1352,19 +1390,6 @@ fn is_busy_error(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn is_windows_rename_busy(e: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // PermissionDenied covers ERROR_ACCESS_DENIED (5); 32 is ERROR_SHARING_VIOLATION.
-        e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = e;
-        false
-    }
-}
-
 fn journal_path_for(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push("-journal");
@@ -1480,10 +1505,25 @@ fn max_batch_payload_bytes(model: &str, entries: &[(String, Vec<f32>)]) -> usize
 
 fn fresh_page_size(max_payload_bytes: usize) -> u32 {
     if max_payload_bytes <= WIDE_PAGE_MAX_PAYLOAD_BYTES {
-        WIDE_CACHE_PAGE_SIZE
+        LARGE_PAGE_SIZE
     } else {
-        NARROW_CACHE_PAGE_SIZE
+        SMALL_PAGE_SIZE
     }
+}
+
+/// Opens an existing non-empty cache without initializing an empty file.
+fn open_existing_conn(path: &Path) -> rusqlite::Result<Option<Connection>> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    if pages == 0 {
+        return Ok(None);
+    }
+    init_open_conn(conn, pages, 0).map(Some)
 }
 
 /// Opens the cache database (creating when `create` is true) and brings its
@@ -1495,10 +1535,18 @@ fn open_conn(path: &Path, create: bool, max_payload_bytes: usize) -> rusqlite::R
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
-    let mut conn = Connection::open_with_flags(path, flags)?;
+    let conn = Connection::open_with_flags(path, flags)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    init_open_conn(conn, pages, max_payload_bytes)
+}
+
+fn init_open_conn(
+    mut conn: Connection,
+    pages: i64,
+    max_payload_bytes: usize,
+) -> rusqlite::Result<Connection> {
     if pages == 0 {
         // `vectors` is a WITHOUT ROWID table (index B-tree), so SQLite's inline
         // cell limit is `(page_size - 12) * 64 / 255 - 23`: 1,002 B at 4 KiB
@@ -3238,7 +3286,6 @@ mod tests {
 
     #[test]
     fn fresh_wide_4096d_cache_selects_4k_pages_without_overflow_and_keeps_existing_files() {
-        assert_eq!(CACHE_SCHEMA_VERSION, 2);
         let page_size_of = |cache: &VectorCache| -> i64 {
             cache
                 .conn

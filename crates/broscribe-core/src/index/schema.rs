@@ -277,7 +277,7 @@ const DATA_TABLES: &[&str] = &[
 ];
 
 /// Non-PK secondary indexes on meeting-derived tables. Created in [`create`],
-/// [`migrate`], and [`ensure_secondary_indexes`], and dropped/rebuilt around
+/// [`migrate`], and [`ensure_secondary_indexes_raw`], and dropped/rebuilt around
 /// full-rebuild bulk inserts so every definition lives in one place.
 const MEETING_INDEXES: &[(&str, &str)] = &[
     ("meetings_started", "meetings(started_unix DESC, id)"),
@@ -329,21 +329,21 @@ fn create_indexes(conn: &Connection, indexes: &[(&str, &str)]) -> rusqlite::Resu
 }
 
 /// Drops meeting-derived secondary indexes before bulk rebuild inserts.
-pub(super) fn drop_bulk_indexes(conn: &Connection) -> Result<()> {
+pub(super) fn drop_bulk_indexes_raw(conn: &Connection) -> rusqlite::Result<()> {
     for &(name, _) in MEETING_INDEXES {
-        conn.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))
-            .map_err(db)?;
+        conn.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))?;
     }
     Ok(())
 }
 
 /// Recreates meeting-derived secondary indexes after bulk rebuild inserts.
-pub(super) fn create_bulk_indexes(conn: &Connection) -> Result<()> {
-    create_indexes(conn, MEETING_INDEXES).map_err(db)
+pub(super) fn create_bulk_indexes_raw(conn: &Connection) -> rusqlite::Result<()> {
+    create_indexes(conn, MEETING_INDEXES)
 }
 
 /// The stored schema version: `None` for an empty database, `Some(0)` for
-/// tables without a readable version.
+/// an unrecognized populated database (missing BroScribe's core tables or
+/// valid integer `schema_version`).
 pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u32>> {
     let objects: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
@@ -353,12 +353,13 @@ pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u
     if objects == 0 {
         return Ok(None);
     }
-    let has_meta: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+    let core_tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('meta', 'meetings', 'people')",
         [],
         |r| r.get(0),
     )?;
-    if has_meta == 0 {
+    if core_tables < 3 {
         return Ok(Some(0));
     }
     let value: Option<String> = conn
@@ -698,23 +699,25 @@ pub(super) fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
 }
 
 /// Clears every upgrade mark (inside a rebuild).
-pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
+pub(super) fn clear_rebuild_required_raw(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM meta WHERE key IN ('review_rebuild_required', 'people_crm_backfill', 'manual_actions_backfill', 'meetings_backfill')",
         [],
-    )
-    .map_err(db)?;
+    )?;
     Ok(())
 }
 
 /// A newly created index is hidden from readers until its files are accounted for.
-pub(super) fn set_complete(conn: &Connection, complete: bool) -> Result<()> {
+pub(super) fn set_complete_raw(conn: &Connection, complete: bool) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('complete', ?1)",
         [if complete { "1" } else { "0" }],
-    )
-    .map_err(db)?;
+    )?;
     Ok(())
+}
+
+pub(super) fn set_complete(conn: &Connection, complete: bool) -> Result<()> {
+    set_complete_raw(conn, complete).map_err(db)
 }
 
 pub(super) fn is_complete_raw(conn: &Connection) -> rusqlite::Result<bool> {

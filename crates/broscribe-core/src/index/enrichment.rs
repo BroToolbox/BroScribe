@@ -1066,14 +1066,12 @@ impl Index {
         })
     }
 
-    pub(super) fn generated_rows_sql(
+    pub(super) fn generated_candidates_sql(
         kinds: &[GeneratedKind],
         q: String,
         after: Option<&CatalogKey>,
-        limit: Option<usize>,
         pending: &PendingRepair,
     ) -> Result<Sql> {
-        use super::search::{ELLIPSIS, SNIPPET_TOKENS};
         let kinds = serde_json::to_string(kinds).map_err(|e| Error::Internal(e.to_string()))?;
         let mut sql = Sql {
             text: "WITH hits AS MATERIALIZED (
@@ -1085,8 +1083,8 @@ impl Index {
                        AND f.kind IN (SELECT value FROM json_each(?2))
                        AND (f.kind IN ('summary', 'template')
                          OR (NOT ?4 AND f.meeting_id NOT IN (SELECT value FROM json_each(?3))))
-                   ), ranked AS MATERIALIZED (
-                     SELECT fts_row, score, mid, kind, item_id, item FROM hits"
+                   )
+                   SELECT fts_row, score, mid, kind, item_id, item FROM hits"
                 .into(),
             params: vec![
                 Value::Text(q),
@@ -1110,31 +1108,7 @@ impl Index {
             }
             Some(_) => return Err(invalid_key()),
         }
-        sql.push(
-            " ORDER BY score, mid, item
-             ), page AS MATERIALIZED (
-               SELECT r.fts_row, r.score, r.mid, r.item, t.template_name AS name,
-                      CASE WHEN r.kind IN ('summary', 'template')
-                        THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
-               FROM ranked r
-               LEFT JOIN template_results t ON r.kind = 'template'
-                 AND t.meeting_id = r.mid AND t.template_id = r.item_id
-               LEFT JOIN enrichments e ON r.kind = 'summary' AND e.meeting_id = r.mid
-               WHERE (CASE WHEN r.kind IN ('summary', 'template')
-                        THEN coalesce(t.stale, e.stale) ELSE 0 END) IS NOT NULL",
-        );
-        sql.limit(limit);
-        // Bound the snippet scan to the winning page's rowid span.
-        sql.push(&format!(
-            ") SELECT p.score, p.mid, p.item, p.name, p.stale, m.title, m.started_at,
-                      snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
-               FROM enrichment_fts f CROSS JOIN page p ON p.fts_row = f.rowid
-               JOIN meetings m ON m.id = p.mid
-               WHERE enrichment_fts MATCH ?1
-                 AND f.rowid BETWEEN (SELECT min(fts_row) FROM page)
-                                 AND (SELECT max(fts_row) FROM page)
-               ORDER BY p.score, p.mid, p.item"
-        ));
+        sql.push(" ORDER BY score, mid, item");
         Ok(sql)
     }
 
@@ -1157,46 +1131,168 @@ impl Index {
         let Some(q) = label_fts_query(text, prefix) else {
             return Ok(Vec::new());
         };
-        let sql = Self::generated_rows_sql(kinds, q, after, limit, &pending)?;
-        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
-        let mut rows = stmt
-            .query(params_from_iter(sql.params.iter()))
-            .map_err(db)?;
+        // Stream narrow ranked candidates in explicit `(score, mid, item)`
+        // order so selection never depends on unordered CTE scan order
+        // (including under `PRAGMA reverse_unordered_selects = ON`), probing
+        // `meetings`, `template_results`, and `enrichments` lazily until
+        // `limit` non-orphan rows are collected.
+        let sql = Self::generated_candidates_sql(kinds, q.clone(), after, &pending)?;
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        struct Winner {
+            fts_row: i64,
+            score: f64,
+            meeting: String,
+            item: String,
+            template_name: Option<String>,
+            stale: bool,
+            meeting_title: Option<String>,
+            started_at: String,
+        }
+        let mut winners = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
+            let mut rows = stmt
+                .query(params_from_iter(sql.params.iter()))
+                .map_err(db)?;
+            let mut meeting_stmt = self
+                .conn
+                .prepare_cached("SELECT title, started_at FROM meetings WHERE id = ?1")
+                .map_err(db)?;
+            let mut template_stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT template_name, stale FROM template_results
+                     WHERE meeting_id = ?1 AND template_id = ?2",
+                )
+                .map_err(db)?;
+            let mut summary_stmt = self
+                .conn
+                .prepare_cached("SELECT stale FROM enrichments WHERE meeting_id = ?1")
+                .map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                let fts_row: i64 = r.get(0).map_err(db)?;
+                let score: f64 = r.get(1).map_err(db)?;
+                let meeting: String = r.get(2).map_err(db)?;
+                let kind_str: String = r.get(3).map_err(db)?;
+                let item_id: String = r.get(4).map_err(db)?;
+                let item: String = r.get(5).map_err(db)?;
+                let Some((meeting_title, started_at)): Option<(Option<String>, String)> =
+                    meeting_stmt
+                        .query_row([&meeting], |mr| Ok((mr.get(0)?, mr.get(1)?)))
+                        .optional()
+                        .map_err(db)?
+                else {
+                    continue;
+                };
+                let (template_name, stale) = match kind_str.as_str() {
+                    "template" => {
+                        let Some((name, stale)): Option<(String, bool)> = template_stmt
+                            .query_row(params![&meeting, &item_id], |tr| {
+                                Ok((tr.get(0)?, tr.get(1)?))
+                            })
+                            .optional()
+                            .map_err(db)?
+                        else {
+                            continue;
+                        };
+                        (Some(name), stale)
+                    }
+                    "summary" => {
+                        let Some(stale): Option<bool> = summary_stmt
+                            .query_row([&meeting], |er| er.get(0))
+                            .optional()
+                            .map_err(db)?
+                        else {
+                            continue;
+                        };
+                        (None, stale)
+                    }
+                    _ => (None, false),
+                };
+                winners.push(Winner {
+                    fts_row,
+                    score,
+                    meeting,
+                    item,
+                    template_name,
+                    stale,
+                    meeting_title,
+                    started_at,
+                });
+                if limit.is_some_and(|n| winners.len() >= n) {
+                    break;
+                }
+            }
+        }
+        if winners.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Fetch snippets only for the winning page's rowids, bounding the FTS
+        // scan to `[min(fts_row), max(fts_row)]`.
+        use super::search::{ELLIPSIS, SNIPPET_TOKENS};
+        let mut min_row = i64::MAX;
+        let mut max_row = i64::MIN;
+        let mut rowids = Vec::with_capacity(winners.len());
+        for w in &winners {
+            min_row = min_row.min(w.fts_row);
+            max_row = max_row.max(w.fts_row);
+            rowids.push(w.fts_row);
+        }
+        let rowids_json =
+            serde_json::to_string(&rowids).map_err(|e| Error::Internal(e.to_string()))?;
+        let snippet_sql = format!(
+            "SELECT f.rowid,
+                    snippet(enrichment_fts, 3, char(2), char(3), '{ELLIPSIS}', {SNIPPET_TOKENS})
+             FROM enrichment_fts f
+             WHERE enrichment_fts MATCH ?1
+               AND f.rowid BETWEEN ?2 AND ?3
+               AND f.rowid IN (SELECT value FROM json_each(?4))"
+        );
+        let mut snippets: HashMap<i64, String> = HashMap::with_capacity(winners.len());
+        {
+            let mut stmt = self.conn.prepare_cached(&snippet_sql).map_err(db)?;
+            let mut rows = stmt
+                .query(params![q, min_row, max_row, rowids_json])
+                .map_err(db)?;
+            while let Some(r) = rows.next().map_err(db)? {
+                snippets.insert(r.get(0).map_err(db)?, r.get(1).map_err(db)?);
+            }
+        }
         let words = self.voice_words.clone().unwrap_or_default();
-        let mut hits = Vec::new();
-        while let Some(r) = rows.next().map_err(db)? {
-            let (meeting, item): (String, String) = (r.get(1).map_err(db)?, r.get(2).map_err(db)?);
-            let (kind, id) = item.split_once(':').unwrap_or_default();
+        let mut hits = Vec::with_capacity(winners.len());
+        for w in winners {
+            let (kind, id) = w.item.split_once(':').unwrap_or_default();
             let kind = parse_enum(kind.to_owned())?;
             let (at_s, segment_id) = match kind {
                 GeneratedKind::Note | GeneratedKind::Bookmark => {
                     let at_s = id.split_once(' ').and_then(|(_, at_s)| at_s.parse().ok());
                     let at_s: f64 = at_s.ok_or_else(|| bad_row("time", id))?;
-                    (Some(at_s), self.line_at(&meeting, at_s)?)
+                    (Some(at_s), self.line_at(&w.meeting, at_s)?)
                 }
                 _ => (None, None),
             };
-            let started_at: String = r.get(6).map_err(db)?;
-            let snippet = marked_snippet(&r.get::<_, String>(7).map_err(db)?);
+            let raw_snippet = snippets.remove(&w.fts_row).unwrap_or_default();
+            let snippet = marked_snippet(&raw_snippet);
             let snippet = match kind {
                 GeneratedKind::Summary | GeneratedKind::Template => words.expand(&snippet),
                 _ => snippet,
             };
             let hit = GeneratedHit {
-                meeting_id: MeetingId::parse(&meeting).map_err(|e| bad_row("meeting ID", e))?,
-                meeting_title: r.get(5).map_err(db)?,
-                started_at: timestamp(&started_at)?,
+                meeting_id: MeetingId::parse(&w.meeting).map_err(|e| bad_row("meeting ID", e))?,
+                meeting_title: w.meeting_title,
+                started_at: timestamp(&w.started_at)?,
                 kind,
-                key: item.clone(),
+                key: w.item.clone(),
                 at_s,
                 segment_id,
                 template_id: (kind == GeneratedKind::Template).then(|| id.to_owned()),
-                template_name: r.get(3).map_err(db)?,
-                stale: r.get(4).map_err(db)?,
+                template_name: w.template_name,
+                stale: w.stale,
                 snippet,
             };
-            let score = r.get(0).map_err(db)?;
-            hits.push((hit, CatalogKey::Generated(score, meeting, item)));
+            hits.push((hit, CatalogKey::Generated(w.score, w.meeting, w.item)));
         }
         Ok(hits)
     }

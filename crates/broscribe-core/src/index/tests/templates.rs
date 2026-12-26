@@ -300,7 +300,9 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
     rebuild(&lib);
 
     // Inject orphan FTS rows that rank ahead of real rows (high term count)
-    // to verify orphans are excluded BEFORE counting LIMIT.
+    // across template, summary, note, and bookmark kinds (including rows whose
+    // meeting_id has no row in `meetings`) to verify all orphans are excluded
+    // BEFORE counting LIMIT.
     {
         let rw = Index::open(lib.root()).unwrap();
         rw.conn
@@ -317,6 +319,20 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
                 [],
             )
             .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999998', 'note', 'n-orphan 5', 'orbit orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
+        rw.conn
+            .execute(
+                "INSERT INTO enrichment_fts(meeting_id, kind, item_id, text)
+                 VALUES ('m-999998', 'bookmark', 'b-orphan 7', 'orbit orbit orbit orbit orbit')",
+                [],
+            )
+            .unwrap();
     }
 
     let idx = reader(&lib);
@@ -328,59 +344,38 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
         GeneratedKind::SavedNote,
     ];
 
-    // Check EXPLAIN QUERY PLAN: hits must not touch template_results/enrichments,
-    // and page must scan ranked first without an extra sort B-tree.
+    // Check candidate SQL & EXPLAIN QUERY PLAN: ranking must stay narrow and
+    // never touch prose/metadata tables (`template_results`, `enrichments`,
+    // `meetings`).
     let q = crate::index::enrichment::label_fts_query("orbi", true).unwrap();
-    let plan_sql = Index::generated_rows_sql(
-        &all_kinds,
-        q.clone(),
-        None,
-        Some(3),
-        &PendingRepair::default(),
-    )
-    .unwrap();
-    let plan_rows: Vec<(i64, i64, String)> = {
+    let plan_sql =
+        Index::generated_candidates_sql(&all_kinds, q.clone(), None, &PendingRepair::default())
+            .unwrap();
+    for forbidden in ["template_results", "enrichments", "meetings"] {
+        assert!(
+            !plan_sql.text.contains(forbidden),
+            "candidate SQL must defer {forbidden}: {}",
+            plan_sql.text
+        );
+    }
+    let plan_rows: Vec<String> = {
         let mut stmt = idx
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", plan_sql.text))
             .unwrap();
-        stmt.query_map(params_from_iter(plan_sql.params.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+        stmt.query_map(params_from_iter(plan_sql.params.iter()), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     };
-    let children_of = |label: &str| -> Vec<&str> {
-        let parent_id = plan_rows
-            .iter()
-            .find(|(_, _, d)| d.contains(label))
-            .unwrap_or_else(|| panic!("missing {label} in {plan_rows:#?}"))
-            .0;
-        plan_rows
-            .iter()
-            .filter(|(_, p, _)| *p == parent_id)
-            .map(|(_, _, d)| d.as_str())
-            .collect()
-    };
-    let hits_children = children_of("MATERIALIZE hits");
     assert!(
-        !hits_children
-            .iter()
-            .any(|d| d.contains("template_results") || d.contains("enrichments")),
-        "hits CTE must not eagerly join prose tables: {plan_rows:#?}"
-    );
-    let page_children = children_of("MATERIALIZE page");
-    assert!(
-        page_children.iter().any(|d| d.contains("SCAN r")),
-        "page CTE must scan ranked in materialized order: {plan_rows:#?}"
-    );
-    assert!(
-        !page_children.iter().any(|d| d.contains("USE TEMP B-TREE")),
-        "page CTE must not re-sort joined rows: {plan_rows:#?}"
+        !plan_rows.iter().any(|d| {
+            d.contains("template_results") || d.contains("enrichments") || d.contains("meetings")
+        }),
+        "candidate query plan must not eagerly join prose/meeting tables: {plan_rows:#?}"
     );
 
-    // Reference eager-join query matching pre-optimization behavior.
+    // Reference eager-join query representing exact ordering & orphan semantics.
     let eager_expected = |conn: &Connection,
                           pending: &PendingRepair|
      -> Vec<(String, String, Option<String>, bool)> {
@@ -402,6 +397,7 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
                           CASE WHEN f.kind IN ('summary', 'template')
                             THEN coalesce(t.stale, e.stale) ELSE 0 END AS stale
                    FROM enrichment_fts f
+                   JOIN meetings m ON m.id = f.meeting_id
                    LEFT JOIN template_results t ON f.kind = 'template'
                      AND t.meeting_id = f.meeting_id AND t.template_id = f.item_id
                    LEFT JOIN enrichments e ON f.kind = 'summary' AND e.meeting_id = f.meeting_id
@@ -446,44 +442,59 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
     assert_eq!(
         expected_all.len(),
         10,
-        "10 valid hits across m1+m2 (2 orphans excluded)"
+        "10 valid hits across m1+m2 (4 orphans excluded)"
     );
 
-    let direct = idx
-        .search_generated(&all_kinds, "orbi", true, None)
-        .unwrap();
-    assert_eq!(summarize(&direct), expected_all);
-    assert!(direct.iter().all(|h| !h.snippet.is_empty()));
+    // Prove identical ordering and pagination under BOTH default scans and
+    // `PRAGMA reverse_unordered_selects = ON`.
+    for reverse in [false, true] {
+        idx.conn
+            .execute_batch(if reverse {
+                "PRAGMA reverse_unordered_selects = ON"
+            } else {
+                "PRAGMA reverse_unordered_selects = OFF"
+            })
+            .unwrap();
 
-    // Every page size must paginate identically without dropping rows to orphans or ties.
-    for page_size in [1usize, 2, 3, 5, 20] {
-        let mut collected = Vec::new();
-        let mut after = None;
-        loop {
-            let page = idx
-                .search_generated_page("orbi", page_size, after.as_ref())
-                .unwrap();
-            if page.next_cursor.is_some() {
-                assert_eq!(
-                    page.items.len(),
-                    page_size,
-                    "page_size={page_size} must stay full despite leading orphans"
-                );
-            }
-            collected.extend(page.items);
-            after = page.next_cursor;
-            if after.is_none() {
-                break;
-            }
-        }
+        let direct = idx
+            .search_generated(&all_kinds, "orbi", true, None)
+            .unwrap();
         assert_eq!(
-            summarize(&collected),
+            summarize(&direct),
             expected_all,
-            "page_size={page_size} diverged from eager reference ordering"
+            "reverse_unordered_selects={reverse} direct search diverged"
         );
+        assert!(direct.iter().all(|h| !h.snippet.is_empty()));
+
+        for page_size in [1usize, 2, 3, 5, 20] {
+            let mut collected = Vec::new();
+            let mut after = None;
+            loop {
+                let page = idx
+                    .search_generated_page("orbi", page_size, after.as_ref())
+                    .unwrap();
+                if page.next_cursor.is_some() {
+                    assert_eq!(
+                        page.items.len(),
+                        page_size,
+                        "reverse={reverse} page_size={page_size} must stay full despite leading orphans"
+                    );
+                }
+                collected.extend(page.items);
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                summarize(&collected),
+                expected_all,
+                "reverse={reverse} page_size={page_size} diverged from eager reference ordering"
+            );
+        }
     }
 
-    // Empty result and orphan-only result must handle NULL min/max rowid bounds cleanly.
+    // Empty result and orphan-only result must handle empty winners cleanly.
     assert!(
         idx.search_generated_page("zzzznonexistent", 5, None)
             .unwrap()
@@ -507,10 +518,15 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
             .is_empty()
     );
 
-    // Pending meeting exclusion preserves summaries/templates while hiding notes/bookmarks.
+    // Pending meeting exclusion preserves summaries/templates while hiding notes/bookmarks,
+    // even with `PRAGMA reverse_unordered_selects = ON`.
     drop(idx);
     mark_pending_batch(lib.root(), &[IndexItem::Meeting(mid(M1))]).unwrap();
     let idx_pending = reader(&lib);
+    idx_pending
+        .conn
+        .execute_batch("PRAGMA reverse_unordered_selects = ON")
+        .unwrap();
     let pending_state = PendingRepair {
         meetings: BTreeSet::from([mid(M1)]),
         ..PendingRepair::default()

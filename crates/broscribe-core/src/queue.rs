@@ -1675,6 +1675,19 @@ impl Queue {
         self.store_metadata(id, name, Some(before), bytes)
     }
 
+    fn check_job_record_for_metadata(&self, id: &JobId, name: &str) -> Result<PathBuf> {
+        if !is_job_metadata_name(name) {
+            return Err(Error::InvalidInput(format!("{name} is no job metadata")));
+        }
+        let dir = self.job_dir(id);
+        let bound = crate::cleanup::StoreRoot::open(&self.root)?
+            .ok_or_else(|| Error::NotFound(self.root.display().to_string()))?;
+        bound
+            .check(&dir.join(JOB_JSON), fs::Metadata::is_file)
+            .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
+        Ok(dir)
+    }
+
     fn store_metadata(
         &self,
         id: &JobId,
@@ -1682,35 +1695,27 @@ impl Queue {
         before: Option<&crate::ledger::Mark>,
         bytes: &[u8],
     ) -> Result<()> {
-        if !is_job_metadata_name(name) {
-            return Err(Error::InvalidInput(format!("{name} is no job metadata")));
-        }
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let dir = self.check_job_record_for_metadata(id, name)?;
         let mut job = self.get(id)?;
-        self.store_metadata_locked(&mut job, name, before, bytes)
+        self.store_metadata_locked(&mut job, &dir, name, before, bytes)
     }
 
-    /// Publishes job metadata under an already-held queue lock: first records
-    /// the intended full-content mark in `pending_metadata`, publishes the
-    /// file, then promotes the mark into `owned_files` and clears the pending
-    /// mark. Any crash or full disk between publication and promotion leaves a
-    /// proven file that reads, rewrites, retries and cleanup still recognize.
+    /// Publishes job metadata under an already-held queue lock (with
+    /// `dir/job.json` already validated as a regular file inside `StoreRoot`):
+    /// first records the intended full-content mark in `pending_metadata`,
+    /// publishes the file, then promotes the mark into `owned_files` and
+    /// clears the pending mark. Any crash, full disk, or uncertain copy
+    /// rollback between publication and promotion leaves a proven file that
+    /// reads, rewrites, retries and cleanup still recognize.
     fn store_metadata_locked(
         &self,
         job: &mut Job,
+        dir: &Path,
         name: &str,
         before: Option<&crate::ledger::Mark>,
         bytes: &[u8],
     ) -> Result<()> {
-        if !is_job_metadata_name(name) {
-            return Err(Error::InvalidInput(format!("{name} is no job metadata")));
-        }
-        let dir = self.job_dir(&job.id);
-        let bound = crate::cleanup::StoreRoot::open(&self.root)?
-            .ok_or_else(|| Error::NotFound(self.root.display().to_string()))?;
-        bound
-            .check(&dir.join(JOB_JSON), fs::Metadata::is_file)
-            .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
         let path = dir.join(name);
         let matched = check_metadata_write(&path, job, name, before)?;
         // Promote a previously published pending mark before replacing it so
@@ -2509,32 +2514,38 @@ impl Queue {
             .removed)
     }
 
-    /// Warms the process-local versioned [`RecordingReferences`] cache outside
-    /// locks when a finished job of `kind` holds non-metadata files that need
-    /// a reference check. Callers still run the authoritative check under locks.
-    pub fn warm_references_for(&self, kind: &str, probe: &dyn ProcessProbe) {
+    fn finished_needs_references(
+        &self,
+        kind: &str,
+        probe: &dyn ProcessProbe,
+        sources: &[&Path],
+    ) -> bool {
         let Ok(jobs) = self.list(kind) else {
-            return;
+            return false;
         };
         let at = now();
-        if jobs.iter().any(|job| {
+        jobs.iter().any(|job| {
             if job.state != JobState::Done || self.folder_in_use(job, probe, at) {
                 return false;
             }
             let dir = self.job_dir(&job.id);
+            if !sources.is_empty() {
+                let canonical = crate::fsutil::stable_path(&dir);
+                if sources.iter().any(|source| source.starts_with(&canonical)) {
+                    return false;
+                }
+            }
             !job_holds_legacy_files(job, &dir).unwrap_or(true) && dir_holds_non_metadata(&dir)
-        }) {
-            let _ = RecordingReferences::read(&self.root);
-        }
+        })
     }
 
-    /// Warms the process-local versioned [`RecordingReferences`] cache outside
-    /// locks when pruning would inspect a job folder holding non-metadata files.
-    pub fn warm_references_for_prune(&self, probe: &dyn ProcessProbe, criteria: &PruneCriteria) {
-        let Ok(snapshot) = self.snapshot() else {
-            return;
-        };
-        if snapshot.jobs.iter().any(|job| {
+    fn prune_needs_references(
+        &self,
+        snapshot: &QueueSnapshot,
+        probe: &dyn ProcessProbe,
+        criteria: &PruneCriteria,
+    ) -> bool {
+        snapshot.jobs.iter().any(|job| {
             if !matches!(
                 self.prune_decision(job, snapshot.at, probe, criteria),
                 PruneDecision::Remove
@@ -2543,7 +2554,24 @@ impl Queue {
             }
             let dir = self.job_dir(&job.id);
             !job_holds_legacy_files(job, &dir).unwrap_or(true) && dir_holds_non_metadata(&dir)
-        }) {
+        })
+    }
+
+    /// Warms the process-local versioned [`RecordingReferences`] cache outside
+    /// locks when a finished job of `kind` holds non-metadata files that need
+    /// a reference check. Callers still run the authoritative check under locks.
+    pub fn warm_references_for(&self, kind: &str, probe: &dyn ProcessProbe) {
+        if self.finished_needs_references(kind, probe, &[]) {
+            let _ = RecordingReferences::read(&self.root);
+        }
+    }
+
+    /// Warms the process-local versioned [`RecordingReferences`] cache outside
+    /// locks when pruning would inspect a job folder holding non-metadata files.
+    pub fn warm_references_for_prune(&self, probe: &dyn ProcessProbe, criteria: &PruneCriteria) {
+        if let Ok(snapshot) = self.snapshot()
+            && self.prune_needs_references(&snapshot, probe, criteria)
+        {
             let _ = RecordingReferences::read(&self.root);
         }
     }
@@ -2557,9 +2585,14 @@ impl Queue {
         probe: &dyn ProcessProbe,
         sources: &[&Path],
     ) -> Result<FinishedCleanup> {
-        self.warm_references_for(kind, probe);
+        // Under the already-held `LibraryLock`, canonical `meeting.json` files
+        // cannot change: preload references once before acquiring `QueueLock`
+        // so `QueueLock` is never held across a reference walk.
+        let preloaded = self
+            .finished_needs_references(kind, probe, sources)
+            .then(|| RecordingReferences::read(&self.root));
         let mut out = FinishedCleanup::default();
-        let mut references = JobReferences::new(&self.root);
+        let mut references = JobReferences::with_preloaded(&self.root, preloaded);
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let at = now();
         for job in self.list(kind)? {
@@ -2880,12 +2913,6 @@ impl Queue {
                 dir.display()
             )));
         }
-        if let Some(protection) = JobReferences::new(&self.root).protection(&dir) {
-            return Err(Error::AlreadyExists(format!(
-                "Job {id} stays in place. {}",
-                protection.message()
-            )));
-        }
         let quarantine = self.dir.join(Self::QUARANTINE_DIR);
         fsutil::create_dir_durable(&quarantine)?;
         let target = quarantine.join(format!("{id}-{}", now().timestamp_millis()));
@@ -3046,21 +3073,12 @@ impl Queue {
             ..PruneReport::default()
         };
         let mut budget = criteria.limit;
-        if apply
-            && snapshot.jobs.iter().any(|job| {
-                if !matches!(
-                    self.prune_decision(job, snapshot.at, probe, criteria),
-                    PruneDecision::Remove
-                ) {
-                    return false;
-                }
-                let dir = self.job_dir(&job.id);
-                !job_holds_legacy_files(job, &dir).unwrap_or(true) && dir_holds_non_metadata(&dir)
-            })
-        {
-            let _ = RecordingReferences::read(&self.root);
-        }
-        let mut references = JobReferences::new(&self.root);
+        // When `apply` is true, `LibraryLock` is already held so canonical
+        // `meeting.json` files cannot change: preload references once before
+        // taking `QueueLock` on any job.
+        let preloaded = (apply && self.prune_needs_references(&snapshot, probe, criteria))
+            .then(|| RecordingReferences::read(&self.root));
+        let mut references = JobReferences::with_preloaded(&self.root, preloaded);
         let keep = |report: &mut PruneReport, id: &JobId, kind: Option<&str>, reason| {
             report.kept.push(KeptJob {
                 id: id.clone(),
@@ -3151,10 +3169,6 @@ impl Queue {
             }
             if dir_holds_non_metadata(&dir) {
                 keep(&mut report, &bad.id, None, PruneKeep::HoldsFiles);
-                continue;
-            }
-            if let Some(protection) = references.protection(&dir) {
-                keep(&mut report, &bad.id, None, protection.into());
                 continue;
             }
             if budget == 0 {
@@ -3543,7 +3557,7 @@ pub(crate) enum JobChild<'a> {
 
 /// Classifies a direct child of a job folder for cleanup and removal plans.
 pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result<JobChild<'a>> {
-    use crate::cleanup::{JobArtifact, Left, regular_file};
+    use crate::cleanup::{Left, regular_file};
 
     match path.file_name().and_then(|name| name.to_str()) {
         Some(JOB_JSON) if job.is_some() && regular_file(path)? => Ok(JobChild::Record),
@@ -3593,12 +3607,7 @@ pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result
                     .is_some_and(|(dir_id, current)| current.matches_persisted(expected, dir_id))
             });
             if same_file && expected.matches_file(path).unwrap_or(false) {
-                Ok(match name {
-                    Some(JobArtifact::HINTS_FILE | JobArtifact::MEETING_ID_FILE) => {
-                        JobChild::Metadata(expected)
-                    }
-                    _ => JobChild::Owned(expected, identity),
-                })
+                Ok(JobChild::Owned(expected, identity))
             } else {
                 Ok(JobChild::Kept(Left::Changed))
             }
@@ -3846,10 +3855,11 @@ struct JobReferences<'a> {
 
 impl<'a> JobReferences<'a> {
     fn new(root: &'a Path) -> Self {
-        Self {
-            root,
-            references: None,
-        }
+        Self::with_preloaded(root, None)
+    }
+
+    fn with_preloaded(root: &'a Path, references: Option<RecordingReferences>) -> Self {
+        Self { root, references }
     }
 
     fn protection(&mut self, dir: &Path) -> Option<ReferenceProtection> {
@@ -5006,9 +5016,12 @@ impl LeaseHandle {
             return Err(self.lost_error());
         }
         let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+        let dir = self
+            .queue
+            .check_job_record_for_metadata(&self.job.id, name)?;
         let mut job = self.held_job()?;
         self.queue
-            .store_metadata_locked(&mut job, name, None, bytes)
+            .store_metadata_locked(&mut job, &dir, name, None, bytes)
     }
 
     /// Stamps the job with this attempt as the one starting a Move, refused
@@ -8356,6 +8369,7 @@ mod tests {
         lease.release(&lib).unwrap();
 
         let reads_before = meeting_reads();
+        let scans_before = crate::library::scan_meeting_folders_count();
         assert_eq!(
             lib.write(|tx| q.remove_finished(tx, ENRICH_KIND, &probe))
                 .unwrap(),
@@ -8375,14 +8389,38 @@ mod tests {
             .write(|tx| q.prune(tx, &probe, &PruneCriteria::default()))
             .unwrap();
         assert_eq!(pruned.removed.len(), 1);
+        // Invalid metadata-only job quarantine and prune also skip meeting scans.
+        let bad_id = lib
+            .write(|tx| q.enqueue(tx, ENRICH_KIND, "m-000001/invalid", serde_json::json!({})))
+            .unwrap();
+        fs::write(q.job_dir(&bad_id).join(JOB_JSON), b"{ broken").unwrap();
+        let quarantined = lib
+            .write(|tx| {
+                q.prune(
+                    tx,
+                    &probe,
+                    &PruneCriteria {
+                        quarantine_invalid: true,
+                        ..PruneCriteria::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(quarantined.quarantined.len(), 1);
         assert_eq!(
             meeting_reads() - reads_before,
             0,
             "metadata-only job cleanups must parse zero meeting.json files"
         );
+        assert_eq!(
+            crate::library::scan_meeting_folders_count() - scans_before,
+            0,
+            "metadata-only job cleanups must run zero meeting-folder scans"
+        );
 
         // 2. Audio-bearing finished job: warm_references_for runs outside locks,
-        //    authoritative check under locks reuses cache (0 re-parses) and protects audio.
+        //    authoritative check under locks performs a single scan (no duplicate
+        //    walk under QueueLock) and revalidates mutations made after warming.
         let imp_id = enqueue(&lib, &q, "audio-shared");
         let lease = q.claim(&lib, &imp_id, &probe).unwrap().unwrap();
         lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
@@ -8392,9 +8430,33 @@ mod tests {
         lib.write(|tx| q.record_owned_file(tx, &imp_id, &audio))
             .unwrap();
 
-        let mut ref_meeting =
-            Meeting::new(MeetingId::parse("m-000005").unwrap(), Source::Import, now());
-        ref_meeting.recording = Some(Recording {
+        let ref_id = MeetingId::parse("m-000005").unwrap();
+        let ref_meeting = Meeting::new(ref_id.clone(), Source::Import, now());
+        lib.write(|tx| {
+            tx.create_meeting_dir(&ref_meeting)?;
+            tx.save_meeting(&ref_meeting)
+        })
+        .unwrap();
+
+        let before_warm_reads = meeting_reads();
+        let before_warm_scans = crate::library::scan_meeting_folders_count();
+        q.warm_references_for(IMPORT_KIND, &probe);
+        assert_eq!(
+            crate::library::scan_meeting_folders_count() - before_warm_scans,
+            1,
+            "warm_references_for should scan meeting folders once"
+        );
+        assert_eq!(
+            meeting_reads() - before_warm_reads,
+            5,
+            "cold pre-warm outside locks should parse all 5 meetings"
+        );
+
+        // Mutate m-000005 BETWEEN warm and locked cleanup to reference `audio`,
+        // proving locked cleanup revalidates changed meetings and still only
+        // walks meeting folders ONCE (0 duplicate inner scans).
+        let mut updated = lib.load_meeting(&ref_id).unwrap();
+        updated.recording = Some(Recording {
             path: audio.clone(),
             handling: Handling::Reference,
             state: crate::schema::RecordingState::Available,
@@ -8406,34 +8468,42 @@ mod tests {
             retention_override: None,
             delete_after: None,
         });
-        lib.write(|tx| {
-            tx.create_meeting_dir(&ref_meeting)?;
-            tx.save_meeting(&ref_meeting)
-        })
-        .unwrap();
+        lib.write(|tx| tx.save_meeting(&updated)).unwrap();
 
-        let before_warm = meeting_reads();
-        q.warm_references_for(IMPORT_KIND, &probe);
-        assert_eq!(
-            meeting_reads() - before_warm,
-            5,
-            "cold pre-warm outside locks should parse all 5 meetings"
-        );
-        let before_locked = meeting_reads();
+        let before_locked_reads = meeting_reads();
+        let before_locked_scans = crate::library::scan_meeting_folders_count();
         let report = lib
             .write(|tx| q.remove_finished_preserving_report(tx, IMPORT_KIND, &probe, &[]))
             .unwrap();
         assert_eq!(
-            meeting_reads() - before_locked,
-            0,
-            "authoritative check under locks must hit the warmed version cache"
+            crate::library::scan_meeting_folders_count() - before_locked_scans,
+            1,
+            "locked cleanup must scan meeting folders at most once (no duplicate walk)"
+        );
+        assert_eq!(
+            meeting_reads() - before_locked_reads,
+            1,
+            "locked revalidation should re-parse only the 1 meeting mutated after warm"
         );
         assert_eq!(report.removed, 0);
         assert_eq!(report.kept.len(), 1);
         assert!(
             audio.is_file(),
-            "referenced staged audio must stay protected"
+            "referenced staged audio added after warming must stay protected"
         );
+
+        // Second locked run with no mutations parses 0 meetings and still scans once.
+        let before_second_reads = meeting_reads();
+        let before_second_scans = crate::library::scan_meeting_folders_count();
+        let report_again = lib
+            .write(|tx| q.remove_finished_preserving_report(tx, IMPORT_KIND, &probe, &[]))
+            .unwrap();
+        assert_eq!(
+            crate::library::scan_meeting_folders_count() - before_second_scans,
+            1
+        );
+        assert_eq!(meeting_reads() - before_second_reads, 0);
+        assert_eq!(report_again.kept.len(), 1);
 
         // 3. Unreadable meeting record still protects an unreferenced audio folder,
         //    while a metadata-only folder still removes cleanly without parsing meetings.
@@ -8466,12 +8536,134 @@ mod tests {
         let lease = q.claim(&lib, &enrich2, &probe).unwrap().unwrap();
         lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
         lease.release(&lib).unwrap();
-        let before_meta = meeting_reads();
+        let before_meta_reads = meeting_reads();
+        let before_meta_scans = crate::library::scan_meeting_folders_count();
         assert_eq!(
             lib.write(|tx| q.remove_finished(tx, ENRICH_KIND, &probe))
                 .unwrap(),
             1
         );
-        assert_eq!(meeting_reads() - before_meta, 0);
+        assert_eq!(meeting_reads() - before_meta_reads, 0);
+        assert_eq!(
+            crate::library::scan_meeting_folders_count() - before_meta_scans,
+            0
+        );
+    }
+
+    #[test]
+    fn metadata_copy_fallback_uncertain_rollback_preserves_pending_mark() {
+        use crate::cleanup::JobArtifact;
+
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[100]);
+
+        // 1. Copy fallback fails after creating destination AND rollback fails:
+        //    destination remains with full bytes, pending_metadata stays intact,
+        //    and read/rewrite recover it cleanly.
+        let id1 = lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, "sess-copy-1", serde_json::json!({})))
+            .unwrap();
+        let lease1 = q.claim(&lib, &id1, &probe).unwrap().unwrap();
+        fsutil::force_copy_fallback_for(Some(JobArtifact::MEETING_ID_FILE));
+        crate::cleanup::set_copy_exclusive_failpoint(Some(true));
+        let err = lease1
+            .write_metadata(JobArtifact::MEETING_ID_FILE, b"m-777777")
+            .unwrap_err();
+        assert!(err.to_string().contains("injected post-copy"), "{err}");
+        let job1 = q.get(&id1).unwrap();
+        assert!(
+            job1.pending_metadata
+                .contains_key(JobArtifact::MEETING_ID_FILE),
+            "uncertain post-copy rollback must preserve pending_metadata"
+        );
+        let (bytes, mark) = lease1
+            .read_metadata(JobArtifact::MEETING_ID_FILE)
+            .unwrap()
+            .expect("published reservation must still be readable");
+        assert_eq!(bytes, b"m-777777");
+        assert_eq!(mark, crate::ledger::full_bytes_mark(b"m-777777"));
+        lease1.release(&lib).unwrap();
+
+        // 2. Copy fallback fails after copy, rollback SUCCEEDS (destination proven
+        //    absent): pending_metadata is cleared cleanly.
+        let id2 = lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, "sess-copy-2", serde_json::json!({})))
+            .unwrap();
+        let lease2 = q.claim(&lib, &id2, &probe).unwrap().unwrap();
+        fsutil::force_copy_fallback_for(Some(JobArtifact::MEETING_ID_FILE));
+        crate::cleanup::set_copy_exclusive_failpoint(Some(false));
+        assert!(
+            lease2
+                .write_metadata(JobArtifact::MEETING_ID_FILE, b"m-888888")
+                .is_err()
+        );
+        assert!(!lease2.job_dir().join(JobArtifact::MEETING_ID_FILE).exists());
+        assert!(
+            q.get(&id2).unwrap().pending_metadata.is_empty(),
+            "proven rollback should clear pending_metadata"
+        );
+        lease2.release(&lib).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_write_refuses_symlink_and_fifo_job_record_before_reading() {
+        use crate::cleanup::JobArtifact;
+        use std::os::unix::fs::symlink;
+
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[100]);
+
+        // 1. Symlinked job.json refused by both Queue::write_metadata and LeaseHandle::write_metadata.
+        let id_link = lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, "sess-link", serde_json::json!({})))
+            .unwrap();
+        let mut lease_link = q.claim(&lib, &id_link, &probe).unwrap().unwrap();
+        lease_link.stop_heartbeat();
+        let job_path = q.job_dir(&id_link).join(JOB_JSON);
+        let external = tempfile::tempdir().unwrap();
+        let foreign_job = external.path().join("foreign-job.json");
+        fs::copy(&job_path, &foreign_job).unwrap();
+        fs::remove_file(&job_path).unwrap();
+        symlink(&foreign_job, &job_path).unwrap();
+
+        assert!(
+            q.write_metadata(&id_link, JobArtifact::MEETING_ID_FILE, b"m-111111")
+                .is_err()
+        );
+        assert!(
+            lease_link
+                .write_metadata(JobArtifact::MEETING_ID_FILE, b"m-111111")
+                .is_err()
+        );
+        assert!(
+            !q.job_dir(&id_link)
+                .join(JobArtifact::MEETING_ID_FILE)
+                .exists()
+        );
+
+        // 2. FIFO at job.json is refused immediately without blocking on fs::read.
+        let id_fifo = lib
+            .write(|tx| q.enqueue(tx, RECORD_FINAL_KIND, "sess-fifo", serde_json::json!({})))
+            .unwrap();
+        let mut lease_fifo = q.claim(&lib, &id_fifo, &probe).unwrap().unwrap();
+        lease_fifo.stop_heartbeat();
+        let fifo_path = q.job_dir(&id_fifo).join(JOB_JSON);
+        fs::remove_file(&fifo_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+
+        assert!(
+            q.write_metadata(&id_fifo, JobArtifact::MEETING_ID_FILE, b"m-222222")
+                .is_err()
+        );
+        assert!(
+            lease_fifo
+                .write_metadata(JobArtifact::MEETING_ID_FILE, b"m-222222")
+                .is_err()
+        );
     }
 }

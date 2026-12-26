@@ -454,15 +454,13 @@ fn embed_pending(
         if batch_meta.is_empty() {
             break;
         }
-        // Re-check live cache presence on a short-lived handle dropped before
-        // inference so concurrent compaction can replace `vectors.sqlite`
-        // without causing `SQLITE_READONLY_DBMOVED` on write-back.
-        let present = if VectorCache::path(lib.root()).is_file() {
-            VectorCache::open(lib.root())?
-                .present(&model, batch_meta.iter().map(|(_, h)| h.as_str()))?
-        } else {
-            HashSet::new()
-        };
+        // Re-check live cache presence without initializing a zero-byte or
+        // corrupt file before `open_for_batch` sees the first accepted batch.
+        let present = VectorCache::present_if_initialized(
+            lib.root(),
+            &model,
+            batch_meta.iter().map(|(_, h)| h.as_str()),
+        )?;
         if !present.is_empty() {
             let mut kept_meta = Vec::with_capacity(batch_meta.len());
             let mut kept_texts = Vec::with_capacity(texts.len());
@@ -1999,5 +1997,35 @@ mod tests {
             present.contains(&missing_hash),
             "newly embedded vector must be written to the live compacted cache"
         );
+    }
+
+    #[test]
+    fn embed_missing_defers_zero_byte_and_corrupt_vector_cache_init_to_4k_for_4096d() {
+        struct WideEmbedder;
+        impl TextEmbedder for WideEmbedder {
+            fn model_key(&self) -> &str {
+                "wide-4096"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.25f32; 4096]; texts.len()])
+            }
+        }
+
+        for seed in [&[][..], b"corrupt non-sqlite bytes"] {
+            let (_tmp, lib) = setup();
+            let path = VectorCache::path(lib.root());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, seed).unwrap();
+
+            let report = embed_missing(&lib, &WideEmbedder, None).unwrap();
+            assert!(report.embedded > 0, "seed len={}", seed.len());
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.len() >= 18);
+            let page_size = u16::from_be_bytes([bytes[16], bytes[17]]);
+            assert_eq!(
+                page_size, 4096,
+                "zero-byte/corrupt probe must not lock 4096-d cache to 32 KiB pages"
+            );
+        }
     }
 }

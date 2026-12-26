@@ -843,6 +843,23 @@ fn reader_keeps_its_snapshot_across_rebuild() {
         .write(|tx| ro.upsert_person(tx, &people()[0]))
         .unwrap_err();
     assert_eq!(err.code(), "invalid_input");
+
+    // Destructive corrupt-index retirement must refuse while any reader holds
+    // the shared access lock, leaving files untouched, then succeed once closed.
+    drop((old, fresh));
+    let db_path = Index::path(lib.root());
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let err = lib.write(|tx| Index::rebuild(tx)).unwrap_err();
+    assert_eq!(err.code(), "library_busy");
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        vec![0u8; 4096],
+        "corrupt DB must not be unlinked while a reader is open"
+    );
+    drop(ro);
+    let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert_eq!((report.meetings, report.people), (2, 3));
+    assert_eq!(title(&reader(&lib)), "Roadmap retro");
 }
 
 #[test]
@@ -2486,6 +2503,7 @@ fn read_only_version_13_index_reads_and_searches_people_without_crm() {
         vectors: Cell::new(Some(false)),
         missed: Cell::new(false),
         version,
+        _access_lock: None,
     };
     let people = index.list_people().unwrap();
     assert!(!people.is_empty());
@@ -3754,8 +3772,8 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
         integrity_ok(&db_path);
     }
 
-    // 4. Non-corruption error (unreadable permissions) must NEVER delete the DB
-    //    or clear pending repair marks.
+    // 4. Non-corruption error (unreadable DB or unreadable WAL sidecar) must
+    //    NEVER delete the DB, its sidecars, or clear pending repair marks.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3764,6 +3782,9 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
         lib.write(|tx| tx.save_meeting(&m1)).unwrap();
         let before_pending = read_pending(lib.root()).unwrap();
         assert!(before_pending.meetings.contains(&mid(M1)));
+
+        fs::write(&wal_path, b"keep-wal-sidecar").unwrap();
+        fs::write(&shm_path, b"keep-shm-sidecar").unwrap();
 
         let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -3775,9 +3796,23 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
                 crate::cleanup::present(&db_path).unwrap(),
                 "permission error must never delete broscribe.sqlite"
             );
+            assert_eq!(fs::read(&wal_path).unwrap(), b"keep-wal-sidecar");
+            assert_eq!(fs::read(&shm_path).unwrap(), b"keep-shm-sidecar");
             assert_eq!(read_pending(lib.root()).unwrap(), before_pending);
         }
         fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+        // Unreadable -wal sidecar (WAL read failure) also preserves DB, sidecars, and pending.
+        let wal_mode = fs::metadata(&wal_path).unwrap().permissions().mode();
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&wal_path).is_err() {
+            assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+            assert!(crate::cleanup::present(&db_path).unwrap());
+            assert!(crate::cleanup::present(&wal_path).unwrap());
+            assert_eq!(fs::read(&shm_path).unwrap(), b"keep-shm-sidecar");
+            assert_eq!(read_pending(lib.root()).unwrap(), before_pending);
+        }
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(wal_mode)).unwrap();
     }
 }
 
@@ -3853,6 +3888,220 @@ fn corrupt_index_recovery_refuses_symlinks_and_non_regular_files() {
 }
 
 #[test]
+fn corrupt_index_orphaned_sidecars_ioerr_and_windows_sharing_mapping() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let db_path = Index::path(lib.root());
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+
+    // 1. Late sidecar unlink failure recovery: main DB gone, stale sidecars left.
+    fs::remove_file(&db_path).unwrap();
+    fs::write(&wal_path, b"orphaned wal bytes").unwrap();
+    fs::write(&shm_path, b"orphaned shm bytes").unwrap();
+    let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+    assert_eq!((report.meetings, report.people), (2, 3));
+    let conn = Connection::open(&db_path).unwrap();
+    let check: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+
+    // 2. Non-corrupt SQLite page-read I/O error stays on non-destructive path,
+    //    whereas genuine SQLITE_CORRUPT / SQLITE_NOTADB authorize retirement.
+    let io_err = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: ErrorCode::SystemIoFailure,
+            extended_code: rusqlite::ffi::SQLITE_IOERR_READ,
+        },
+        Some("disk I/O error".into()),
+    );
+    assert!(matches!(
+        map_rebuild_sqlite(io_err),
+        RebuildAttemptError::Other(_)
+    ));
+    for code in [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase] {
+        let err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code,
+                extended_code: code as i32,
+            },
+            None,
+        );
+        assert!(matches!(
+            map_rebuild_sqlite(err),
+            RebuildAttemptError::Corrupt(_)
+        ));
+    }
+
+    // 3. Windows sharing-violation mapping: ONLY raw code 32 maps to LibraryBusy;
+    //    permanent ACL PermissionDenied (or code 5) and unrelated I/O errors stay Io.
+    let sharing = Error::io_at(
+        &db_path,
+        std::io::Error::from_raw_os_error(WINDOWS_SHARING_VIOLATION),
+    );
+    assert_eq!(
+        map_retire_error(sharing, is_windows_sharing_violation_code).code(),
+        "library_busy"
+    );
+    let acl_denied = Error::io_at(
+        &db_path,
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+    );
+    assert_eq!(
+        map_retire_error(acl_denied, is_windows_sharing_violation_code).code(),
+        "io"
+    );
+    let win_access_denied = Error::io_at(&db_path, std::io::Error::from_raw_os_error(5));
+    assert_eq!(
+        map_retire_error(win_access_denied, is_windows_sharing_violation_code).code(),
+        "io"
+    );
+    let unrelated = Error::io_at(
+        &db_path,
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"),
+    );
+    assert_eq!(
+        map_retire_error(unrelated, is_windows_sharing_violation_code).code(),
+        "io"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        !is_windows_sharing_violation(&std::io::Error::from_raw_os_error(
+            WINDOWS_SHARING_VIOLATION
+        )),
+        "non-Windows errno 32 (EPIPE) must never be treated as Windows sharing violation"
+    );
+}
+
+#[test]
+fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
+    let (_tmp, lib) = setup();
+    rebuild(&lib);
+    let db_path = Index::path(lib.root());
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    m1.title = Some("Preserve pending".into());
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    let pending_before = read_pending(lib.root()).unwrap();
+    assert!(pending_before.meetings.contains(&mid(M1)));
+
+    // 1. Foreign populated SQLite DB with sentinel table (no BroScribe tables)
+    //    must be refused untouched by health, open, reader, rebuild, repair.
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    {
+        let foreign = Connection::open(&db_path).unwrap();
+        foreign
+            .execute_batch(
+                "CREATE TABLE foreign_sentinel(v TEXT);
+                 INSERT INTO foreign_sentinel VALUES ('keep-me');",
+            )
+            .unwrap();
+    }
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+    {
+        let check = Connection::open(&db_path).unwrap();
+        let val: String = check
+            .query_row("SELECT v FROM foreign_sentinel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "keep-me");
+    }
+
+    // Foreign DB that happens to have `meta(schema_version=19)` without
+    // `meetings`/`people` is also refused and never migrated or dropped.
+    {
+        let foreign = Connection::open(&db_path).unwrap();
+        foreign
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '19');",
+            )
+            .unwrap();
+    }
+    assert!(Index::health(lib.root()).is_err());
+    assert!(Index::open(lib.root()).is_err());
+    assert!(Index::open_readonly(lib.root()).is_err());
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    {
+        let check = Connection::open(&db_path).unwrap();
+        let val: String = check
+            .query_row("SELECT v FROM foreign_sentinel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "keep-me");
+    }
+
+    // 2. Swapped file between corrupt probe and retirement is refused untouched.
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let swap_path = db_path.clone();
+    BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
+        let replacement = swap_path.with_extension("replacement");
+        fs::write(&replacement, b"replacement-foreign-bytes").unwrap();
+        fs::rename(&replacement, &swap_path).unwrap();
+    })));
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert_eq!(fs::read(&db_path).unwrap(), b"replacement-foreign-bytes");
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+    // 3. Hard-linked DB target (Unix) is refused untouched.
+    #[cfg(unix)]
+    {
+        let external = tempfile::tempdir().unwrap();
+        let sibling = external.path().join("linked.sqlite");
+        fs::write(&sibling, vec![0u8; 4096]).unwrap();
+        fs::remove_file(&db_path).unwrap();
+        fs::hard_link(&sibling, &db_path).unwrap();
+        assert!(Index::health(lib.root()).is_err());
+        assert!(Index::open(lib.root()).is_err());
+        assert!(Index::open_readonly(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert_eq!(fs::read(&sibling).unwrap(), vec![0u8; 4096]);
+        fs::remove_file(&db_path).unwrap();
+    }
+
+    // 4. Symlinked migratable v19 DB target is refused by open_readonly without
+    //    following or migrating the target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let (_other_tmp, other_lib) = setup();
+        rebuild(&other_lib);
+        let other_db = Index::path(other_lib.root());
+        {
+            let conn = Connection::open(&other_db).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let _ = fs::remove_file(&db_path);
+        symlink(&other_db, &db_path).unwrap();
+        assert!(Index::open_readonly(lib.root()).is_err());
+        let target_ver: String = Connection::open(&other_db)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            target_ver, "19",
+            "symlinked migratable target must never be migrated by open_readonly"
+        );
+    }
+}
+
+#[test]
 fn writer_durability_uses_wal_synchronous_full_in_production() {
     let tmp = tempfile::tempdir().unwrap();
     let prod_db = tmp.path().join("prod.sqlite");
@@ -3888,14 +4137,13 @@ fn writer_durability_uses_wal_synchronous_full_in_production() {
 fn refresh_people_meetings_batch_matches_single_person_across_all_branches() {
     let (_tmp, lib) = setup();
     rebuild(&lib);
-    assert_eq!(INDEX_SCHEMA_VERSION, 20);
 
     let mut idx = Index::open(lib.root()).unwrap();
-    // Seed synthetic meetings covering every branch + negative edge cases.
+    // Seed synthetic meetings covering every branch + malformed/negative prose.
     let conn = &idx.conn;
     for mid in [
         "m-b10001", "m-b10002", "m-b10003", "m-b10004", "m-b10005", "m-b10006", "m-b10007",
-        "m-b10008", "m-b10009", "m-b10010", "m-b10011",
+        "m-b10008", "m-b10009", "m-b10010", "m-b10011", "m-b10012",
     ] {
         conn.execute(
             "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source, processing_status, window_revision)
@@ -3906,101 +4154,100 @@ fn refresh_people_meetings_batch_matches_single_person_across_all_branches() {
     }
     // 1. person_meetings line relation
     conn.execute(
-        "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES ('p-line01', 'm-b10001', 'line')",
+        "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES ('p-100001', 'm-b10001', 'line')",
         [],
     )
     .unwrap();
     // 2. speakers
     conn.execute(
-        "INSERT INTO speakers(meeting_id, speaker_id, person_id, assignment, talk_s) VALUES ('m-b10002', 'S0', 'p-spkr01', 'confirmed', 5.0)",
+        "INSERT INTO speakers(meeting_id, speaker_id, person_id, assignment, talk_s) VALUES ('m-b10002', 'S0', 'p-100002', 'confirmed', 5.0)",
         [],
     )
     .unwrap();
     // 3. participants
     conn.execute(
-        "INSERT INTO participants(meeting_id, person_id, is_self) VALUES ('m-b10003', 'p-part01', 0)",
+        "INSERT INTO participants(meeting_id, person_id, is_self) VALUES ('m-b10003', 'p-100003', 0)",
         [],
     )
     .unwrap();
-    // 4. enrichments.summary (standard token + triple-brace token)
+    // 4. enrichments.summary (standard token + triple-brace token + long malformed opener run)
+    let malformed_hit = format!("{}{{{{p-100004}}}}", "{{{{".repeat(20_000));
     conn.execute(
         "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
-         VALUES ('m-b10004', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Agreed with {{p-summ01}} today')",
-        [],
+         VALUES ('m-b10004', 'local', '2026-01-01T00:00:00Z', 0, 'r1', ?1)",
+        [&malformed_hit],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
-         VALUES ('m-b10005', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Nested {{{p-trip01}}} brace')",
+         VALUES ('m-b10005', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Nested {{{p-100005}}} brace')",
         [],
     )
     .unwrap();
     // 5. decisions.text and decisions.by_name (exact whole-field match)
     conn.execute(
         "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
-         VALUES ('m-b10006', 'd1', 0, 'Ask {{p-dtxt01}} next week', 1.0, NULL)",
+         VALUES ('m-b10006', 'd1', 0, 'Ask {{p-100006}} next week', 1.0, NULL)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
-         VALUES ('m-b10007', 'd1', 0, 'Plain decision text', 1.0, '{{p-dbnm01}}')",
+         VALUES ('m-b10007', 'd1', 0, 'Plain decision text', 1.0, '{{p-100007}}')",
         [],
     )
     .unwrap();
     // 6. actions.text and actions.owner_name (exact whole-field match)
     conn.execute(
         "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
-         VALUES ('m-b10008', 'a1', 0, 'Ping {{p-atxt01}} soon', 1.0, NULL, 'open', 'llm', 0)",
+         VALUES ('m-b10008', 'a1', 0, 'Ping {{p-100008}} soon', 1.0, NULL, 'open', 'llm', 0)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
-         VALUES ('m-b10009', 'a1', 0, 'Plain action text', 1.0, '{{p-aown01}}', 'open', 'llm', 0)",
+         VALUES ('m-b10009', 'a1', 0, 'Plain action text', 1.0, '{{p-100009}}', 'open', 'llm', 0)",
         [],
     )
     .unwrap();
     // 7. template_results.markdown
     conn.execute(
         "INSERT INTO template_results(meeting_id, template_id, template_name, stale, revision, markdown)
-         VALUES ('m-b10010', 't1', 'Notes', 0, 'r1', 'Summary for {{p-tmpl01}}.')",
+         VALUES ('m-b10010', 't1', 'Notes', 0, 'r1', 'Summary for {{p-10000a}}.')",
         [],
     )
     .unwrap();
     // Negative cases in m-b10011: prefix-extended token and non-whole-field by_name/owner_name
     conn.execute(
         "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
-         VALUES ('m-b10011', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Only {{p-summ0199}} here')",
+         VALUES ('m-b10011', 'local', '2026-01-01T00:00:00Z', 0, 'r1', 'Only {{p-10000499}} here')",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO decisions(meeting_id, decision_id, ord, text, at_s, by_name)
-         VALUES ('m-b10011', 'd1', 0, 'No token', 1.0, 'prefix {{p-dbnm01}}')",
+         VALUES ('m-b10011', 'd1', 0, 'No token', 1.0, 'prefix {{p-100007}}')",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO actions(meeting_id, action_id, ord, text, at_s, owner_name, status, status_source, stale)
-         VALUES ('m-b10011', 'a1', 0, 'No token', 1.0, '{{p-aown01}} suffix', 'open', 'llm', 0)",
+         VALUES ('m-b10011', 'a1', 0, 'No token', 1.0, '{{p-100009}} suffix', 'open', 'llm', 0)",
         [],
+    )
+    .unwrap();
+    // Malformed unclosed braces in m-b10012 (must scan linearly with no match).
+    let unclosed_braces = format!("{}{{{{p-100004", "{{{{".repeat(20_000));
+    conn.execute(
+        "INSERT INTO enrichments(meeting_id, provider, created_at, stale, revision, summary)
+         VALUES ('m-b10012', 'local', '2026-01-01T00:00:00Z', 0, 'r1', ?1)",
+        [&unclosed_braces],
     )
     .unwrap();
 
     let batch = [
-        "p-line01",
-        "p-spkr01",
-        "p-part01",
-        "p-summ01",
-        "p-trip01",
-        "p-dtxt01",
-        "p-dbnm01",
-        "p-atxt01",
-        "p-aown01",
-        "p-tmpl01",
-        "p-unseen01",
-        "p-unseen02",
+        "p-100001", "p-100002", "p-100003", "p-100004", "p-100005", "p-100006", "p-100007",
+        "p-100008", "p-100009", "p-10000a", "p-10000b", "p-10000c",
     ];
     let mut expected = BTreeSet::new();
     for &p in &batch {
@@ -4010,10 +4257,11 @@ fn refresh_people_meetings_batch_matches_single_person_across_all_branches() {
     assert_eq!(actual, expected);
     assert_eq!(actual.len(), 10);
     assert!(!actual.contains("m-b10011"));
+    assert!(!actual.contains("m-b10012"));
 
     // Duplicate single person takes the single-person path cleanly.
     assert_eq!(
-        affected_meetings_for_people(conn, &["p-summ01", "p-summ01"]).unwrap(),
+        affected_meetings_for_people(conn, &["p-100004", "p-100004"]).unwrap(),
         BTreeSet::from(["m-b10004".to_owned()])
     );
 
