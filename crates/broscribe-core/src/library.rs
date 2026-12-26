@@ -73,6 +73,12 @@ pub(crate) fn add_meeting_reads(n: usize) {
     MEETING_READS.set(MEETING_READS.get() + n);
 }
 
+#[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+pub(crate) fn add_transcript_reads(segments: usize, words: usize) {
+    let (s, w) = TRANSCRIPT_READS.get();
+    TRANSCRIPT_READS.set((s + segments, w + words));
+}
+
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
 pub fn scan_meeting_folders_count() -> usize {
@@ -119,24 +125,31 @@ pub(crate) fn read_each<T: Send>(dirs: &[PathBuf], read: impl Fn(&Path) -> T + S
     }
     let read = &read;
     let chunks = dirs.chunks(dirs.len().div_ceil(workers));
-    let mut results: Vec<(Vec<T>, usize)> = chunks.clone().map(|_| (Vec::new(), 0)).collect();
+    let mut results: Vec<(Vec<T>, usize, (usize, usize))> =
+        chunks.clone().map(|_| (Vec::new(), 0, (0, 0))).collect();
     std::thread::scope(|s| {
         for (chunk, slot) in chunks.zip(&mut results) {
             s.spawn(move || {
                 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-                let reads_before = meeting_reads();
+                let (reads_before, (segs_before, words_before)) =
+                    (meeting_reads(), transcript_reads());
                 slot.0 = chunk.iter().map(|dir| read(dir)).collect();
                 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
                 {
                     slot.1 = meeting_reads() - reads_before;
+                    let (segs_after, words_after) = transcript_reads();
+                    slot.2 = (segs_after - segs_before, words_after - words_before);
                 }
             });
         }
     });
     let mut out = Vec::with_capacity(dirs.len());
-    for (items, _reads) in results {
+    for (items, _reads, _transcript) in results {
         #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
-        add_meeting_reads(_reads);
+        {
+            add_meeting_reads(_reads);
+            add_transcript_reads(_transcript.0, _transcript.1);
+        }
         out.extend(items);
     }
     out
@@ -612,6 +625,32 @@ impl Library {
         let picked = read_each(&dirs, |dir| {
             Self::load_home(dir, |dir| self.load_meeting_without_segments_at(dir))
                 .map(|home| home.and_then(&pick))
+                .transpose()
+        });
+        Ok(skipped
+            .into_iter()
+            .map(Err)
+            .chain(picked.into_iter().flatten())
+            .collect())
+    }
+
+    /// What `pick` keeps of each meeting [`Self::meeting_homes`] lists, in the
+    /// same deterministic ID order. Probed and transformed in bounded parallel
+    /// waves; branch-listing and per-meeting errors are returned as `Err`
+    /// items so callers can collect or skip them without aborting the scan.
+    pub fn filter_map_meeting_homes<T: Send>(
+        &self,
+        probe: impl Fn(&Self, &Path) -> Result<Meeting> + Sync,
+        pick: impl Fn(&Self, &Path, Meeting) -> Result<Option<T>> + Sync,
+    ) -> Result<Vec<Result<T>>> {
+        let (skipped, dirs) = self.home_dirs()?;
+        let picked = read_each(&dirs, |dir| {
+            Self::load_home(dir, |dir| probe(self, dir))
+                .and_then(|home| {
+                    home.map(|meeting| pick(self, dir, meeting))
+                        .transpose()
+                        .map(Option::flatten)
+                })
                 .transpose()
         });
         Ok(skipped
