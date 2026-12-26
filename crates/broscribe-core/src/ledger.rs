@@ -1772,7 +1772,7 @@ pub fn rollback_verified_append(
 ))]
 thread_local! {
     static BEFORE_APPEND_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Test hook: run `hook` once on the current thread inside

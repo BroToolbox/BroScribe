@@ -16844,32 +16844,42 @@ policy = "ask"
         };
         std::fs::write(&captions_path, &bytes_a[..baseline_end]).unwrap();
 
-        // Case 2: Forced proof failure — same after-seek concurrent sentinel must survive
-        // without being overwritten or truncated by rollback.
-        let sentinel_b = b"{\"sentinel\":\"after-seek-forced-proof-fail\"}\n";
+        // Case 2: Forced proof failure — inject a competing write AFTER successful length
+        // validation and immediately BEFORE proof publication so the rename fault is genuinely
+        // consumed, rollback's `mark.matches_handle` detects the concurrent write, and all
+        // bytes (baseline, daemon caption, and sentinel) plus the baseline proof stay intact.
+        let sentinel_b = b"{\"sentinel\":\"before-forced-proof-fail\"}\n";
         let hook_path = captions_path.clone();
         broscribe_core::fsutil::fail_next_rename_for(Some(".captions.jsonl.mark"));
-        broscribe_core::ledger::on_next_append_after_seek(Some(Box::new(move || {
+        crate::readers::on_next_captions_proof(Some(Box::new(move || {
             let mut other = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&hook_path)
                 .unwrap();
             other.write_all(sentinel_b).unwrap();
         })));
+        let proof_err = crate::readers::append(
+            &d.shared,
+            &session_id,
+            make_batch(3, "caption-longer-than-sentinel-forced-proof"),
+        )
+        .unwrap_err();
         assert!(
-            crate::readers::append(
-                &d.shared,
-                &session_id,
-                make_batch(3, "caption-longer-than-sentinel-forced-proof")
-            )
-            .is_err()
+            proof_err
+                .message
+                .contains("injected pre-rename publication error"),
+            "rename fault must actually be consumed by proof write, got: {proof_err:?}"
         );
-        // Clear any unconsumed rename fault before cleanup.
-        broscribe_core::fsutil::fail_next_rename_for(None);
         let bytes_b = std::fs::read(&captions_path).unwrap();
         assert!(
+            bytes_b
+                .windows(b"caption-longer-than-sentinel-forced-proof".len())
+                .any(|w| w == b"caption-longer-than-sentinel-forced-proof"),
+            "daemon caption must not be truncated when concurrent sentinel is present"
+        );
+        assert!(
             bytes_b.windows(sentinel_b.len()).any(|w| w == sentinel_b),
-            "concurrent sentinel must survive forced proof failure"
+            "concurrent sentinel must survive forced proof failure rollback"
         );
         assert_eq!(
             broscribe_core::cleanup::journal_metadata_mark(&captions_path).as_ref(),

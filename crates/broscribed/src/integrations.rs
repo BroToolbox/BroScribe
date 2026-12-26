@@ -1446,13 +1446,11 @@ fn read_provider_calendar_with(
         Err(Error::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
-    // A sign-out or selection change (including withdrawal + mixed-cache removal) may
-    // happen between the first state check and reading/missing `calendar.json`: always recheck.
-    let after: AccountState = match read_json(&state_path) {
-        Ok(after) => after,
-        Err(Error::NotFound(_)) => return Ok(ProviderCalendarRead::Absent),
-        Err(error) => return Err(error),
-    };
+    // A sign-out, selection change (including withdrawal + mixed-cache removal), or
+    // disappearing state file may happen between the first state check and reading/missing
+    // `calendar.json`: always recheck and propagate any second-read error (including NotFound)
+    // so an unverifiable active source marks `incomplete = true` rather than `Absent`.
+    let after: AccountState = read_json(&state_path)?;
     if !authorized(&after) {
         return Ok(mismatch(&after));
     }
@@ -6586,6 +6584,30 @@ tenant = "bad tenant!"
             read_provider_calendar(&google_dir, 1, Some(1)).unwrap(),
             ProviderCalendarRead::Absent
         ));
+
+        // Disappearing `state.json` between check 1 and check 2 while `calendar.json`
+        // remains readable must NOT be classified as `Absent`: it propagates an error so
+        // `cached_provider_calendars` marks `incomplete = true`.
+        std::fs::write(google_dir.join("calendar.json"), &saved_google_cache).unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &google_dir.join("state.json"),
+            &AccountState {
+                generation: 1,
+                selection_generation: 1,
+                status: AccountStatus::Active,
+                client_id: Some("google-client".into()),
+                native_calendar_ids: vec!["primary".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vanished = read_provider_calendar_with(&google_dir, 1, Some(1), || {
+            std::fs::remove_file(google_dir.join("state.json")).unwrap();
+        });
+        assert!(
+            vanished.is_err(),
+            "state.json vanishing mid-read must fail closed, not return Absent"
+        );
 
         // Restore Google state.json and calendar.json for the mid-read test.
         std::fs::write(google_dir.join("calendar.json"), &saved_google_cache).unwrap();

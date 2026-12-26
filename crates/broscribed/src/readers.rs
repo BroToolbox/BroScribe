@@ -18,6 +18,19 @@ use broscribe_readers::{IncompleteReason, ReaderBatch, ReaderEvent};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static BEFORE_CAPTIONS_PROOF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn on_next_captions_proof(hook: Option<Box<dyn FnOnce()>>) {
+    BEFORE_CAPTIONS_PROOF.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
+}
+
 /// A reader sends a batch (its heartbeat at least) every two seconds; one
 /// silent for this long, or with no batch this long after its incarnation
 /// was issued (its start failed and the host could not say why), is
@@ -548,6 +561,10 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
             .map_err(IpcError::from)?
             .ok_or_else(|| IpcError::new("io", "reader journal changed"))?,
         };
+        #[cfg(all(test, unix))]
+        if let Some(hook) = BEFORE_CAPTIONS_PROOF.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
         match broscribe_core::cleanup::record_journal_metadata_mark_checked(
             &path,
             active.captions_mark.as_ref(),

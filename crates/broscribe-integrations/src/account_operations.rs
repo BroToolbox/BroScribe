@@ -702,18 +702,26 @@ impl Integrations {
                     // A transient failure keeps the route's last successful read.
                     let readable_targets: std::collections::HashSet<&CalendarTarget> =
                         stored.readable_targets.iter().collect();
-                    cache
-                        .events
-                        .extend(previous.events.into_iter().filter(|event| {
-                            event.remote.as_ref().is_some_and(|stamp| {
-                                stamp.account == *account
-                                    && stamp.generation == initial.view.generation
-                                    && stamp.selection_generation
-                                        == initial.view.selection_generation
-                                    && readable_targets.contains(&stamp.target)
-                                    && errored_targets.contains(&stamp.target)
-                            })
-                        }));
+                    for event in previous.events {
+                        let Some(stamp) = &event.remote else {
+                            continue;
+                        };
+                        if stamp.account == *account
+                            && stamp.generation == initial.view.generation
+                            && readable_targets.contains(&stamp.target)
+                            && errored_targets.contains(&stamp.target)
+                        {
+                            if stamp.selection_generation == initial.view.selection_generation {
+                                cache.events.push(event);
+                            } else if stamp.selection_generation < initial.view.selection_generation
+                            {
+                                // An errored readable route had older-generation events that could
+                                // not be carried over (e.g. after an interrupted removal save);
+                                // keep `copy_stale` set until it succeeds or is withdrawn.
+                                missing_retained_copy = true;
+                            }
+                        }
+                    }
                 } else {
                     missing_retained_copy = true;
                 }
@@ -803,6 +811,7 @@ impl Integrations {
                     "calendar target is not selected for this account",
                 ));
             }
+            let was_copy_stale = stored.copy_stale;
             let selection_generation = persistence::bump(expected_selection_generation)?;
             stored.view.selection_generation = selection_generation;
             stored.view.selected_calendars.retain(|t| t != target);
@@ -812,38 +821,68 @@ impl Integrations {
             if stored.view.selected_calendars.is_empty() {
                 stored.view.calendar = Capability::NotRequested;
             }
+            // Persist `copy_stale = true` in the first save whenever readable siblings remain
+            // so a process exit or post-rename dir-sync failure after this save still protects
+            // readable siblings across a subsequent transient retry.
+            let has_readable_siblings = !stored.readable_targets.is_empty();
+            stored.copy_stale = has_readable_siblings;
+            let readable_siblings = stored.readable_targets.clone();
             persistence::save(dir, r)?;
+            let mut dropped_older_sibling = false;
             let carried = read_json_opt::<CalendarCache>(&cache_path).and_then(|cache| {
                 let Some(mut cache) = cache else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 cache.events.retain_mut(|event| {
                     let Some(stamp) = &mut event.remote else {
                         return false;
                     };
-                    if stamp.target == *target
-                        || stamp.generation != expected_generation
-                        || stamp.selection_generation != expected_selection_generation
-                    {
+                    if stamp.target == *target || stamp.generation != expected_generation {
+                        return false;
+                    }
+                    if stamp.selection_generation != expected_selection_generation {
+                        if stamp.selection_generation < expected_selection_generation
+                            && readable_siblings.contains(&stamp.target)
+                        {
+                            dropped_older_sibling = true;
+                        }
                         return false;
                     }
                     stamp.selection_generation = selection_generation;
                     true
                 });
-                write_json_private(&cache_path, &cache)
+                write_json_private(&cache_path, &cache)?;
+                Ok(true)
             });
-            let Err(error) = carried else {
-                return Ok(CalendarTargetRemoval {
-                    account: r.accounts[index].view.clone(),
-                    copy_error: None,
-                });
+            let error = match carried {
+                Ok(carried_copy) => {
+                    // Clear `copy_stale` only after generation-matched carry-over succeeds,
+                    // preserving any earlier unresolved stale state (`was_copy_stale`).
+                    let desired_stale = has_readable_siblings
+                        && (was_copy_stale || !carried_copy || dropped_older_sibling);
+                    let stored = &mut r.accounts[index];
+                    if stored.copy_stale != desired_stale {
+                        stored.copy_stale = desired_stale;
+                        if let Err(error) = persistence::save(dir, r) {
+                            tracing::warn!(
+                                code = error.code(),
+                                "carried calendar copy waits for the next sync to clear stale flag"
+                            );
+                        }
+                    }
+                    return Ok(CalendarTargetRemoval {
+                        account: r.accounts[index].view.clone(),
+                        copy_error: None,
+                    });
+                }
+                Err(error) => error,
             };
             tracing::warn!(
                 code = error.code(),
                 "calendar route removed; the other routes' copy waits for the next sync"
             );
             let stored = &mut r.accounts[index];
-            stored.copy_stale = !stored.readable_targets.is_empty();
+            stored.copy_stale = has_readable_siblings;
             for read in &mut stored.view.route_reads {
                 read.copy = RouteCopy::Empty;
                 read.cached_events = 0;
