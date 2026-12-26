@@ -84,49 +84,65 @@ pub fn emit_silence(sink: &mut dyn PcmSink, frames: u64, scratch: &mut Vec<f32>)
     Ok(frames)
 }
 
-/// Maximum cumulative silence synthesized for internal timestamp gaps
-/// (5 minutes). Bounds memory against corrupt timestamps even when container
-/// duration is absent or implausibly large, without limiting valid continuous
+/// Maximum cumulative silence synthesized for internal timestamp gaps when
+/// container duration is absent or implausibly large (5 minutes). Bounds
+/// memory against corrupt timestamps without limiting valid continuous
 /// recordings.
 pub const MAX_INJECTED_SILENCE_S: f64 = 300.0;
+/// Hard output safety ceiling (24 hours) for decoded audio, bounding both
+/// total decoded frames and the maximum silence budget even when a container
+/// declares a multi-day duration.
+pub const MAX_DECODE_OUTPUT_S: f64 = 24.0 * 3600.0;
 /// Upper bound on plausible container track duration (7 days) used when
 /// turning floating-point seconds into frame counts without integer overflow.
 pub const MAX_PLAUSIBLE_DURATION_S: f64 = 7.0 * 24.0 * 3600.0;
 
+/// Upper bound on plausible declared track frames (+ 1 s), guarded against
+/// non-finite, negative, or implausibly large `duration_s` values.
+pub(crate) fn declared_max_frames(duration_s: Option<f64>, rate: u32) -> Option<u64> {
+    let dur =
+        duration_s.filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)?;
+    let max = (dur * f64::from(rate)).ceil() + f64::from(rate);
+    (max.is_finite() && max <= u64::MAX as f64).then_some(max as u64)
+}
+
 /// Tracks decoded sample positions in output frames so native decoders share
-/// one gap-filling policy:
+/// one gap-filling policy with the FFmpeg fallback:
 /// - Leading offsets before the first audio sample are never padded.
 /// - Internal gaps larger than 1 ms (absorbing container timestamp rounding
 ///   without missing real packets) are filled with silence + [`PcmSink::lost`].
 /// - Overlaps are never padded.
-/// - When a plausible declared duration exists, jumps past `duration_s + 1 s`
-///   relative to the first observed timestamp are rejected as corrupt (real
-///   gaps within that duration, such as a long muted participant track, stay
-///   allowed).
-/// - When declared duration is absent or implausible, cumulative injected
-///   silence is capped at [`MAX_INJECTED_SILENCE_S`].
+/// - Cumulative injected silence is bounded by
+///   `min(duration_s + 1 s, MAX_DECODE_OUTPUT_S)` when a plausible declared
+///   duration exists (allowing real gaps such as a long muted participant track
+///   while rejecting corrupt jumps), or [`MAX_INJECTED_SILENCE_S`] (5 minutes)
+///   when declared duration is absent or implausible.
+/// - Total emitted decoded output is bounded by [`MAX_DECODE_OUTPUT_S`] (24 h),
+///   so continuous audio and in-budget gaps in short-header recordings stay
+///   allowed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodeTimeline {
     next: Option<i128>,
-    end: Option<i128>,
-    duration_frames: Option<i128>,
     min_gap_frames: i128,
     injected_frames: u64,
-    max_injected_frames: u64,
+    emitted_frames: u64,
+    silence_budget: u64,
+    hard_limit: u64,
 }
 
 impl DecodeTimeline {
     pub fn new(duration_s: Option<f64>, rate: u32) -> Self {
-        let duration_frames = duration_s
-            .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
-            .map(|d| ((d * f64::from(rate)).ceil() as i128).saturating_add(i128::from(rate)));
+        let hard_limit = (MAX_DECODE_OUTPUT_S as u64).saturating_mul(u64::from(rate));
+        let fallback_budget = (MAX_INJECTED_SILENCE_S as u64).saturating_mul(u64::from(rate));
+        let silence_budget =
+            declared_max_frames(duration_s, rate).map_or(fallback_budget, |d| d.min(hard_limit));
         Self {
             next: None,
-            end: None,
-            duration_frames,
             min_gap_frames: i128::from(rate / 1000),
             injected_frames: 0,
-            max_injected_frames: (MAX_INJECTED_SILENCE_S as u64).saturating_mul(u64::from(rate)),
+            emitted_frames: 0,
+            silence_budget,
+            hard_limit,
         }
     }
 
@@ -134,6 +150,11 @@ impl DecodeTimeline {
     /// the first audio sample, for overlaps, for sub-millisecond container
     /// rounding jitter, or when `pts` is unknown.
     pub fn gap_before(&self, pts: Option<i128>) -> Result<u64> {
+        if self.emitted_frames > self.hard_limit {
+            return Err(Error::Decode(
+                "decoded audio exceeds safe output frame bound".into(),
+            ));
+        }
         let (Some(next), Some(pts)) = (self.next, pts) else {
             return Ok(0);
         };
@@ -141,39 +162,34 @@ impl DecodeTimeline {
         if delta <= self.min_gap_frames {
             return Ok(0);
         }
-        if self.end.is_some_and(|end| pts > end) {
-            return Err(Error::Decode(format!(
-                "decoded audio jumps {delta} frames, past the end of the track"
-            )));
-        }
         let gap = u64::try_from(delta)
             .map_err(|_| Error::Decode("decoded audio jumps too far".into()))?;
-        if self.duration_frames.is_none()
-            && self.injected_frames.saturating_add(gap) > self.max_injected_frames
-        {
+        if self.injected_frames.saturating_add(gap) > self.silence_budget {
             return Err(Error::Decode(format!(
                 "decoded audio discontinuity ({gap} frames) exceeds silence budget"
             )));
+        }
+        if self.emitted_frames.saturating_add(gap) > self.hard_limit {
+            return Err(Error::Decode(
+                "decoded audio exceeds safe output frame bound".into(),
+            ));
         }
         Ok(gap)
     }
 
     /// Advances past `gap` frames of emitted silence and `frames` decoded at
     /// `pts` (or right after the previous sample when `pts` is unknown).
-    /// Anchors the plausible end bound to the first observed timestamp so
-    /// tracks with a leading offset stay valid.
     ///
     /// When `self.next` is already anchored and a small positive delta was
     /// suppressed (`gap == 0` with `pts > next`), `next` advances by `frames`
     /// only so genuine cumulative sub-1 ms gaps accumulate until they cross
     /// `min_gap_frames` and get padded cleanly.
     pub fn advance(&mut self, pts: Option<i128>, gap: u64, frames: usize) {
-        if self.next.is_none()
-            && let (Some(pts), Some(duration)) = (pts, self.duration_frames)
-        {
-            self.end = pts.checked_add(duration);
-        }
         self.injected_frames = self.injected_frames.saturating_add(gap);
+        self.emitted_frames = self
+            .emitted_frames
+            .saturating_add(gap)
+            .saturating_add(frames as u64);
         let frames = frames as i128;
         self.next = match (pts, self.next) {
             (Some(pts), Some(_)) if gap > 0 => Some(pts.saturating_add(frames)),
@@ -565,9 +581,50 @@ mod tests {
         assert_eq!(padded, 60, "3x20-frame drift should pad once it exceeds 48");
         assert_eq!(emitted, 4 * 1024 + 60);
 
+        // Short declared header (10 s -> 11 s silence budget) with 10.5 s of
+        // real audio and a 1 s gap (whether early OR trailing) stays allowed
+        // under the unified silence-budget policy, while a 12 s jump exceeds
+        // the 11 s budget and is rejected.
+        let mut short_early = DecodeTimeline::new(Some(10.0), RATE);
+        short_early.advance(Some(0), 0, RATE as usize); // 0..1 s
+        let early_gap = short_early.gap_before(Some(i128::from(RATE) * 2)).unwrap(); // 1..2 s gap
+        assert_eq!(early_gap, u64::from(RATE));
+        short_early.advance(
+            Some(i128::from(RATE) * 2),
+            early_gap,
+            (RATE as usize * 19) / 2, // 9.5 s -> 10.5 s audio, 11.5 s total
+        );
+        assert_eq!(
+            short_early
+                .gap_before(Some(i128::from(RATE) * 23 / 2))
+                .unwrap(),
+            0
+        );
+
+        let mut short_trailing = DecodeTimeline::new(Some(10.0), RATE);
+        short_trailing.advance(Some(0), 0, (RATE as usize * 19) / 2); // 0..9.5 s
+        let trailing_gap = short_trailing
+            .gap_before(Some(i128::from(RATE) * 21 / 2))
+            .unwrap(); // 9.5..10.5 s gap
+        assert_eq!(trailing_gap, u64::from(RATE));
+        short_trailing.advance(
+            Some(i128::from(RATE) * 21 / 2),
+            trailing_gap,
+            RATE as usize, // 10.5..11.5 s -> 10.5 s audio, 11.5 s total
+        );
+
+        let mut short_corrupt = DecodeTimeline::new(Some(10.0), RATE);
+        short_corrupt.advance(Some(0), 0, RATE as usize);
+        assert_eq!(
+            short_corrupt
+                .gap_before(Some(i128::from(RATE) * 13))
+                .unwrap_err()
+                .code(),
+            "decode"
+        );
+
         // A real 6-minute muted gap inside a 1-hour declared recording must be
-        // allowed (the 300 s silence budget applies only when duration is absent
-        // or implausible).
+        // allowed, while a jump exceeding the 3601 s silence budget is rejected.
         let mut long_call = DecodeTimeline::new(Some(3600.0), RATE);
         long_call.advance(Some(0), 0, RATE as usize);
         let six_min_gap_pts = Some(i128::from(RATE) * (1 + 360));
@@ -577,6 +634,16 @@ mod tests {
         let past_hour = Some(i128::from(RATE) * 3700);
         assert_eq!(
             long_call.gap_before(past_hour).unwrap_err().code(),
+            "decode"
+        );
+
+        // Multi-day plausible header (7 days) still clamps its silence budget
+        // to the 24-hour output ceiling.
+        let mut seven_day = DecodeTimeline::new(Some(MAX_PLAUSIBLE_DURATION_S), RATE);
+        seven_day.advance(Some(0), 0, RATE as usize);
+        let twenty_five_hours = Some(i128::from(RATE) * (1 + 25 * 3600));
+        assert_eq!(
+            seven_day.gap_before(twenty_five_hours).unwrap_err().code(),
             "decode"
         );
 

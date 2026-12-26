@@ -26,7 +26,7 @@ use serde::Deserialize;
 
 use crate::bounded::output_within;
 use crate::ffmpeg_decoder::{file_url, find_binary};
-use crate::media::MAX_PLAUSIBLE_DURATION_S;
+use crate::media::{MAX_DECODE_OUTPUT_S, MAX_PLAUSIBLE_DURATION_S};
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
     check_audio_file, check_range, playback_cache_changed,
@@ -269,10 +269,10 @@ fn parse_probe(stdout: &[u8]) -> Result<ProbedPlayback> {
     })
 }
 
-/// Finite upper bound (24 hours) for open-ended multi-track playback when
-/// neither a clip end nor a plausible container duration is known, preventing
-/// corrupt trailing timestamp jumps from expanding unboundedly inside `aresample`.
-const MAX_OPEN_MIX_PLAYBACK_S: f64 = 24.0 * 3600.0;
+/// Finite upper bound (24 hours) for open-ended multi-track playback,
+/// preventing corrupt trailing timestamp jumps or multi-day declared durations
+/// from expanding unboundedly inside `aresample`.
+const MAX_OPEN_MIX_PLAYBACK_S: f64 = MAX_DECODE_OUTPUT_S;
 
 /// Arguments for playing the absolute audio stream indices `tracks` of `path` from `from_s`,
 /// stopping at `end_s`.
@@ -327,14 +327,15 @@ fn ffplay_args(
         // keeps alignment without hard-trimming small container jitter.
         let base_s = start_time_s.filter(|t| t.is_finite()).unwrap_or(0.0);
         let origin_s = base_s + from_s;
+        let max_open_end_s = origin_s + MAX_OPEN_MIX_PLAYBACK_S;
         let origin_end_s = duration
             .map(|d| origin_s + d)
             .or_else(|| {
                 duration_s
                     .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_DURATION_S)
-                    .map(|d| (base_s + d + 1.0).max(origin_s))
+                    .map(|d| (base_s + d + 1.0).clamp(origin_s, max_open_end_s))
             })
-            .unwrap_or(origin_s + MAX_OPEN_MIX_PLAYBACK_S);
+            .unwrap_or(max_open_end_s);
         let mut graph = String::new();
         for (i, stream_index) in tracks.iter().enumerate() {
             graph.push_str(&format!(
@@ -895,6 +896,21 @@ mod tests {
         .pop()
         .unwrap();
         assert!(implausible.contains(":si=1:sp=1.000,atrim=start=1.000:end=86401.000,"));
+        // Multi-day plausible duration (7 days) is also clamped to 24 hours from
+        // the seek origin so `aresample` stays bounded.
+        let seven_day = strings(ffplay_args(
+            Path::new("/a.m4a"),
+            &[1, 2],
+            1.0,
+            None,
+            Some(MAX_PLAUSIBLE_DURATION_S),
+            Some(5.0),
+            1.0,
+            false,
+        ))
+        .pop()
+        .unwrap();
+        assert!(seven_day.contains(":si=1:sp=1.000,atrim=start=6.000:end=86406.000,"));
         // Unbounded playback with known container duration caps `atrim:end` before
         // `aresample` so trailing corrupt jumps cannot expand unboundedly.
         let unbounded_known = strings(ffplay_args(

@@ -19,9 +19,10 @@ use crate::audio_ring::{
 use crate::default_nodes::DefaultNodes;
 use crate::mic_watch::MicWatch;
 use crate::pipewire_error::{
-    ActiveNegotiations, CLOCK_MONITOR, RetiredProxies, TargetIdentity, is_bound_sink_class,
-    mic_error_is_fatal, node_matches_target, note_core_error, reaped_monitors,
-    select_target_identity, stale_monitors, startup_ready,
+    ActiveNegotiations, CLOCK_MONITOR, FormatUpdate, NegotiatedAudioFormat, RetiredProxies,
+    TargetIdentity, classify_negotiated_format, is_bound_sink_class, mic_error_is_fatal,
+    node_matches_target, note_core_error, reaped_monitors, select_target_identity, stale_monitors,
+    startup_ready,
 };
 use broscribe_platform::devices::{collect_devices, default_device_id, lists_device};
 use broscribe_platform::{
@@ -1094,7 +1095,6 @@ impl<F: Fn(u32) -> bool> OwnProcesses<F> {
 
 struct CaptureData {
     ring: Arc<TimedRing>,
-    format: spa::param::audio::AudioInfoRaw,
     invalid_audio: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     negotiated: Arc<AtomicBool>,
@@ -1132,7 +1132,6 @@ impl Monitor {
         let negotiated = Arc::new(AtomicBool::new(false));
         let data = CaptureData {
             ring: ring.clone(),
-            format: Default::default(),
             invalid_audio: invalid_audio.clone(),
             failed: failed.clone(),
             negotiated: negotiated.clone(),
@@ -1151,22 +1150,29 @@ impl Monitor {
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
-                let Some(parameter) = parameter else {
-                    // PipeWire clears Format on stream suspension; keep the
-                    // passive monitor registered and require renegotiation if
-                    // its target later resumes Running (or for the clock).
-                    data.negotiated.store(false, Ordering::Release);
-                    return;
-                };
-                if data.format.parse(parameter).is_err()
-                    || data.format.rate() != RATE
-                    || data.format.channels() != 1
-                    || data.format.format() != spa::param::audio::AudioFormat::F32LE
-                {
-                    data.negotiated.store(false, Ordering::Release);
-                    data.invalid_audio.store(true, Ordering::Release);
-                } else {
-                    data.negotiated.store(true, Ordering::Release);
+                let parsed = parameter.map(|parameter| {
+                    // Always parse into a fresh `AudioInfoRaw` because SPA leaves
+                    // omitted fields untouched instead of clearing prior state.
+                    let mut info = spa::param::audio::AudioInfoRaw::new();
+                    NegotiatedAudioFormat {
+                        parsed_ok: info.parse(parameter).is_ok(),
+                        rate: info.rate(),
+                        channels: info.channels(),
+                        is_f32le: info.format() == spa::param::audio::AudioFormat::F32LE,
+                    }
+                });
+                match classify_negotiated_format(parsed, RATE) {
+                    FormatUpdate::Valid => data.negotiated.store(true, Ordering::Release),
+                    FormatUpdate::Cleared => {
+                        // PipeWire clears Format on stream suspension; keep the
+                        // passive monitor registered and require renegotiation if
+                        // its target later resumes Running (or for the clock).
+                        data.negotiated.store(false, Ordering::Release);
+                    }
+                    FormatUpdate::Invalid => {
+                        data.negotiated.store(false, Ordering::Release);
+                        data.invalid_audio.store(true, Ordering::Release);
+                    }
                 }
             })
             .process(|stream, data| {

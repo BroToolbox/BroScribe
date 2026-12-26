@@ -433,7 +433,9 @@ fn read_marker<T: serde::de::DeserializeOwned>(marker: &Path) -> Result<Option<T
     const LIMIT: u64 = 4 * 1024 * 1024;
     let meta = match std::fs::symlink_metadata(marker) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
         Err(error) => return Err(Error::io_at(marker, error)),
     };
     if !meta.is_file() || is_reparse(&meta) || meta.len() > LIMIT {
@@ -441,7 +443,9 @@ fn read_marker<T: serde::de::DeserializeOwned>(marker: &Path) -> Result<Option<T
     }
     let file = match std::fs::File::open(marker) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
         Err(error) => return Err(Error::io_at(marker, error)),
     };
     let bytes = match std::io::read_to_string(std::io::Read::take(file, LIMIT + 1)) {
@@ -471,7 +475,9 @@ fn staging_record(model: &Path) -> Result<Option<ModelPartialEntries>> {
     let partial = model.join(".partial");
     let meta = match std::fs::symlink_metadata(&partial) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
         Err(error) => return Err(Error::io_at(&partial, error)),
     };
     if !meta.is_dir() || is_reparse(&meta) {

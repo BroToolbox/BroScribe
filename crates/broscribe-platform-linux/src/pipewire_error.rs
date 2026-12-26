@@ -203,6 +203,38 @@ impl ActiveNegotiations {
     }
 }
 
+/// Result of handling a PipeWire `ParamType::Format` update parsed into a
+/// fresh, zero-initialized `AudioInfoRaw` so omitted optional fields on a
+/// replacement pod can never inherit stale values from an earlier format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormatUpdate {
+    Valid,
+    Cleared,
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NegotiatedAudioFormat {
+    pub(crate) parsed_ok: bool,
+    pub(crate) rate: u32,
+    pub(crate) channels: u32,
+    pub(crate) is_f32le: bool,
+}
+
+pub(crate) fn classify_negotiated_format(
+    format: Option<NegotiatedAudioFormat>,
+    expected_rate: u32,
+) -> FormatUpdate {
+    let Some(format) = format else {
+        return FormatUpdate::Cleared;
+    };
+    if format.parsed_ok && format.rate == expected_rate && format.channels == 1 && format.is_f32le {
+        FormatUpdate::Valid
+    } else {
+        FormatUpdate::Invalid
+    }
+}
+
 /// Only `Audio/Sink` proxies are tracked as bound: their `-ENOENT`/`-ESTALE`
 /// errors stay fatal, while `Monitor` nodes (`Stream/Input/Audio`) stay
 /// non-fatal so `Monitor`'s listener and `reaped_monitors` decide fate.
@@ -828,6 +860,56 @@ mod tests {
                 timeout,
             ),
             Some(CLOCK_MONITOR)
+        );
+    }
+
+    #[test]
+    fn format_renegotiation_rejects_incomplete_replacement_pods() {
+        const RATE: u32 = 48_000;
+        let valid = NegotiatedAudioFormat {
+            parsed_ok: true,
+            rate: RATE,
+            channels: 1,
+            is_f32le: true,
+        };
+
+        // 1. Valid initial format -> negotiated.
+        assert_eq!(
+            classify_negotiated_format(Some(valid), RATE),
+            FormatUpdate::Valid
+        );
+        // 2. Suspension clears format (`None`) without marking audio invalid.
+        assert_eq!(
+            classify_negotiated_format(None, RATE),
+            FormatUpdate::Cleared
+        );
+        // 3. Incomplete replacements parsed into a fresh zeroed `AudioInfoRaw`
+        //    (omitting rate, channels, or format, or failing parse) must be
+        //    rejected as invalid rather than inheriting prior valid fields.
+        for incomplete in [
+            NegotiatedAudioFormat { rate: 0, ..valid },
+            NegotiatedAudioFormat {
+                channels: 0,
+                ..valid
+            },
+            NegotiatedAudioFormat {
+                is_f32le: false,
+                ..valid
+            },
+            NegotiatedAudioFormat {
+                parsed_ok: false,
+                ..valid
+            },
+        ] {
+            assert_eq!(
+                classify_negotiated_format(Some(incomplete), RATE),
+                FormatUpdate::Invalid
+            );
+        }
+        // 4. Complete replacement succeeds.
+        assert_eq!(
+            classify_negotiated_format(Some(valid), RATE),
+            FormatUpdate::Valid
         );
     }
 }
