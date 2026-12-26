@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::cli::{
-    AppCmd, Command, DaemonCmd, IdentityCmd, MaintenanceCmd, QueueCmd, SwitchArg, TemplatesCmd,
+    AppCmd, Command, DaemonCmd, IdentityCmd, MaintenanceCmd, QueueCmd, SettingsCmd, SwitchArg,
+    TemplatesCmd,
 };
 
 pub(crate) fn denied() -> Error {
@@ -62,6 +63,10 @@ pub(crate) fn allowed(command: &Command) -> bool {
                     state: SwitchArg::Status
                 }
         ),
+        Command::Settings { action } => matches!(
+            action,
+            SettingsCmd::VisualFallback { value: None } | SettingsCmd::BrowserCalls { value: None }
+        ),
         Command::FollowUp { action, .. } => *action == crate::cli::FollowUpAction::Preview,
         Command::Export(args) => {
             !args.spec_stdin
@@ -91,7 +96,6 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Models { .. }
         | Command::Index { .. }
         | Command::Setup { .. }
-        | Command::Settings { .. }
         | Command::Dictate { .. }
         | Command::Doctor
         | Command::Library { .. }
@@ -214,5 +218,65 @@ fn busy(message: &str) -> Error {
     Error::Service {
         code: broscribe_core::maintenance::BUSY_CODE,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::OnOff;
+
+    #[test]
+    fn allowed_permits_only_readonly_visual_fallback_and_browser_calls_settings() {
+        for cmd in [
+            Command::Settings {
+                action: SettingsCmd::VisualFallback { value: None },
+            },
+            Command::Settings {
+                action: SettingsCmd::BrowserCalls { value: None },
+            },
+        ] {
+            assert!(allowed(&cmd), "expected read-only setting allowed: {cmd:?}");
+        }
+
+        for cmd in [
+            Command::Settings {
+                action: SettingsCmd::VisualFallback {
+                    value: Some(OnOff::On),
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::VisualFallback {
+                    value: Some(OnOff::Off),
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::BrowserCalls {
+                    value: Some(OnOff::On),
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::BrowserCalls {
+                    value: Some(OnOff::Off),
+                },
+            },
+            Command::Settings {
+                action: SettingsCmd::Theme { value: None },
+            },
+            Command::Settings {
+                action: SettingsCmd::ImportHandling { value: None },
+            },
+            Command::Settings {
+                action: SettingsCmd::LibraryFolder { path: None },
+            },
+            Command::Settings {
+                action: SettingsCmd::ConsentReminder { value: None },
+            },
+        ] {
+            assert!(
+                !allowed(&cmd),
+                "expected mutating or non-allowlisted setting denied: {cmd:?}"
+            );
+        }
     }
 }

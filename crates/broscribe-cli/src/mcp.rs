@@ -481,8 +481,6 @@ impl QueryVectors {
 /// Filters shared by both searches.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct SearchFilters {
-    /// Unranked date order (default newest).
-    order: Option<crate::cli::MeetingOrderArg>,
     /// Match all words (case/accent-insensitive); omit to list all.
     #[serde(default)]
     query: Option<String>,
@@ -517,6 +515,15 @@ struct SearchFilters {
     cursor: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+struct SearchMeetingsParams {
+    /// Unranked date order (default newest).
+    #[serde(default)]
+    order: Option<crate::cli::MeetingOrderArg>,
+    #[serde(flatten)]
+    filters: SearchFilters,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchUtterancesParams {
     #[serde(flatten)]
@@ -526,6 +533,10 @@ struct SearchUtterancesParams {
     /// Ranking mode (omit for auto: hybrid if vectors exist, else keyword).
     #[serde(default)]
     mode: Option<SearchModeParam>,
+    /// Rejected in `prepare_search` so stale callers do not silently get newest-first hits.
+    #[serde(default)]
+    #[schemars(skip)]
+    order: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -1258,14 +1269,14 @@ impl Server {
     async fn search_meetings(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<SearchFilters>,
+        Parameters(p): Parameters<SearchMeetingsParams>,
     ) -> CallToolResult {
         let now = self.now();
         let cancel = Cancel::of(&ctx);
         reply_value(
             self.gated(&ctx, move |lib, config| {
-                let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
-                let mut q = search_query(&p, None, page.is_some(), at)?;
+                let (page, at) = page_at(p.filters.page_size, p.filters.cursor.as_deref(), now)?;
+                let mut q = search_query(&p.filters, None, page.is_some(), at)?;
                 q.meeting_order = p.order.map(Into::into).unwrap_or_default();
                 Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
                 let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
@@ -3257,6 +3268,12 @@ fn prepare_search(
     p: SearchUtterancesParams,
     now: DateTime<Utc>,
 ) -> Result<PreparedSearch> {
+    if p.order.is_some() {
+        return Err(Error::InvalidInput(
+            "search_utterances does not support `order`; use `search_meetings` to order meetings by date"
+                .into(),
+        ));
+    }
     let (page, at) = page_at(p.filters.page_size, p.filters.cursor.as_deref(), now)?;
     let mut q = search_query(&p.filters, p.meeting_id.as_deref(), page.is_some(), at)?;
     let requested = p.mode.map(Into::into);
@@ -6224,6 +6241,7 @@ mod tests {
                 },
                 meeting_id: None,
                 mode: Some(SearchModeParam::Hybrid),
+                order: None,
             };
             let prepared = prepare_search(
                 &lib,
@@ -6248,5 +6266,180 @@ mod tests {
         assert_eq!(seen, expected);
         #[cfg(debug_assertions)]
         assert_eq!(broscribe_core::index::fused_ranking_calls(), 1);
+    }
+
+    #[test]
+    fn search_utterances_omits_and_rejects_order_while_search_meetings_preserves_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let lib = Library::open(&lib_dir).unwrap();
+
+        let make_meeting = |id: &str, title: &str, started: &str, text: &str| {
+            let mut m = Meeting::new(
+                MeetingId::parse(id).unwrap(),
+                Source::Import,
+                chrono::DateTime::parse_from_rfc3339(started).unwrap(),
+            );
+            m.title = Some(title.into());
+            m.tags = vec!["roadmap".into()];
+            m.segments.push(Segment {
+                original_text: None,
+                speech_overlap: Vec::new(),
+                id: 0,
+                track: "mixed".into(),
+                speaker: Some(SpeakerId::new(1).unwrap()),
+                start: 0.0,
+                end: 4.0,
+                text: text.into(),
+                words: Vec::new(),
+            });
+            m.processing.status = ProcessingStatus::Done;
+            m
+        };
+        let earlier = make_meeting(
+            "m-000021",
+            "Earlier roadmap",
+            "2026-01-10T10:00:00Z",
+            "First milestone discussion",
+        );
+        let later = make_meeting(
+            "m-000022",
+            "Later roadmap",
+            "2026-02-20T10:00:00Z",
+            "Second milestone discussion",
+        );
+        lib.write(|tx| {
+            for m in [&earlier, &later] {
+                tx.create_meeting_dir(m)?;
+                tx.save_meeting(m)?;
+            }
+            Index::rebuild(tx)
+        })
+        .unwrap();
+
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+        serve_script(&deps, server, requests, move |mut c| async move {
+            // 1. Inspect published schemas: `order` is on `search_meetings` only.
+            c.send(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .await;
+            let tools = c.answer(1).await["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let meetings_schema = &tools
+                .iter()
+                .find(|t| t["name"] == "search_meetings")
+                .unwrap()["inputSchema"];
+            let utterances_schema = &tools
+                .iter()
+                .find(|t| t["name"] == "search_utterances")
+                .unwrap()["inputSchema"];
+            assert!(
+                meetings_schema["properties"].get("order").is_some(),
+                "search_meetings must advertise order: {meetings_schema}"
+            );
+            assert!(
+                utterances_schema["properties"].get("order").is_none(),
+                "search_utterances must not advertise order: {utterances_schema}"
+            );
+            assert!(
+                utterances_schema
+                    .get("$defs")
+                    .and_then(Value::as_object)
+                    .is_none_or(|defs| !defs.contains_key("MeetingOrderArg")),
+                "search_utterances must not retain unused MeetingOrderArg def: {utterances_schema}"
+            );
+
+            // 2. `search_meetings` preserves newest/oldest sort and paged cursors.
+            c.call(
+                2,
+                "search_meetings",
+                json!({ "tag": "roadmap", "order": "oldest", "limit": 1 }),
+            )
+            .await;
+            assert_eq!(c.ok(2).await["results"][0]["meeting_id"], "m-000021");
+
+            c.call(
+                3,
+                "search_meetings",
+                json!({ "tag": "roadmap", "order": "newest", "limit": 1 }),
+            )
+            .await;
+            assert_eq!(c.ok(3).await["results"][0]["meeting_id"], "m-000022");
+
+            c.call(
+                4,
+                "search_meetings",
+                json!({ "tag": "roadmap", "order": "oldest", "page_size": 1 }),
+            )
+            .await;
+            let p1 = c.ok(4).await;
+            assert_eq!(p1["results"][0]["meeting_id"], "m-000021");
+            let cursor = p1["next_cursor"].as_str().unwrap().to_owned();
+            c.call(
+                5,
+                "search_meetings",
+                json!({ "tag": "roadmap", "order": "oldest", "page_size": 1, "cursor": cursor }),
+            )
+            .await;
+            let p2 = c.ok(5).await;
+            assert_eq!(p2["results"][0]["meeting_id"], "m-000022");
+            assert!(p2["next_cursor"].is_null());
+
+            // 3. `search_utterances` rejects `order` (oldest/newest, unpaged/paged)
+            //    with `invalid_input` instead of silently returning newest first.
+            for (req_id, args) in [
+                (6, json!({ "tag": "roadmap", "order": "oldest", "limit": 1 })),
+                (7, json!({ "tag": "roadmap", "order": "newest", "limit": 1 })),
+                (
+                    8,
+                    json!({ "tag": "roadmap", "order": "oldest", "page_size": 1 }),
+                ),
+            ] {
+                c.call(req_id, "search_utterances", args).await;
+                let err = c.answer(req_id).await;
+                assert_eq!(err["result"]["isError"], json!(true), "{err}");
+                assert_eq!(
+                    err["result"]["structuredContent"]["error"]["code"],
+                    "invalid_input",
+                    "{err}"
+                );
+            }
+
+            // 4. `search_utterances` without `order` keeps unpaged and paged behavior.
+            c.call(
+                9,
+                "search_utterances",
+                json!({ "tag": "roadmap", "limit": 1 }),
+            )
+            .await;
+            assert_eq!(c.ok(9).await["results"][0]["meeting_id"], "m-000022");
+
+            c.call(
+                10,
+                "search_utterances",
+                json!({ "tag": "roadmap", "page_size": 1 }),
+            )
+            .await;
+            let u1 = c.ok(10).await;
+            assert_eq!(u1["results"][0]["meeting_id"], "m-000022");
+            let u_cursor = u1["next_cursor"].as_str().unwrap().to_owned();
+            c.call(
+                11,
+                "search_utterances",
+                json!({ "tag": "roadmap", "page_size": 1, "cursor": u_cursor }),
+            )
+            .await;
+            let u2 = c.ok(11).await;
+            assert_eq!(u2["results"][0]["meeting_id"], "m-000021");
+            assert!(u2["next_cursor"].is_null());
+        });
     }
 }
