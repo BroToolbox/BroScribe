@@ -1244,7 +1244,10 @@ fn pending_journal_bytes(journal_root: &std::path::Path) -> std::io::Result<u64>
             }
             total = total.saturating_add(directory_bytes(&path)?);
         } else if kind.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
+            // Query the entry directly instead of `DirEntry::metadata()` so
+            // Windows NTFS returns live MFT sizes after hard-link publication
+            // rather than stale `WIN32_FIND_DATA` directory entries.
+            total = total.saturating_add(std::fs::symlink_metadata(entry.path())?.len());
         }
     }
     Ok(total)
@@ -1263,7 +1266,10 @@ fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
         if kind.is_dir() {
             total = total.saturating_add(directory_bytes(&entry.path())?);
         } else if kind.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
+            // Query the entry directly instead of `DirEntry::metadata()` so
+            // Windows NTFS returns live MFT sizes after hard-link publication
+            // rather than stale `WIN32_FIND_DATA` directory entries.
+            total = total.saturating_add(std::fs::symlink_metadata(entry.path())?.len());
         }
     }
     Ok(total)
