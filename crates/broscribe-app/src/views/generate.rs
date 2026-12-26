@@ -1590,9 +1590,9 @@ impl GeneratePanel {
 
     fn instructions_error(&self, locale: Locale, cx: &gpui::App) -> Option<String> {
         let text = self.instructions_override(cx)?;
-        let Err(error) = validate_instructions(&text) else {
+        if validate_instructions(&text).is_ok() {
             return None;
-        };
+        }
         if text.chars().count() > INSTRUCTIONS_MAX_CHARS {
             Some(i18n::fmt_in(
                 locale,
@@ -1603,7 +1603,7 @@ impl GeneratePanel {
                 )],
             ))
         } else {
-            Some(crate::jobs::core_user_text_in(locale, &error))
+            Some(i18n::t_in(locale, Key::SettingsTemplatesErrBodyControlChars).into())
         }
     }
 
@@ -6623,16 +6623,35 @@ mod tests {
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         visual.run_until_parked();
-        f.panel.read_with(&visual, |p, cx| {
+        let expected_too_long = i18n::fmt_in(
+            Locale::EnUs,
+            Key::SettingsTemplatesErrBodyTooLong,
+            &[(
+                "limit",
+                &crate::ui::format::integer_in(Locale::EnUs, INSTRUCTIONS_MAX_CHARS),
+            )],
+        );
+        f.panel.update_in(&mut visual, |p, window, cx| {
             assert!(p.options.is_some(), "Options must open to show the error");
             assert!(p.instructions.open, "collapsed instructions must expand");
             assert_eq!(p.instructions.input.read(cx).value().as_str(), too_long);
+            assert!(
+                p.instructions
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "invalid instructions field must receive focus"
+            );
             assert!(p.phase() == &Phase::Idle);
         });
         let err_id = f
             .panel
             .read_with(&visual, |p, _| p.live_id("instructions-error"));
-        assert_eq!(tree.read(tree.find(err_id.as_ref())).0, "Alert");
+        assert_eq!(
+            tree.read(tree.find(err_id.as_ref())),
+            ("Alert", expected_too_long.as_str())
+        );
         assert!(enrich_calls(f.dir.path()).is_empty());
 
         // Control characters in collapsed instructions while Options is open + keyboard submit.
@@ -6647,12 +6666,37 @@ mod tests {
         });
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        f.panel.read_with(&visual, |p, cx| {
+        visual.run_until_parked();
+        f.panel.update_in(&mut visual, |p, window, cx| {
             assert!(p.options.is_some());
             assert!(p.instructions.open);
             assert_eq!(p.instructions.input.read(cx).value().as_str(), with_ctrl);
+            assert!(
+                p.instructions
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "control-character instructions field must receive focus"
+            );
+            for locale in [Locale::EnUs, Locale::FrFr, Locale::PtBr] {
+                assert_eq!(
+                    p.instructions_error(locale, cx).as_deref(),
+                    Some(i18n::t_in(
+                        locale,
+                        Key::SettingsTemplatesErrBodyControlChars
+                    )),
+                    "control-character error must be localized for {locale:?}"
+                );
+            }
         });
-        assert_eq!(tree.read(tree.find(err_id.as_ref())).0, "Alert");
+        assert_eq!(
+            tree.read(tree.find(err_id.as_ref())),
+            (
+                "Alert",
+                i18n::t_in(Locale::EnUs, Key::SettingsTemplatesErrBodyControlChars)
+            )
+        );
 
         // Close Options, clear invalid instructions, select invalid ModelChoice::Other,
         // and invoke Overview Generate: Options reopens with model-other-error Alert.
@@ -6669,18 +6713,29 @@ mod tests {
         });
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
-        f.panel.read_with(&visual, |p, _| {
+        visual.run_until_parked();
+        f.panel.update_in(&mut visual, |p, window, cx| {
             assert!(
                 p.options.is_some(),
                 "Options must open for invalid Other model"
             );
             assert!(p.other_error().is_some());
+            assert!(
+                p.other.read(cx).focus_handle(cx).is_focused(window),
+                "invalid Other model field must receive focus"
+            );
             assert!(p.phase() == &Phase::Idle);
         });
         let other_err_id = f
             .panel
             .read_with(&visual, |p, _| p.live_id("model-other-error"));
-        assert_eq!(tree.read(tree.find(other_err_id.as_ref())).0, "Alert");
+        assert_eq!(
+            tree.read(tree.find(other_err_id.as_ref())),
+            (
+                "Alert",
+                i18n::t_in(Locale::EnUs, Key::SettingsProvidersModelInvalid)
+            )
+        );
         assert!(enrich_calls(f.dir.path()).is_empty());
     }
 }

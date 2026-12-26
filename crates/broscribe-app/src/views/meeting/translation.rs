@@ -425,20 +425,17 @@ impl MeetingView {
                     .await;
                 let failed = match job {
                     Some(job) if job.generation_run == receipt.run => match job.state {
-                        JobState::Queued | JobState::Running | JobState::Analyzed => {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(3))
-                                .await;
-                            continue;
-                        }
-                        JobState::Failed if job.claimable_state() => {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(3))
-                                .await;
-                            continue;
-                        }
                         JobState::Done => false,
-                        JobState::Failed => true,
+                        JobState::Failed if !job.claimable_state() => true,
+                        JobState::Queued
+                        | JobState::Running
+                        | JobState::Analyzed
+                        | JobState::Failed => {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(3))
+                                .await;
+                            continue;
+                        }
                     },
                     // A newer run, a removed job or a missed read calls for a
                     // fresh view of the saved text, never an automatic retry.
@@ -877,7 +874,7 @@ mod tests {
         let long_text = "Long synthetic original sentence that wraps across many visual lines in the transcript viewport. ".repeat(8);
         let (meeting, visual, _app, lib, synthetic, _dir) =
             super::super::tests::open_edited_rooted(cx, |m, _| {
-                m.segments = (0..30u32)
+                m.segments = (0..80u32)
                     .map(|ix| {
                         let speaker = if ix % 2 == 0 { s1 } else { s2 };
                         Segment::new(
@@ -891,23 +888,33 @@ mod tests {
                     })
                     .collect();
             });
-        // Pick French before any saved translation exists, then measure row 0.
+        // Pick French before any saved translation exists, then measure a later
+        // row so GPUI caches its pre-translation height.
         meeting.update_in(visual, |view, w, cx| {
             view.select_translation("fr", w, cx);
             assert!(!view.translation.active());
         });
+        let tail_row = 75usize;
+        let item_tail = meeting.read_with(visual, |view, _| view.transcript_item(tail_row));
+        meeting.update_in(visual, |view, _, cx| {
+            view.transcript_list.scroll_to(gpui::ListOffset {
+                item_ix: item_tail,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
         kit::dialog_gate::draw(visual);
-        let item_0 = meeting.read_with(visual, |view, _| view.transcript_item(0));
         assert!(
             meeting.read_with(visual, |view, _| view
                 .transcript_list
-                .bounds_for_item(item_0)
+                .bounds_for_item(item_tail)
                 .is_some()),
-            "row 0 should be measured initially"
+            "tail row should be measured when scrolled into view"
         );
 
-        // Scroll partway into long row 15 and focus it.
-        let anchor_row = 15usize;
+        // Scroll up to long row 1 and focus it while the measured tail row sits
+        // well beyond the viewport and overdraw (its cached bounds remain Some).
+        let anchor_row = 1usize;
         let item_anchor = meeting.read_with(visual, |view, _| view.transcript_item(anchor_row));
         meeting.update_in(visual, |view, w, cx| {
             view.transcript_list.scroll_to(gpui::ListOffset {
@@ -920,6 +927,10 @@ mod tests {
         kit::dialog_gate::draw(visual);
         let orig_height = meeting
             .read_with(visual, |view, _| {
+                assert!(
+                    view.transcript_list.bounds_for_item(item_tail).is_some(),
+                    "tail row keeps its pre-translation measurement while off-screen below"
+                );
                 view.transcript_list
                     .bounds_for_item(item_anchor)
                     .map(|b| b.size.height)
@@ -940,6 +951,13 @@ mod tests {
                 item_ix: item_anchor,
                 offset_in_item: partial_offset,
             }
+        );
+        assert!(
+            meeting.read_with(visual, |view, _| view
+                .transcript_list
+                .bounds_for_item(item_tail)
+                .is_some()),
+            "tail row measurement must still be present right before reload"
         );
 
         // A compact saved translation arrives externally and reloads the meeting.
@@ -979,8 +997,8 @@ mod tests {
                 "focused row must stay focused after translation reload"
             );
             assert!(
-                view.transcript_list.bounds_for_item(item_0).is_none(),
-                "off-screen row 0 must drop its stale pre-translation measurement"
+                view.transcript_list.bounds_for_item(item_tail).is_none(),
+                "off-screen tail row must drop its stale pre-translation measurement"
             );
             let new_height = view
                 .transcript_list

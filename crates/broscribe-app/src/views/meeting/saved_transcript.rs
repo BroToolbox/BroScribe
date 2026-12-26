@@ -2546,11 +2546,7 @@ impl MeetingView {
             {
                 let index =
                     self.find_hits.partition_point(|hit| *hit < prev) % self.find_hits.len();
-                self.find_index = Some(index);
-                let ix = self.find_hits[index];
-                self.following_transcript = false;
-                self.transcript_cursor = self.transcript_row(ix);
-                self.reveal_transcript_line(ix);
+                self.select_find_hit(index);
             } else {
                 self.step_find(true, cx);
             }
@@ -2756,6 +2752,14 @@ impl MeetingView {
         .detach();
     }
 
+    fn select_find_hit(&mut self, index: usize) {
+        self.find_index = Some(index);
+        let ix = self.find_hits[index];
+        self.following_transcript = false;
+        self.transcript_cursor = self.transcript_row(ix);
+        self.reveal_transcript_line(ix);
+    }
+
     pub(crate) fn step_find(&mut self, next: bool, cx: &mut Context<Self>) {
         if !self.find_open {
             return;
@@ -2768,11 +2772,7 @@ impl MeetingView {
                 (None, true) => 0,
                 (None, false) => len - 1,
             };
-            self.find_index = Some(index);
-            let ix = self.find_hits[index];
-            self.following_transcript = false;
-            self.transcript_cursor = self.transcript_row(ix);
-            self.reveal_transcript_line(ix);
+            self.select_find_hit(index);
         }
         cx.notify();
     }
@@ -4492,7 +4492,9 @@ impl MeetingView {
         };
         let line = &data.lines[ix];
         let current = self.playback.current_line == Some(ix)
-            && (self.playback.loaded || self.playback.pending_start.is_some());
+            && (self.playback.loaded
+                || self.playback.preparing
+                || self.playback.pending_start.is_some());
         let focus = &self.transcript_rows[row_ix];
         let focused = focus.is_focused(window);
         let selected = self.active_transcript_row() == Some(row_ix);
