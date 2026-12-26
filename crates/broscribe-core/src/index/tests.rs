@@ -3746,7 +3746,7 @@ fn corrupt_index_zeroed_header_truncated_and_middle_pages_rebuild_and_repair() {
     }
 
     // 3. Corrupt middle pages (page 1 header/sqlite_master intact; middle
-    //    pages overwritten with 0xFF so clear/quick_check hits SQLITE_CORRUPT).
+    //    pages overwritten with 0xFF so clear/rebuild hits SQLITE_CORRUPT).
     let valid_bytes = fs::read(&db_path).unwrap();
     let page_size = u16::from_be_bytes([valid_bytes[16], valid_bytes[17]]) as usize;
     let page_size = if page_size == 1 { 65536 } else { page_size };
@@ -3989,7 +3989,8 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
     assert!(pending_before.meetings.contains(&mid(M1)));
 
     // 1. Foreign populated SQLite DB with sentinel table (no BroScribe tables)
-    //    must be refused untouched by health, open, reader, rebuild, repair.
+    //    must be refused byte-for-byte untouched by health, open, reader,
+    //    rebuild, and repair (never converted to WAL mode).
     let _ = fs::remove_file(&db_path);
     let _ = fs::remove_file(&wal_path);
     let _ = fs::remove_file(&shm_path);
@@ -4002,44 +4003,49 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
             )
             .unwrap();
     }
+    let foreign_bytes = fs::read(&db_path).unwrap();
     assert!(Index::health(lib.root()).is_err());
     assert!(Index::open(lib.root()).is_err());
     assert!(Index::open_readonly(lib.root()).is_err());
     assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
     assert!(lib.write(Index::repair_pending).is_err());
     assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
-    {
-        let check = Connection::open(&db_path).unwrap();
-        let val: String = check
-            .query_row("SELECT v FROM foreign_sentinel", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(val, "keep-me");
-    }
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        foreign_bytes,
+        "foreign rollback-journal DB must stay byte-for-byte untouched"
+    );
+    assert!(!wal_path.exists() && !shm_path.exists());
 
-    // Foreign DB that happens to have `meta(schema_version=19)` without
-    // `meetings`/`people` is also refused and never migrated or dropped.
+    // Foreign DB sharing the three generic table names (`meta` with
+    // `schema_version = '1'`, `meetings`, `people`) plus a sentinel table but
+    // lacking BroScribe's distinctive columns is ALSO refused byte-for-byte.
     {
         let foreign = Connection::open(&db_path).unwrap();
         foreign
             .execute_batch(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO meta VALUES ('schema_version', '19');",
+                 INSERT INTO meta VALUES ('schema_version', '1');
+                 CREATE TABLE meetings(k INTEGER PRIMARY KEY, label TEXT);
+                 CREATE TABLE people(k INTEGER PRIMARY KEY, label TEXT);",
             )
             .unwrap();
     }
+    let collision_bytes = fs::read(&db_path).unwrap();
     assert!(Index::health(lib.root()).is_err());
     assert!(Index::open(lib.root()).is_err());
     assert!(Index::open_readonly(lib.root()).is_err());
     assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
-    {
-        let check = Connection::open(&db_path).unwrap();
-        let val: String = check
-            .query_row("SELECT v FROM foreign_sentinel", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(val, "keep-me");
-    }
+    assert!(lib.write(Index::repair_pending).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        collision_bytes,
+        "three-table-name foreign collision DB must stay byte-for-byte untouched"
+    );
+    assert!(!wal_path.exists() && !shm_path.exists());
 
-    // 2. Swapped file between corrupt probe and retirement is refused untouched.
+    // 2. Swapped main DB, newly appeared sidecar, or replaced sidecar between
+    //    probe and retirement are ALL refused BEFORE unlinking ANY file.
     fs::write(&db_path, vec![0u8; 4096]).unwrap();
     let swap_path = db_path.clone();
     BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
@@ -4051,8 +4057,47 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
     assert_eq!(fs::read(&db_path).unwrap(), b"replacement-foreign-bytes");
     assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
 
-    // 3. Hard-linked DB target (Unix) is refused untouched.
-    #[cfg(unix)]
+    // 2b. Previously absent `-wal` appearing before retirement is refused
+    //     BEFORE unlinking `broscribe.sqlite`.
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    let appear_wal = wal_path.clone();
+    BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
+        fs::write(&appear_wal, b"unexpected-new-wal").unwrap();
+    })));
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        vec![0u8; 4096],
+        "main DB must not be unlinked when an unexpected sidecar appeared"
+    );
+    assert_eq!(fs::read(&wal_path).unwrap(), b"unexpected-new-wal");
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+
+    // 2c. Pre-existing `-wal` replaced before retirement is refused BEFORE
+    //     unlinking `broscribe.sqlite`.
+    fs::write(&db_path, vec![0u8; 4096]).unwrap();
+    fs::write(&wal_path, b"original-stale-wal").unwrap();
+    let replace_wal = wal_path.clone();
+    BEFORE_RETIRE_CORRUPT.set(Some(Box::new(move || {
+        let repl = replace_wal.with_extension("wal-repl");
+        fs::write(&repl, b"replaced-foreign-wal").unwrap();
+        fs::rename(&repl, &replace_wal).unwrap();
+    })));
+    assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        vec![0u8; 4096],
+        "main DB must not be unlinked when a pre-existing sidecar changed"
+    );
+    assert_eq!(fs::read(&wal_path).unwrap(), b"replaced-foreign-wal");
+    assert_eq!(read_pending(lib.root()).unwrap(), pending_before);
+    let _ = fs::remove_file(&wal_path);
+
+    // 3. Hard-linked DB target (cross-platform: Unix AND Windows): both a
+    //    corrupt hard link and a valid migratable v19 hard link from another
+    //    library are refused byte-for-byte untouched.
     {
         let external = tempfile::tempdir().unwrap();
         let sibling = external.path().join("linked.sqlite");
@@ -4065,9 +4110,137 @@ fn corrupt_index_refuses_foreign_db_hard_link_swap_and_migratable_symlink() {
         assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
         assert_eq!(fs::read(&sibling).unwrap(), vec![0u8; 4096]);
         fs::remove_file(&db_path).unwrap();
+
+        let (_other_tmp, other_lib) = setup();
+        rebuild(&other_lib);
+        let other_db = Index::path(other_lib.root());
+        {
+            let conn = Connection::open(&other_db).unwrap();
+            conn.execute_batch(
+                "UPDATE meta SET value = '19' WHERE key = 'schema_version';
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA journal_mode = DELETE;",
+            )
+            .unwrap();
+        }
+        let other_bytes = fs::read(&other_db).unwrap();
+        fs::hard_link(&other_db, &db_path).unwrap();
+        assert!(Index::health(lib.root()).is_err());
+        assert!(Index::open(lib.root()).is_err());
+        assert!(Index::open_readonly(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert_eq!(
+            fs::read(&other_db).unwrap(),
+            other_bytes,
+            "valid hard-linked migratable DB must stay byte-for-byte untouched"
+        );
+        fs::remove_file(&db_path).unwrap();
     }
 
-    // 4. Symlinked migratable v19 DB target is refused by open_readonly without
+    // 4. Missing main DB + orphaned WAL sentinel under held shared access lock:
+    //    bootstrap (`library.rs` -> `Index::open`) must refuse with `library_busy`
+    //    before opening SQLite or deleting `-wal`, then succeed once released.
+    {
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&shm_path);
+        fs::write(&wal_path, b"orphaned-wal-sentinel").unwrap();
+        let shared =
+            crate::lock::IndexAccessLock::acquire_shared(lib.root(), Duration::ZERO).unwrap();
+        let err = lib.write(|tx| Index::rebuild(tx)).unwrap_err();
+        assert_eq!(err.code(), "library_busy");
+        assert!(
+            !db_path.exists(),
+            "bootstrap must not create broscribe.sqlite while shared lock is held"
+        );
+        assert_eq!(
+            fs::read(&wal_path).unwrap(),
+            b"orphaned-wal-sentinel",
+            "orphaned WAL must stay untouched while shared lock is held"
+        );
+        drop(shared);
+        let report = lib.write(|tx| Index::rebuild(tx)).unwrap();
+        assert_eq!((report.meetings, report.people), (2, 3));
+        let check: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+
+    // 5. Absent `.access.lock` with creation denied refuses reader/health
+    //    explicitly instead of opening unprotected (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let index_dir = lib.root().join(paths::INDEX_DIR);
+        let lock_file = index_dir.join(crate::lock::IndexAccessLock::FILE);
+        let _ = fs::remove_file(&lock_file);
+        let orig_mode = fs::metadata(&index_dir).unwrap().permissions().mode();
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let can_create = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file)
+            .is_ok();
+        if !can_create {
+            assert!(
+                Index::open_readonly(lib.root()).is_err(),
+                "reader must refuse when shared access lock cannot be created"
+            );
+            assert!(
+                Index::health(lib.root()).is_err(),
+                "health probe must refuse when shared access lock cannot be created"
+            );
+        }
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+        // Once writable, reader acquires `.access.lock` and blocks corrupt retirement.
+        let ro = Index::open_readonly(lib.root()).unwrap();
+        fs::write(&db_path, vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            lib.write(|tx| Index::rebuild(tx)).unwrap_err().code(),
+            "library_busy"
+        );
+        drop(ro);
+        assert_eq!(lib.write(|tx| Index::rebuild(tx)).unwrap().meetings, 2);
+    }
+
+    // 6. Symlinked `.index/pending.json` and Unix FIFO at `.index/pending.json`
+    //    are refused immediately without blocking.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let pend_path = pending_path(lib.root());
+        let external = tempfile::tempdir().unwrap();
+        let foreign_pending = external.path().join("foreign-pending.json");
+        fs::write(&foreign_pending, b"{}").unwrap();
+        let _ = fs::remove_file(&pend_path);
+        symlink(&foreign_pending, &pend_path).unwrap();
+        assert!(Index::health(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        let m1_loaded = lib.load_meeting(&mid(M1)).unwrap();
+        let m1_dir = lib.meeting_dir(&mid(M1)).unwrap();
+        assert!(
+            lib.write(|tx| Index::repair_meeting(tx, &m1_loaded, &m1_dir))
+                .is_err()
+        );
+        fs::remove_file(&pend_path).unwrap();
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&pend_path)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(Index::health(lib.root()).is_err());
+        assert!(lib.write(|tx| Index::rebuild(tx)).is_err());
+        assert!(
+            lib.write(|tx| Index::repair_meeting(tx, &m1_loaded, &m1_dir))
+                .is_err()
+        );
+        fs::remove_file(&pend_path).unwrap();
+    }
+
+    // 7. Symlinked migratable v19 DB target is refused by open_readonly without
     //    following or migrating the target.
     #[cfg(unix)]
     {

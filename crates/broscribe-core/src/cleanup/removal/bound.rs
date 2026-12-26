@@ -213,10 +213,20 @@ impl Dir {
         native::entry(&self.0, name)
     }
 
+    pub fn entry_with_links(&self, name: &OsStr) -> io::Result<(Stamp, u64)> {
+        native::entry_with_links(&self.0, name)
+    }
+
     pub fn read_file(&self, name: &OsStr) -> io::Result<(File, Stamp)> {
         let file = native::read(&self.0, name)?;
         let stamp = native::stamp(&file)?;
         Ok((file, stamp))
+    }
+
+    pub fn read_file_with_links(&self, name: &OsStr) -> io::Result<(File, Stamp, u64)> {
+        let file = native::read(&self.0, name)?;
+        let (stamp, links) = native::stamp_with_links(&file)?;
+        Ok((file, stamp, links))
     }
 
     pub fn unlink(&self, name: &OsStr, expected: Stamp) -> io::Result<()> {
@@ -330,8 +340,20 @@ mod unix {
         Ok(from_stat(fs::fstat(file)?))
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn stamp_with_links(file: &File) -> io::Result<(Stamp, u64)> {
+        let stat = fs::fstat(file)?;
+        Ok((from_stat(stat), stat.st_nlink as u64))
+    }
+
     pub(super) fn entry(dir: &File, name: &OsStr) -> io::Result<Stamp> {
         Ok(from_stat(fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn entry_with_links(dir: &File, name: &OsStr) -> io::Result<(Stamp, u64)> {
+        let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok((from_stat(stat), stat.st_nlink as u64))
     }
 
     pub(super) fn unlink(dir: &File, name: &OsStr, expected: Stamp) -> io::Result<()> {

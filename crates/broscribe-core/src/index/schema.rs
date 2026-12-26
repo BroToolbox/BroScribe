@@ -342,8 +342,8 @@ pub(super) fn create_bulk_indexes_raw(conn: &Connection) -> rusqlite::Result<()>
 }
 
 /// The stored schema version: `None` for an empty database, `Some(0)` for
-/// an unrecognized populated database (missing BroScribe's core tables or
-/// valid integer `schema_version`).
+/// an unrecognized populated database (missing BroScribe's core tables,
+/// distinctive BroScribe columns, or a valid positive integer `schema_version`).
 pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u32>> {
     let objects: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
@@ -353,14 +353,44 @@ pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u
     if objects == 0 {
         return Ok(None);
     }
-    let core_tables: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master
-         WHERE type = 'table' AND name IN ('meta', 'meetings', 'people')",
-        [],
-        |r| r.get(0),
-    )?;
-    if core_tables < 3 {
-        return Ok(Some(0));
+    const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+        ("meta", &["key", "value"]),
+        (
+            "meetings",
+            &[
+                "id",
+                "dir",
+                "started_at",
+                "duration_s",
+                "processing_status",
+                "window_revision",
+            ],
+        ),
+        (
+            "people",
+            &["id", "name", "name_fold", "is_self", "needs_review"],
+        ),
+        (
+            "speakers",
+            &[
+                "meeting_id",
+                "speaker_id",
+                "person_id",
+                "assignment",
+                "talk_s",
+            ],
+        ),
+        ("windows", &["id", "meeting_id", "text_sha256"]),
+        ("utterances", &["meeting_id", "segment_id", "window_id"]),
+    ];
+    for &(table, required) in REQUIRED_COLUMNS {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let found: std::collections::HashSet<String> = stmt
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !required.iter().all(|col| found.contains(*col)) {
+            return Ok(Some(0));
+        }
     }
     let value: Option<String> = conn
         .query_row(
@@ -369,7 +399,12 @@ pub(super) fn stored_version_raw(conn: &Connection) -> rusqlite::Result<Option<u
             |r| r.get(0),
         )
         .optional()?;
-    Ok(Some(value.and_then(|v| v.parse().ok()).unwrap_or(0)))
+    Ok(Some(
+        value
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(0),
+    ))
 }
 
 pub(super) fn stored_version(conn: &Connection) -> Result<Option<u32>> {

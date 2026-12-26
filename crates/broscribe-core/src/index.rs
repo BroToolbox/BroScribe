@@ -489,8 +489,20 @@ impl Index {
     /// schema version is upgraded in place; any other version requires a
     /// rebuild.
     pub fn open(lib_root: &Path) -> Result<Self> {
-        verify_regular_index_paths(lib_root)?;
-        let access_lock = crate::lock::IndexAccessLock::acquire_shared(lib_root, BUSY_TIMEOUT)?;
+        let verified = verify_regular_index_paths(lib_root)?;
+        let access_lock = if verified
+            .as_ref()
+            .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
+        {
+            // Previous retirement removed the main DB before clearing sidecars:
+            // require exclusive access and clear orphaned sidecars before any
+            // create-capable SQLite open.
+            let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib_root)?;
+            retire_index_files(lib_root, verified.as_ref())?;
+            exclusive
+        } else {
+            crate::lock::IndexAccessLock::acquire_shared(lib_root, BUSY_TIMEOUT)?
+        };
         let mut conn = open_rw(lib_root)?;
         // Fast path: when the index is already at the current schema version
         // with its identity initialised, skip acquiring a write transaction.
@@ -507,6 +519,12 @@ impl Index {
                     schema::create(&tx)?;
                     let lib = Library::open_existing(lib_root)?;
                     schema::set_complete(&tx, !has_indexable_files(&lib)?)?;
+                }
+                Some(0) => {
+                    return Err(crate::cleanup::unproven(
+                        &Self::path(lib_root),
+                        "is not a BroScribe search index",
+                    ));
                 }
                 Some(v) if schema::is_migratable(v) => schema::migrate(&tx, v).map_err(db)?,
                 Some(v) => {
@@ -556,6 +574,12 @@ impl Index {
         let mut conn = open_reader(&path)?;
         let version = match schema::stored_version(&conn)? {
             None => return Err(missing_index()),
+            Some(0) => {
+                return Err(crate::cleanup::unproven(
+                    &path,
+                    "is not a BroScribe search index",
+                ));
+            }
             Some(v) if schema::is_migratable(v) => {
                 if migrate {
                     migrate_if_writable(&mut conn, v)?
@@ -584,7 +608,7 @@ impl Index {
             vectors: Cell::new(None),
             missed: Cell::new(false),
             version,
-            _access_lock: access_lock,
+            _access_lock: Some(access_lock),
         })
     }
 
@@ -620,7 +644,7 @@ impl Index {
 
     pub(crate) fn replace_manual_actions(&mut self, items: &[ManualAction]) -> Result<()> {
         let t = self.write_tx()?;
-        write_manual_actions(&t, items)?;
+        write_manual_actions(&t, items).map_err(db)?;
         schema::clear_backfill(&t, schema::MANUAL_ACTIONS_BACKFILL)?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)
@@ -725,31 +749,34 @@ impl Index {
         // Validate `.index/` and DB targets before touching pending saves.
         let verified = verify_regular_index_paths(lib.root())?;
         let unfinished = tx.finish_listed_saves(&read_pending(tx.root())?.meetings);
-        let (mut report, conn, _access_lock) = if verified
+        // Bind `_access_lock` before `conn` so Rust drops `conn` before
+        // releasing `_access_lock` on every return path (including errors).
+        let (mut report, _access_lock, conn) = if verified
             .as_ref()
             .is_some_and(VerifiedIndexPaths::has_orphaned_sidecars)
         {
             // Previous retirement removed the main DB before a sidecar failed:
             // exclude readers and clear orphaned sidecars before recreating.
             let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
-            retire_orphaned_sidecars(lib.root(), verified.as_ref())?;
+            retire_index_files(lib.root(), verified.as_ref())?;
             let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished)
                 .map_err(RebuildAttemptError::into_error)?;
-            (report, conn, exclusive)
+            (report, exclusive, conn)
         } else {
             let shared = crate::lock::IndexAccessLock::acquire_shared(lib.root(), BUSY_TIMEOUT)?;
             match Self::rebuild_db_once(tx, review_backfill, &unfinished) {
-                Ok((report, conn)) => (report, conn, shared),
+                Ok((report, conn)) => (report, shared, conn),
                 Err(RebuildAttemptError::Corrupt(err)) => {
+                    let expected = expected_identities_after_probe(lib.root(), verified.as_ref())?;
                     drop(shared);
                     tracing::warn!(error = %err, "retiring corrupt search index before rebuild");
                     #[cfg(test)]
                     before_retire_corrupt();
                     let exclusive = crate::lock::IndexAccessLock::try_exclusive(lib.root())?;
-                    retire_corrupt_index_files(lib.root(), verified.as_ref())?;
+                    retire_index_files(lib.root(), expected.as_ref())?;
                     let (report, conn) = Self::rebuild_db_once(tx, review_backfill, &unfinished)
                         .map_err(RebuildAttemptError::into_error)?;
-                    (report, conn, exclusive)
+                    (report, exclusive, conn)
                 }
                 Err(RebuildAttemptError::Other(e)) => return Err(e),
             }
@@ -767,7 +794,6 @@ impl Index {
             }
         }
         report.vectors_pruned = prune_vectors_for(tx)?;
-        // Close SQLite before releasing `_access_lock`.
         drop(conn);
         Ok(report)
     }
@@ -812,7 +838,7 @@ impl Index {
         for id in person_ids_on_disk(lib).map_err(RebuildAttemptError::Other)? {
             match lib.load_person(&id) {
                 Ok(person) => {
-                    write_person(&t, &person).map_err(RebuildAttemptError::Other)?;
+                    write_person(&t, &person).map_err(map_rebuild_sqlite)?;
                     people_names
                         .insert(person.id.clone(), (person.name.clone(), fold(&person.name)));
                     report.people += 1;
@@ -828,7 +854,7 @@ impl Index {
         }
 
         match manual_actions::load_resolved(lib) {
-            Ok(items) => write_manual_actions(&t, &items).map_err(RebuildAttemptError::Other)?,
+            Ok(items) => write_manual_actions(&t, &items).map_err(map_rebuild_sqlite)?,
             Err(error) => {
                 unindexed.manual_actions = true;
                 report.skipped.push(SkippedFile {
@@ -917,8 +943,7 @@ impl Index {
                     continue;
                 }
                 let utterances = item.meeting.segments.len();
-                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)
-                    .map_err(RebuildAttemptError::Other)?;
+                report.windows += write_prepared_meeting_bulk(&t, &item, &people_names)?;
                 report.meetings += 1;
                 report.utterances += utterances;
             }
@@ -1078,11 +1103,15 @@ impl Index {
     }
 
     /// Whether the index is current with the library files and answers
-    /// searches, and what must be repaired when it is not. Reads only, takes
-    /// no lock, creates nothing: a missing database is never created, and
-    /// an existing one is neither upgraded nor written. Without a database
-    /// it looks for an indexable meeting folder or person (no file is read);
-    /// with one it reads only its layout marks.
+    /// searches, and what must be repaired when it is not. Reads only and
+    /// takes no library writer lock: a missing database is never created,
+    /// and an existing one is neither upgraded nor written (when a database
+    /// exists it acquires the shared `.index/.access.lock` guard, which may
+    /// create that lock file, to coordinate with corrupt-index recovery).
+    /// Without a database it looks for an indexable meeting folder or person
+    /// (no file is read); with one it reads only its layout marks. Only typed
+    /// SQLite corruption (`SQLITE_NOTADB` / `SQLITE_CORRUPT`) reports
+    /// `corrupt`; permission and I/O failures stay errors.
     ///
     /// - `database`: missing (with files to index), incomplete, of another
     ///   or an older layout, or upgraded in place and not rebuilt since all
@@ -1577,7 +1606,7 @@ impl Index {
                     // meetings (e.g. during repair or restore): refresh their FTS.
                     None => true,
                 };
-                write_person(&t, person)?;
+                write_person(&t, person).map_err(db)?;
                 if display_changed {
                     fts_changed.push(person.id.as_str());
                 }
@@ -1596,7 +1625,7 @@ impl Index {
     /// `meeting.md` does for unknown people. `false` when not indexed.
     pub fn remove_person(&mut self, tx: &WriteTx<'_>, id: &PersonId) -> Result<bool> {
         let t = self.write_tx()?;
-        let removed = delete_person_rows(&t, id.as_str())?;
+        let removed = delete_person_rows(&t, id.as_str()).map_err(db)?;
         refresh_person_meetings(&t, id.as_str())?;
         schema::bump_revision(&t)?;
         t.commit().map_err(db)?;
@@ -1640,12 +1669,13 @@ impl Index {
 
 /// Prunes stale entries from `.index/vectors.sqlite` using an in-SQLite
 /// read-only anti-join against the index's `windows_text` covering index.
+/// Skips absent, zero-byte, empty, or corrupt caches without initializing
+/// them so the first accepted embedding batch chooses the right page size.
 fn prune_vectors_for(tx: &WriteTx<'_>) -> Result<usize> {
-    if !VectorCache::path(tx.root()).is_file() {
+    let Some(mut cache) = VectorCache::open_if_initialized(tx.root())? else {
         return Ok(0);
-    }
+    };
     let index_path = Index::path(tx.root());
-    let mut cache = VectorCache::open(tx.root())?;
     cache.prune_against_index(tx, &index_path)
 }
 
@@ -1838,8 +1868,13 @@ fn manually_removed_meetings(
     if ids.is_empty() {
         return Ok(ids);
     }
+    verify_regular_index_paths(root)?;
+    let path = Index::path(root);
+    if !crate::cleanup::present(&path)? {
+        return Err(missing_index());
+    }
     let _access = crate::lock::IndexAccessLock::acquire_shared_existing(root, BUSY_TIMEOUT)?;
-    let conn = open_reader(&Index::path(root))?;
+    let conn = open_reader(&path)?;
     let mut indexed = conn
         .prepare("SELECT dir FROM meetings WHERE id = ?1")
         .map_err(db)?;
@@ -1872,17 +1907,29 @@ fn manually_removed_meetings(
     Ok(removed)
 }
 
-enum RebuildAttemptError {
+pub(super) enum RebuildAttemptError {
     Corrupt(rusqlite::Error),
     Other(Error),
 }
 
 impl RebuildAttemptError {
-    fn into_error(self) -> Error {
+    pub(super) fn into_error(self) -> Error {
         match self {
             Self::Corrupt(e) => db(e),
             Self::Other(e) => e,
         }
+    }
+}
+
+impl From<rusqlite::Error> for RebuildAttemptError {
+    fn from(e: rusqlite::Error) -> Self {
+        map_rebuild_sqlite(e)
+    }
+}
+
+impl From<Error> for RebuildAttemptError {
+    fn from(e: Error) -> Self {
+        Self::Other(e)
     }
 }
 
@@ -1946,7 +1993,7 @@ fn is_windows_sharing_violation_code(e: &std::io::Error) -> bool {
 /// Whether `e` is Windows `ERROR_SHARING_VIOLATION` (raw error code 32).
 /// Deliberately excludes permanent ACL `PermissionDenied` (`ERROR_ACCESS_DENIED`)
 /// so access denials are never mislabeled as transient reader contention.
-pub(super) fn is_windows_sharing_violation(e: &std::io::Error) -> bool {
+fn is_windows_sharing_violation(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
         is_windows_sharing_violation_code(e)
@@ -1967,53 +2014,69 @@ fn map_retire_error(err: Error, windows_sharing: impl Fn(&std::io::Error) -> boo
     }
 }
 
-fn retire_corrupt_index_files(
+/// Snapshots the regular-file identities of `broscribe.sqlite` and its
+/// `-wal`/`-shm` sidecars immediately after a failed corrupt-DB probe (while
+/// still holding the library and shared access locks). Verifies the main DB
+/// and any pre-existing sidecars did not change during the probe, while
+/// capturing the exact identity of any sidecar our own probe created.
+fn expected_identities_after_probe(
     lib_root: &Path,
-    verified: Option<&VerifiedIndexPaths>,
-) -> Result<()> {
-    let Some(verified) = verified else {
-        return Ok(());
+    before: Option<&VerifiedIndexPaths>,
+) -> Result<Option<VerifiedIndexPaths>> {
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let Some(after) = verify_regular_index_paths(lib_root)? else {
+        return Err(crate::cleanup::unproven(
+            &Index::path(lib_root),
+            "index root disappeared before retirement",
+        ));
     };
     let db_path = Index::path(lib_root);
     let files = index_db_files(&db_path);
-    let mut removed_any = false;
-    // Remove the main DB first (pinned to its pre-probe identity) so any
-    // unexpected external Windows holder stops before sidecars are touched;
-    // any late sidecar failure is cleared safely by `retire_orphaned_sidecars`
-    // on retry.
-    for (idx, path) in files.iter().enumerate() {
-        let require_expected = idx == 0;
-        match verified.store.remove_regular_file_pinned(
-            path,
-            verified.identities[idx],
-            require_expected,
-        ) {
-            Ok(removed) => removed_any |= removed,
-            Err(err) => return Err(map_retire_error(err, is_windows_sharing_violation)),
+    if before.identities[0].is_none() || after.identities[0] != before.identities[0] {
+        return Err(crate::cleanup::unproven(
+            &files[0],
+            "changed before removal",
+        ));
+    }
+    for idx in [1usize, 2usize] {
+        if let (Some(pre), Some(post)) = (before.identities[idx], after.identities[idx])
+            && pre != post
+        {
+            return Err(crate::cleanup::unproven(
+                &files[idx],
+                "changed before removal",
+            ));
         }
     }
-    if removed_any {
-        fsutil::sync_dir(&lib_root.join(paths::INDEX_DIR))?;
-    }
-    Ok(())
+    Ok(Some(after))
 }
 
-fn retire_orphaned_sidecars(lib_root: &Path, verified: Option<&VerifiedIndexPaths>) -> Result<()> {
+/// Two-phase pinned retirement of `broscribe.sqlite`, `-wal`, and `-shm`:
+/// phase 1 validates EVERY file in the set against its expected identity
+/// (refusing links, hard links, changed files, and newly appeared files)
+/// BEFORE phase 2 unlinks any file.
+fn retire_index_files(lib_root: &Path, verified: Option<&VerifiedIndexPaths>) -> Result<()> {
     let Some(verified) = verified else {
         return Ok(());
     };
     let db_path = Index::path(lib_root);
     let files = index_db_files(&db_path);
+    let mut prepared = Vec::with_capacity(3);
+    for (idx, path) in files.iter().enumerate() {
+        if let Some(removal) = verified
+            .store
+            .prepare_pinned_removal(path, verified.identities[idx])?
+        {
+            prepared.push(removal);
+        }
+    }
     let mut removed_any = false;
-    for idx in [1usize, 2usize] {
-        if let Some(expected) = verified.identities[idx] {
-            match verified
-                .store
-                .remove_regular_file_pinned(&files[idx], Some(expected), true)
-            {
-                Ok(removed) => removed_any |= removed,
-                Err(err) => return Err(map_retire_error(err, is_windows_sharing_violation)),
-            }
+    for removal in prepared {
+        match removal.unlink() {
+            Ok(removed) => removed_any |= removed,
+            Err(err) => return Err(map_retire_error(err, is_windows_sharing_violation)),
         }
     }
     if removed_any {
@@ -2125,55 +2188,46 @@ fn review_upgrade_pending_raw(conn: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Writes only what differs: a revision covers every column of its row.
-fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> Result<()> {
+fn write_manual_actions(conn: &Connection, items: &[ManualAction]) -> rusqlite::Result<()> {
     let mut stored: HashMap<String, (String, String)> = conn
-        .prepare("SELECT action_id, revision, text FROM manual_actions")
-        .map_err(db)?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
-        .map_err(db)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db)?;
+        .prepare("SELECT action_id, revision, text FROM manual_actions")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut write = conn.prepare(
         "INSERT OR REPLACE INTO manual_actions(action_id,text,owner_person_id,due,meeting_id,status,status_updated_at,created_at,created_key,revision)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
-    ).map_err(db)?;
-    let mut add_words = conn
-        .prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")
-        .map_err(db)?;
-    let mut drop_words = conn
-        .prepare("DELETE FROM manual_actions_fts WHERE action_id = ?1")
-        .map_err(db)?;
+    )?;
+    let mut add_words =
+        conn.prepare("INSERT INTO manual_actions_fts(action_id,text) VALUES (?1,?2)")?;
+    let mut drop_words = conn.prepare("DELETE FROM manual_actions_fts WHERE action_id = ?1")?;
     for a in items {
         let revision = a.revision();
         let before = stored.remove(&a.id);
         if before.as_ref().is_some_and(|(old, _)| *old == revision) {
             continue;
         }
-        write
-            .execute(params![
-                a.id,
-                a.text,
-                a.owner_person_id.as_ref().map(PersonId::as_str),
-                a.due.map(|d| d.to_string()),
-                a.meeting_id.as_ref().map(MeetingId::as_str),
-                enum_str(&a.status)?,
-                a.status_updated_at.map(|at| at.to_rfc3339()),
-                a.created_at.to_rfc3339(),
-                schema::start_key(&a.created_at),
-                revision
-            ])
-            .map_err(db)?;
+        write.execute(params![
+            a.id,
+            a.text,
+            a.owner_person_id.as_ref().map(PersonId::as_str),
+            a.due.map(|d| d.to_string()),
+            a.meeting_id.as_ref().map(MeetingId::as_str),
+            action_status_str(a.status),
+            a.status_updated_at.map(|at| at.to_rfc3339()),
+            a.created_at.to_rfc3339(),
+            schema::start_key(&a.created_at),
+            revision
+        ])?;
         if before.as_ref().is_none_or(|(_, text)| *text != a.text) {
             if before.is_some() {
-                drop_words.execute([&a.id]).map_err(db)?;
+                drop_words.execute([&a.id])?;
             }
-            add_words.execute([&a.id, &a.text]).map_err(db)?;
+            add_words.execute([&a.id, &a.text])?;
         }
     }
     for id in stored.keys() {
-        conn.execute("DELETE FROM manual_actions WHERE action_id = ?1", [id])
-            .map_err(db)?;
-        drop_words.execute([id]).map_err(db)?;
+        conn.execute("DELETE FROM manual_actions WHERE action_id = ?1", [id])?;
+        drop_words.execute([id])?;
     }
     Ok(())
 }
@@ -2203,7 +2257,7 @@ fn backfill_people_crm_rows(
     }
     let t = index.write_tx()?;
     for person in &to_write {
-        write_person(&t, person)?;
+        write_person(&t, person).map_err(db)?;
         report.people += 1;
     }
     schema::clear_backfill(&t, schema::PEOPLE_CRM_BACKFILL)?;
@@ -2274,8 +2328,9 @@ fn open_rw_raw(lib_root: &Path) -> std::result::Result<Connection, RebuildAttemp
     verify_regular_index_paths(lib_root).map_err(RebuildAttemptError::Other)?;
     let dir = lib_root.join(paths::INDEX_DIR);
     fsutil::create_dir_durable(&dir).map_err(RebuildAttemptError::Other)?;
+    let db_path = Index::path(lib_root);
     let conn = Connection::open_with_flags(
-        Index::path(lib_root),
+        &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2283,6 +2338,15 @@ fn open_rw_raw(lib_root: &Path) -> std::result::Result<Connection, RebuildAttemp
     .map_err(map_rebuild_sqlite)?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(map_rebuild_sqlite)?;
+    // Verify the database is either empty or a recognized BroScribe index
+    // BEFORE `PRAGMA journal_mode = WAL` so foreign rollback-journal DBs are
+    // refused byte-for-byte untouched (header bytes 18-19 stay unmodified).
+    if schema::stored_version_raw(&conn).map_err(map_rebuild_sqlite)? == Some(0) {
+        return Err(RebuildAttemptError::Other(crate::cleanup::unproven(
+            &db_path,
+            "is not a BroScribe search index",
+        )));
+    }
     conn.execute_batch(&format!(
         "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT};"
     ))
@@ -2387,11 +2451,20 @@ fn pending_path(lib_root: &Path) -> PathBuf {
 
 /// `.index/pending.json`; empty when missing. An unreadable one asks for a
 /// full rebuild and lists every meeting, as it may have listed any of them.
+/// Validates the file and its ancestors through `StoreRoot` before reading so
+/// symlinks, hard links, and special files (such as Unix FIFOs) are refused
+/// without blocking.
 fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
-    match fsutil::read_json::<PendingRepair>(&pending_path(lib_root)) {
+    let Some(store) = crate::cleanup::StoreRoot::open(lib_root)? else {
+        return Ok(PendingRepair::default());
+    };
+    let path = pending_path(lib_root);
+    let Some(bytes) = store.read_regular_file_optional(&path)? else {
+        return Ok(PendingRepair::default());
+    };
+    match serde_json::from_slice::<PendingRepair>(&bytes) {
         Ok(p) => Ok(p),
-        Err(Error::NotFound(_)) => Ok(PendingRepair::default()),
-        Err(Error::Schema(_)) => {
+        Err(_) => {
             // Refused while a folder cannot be listed: the damaged list stays.
             let folders = Library::open_existing(lib_root)?.list_meeting_folders()?;
             Ok(PendingRepair {
@@ -2403,7 +2476,6 @@ fn read_pending(lib_root: &Path) -> Result<PendingRepair> {
                 ..PendingRepair::default()
             })
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -2846,7 +2918,7 @@ fn write_prepared_meeting_bulk(
     conn: &Connection,
     prepared: &PreparedBulkMeeting,
     people_names: &HashMap<PersonId, (String, String)>,
-) -> Result<usize> {
+) -> std::result::Result<usize, RebuildAttemptError> {
     write_meeting_rows(
         conn,
         &prepared.meeting,
@@ -2861,6 +2933,7 @@ fn write_prepared_meeting_bulk(
 fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
     let data = prepare_meeting_data(m, dir.to_owned(), false)?;
     write_meeting_rows(conn, m, &data, WriteMode::Incremental)
+        .map_err(RebuildAttemptError::into_error)
 }
 
 fn write_meeting_rows(
@@ -2868,7 +2941,7 @@ fn write_meeting_rows(
     m: &Meeting,
     data: &PreparedMeetingData,
     mode: WriteMode<'_>,
-) -> Result<usize> {
+) -> std::result::Result<usize, RebuildAttemptError> {
     let id = m.id.as_str();
     let mut window_of: HashMap<u32, &str> = HashMap::with_capacity(m.segments.len());
     for w in &data.windows {
@@ -2964,31 +3037,27 @@ fn write_meeting_rows(
     let language = (!languages.is_empty()).then(|| languages.join(","));
     let recording_state = m.recording.as_ref().map(|r| recording_state_str(r.state));
     if !data.speakers.is_empty() {
-        let mut speaker_stmt = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
-                                                 suggested_person_id, suggested_score, talk_s,
-                                                 track, label, review_evidence, check_evidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )
-            .map_err(db)?;
+        let mut speaker_stmt = conn.prepare_cached(
+            "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
+                                             suggested_person_id, suggested_score, talk_s,
+                                             track, label, review_evidence, check_evidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
         for s in &data.speakers {
-            speaker_stmt
-                .execute(params![
-                    id,
-                    s.speaker_id,
-                    s.person_id.as_ref().map(PersonId::as_str),
-                    s.assignment,
-                    s.score,
-                    s.suggested_person_id.as_ref().map(PersonId::as_str),
-                    s.suggested_score,
-                    s.talk_s,
-                    s.track,
-                    s.label,
-                    s.review_json,
-                    s.check_json,
-                ])
-                .map_err(db)?;
+            speaker_stmt.execute(params![
+                id,
+                s.speaker_id,
+                s.person_id.as_ref().map(PersonId::as_str),
+                s.assignment,
+                s.score,
+                s.suggested_person_id.as_ref().map(PersonId::as_str),
+                s.suggested_score,
+                s.talk_s,
+                s.track,
+                s.label,
+                s.review_json,
+                s.check_json,
+            ])?;
         }
     }
     let session = (m.source == Source::Recording
@@ -2996,37 +3065,33 @@ fn write_meeting_rows(
         .then(|| m.source_id.as_deref()?.strip_prefix("recording:"))
         .flatten();
     {
-        let mut meeting_stmt = conn
-            .prepare_cached(
-                "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
-                                      app, app_fold, language, recording_state, processing_status,
-                                      window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-            )
-            .map_err(db)?;
-        meeting_stmt
-            .execute(params![
-                id,
-                data.rel_dir,
-                m.title,
-                m.started_at.to_rfc3339(),
-                schema::start_key(&m.started_at),
-                m.duration_s,
-                source_str(m.source),
-                m.app,
-                m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
-                language,
-                recording_state,
-                processing_status_str(m.processing.status),
-                data.window_rev,
-                m.setup,
-                data.has_live_review,
-                data.review_audio_json,
-                session,
-                data.has_live_naming,
-                m.import_kind.as_str(),
-            ])
-            .map_err(db)?;
+        let mut meeting_stmt = conn.prepare_cached(
+            "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
+                                  app, app_fold, language, recording_state, processing_status,
+                                  window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming, import_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        )?;
+        meeting_stmt.execute(params![
+            id,
+            data.rel_dir,
+            m.title,
+            m.started_at.to_rfc3339(),
+            schema::start_key(&m.started_at),
+            m.duration_s,
+            source_str(m.source),
+            m.app,
+            m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
+            language,
+            recording_state,
+            processing_status_str(m.processing.status),
+            data.window_rev,
+            m.setup,
+            data.has_live_review,
+            data.review_audio_json,
+            session,
+            data.has_live_naming,
+            m.import_kind.as_str(),
+        ])?;
     }
 
     // Displayed tags: user ∪ enrichment − removed (plan §10.3).
@@ -3040,16 +3105,14 @@ fn write_meeting_rows(
             } else {
                 HashSet::new()
             };
-            let mut tag_stmt = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
-                )
-                .map_err(db)?;
+            let mut tag_stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO tags(meeting_id, tag, tag_fold) VALUES (?1, ?2, ?3)",
+            )?;
             for tag in &tags {
                 let folded = fold(tag);
                 if !folded.is_empty() {
                     let trimmed = tag.trim();
-                    tag_stmt.execute(params![id, trimmed, folded]).map_err(db)?;
+                    tag_stmt.execute(params![id, trimmed, folded])?;
                     if is_bulk && seen_folds.insert(folded.clone()) {
                         fts_tags.push((folded, trimmed.to_owned()));
                     }
@@ -3064,25 +3127,21 @@ fn write_meeting_rows(
     let mut fts_participants: Vec<String> = Vec::new();
     let mut fts_person_ids: HashSet<&PersonId> = HashSet::new();
     if !m.participants.is_empty() {
-        let mut participant_stmt = conn
-            .prepare_cached(
-                "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
-                                          person_id, is_self)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )
-            .map_err(db)?;
+        let mut participant_stmt = conn.prepare_cached(
+            "INSERT INTO participants(meeting_id, name, name_fold, email, email_fold,
+                                      person_id, is_self)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
         for p in &m.participants {
-            participant_stmt
-                .execute(params![
-                    id,
-                    p.name,
-                    p.name.as_deref().map(fold),
-                    p.email,
-                    p.email.as_deref().map(fold),
-                    p.person_id.as_ref().map(PersonId::as_str),
-                    p.is_self,
-                ])
-                .map_err(db)?;
+            participant_stmt.execute(params![
+                id,
+                p.name,
+                p.name.as_deref().map(fold),
+                p.email,
+                p.email.as_deref().map(fold),
+                p.person_id.as_ref().map(PersonId::as_str),
+                p.is_self,
+            ])?;
             if is_bulk {
                 fts_participants.push(format!(
                     "{} {}",
@@ -3122,82 +3181,68 @@ fn write_meeting_rows(
         }
     }
     if !relations.is_empty() {
-        let mut rel_stmt = conn
-            .prepare_cached(
-                "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
-            )
-            .map_err(db)?;
+        let mut rel_stmt = conn.prepare_cached(
+            "INSERT INTO person_meetings(person_id, meeting_id, relation) VALUES (?1, ?2, ?3)",
+        )?;
         for (person, relation) in relations {
-            rel_stmt
-                .execute(params![person.as_str(), id, person_relation_str(relation)])
-                .map_err(db)?;
+            rel_stmt.execute(params![person.as_str(), id, person_relation_str(relation)])?;
         }
     }
 
     if !keep_transcript {
         if !data.windows.is_empty() {
-            let mut win_stmt = conn
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
-                                                    first_segment, last_segment, start_s, end_s,
-                                                    text_sha256)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .map_err(db)?;
+            let mut win_stmt = conn.prepare_cached(
+                "INSERT OR REPLACE INTO windows(id, meeting_id, speaker_id, person_id,
+                                                first_segment, last_segment, start_s, end_s,
+                                                text_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
             for w in &data.windows {
                 let (Some(&first), Some(&last)) = (w.segment_ids.first(), w.segment_ids.last())
                 else {
                     continue;
                 };
-                win_stmt
-                    .execute(params![
-                        w.id,
-                        id,
-                        w.speaker.map(|s| s.to_string()),
-                        w.person_id.as_ref().map(PersonId::as_str),
-                        i64::from(first),
-                        i64::from(last),
-                        w.start,
-                        w.end,
-                        w.text_sha256,
-                    ])
-                    .map_err(db)?;
+                win_stmt.execute(params![
+                    w.id,
+                    id,
+                    w.speaker.map(|s| s.to_string()),
+                    w.person_id.as_ref().map(PersonId::as_str),
+                    i64::from(first),
+                    i64::from(last),
+                    w.start,
+                    w.end,
+                    w.text_sha256,
+                ])?;
             }
         }
         if !m.segments.is_empty() {
-            let mut utt_stmt = conn
-                .prepare_cached(
-                    "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
-                                            start_s, end_s, text, window_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                )
-                .map_err(db)?;
+            let mut utt_stmt = conn.prepare_cached(
+                "INSERT INTO utterances(meeting_id, segment_id, speaker_id, person_id,
+                                        start_s, end_s, text, window_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
             for (seg, who) in m.segments.iter().zip(&data.attribution) {
                 let spk = seg
                     .speaker
                     .map(|s| crate::ops::effective_speaker(m, s).to_string());
                 let wid = window_of.get(&seg.id).copied().unwrap_or_default();
-                utt_stmt
-                    .execute(params![
-                        id,
-                        i64::from(seg.id),
-                        spk,
-                        who.person_id.as_ref().map(PersonId::as_str),
-                        seg.start,
-                        seg.end,
-                        seg.text,
-                        wid,
-                    ])
-                    .map_err(db)?;
+                utt_stmt.execute(params![
+                    id,
+                    i64::from(seg.id),
+                    spk,
+                    who.person_id.as_ref().map(PersonId::as_str),
+                    seg.start,
+                    seg.end,
+                    seg.text,
+                    wid,
+                ])?;
             }
             if matches!(mode, WriteMode::Incremental) {
                 conn.prepare_cached(
                     "INSERT INTO utterances_fts(rowid, text)
                      SELECT id, text FROM utterances WHERE meeting_id = ?1",
-                )
-                .map_err(db)?
-                .execute([id])
-                .map_err(db)?;
+                )?
+                .execute([id])?;
             }
         }
     }
@@ -3222,23 +3267,19 @@ fn write_meeting_rows(
             conn.prepare_cached(
                 "INSERT INTO meetings_fts(meeting_id, title, tags, participants)
                  VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(db)?
+            )?
             .execute(params![
                 id,
                 m.title.as_deref().unwrap_or_default(),
                 tags_joined,
                 fts_participants.join(" "),
-            ])
-            .map_err(db)?;
+            ])?;
             let rowid = conn.last_insert_rowid();
             conn.prepare_cached(
                 "INSERT INTO meeting_fts_rowids(kind, meeting_id, fts_rowid)
                  VALUES ('meeting', ?1, ?2)",
-            )
-            .map_err(db)?
-            .execute(params![id, rowid])
-            .map_err(db)?;
+            )?
+            .execute(params![id, rowid])?;
         }
         // This meeting's relations were written above.
         WriteMode::Incremental => refresh_meeting_fts(conn, id, false)?,
@@ -3490,18 +3531,14 @@ fn refresh_people_meetings(conn: &Connection, people: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn delete_person_rows(conn: &Connection, id: &str) -> Result<bool> {
-    conn.execute("DELETE FROM person_emails WHERE person_id = ?1", [id])
-        .map_err(db)?;
-    conn.execute("DELETE FROM person_aliases WHERE person_id = ?1", [id])
-        .map_err(db)?;
-    let removed = conn
-        .execute("DELETE FROM people WHERE id = ?1", [id])
-        .map_err(db)?;
+fn delete_person_rows(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.execute("DELETE FROM person_emails WHERE person_id = ?1", [id])?;
+    conn.execute("DELETE FROM person_aliases WHERE person_id = ?1", [id])?;
+    let removed = conn.execute("DELETE FROM people WHERE id = ?1", [id])?;
     Ok(removed > 0)
 }
 
-fn write_person(conn: &Connection, p: &Person) -> Result<()> {
+fn write_person(conn: &Connection, p: &Person) -> rusqlite::Result<()> {
     let id = p.id.as_str();
     fn non_blank(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|v| !v.is_empty())
@@ -3520,21 +3557,18 @@ fn write_person(conn: &Connection, p: &Person) -> Result<()> {
             p.needs_review,
             p.hue()
         ],
-    )
-    .map_err(db)?;
+    )?;
     for email in &p.emails {
         conn.execute(
             "INSERT INTO person_emails(person_id, email, email_fold) VALUES (?1, ?2, ?3)",
             params![id, email, fold(email)],
-        )
-        .map_err(db)?;
+        )?;
     }
     for alias in &p.aliases {
         conn.execute(
             "INSERT INTO person_aliases(person_id, alias, alias_fold) VALUES (?1, ?2, ?3)",
             params![id, alias, fold(alias)],
-        )
-        .map_err(db)?;
+        )?;
     }
     Ok(())
 }

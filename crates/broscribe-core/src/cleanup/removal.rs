@@ -3112,84 +3112,96 @@ impl StoreRoot {
             Ok(None) => return Ok(None),
             Err((path, why)) => return Err(super::unproven(&path, why.words())),
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            match fs::symlink_metadata(&checked) {
-                Ok(meta) if meta.nlink() > 1 => {
-                    return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(Error::io_at(path, error)),
-            }
-        }
         let parent = Dir::open(checked.parent().expect("contained parent"))
             .map_err(|e| Error::io_at(path, e))?;
         let name = checked.file_name().expect("contained leaf");
-        let version = match parent.entry(name) {
-            Ok(version) => version,
+        let (version, links) = match parent.entry_with_links(name) {
+            Ok(info) => info,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::io_at(path, error)),
         };
         if version.kind != Kind::File {
             return Err(super::unproven(path, Doubt::NotRegular.words()));
         }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
         Ok(Some(version.identity()))
     }
 
-    /// Removes a regular, single-link file inside this store only while its
-    /// [`FileIdentity`] still matches `expected` (when given; if
-    /// `require_expected` is true, refuses files that appeared without an
-    /// earlier captured identity).
-    pub(crate) fn remove_regular_file_pinned(
-        &self,
-        path: &Path,
-        expected: Option<FileIdentity>,
-        require_expected: bool,
-    ) -> Result<bool> {
+    /// Reads a regular, non-symlink, single-link file inside this store without
+    /// following links or blocking on special files (`Ok(None)` when absent).
+    pub(crate) fn read_regular_file_optional(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+
         let checked = match self.recheck(path, fs::Metadata::is_file) {
             Ok(Some(path)) => path,
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(None),
             Err((path, why)) => return Err(super::unproven(&path, why.words())),
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            match fs::symlink_metadata(&checked) {
-                Ok(meta) if meta.nlink() > 1 => {
-                    return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(Error::io_at(path, error)),
-            }
-        }
         let parent = Dir::open(checked.parent().expect("contained parent"))
             .map_err(|e| Error::io_at(path, e))?;
         let name = checked.file_name().expect("contained leaf");
-        let version = match parent.entry(name) {
-            Ok(version) => version,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        let (mut file, version, links) = match parent.read_file_with_links(name) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::io_at(path, error)),
         };
         if version.kind != Kind::File {
             return Err(super::unproven(path, Doubt::NotRegular.words()));
         }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| Error::io_at(path, e))?;
+        Ok(Some(bytes))
+    }
+
+    /// Verifies a regular, single-link file inside this store against its
+    /// expected [`FileIdentity`] and prepares a bound unlink handle without
+    /// modifying disk. Refuses both changed files and files that appeared
+    /// without an expected identity (`expected == None`).
+    pub(crate) fn prepare_pinned_removal(
+        &self,
+        path: &Path,
+        expected: Option<FileIdentity>,
+    ) -> Result<Option<PinnedRemoval>> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(None),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf").to_os_string();
+        let (version, links) = match parent.entry_with_links(&name) {
+            Ok(info) => info,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io_at(path, error)),
+        };
+        if version.kind != Kind::File {
+            return Err(super::unproven(path, Doubt::NotRegular.words()));
+        }
+        if links > 1 {
+            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
+        }
         match expected {
             Some(want) if version.identity() != want => {
                 return Err(super::unproven(path, "changed before removal"));
             }
-            None if require_expected => {
+            None => {
                 return Err(super::unproven(path, "appeared after inspection"));
             }
-            _ => {}
+            Some(_) => {}
         }
-        match parent.unlink(name, version) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(Error::io_at(path, error)),
-        }
+        Ok(Some(PinnedRemoval {
+            path: path.to_owned(),
+            parent,
+            name,
+            version,
+        }))
     }
 
     /// Remove an ordinary file (never following symlinks) through its open parent.
@@ -3233,6 +3245,26 @@ impl StoreRoot {
             Ok(Some(_)) => Err((self.path.clone(), Doubt::NotRegular)),
             Ok(None) => Ok(false),
             Err(_) => Err((self.path.clone(), Doubt::Unreadable)),
+        }
+    }
+}
+
+/// Verified regular, single-link file bound to its open parent directory and
+/// exact pre-removal [`Stamp`], ready to unlink in phase 2 after the whole
+/// target set has passed validation.
+pub(crate) struct PinnedRemoval {
+    path: PathBuf,
+    parent: Dir,
+    name: std::ffi::OsString,
+    version: bound::Stamp,
+}
+
+impl PinnedRemoval {
+    pub(crate) fn unlink(self) -> Result<bool> {
+        match self.parent.unlink(&self.name, self.version) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(&self.path, error)),
         }
     }
 }

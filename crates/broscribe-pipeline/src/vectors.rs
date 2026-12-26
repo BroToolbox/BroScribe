@@ -2012,6 +2012,7 @@ mod tests {
         }
 
         for seed in [&[][..], b"corrupt non-sqlite bytes"] {
+            // 1. Direct `embed_missing` presence probe defers init to 4 KiB.
             let (_tmp, lib) = setup();
             let path = VectorCache::path(lib.root());
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2025,6 +2026,28 @@ mod tests {
             assert_eq!(
                 page_size, 4096,
                 "zero-byte/corrupt probe must not lock 4096-d cache to 32 KiB pages"
+            );
+
+            // 2. Full `rebuild_index` (`Index::rebuild` -> `prune_vectors_for`
+            //    -> `embed_pending`) ALSO skips initializing zero-byte/corrupt
+            //    caches during prune so the first 4096-d batch selects 4 KiB.
+            let (_tmp_rb, lib_rb) = setup();
+            let path_rb = VectorCache::path(lib_rb.root());
+            std::fs::create_dir_all(path_rb.parent().unwrap()).unwrap();
+            std::fs::write(&path_rb, seed).unwrap();
+
+            let outcome = rebuild_index(&lib_rb, Some(&WideEmbedder)).unwrap();
+            assert!(
+                outcome.vectors.is_some_and(|v| v.embedded > 0),
+                "rebuild seed len={}",
+                seed.len()
+            );
+            let bytes_rb = std::fs::read(&path_rb).unwrap();
+            assert!(bytes_rb.len() >= 18);
+            let page_size_rb = u16::from_be_bytes([bytes_rb[16], bytes_rb[17]]);
+            assert_eq!(
+                page_size_rb, 4096,
+                "rebuild prune must not lock 4096-d cache to 32 KiB pages"
             );
         }
     }

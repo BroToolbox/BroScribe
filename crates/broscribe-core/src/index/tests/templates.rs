@@ -375,6 +375,35 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
         "candidate query plan must not eagerly join prose/meeting tables: {plan_rows:#?}"
     );
 
+    // Check snippet SQL EXPLAIN QUERY PLAN: unary `+f.rowid IN (...)` must keep
+    // ONE bounded FTS5 range scan (`BETWEEN`) with a `LIST SUBQUERY` filter
+    // instead of driving per-rowid `MATCH` lookups from `json_each`.
+    let snippet_sql = Index::generated_snippets_sql();
+    assert!(
+        snippet_sql.contains("+f.rowid IN (SELECT value FROM json_each(?4))"),
+        "snippet SQL must suppress FTS5 rowid-equality IN rewrite: {snippet_sql}"
+    );
+    let snippet_plan: Vec<String> = {
+        let mut stmt = idx
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {snippet_sql}"))
+            .unwrap();
+        stmt.query_map(params![q, 1i64, 100i64, "[1,2,3]"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert!(
+        snippet_plan
+            .first()
+            .is_some_and(|d| d.contains("SCAN f VIRTUAL TABLE INDEX")),
+        "snippet query must drive from ONE bounded FTS5 scan, not an outer json_each loop: {snippet_plan:#?}"
+    );
+    assert!(
+        snippet_plan.iter().any(|d| d.contains("LIST SUBQUERY")),
+        "json_each rowid list must be evaluated as a filter LIST SUBQUERY: {snippet_plan:#?}"
+    );
+
     // Reference eager-join query representing exact ordering & orphan semantics.
     let eager_expected = |conn: &Connection,
                           pending: &PendingRepair|

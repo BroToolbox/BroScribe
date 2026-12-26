@@ -172,26 +172,23 @@ impl VectorCache {
         }
     }
 
-    /// Checks which of `hashes` are already present for `model` without
-    /// creating or initializing an absent, zero-byte, empty, or corrupt cache.
-    /// Recreation of a corrupt cache is deferred to [`Self::open_for_batch`]
-    /// once the first accepted batch is ready so its page size fits the model.
-    pub fn present_if_initialized<'a>(
-        lib_root: &Path,
-        model: &str,
-        hashes: impl IntoIterator<Item = &'a str>,
-    ) -> Result<HashSet<String>> {
+    /// Opens an existing initialized cache read-write without creating `.index/`
+    /// or initializing an absent, zero-byte, empty (`page_count == 0`), or
+    /// corrupt cache. Recreation of a corrupt cache is deferred to
+    /// [`Self::open_for_batch`] once the first accepted batch is ready so its
+    /// page size fits the model.
+    pub(crate) fn open_if_initialized(lib_root: &Path) -> Result<Option<Self>> {
         let path = Self::path(lib_root);
         let len = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => meta.len(),
-            _ => return Ok(HashSet::new()),
+            _ => return Ok(None),
         };
         if len == 0 {
-            return Ok(HashSet::new());
+            return Ok(None);
         }
         match open_existing_conn(&path) {
-            Ok(Some(conn)) => Self { conn }.present(model, hashes),
-            Ok(None) => Ok(HashSet::new()),
+            Ok(Some(conn)) => Ok(Some(Self { conn })),
+            Ok(None) => Ok(None),
             Err(e)
                 if matches!(
                     e.sqlite_error_code(),
@@ -199,9 +196,22 @@ impl VectorCache {
                 ) || (e.sqlite_error_code() == Some(ErrorCode::CannotOpen)
                     && !path.is_file()) =>
             {
-                Ok(HashSet::new())
+                Ok(None)
             }
             Err(e) => Err(db(e)),
+        }
+    }
+
+    /// Checks which of `hashes` are already present for `model` without
+    /// creating or initializing an absent, zero-byte, empty, or corrupt cache.
+    pub fn present_if_initialized<'a>(
+        lib_root: &Path,
+        model: &str,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        match Self::open_if_initialized(lib_root)? {
+            Some(cache) => cache.present(model, hashes),
+            None => Ok(HashSet::new()),
         }
     }
 
@@ -776,7 +786,7 @@ impl VectorCache {
                     }
                     Ok(CompactOutcome::Compacted)
                 }
-                Err(e) if super::is_windows_sharing_violation(&e) => Ok(CompactOutcome::Deferred),
+                Err(e) if is_windows_rename_busy(&e) => Ok(CompactOutcome::Deferred),
                 Err(e) => Err(Error::io_at(&live_path, e)),
             }
         });
@@ -1388,6 +1398,27 @@ fn is_busy_error(e: &rusqlite::Error) -> bool {
         e.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     )
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_rename_busy_code(e: &std::io::Error) -> bool {
+    // On Windows, `MoveFileExW` replacing a file still held by a SQLite reader
+    // returns `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32).
+    matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Whether `fs::rename` over `vectors.sqlite` failed because a Windows reader
+/// still holds the file open (`ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`).
+fn is_windows_rename_busy(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        is_windows_rename_busy_code(e)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 fn journal_path_for(path: &Path) -> PathBuf {
@@ -3388,5 +3419,29 @@ mod tests {
         let recreated =
             VectorCache::open_for_batch(lib_corrupt.root(), model, &wide_entries[..1]).unwrap();
         assert_eq!(page_size_of(&recreated), 4_096);
+    }
+
+    #[test]
+    fn windows_rename_busy_matches_access_denied_and_sharing_violation() {
+        assert!(is_windows_rename_busy_code(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_windows_rename_busy_code(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(!is_windows_rename_busy_code(
+            &std::io::Error::from_raw_os_error(2)
+        ));
+        assert!(!is_windows_rename_busy_code(&std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        #[cfg(not(windows))]
+        for code in [5, 32] {
+            assert!(
+                !is_windows_rename_busy(&std::io::Error::from_raw_os_error(code)),
+                "non-Windows errno {code} must never trigger Windows rename deferral"
+            );
+        }
     }
 }

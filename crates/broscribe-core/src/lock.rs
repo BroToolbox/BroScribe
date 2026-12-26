@@ -278,33 +278,19 @@ impl IndexAccessLock {
     }
 
     /// Acquires a shared lock for reading or probing an existing database.
-    /// Never creates `.index/`; returns `Ok(None)` if `.index/` is missing
-    /// or read-only without an existing lock file.
-    pub(crate) fn acquire_shared_existing(
-        root: &Path,
-        wait: Duration,
-    ) -> Result<Option<LockGuard>> {
-        let Some(path) = Self::verify_path(root)? else {
-            return Ok(None);
-        };
-        if !root.join(paths::INDEX_DIR).is_dir() {
-            return Ok(None);
+    /// Never creates `.index/`; fails explicitly if `.index/` is missing or
+    /// `.access.lock` cannot be opened/created so no reader or probe runs
+    /// unprotected while a writer could take exclusive recovery.
+    pub(crate) fn acquire_shared_existing(root: &Path, wait: Duration) -> Result<LockGuard> {
+        let path =
+            Self::verify_path(root)?.ok_or_else(|| Error::NotFound(root.display().to_string()))?;
+        let index_dir = root.join(paths::INDEX_DIR);
+        if !index_dir.is_dir() {
+            return Err(Error::NotFound(index_dir.display().to_string()));
         }
         let file = match OpenOptions::new().read(true).open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match open_lock_file(&path) {
-                Ok(file) => file,
-                Err(Error::Io { source, .. })
-                    if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_lock_file(&path)?,
             Err(e) => return Err(Error::io_at(&path, e)),
         };
         lock_until(
@@ -313,7 +299,7 @@ impl IndexAccessLock {
             Instant::now() + wait,
             || file.try_lock_shared(),
         )?;
-        Ok(Some(LockGuard { file }))
+        Ok(LockGuard { file })
     }
 
     /// Acquires a shared lock for a writable open or in-place rebuild,

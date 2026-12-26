@@ -2895,7 +2895,7 @@ impl Queue {
     /// lock: nothing in it is deleted, and the job can be requested again.
     /// Returns the new folder; `None` when the record reads fine (nothing
     /// to do) or the folder holds no record. A folder with a move journal
-    /// (the user's only copy of a moved original) or a recording reference
+    /// (the user's only copy of a moved original) or non-metadata files
     /// stays and returns `already_exists`.
     pub fn quarantine_invalid(&self, _tx: &mut WriteTx<'_>, id: &JobId) -> Result<Option<PathBuf>> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
