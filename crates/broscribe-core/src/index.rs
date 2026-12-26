@@ -78,8 +78,8 @@ pub use search::PendingWindow;
 pub use search::{
     ActionMeeting, CatalogCursor, CatalogPage, FusedRanking, MeetingAudioUse, MeetingHit,
     MeetingOrder, MeetingParticipant, MeetingRowDetails, MetadataMatch, PendingWindowRef,
-    PersonMeetingCandidate, PersonRelation, PersonSearchHit, PersonSummary, QueryVector,
-    ReviewItem, SearchHit, SearchMode, SearchQuery, SharedMeeting, fts_query,
+    PersonMeetingCandidate, PersonProfile, PersonRelation, PersonSearchHit, PersonSummary,
+    QueryVector, ReviewItem, SearchHit, SearchMode, SearchQuery, SharedMeeting, fts_query,
 };
 #[doc(hidden)]
 #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]

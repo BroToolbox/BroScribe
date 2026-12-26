@@ -905,6 +905,29 @@ fn review_queue_and_people() {
 }
 
 #[test]
+fn person_profiles_match_summaries_without_reading_speakers() {
+    let (_tmp, lib) = setup();
+    let idx = index_incrementally(&lib);
+    let summaries = idx.list_people().unwrap();
+    // Shadow speakers on this connection so an accidental aggregate fails.
+    idx.conn
+        .execute_batch("CREATE TEMP VIEW speakers AS SELECT 1")
+        .unwrap();
+    let profiles = idx.list_person_profiles().unwrap();
+    assert_eq!(profiles.len(), summaries.len());
+    for (profile, summary) in profiles.iter().zip(summaries) {
+        assert_eq!(profile.id, summary.id);
+        assert_eq!(profile.name, summary.name);
+        assert_eq!(profile.is_self, summary.is_self);
+        assert_eq!(profile.hue, summary.hue);
+        assert_eq!(profile.aliases, summary.aliases);
+        assert_eq!(profile.emails, summary.emails);
+        assert_eq!(profile.company, summary.company);
+        assert_eq!(profile.role, summary.role);
+    }
+}
+
+#[test]
 fn review_keeps_unresolved_identities_but_not_trusted_automatic_names() {
     let (_tmp, lib) = setup();
     let mut idx = index_incrementally(&lib);
