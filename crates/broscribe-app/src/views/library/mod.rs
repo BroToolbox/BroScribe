@@ -768,6 +768,9 @@ pub struct LibraryView {
     row_menu: Option<kit::RowPopup>,
     row_menu_lookup: Option<Task<()>>,
     index_repair: Option<IndexRepair>,
+    index_repair_seq: u64,
+    index_rebuilt_announcement: Option<u64>,
+    probed_meetings_revision: Option<u64>,
     shown: Option<Shown>,
     seen_revisions: Option<(u64, u64, u64)>,
     /// The selected row and the meeting it shows (kept across refreshes).
@@ -810,7 +813,7 @@ impl EventEmitter<LibraryEvent> for LibraryView {}
 
 enum IndexRepair {
     Pending,
-    Failed(CliError),
+    Failed { error: CliError, healthy_at: u64 },
 }
 
 impl IndexRepair {
@@ -821,7 +824,7 @@ impl IndexRepair {
                 kit::StatusKind::Pending,
                 words(Key::LibraryIndexRebuilding).into(),
             ),
-            Self::Failed(error) => (
+            Self::Failed { error, .. } => (
                 kit::StatusKind::Failed,
                 failure_text(
                     words(Key::LibraryIndexFailed),
@@ -838,6 +841,7 @@ pub(crate) struct IndexBannerState {
     missing: bool,
     needs_repair: bool,
     status: Option<(kit::StatusKind, String)>,
+    rebuilt_announcement: Option<u64>,
 }
 
 impl IndexBannerState {
@@ -1067,6 +1071,9 @@ impl LibraryView {
             row_menu: None,
             row_menu_lookup: None,
             index_repair: None,
+            index_repair_seq: 0,
+            index_rebuilt_announcement: None,
+            probed_meetings_revision: None,
             shown: None,
             seen_revisions: None,
             selected: None,
@@ -1417,6 +1424,7 @@ impl LibraryView {
                 .index_repair
                 .as_ref()
                 .map(|repair| repair.status(i18n::locale(cx))),
+            rebuilt_announcement: self.index_rebuilt_announcement,
         }
     }
 
@@ -1722,7 +1730,10 @@ impl LibraryView {
             search.transcript_error(),
             search.has_more(),
         );
-        let index_healthy = loading.is_none() && error.is_none() && !search.index_missing();
+        let healthy_gen = search.healthy_index_generation();
+        let search_has_index_problem = search.has_index_problem();
+        let index_healthy = error.is_none() && !search.index_missing();
+        let deferred_refresh = state.search_refresh_pending();
         let filtering = search.query().text.is_some() || self.filters.is_filtering();
         let locale = i18n::locale(cx);
         let locale_changed = self
@@ -1917,9 +1928,19 @@ impl LibraryView {
             }
         }
         let mut repair_cleared = false;
-        if matches!(self.index_repair, Some(IndexRepair::Failed(_))) && index_healthy {
-            self.index_repair = None;
-            repair_cleared = true;
+        if let Some(IndexRepair::Failed { healthy_at, .. }) = self.index_repair {
+            if healthy_gen > healthy_at && index_healthy {
+                self.index_repair = None;
+                self.probed_meetings_revision = None;
+                repair_cleared = true;
+            } else if deferred_refresh
+                && !search_has_index_problem
+                && self.probed_meetings_revision != Some(revisions.0)
+            {
+                self.probed_meetings_revision = Some(revisions.0);
+                self.state
+                    .update(cx, |state, cx| state.probe_index_health_if_hidden(true, cx));
+            }
         }
         if let Some(shown) = shown {
             self.shown = Some(shown);
@@ -2385,6 +2406,8 @@ impl LibraryView {
             return;
         }
         self.index_repair = Some(IndexRepair::Pending);
+        self.index_rebuilt_announcement = None;
+        self.probed_meetings_revision = None;
         cx.notify();
         let task = self.state.read(cx).run_cli(
             crate::views::settings::args(["library", "repair", "--only", "index", "--yes"]),
@@ -2396,10 +2419,15 @@ impl LibraryView {
             let _ = view.update(cx, |view, cx| {
                 view.index_repair = match result {
                     Ok(_) => {
+                        view.index_repair_seq += 1;
+                        view.index_rebuilt_announcement = Some(view.index_repair_seq);
                         view.state.update(cx, |state, cx| state.refresh_all(cx));
                         None
                     }
-                    Err(error) => Some(IndexRepair::Failed(error)),
+                    Err(error) => {
+                        let healthy_at = view.state.read(cx).search().healthy_index_generation();
+                        Some(IndexRepair::Failed { error, healthy_at })
+                    }
                 };
                 cx.notify();
             });
@@ -4853,11 +4881,35 @@ mod tests {
         visual2.update(|window, cx| {
             assert!(matches!(
                 view2.read(cx).index_repair,
-                Some(IndexRepair::Failed(_))
+                Some(IndexRepair::Failed { .. })
             ));
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.find("library-index-status");
         });
+        // Starting a new query (which clears index_missing/error) and cancelling
+        // it without a completed read must NOT clear IndexRepair::Failed.
+        state2.update(&mut visual2, |state, cx| {
+            let _held = state.hold_search_query_for_test(
+                SearchQuery {
+                    text: Some("synthetic".into()),
+                    ..SearchQuery::default()
+                },
+                cx,
+            );
+            state.navigate(crate::state::Route::Today, cx);
+            state.rerun_search_if_visible(cx);
+        });
+        visual2.run_until_parked();
+        visual2.update(|_, cx| {
+            assert!(
+                matches!(view2.read(cx).index_repair, Some(IndexRepair::Failed { .. })),
+                "cancelling a search without a confirmed healthy read must not clear IndexRepair::Failed"
+            );
+        });
+        state2.update(&mut visual2, |state, cx| {
+            state.navigate(crate::state::Route::Meetings, cx);
+        });
+        visual2.run_until_parked();
         // Repair externally (simulating Today, Settings, or CLI) and refresh.
         lib2.write(|tx| Index::rebuild(tx)).unwrap();
         state2.update(&mut visual2, |state, cx| state.refresh_all(cx));
@@ -4872,6 +4924,177 @@ mod tests {
             assert!(tree.all("library-index-status").is_empty());
             assert!(tree.all("library-index-attention").is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn off_route_index_repair_clears_shell_banners_and_announces_success_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_core::Library;
+        use broscribe_core::config::Config;
+        use broscribe_core::schema::Meeting;
+        use broscribe_platform::fakes::{FakeAnnouncer, FakeMicCapture, FakePaths, FakeSystemInfo};
+        use broscribe_platform::{AnnouncementPriority, resolve_paths};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let announcer = Arc::new(FakeAnnouncer::new());
+        cx.update(|cx| {
+            crate::ui::theme::init(cx);
+            crate::ui::install_announcer(announcer.clone(), cx);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let fail_cli = Arc::new(AtomicBool::new(true));
+        let fail_for_cli = Arc::clone(&fail_cli);
+        let lib_for_cli = lib.clone();
+        let init = crate::test_support::app_init_fake(
+            paths,
+            Config::default(),
+            lib.clone(),
+            move |_, _| {
+                if fail_for_cli.load(Ordering::SeqCst) {
+                    Err(crate::jobs::CliError::new(
+                        "repair_failed",
+                        "synthetic repair failure",
+                    ))
+                } else {
+                    lib_for_cli.write(|tx| Index::rebuild(tx)).unwrap();
+                    crate::test_support::cli_result_json(serde_json::json!({"repaired": true}))
+                }
+            },
+        );
+        let state = cx.new(|cx| AppState::new(init, cx));
+        state.update(cx, |s, cx| s.navigate(crate::state::Route::Meetings, cx));
+        let (_, visual) = cx.add_window_view({
+            let state = state.clone();
+            move |window, cx| {
+                let main = cx.new(|cx| {
+                    crate::ui::MainWindow::new(
+                        state,
+                        crate::views::setup::SetupDeps {
+                            mic: Arc::new(FakeMicCapture::new(16_000)),
+                            system: Arc::new(FakeSystemInfo::default()),
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                gpui::component::Root::new(main, window, cx)
+            }
+        });
+        visual.simulate_resize(size(px(1280.), px(800.)));
+        visual.run_until_parked();
+
+        // 1. Detect missing index on Meetings, fail the banner repair, navigate
+        // to Today, then repair there and stay on Today: BOTH shell banner
+        // nodes must disappear without revisiting Meetings.
+        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        state.update(visual, |s, cx| s.rerun_search(cx));
+        visual.run_until_parked();
+        crate::ui::kit::dialog_gate::click(visual, "library-index-repair", Role::Button);
+        visual.run_until_parked();
+        state.update(visual, |s, cx| s.navigate(crate::state::Route::Today, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &crate::state::Route::Today);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("library-index-attention");
+            tree.find("library-index-status");
+        });
+        lib.write(|tx| Index::rebuild(tx)).unwrap();
+        state.update(visual, |s, cx| s.refresh_all(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &crate::state::Route::Today);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("library-index-attention").is_empty(),
+                "off-route repair must clear the shell missing-index banner while staying on Today"
+            );
+            assert!(
+                tree.all("library-index-status").is_empty(),
+                "off-route repair must clear the shell repair-failure banner while staying on Today"
+            );
+        });
+
+        // 2. Retrying via the global shell banner while staying on Today must
+        // clear the attention banner, speak MaintenanceDoneRebuild once, stay
+        // quiet on subsequent redraws, and leave no permanent banner.
+        std::fs::remove_file(Index::path(lib.root())).unwrap();
+        state.update(visual, |s, cx| {
+            s.navigate(crate::state::Route::Meetings, cx);
+            s.rerun_search(cx);
+        });
+        visual.run_until_parked();
+        state.update(visual, |s, cx| s.navigate(crate::state::Route::Today, cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("library-index-attention");
+        });
+        visual.run_until_parked();
+        announcer.take();
+
+        fail_cli.store(false, Ordering::SeqCst);
+        crate::ui::kit::dialog_gate::click(visual, "library-index-repair", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &crate::state::Route::Today);
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("library-index-attention").is_empty());
+            assert!(tree.all("library-index-status").is_empty());
+        });
+        visual.run_until_parked();
+        let spoken = announcer.take();
+        let rebuilt_count = spoken
+            .iter()
+            .filter(|(text, priority)| {
+                text == "Index rebuilt" && *priority == AnnouncementPriority::Medium
+            })
+            .count();
+        assert_eq!(
+            rebuilt_count, 1,
+            "successful index rebuild must be announced once: {spoken:?}"
+        );
+
+        // Subsequent redraws (and locale changes) stay quiet with no permanent banner.
+        for _ in 0..2 {
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(tree.all("library-index-attention").is_empty());
+                assert!(tree.all("library-index-status").is_empty());
+            });
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| {
+            i18n::apply_locale(Locale::FrFr, cx);
+            let _ = crate::ui::a11y_tree::draw_and_read(window, cx);
+        });
+        visual.run_until_parked();
+        let later = announcer.take();
+        assert!(
+            !later
+                .iter()
+                .any(|(text, _)| text == "Index rebuilt" || text == "Index reconstruit"),
+            "subsequent redraws and locale changes must stay quiet: {later:?}"
+        );
+        visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
     }
 
     #[gpui::test]

@@ -58,6 +58,15 @@ impl NamingPopover {
         self.0.dismiss_to(fallback, window, cx);
     }
 
+    pub(crate) fn dismiss_detached(
+        &self,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.dismiss_detached(fallback, window, cx);
+    }
+
     pub(crate) fn render(
         &self,
         id: impl Into<ElementId>,

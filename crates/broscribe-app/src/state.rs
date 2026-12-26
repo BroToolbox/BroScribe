@@ -706,6 +706,9 @@ pub struct AppState {
     /// Once the shell or a `MainWindow` registers presence tracking, closed
     /// windows also suppress Meetings searches until a main window reopens.
     track_main_window: bool,
+    /// Revision counter and task for bounded off-route read-only `Index::health` probes.
+    index_health_probe: u64,
+    index_health_probe_task: Option<Task<()>>,
     // Keep the baseline as long as the search it protects, across window closes.
     last_index: Option<(PathBuf, Option<broscribe_core::index::IndexRevision>)>,
     review: ReviewCount,
@@ -908,6 +911,8 @@ impl AppState {
             search_reopen_flush_pending: false,
             search_covered: false,
             track_main_window: false,
+            index_health_probe: 0,
+            index_health_probe_task: None,
             last_index: None,
             review: ReviewCount::default(),
             meetings: MeetingsCount::default(),
@@ -3146,6 +3151,50 @@ impl AppState {
         self.run_search(job, cx);
     }
 
+    pub(crate) fn search_refresh_pending(&self) -> bool {
+        self.search_refresh_pending
+    }
+
+    /// Runs a bounded, revision-checked read-only `Index::health` probe while
+    /// Meetings is hidden so confirmed index repairs retire stale shell banners
+    /// without running off-route text searches.
+    pub(crate) fn probe_index_health_if_hidden(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.search_shown(cx)
+            || (!force && !self.search.has_index_problem())
+            || self.index_upgrade.progress_key().is_some()
+        {
+            return;
+        }
+        self.index_health_probe += 1;
+        let probe_gen = self.index_health_probe;
+        let search_gen = self.search.generation();
+        let root = self.library.root().to_path_buf();
+        let task = cx
+            .background_executor()
+            .spawn(async move { broscribe_core::index::Index::health(&root) });
+        let expected_root = self.library.root().to_path_buf();
+        self.index_health_probe_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.index_health_probe != probe_gen {
+                    return;
+                }
+                state.index_health_probe_task = None;
+                if state.library.root() != expected_root || state.search.generation() != search_gen
+                {
+                    return;
+                }
+                if let Ok(health) = result
+                    && health.database != broscribe_core::index::IndexDatabase::Missing
+                    && health.meetings_and_people_current()
+                {
+                    state.search.apply_healthy_index_probe();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Refreshes the Meetings search, deferring while Meetings is off-route or
     /// under Settings so startup and background library churn avoid off-route
     /// Meetings queries and hidden CLI `broscribe search` subprocesses.
@@ -3153,6 +3202,7 @@ impl AppState {
         if !self.search_shown(cx) {
             self.search.cancel();
             self.search_refresh_pending = true;
+            self.probe_index_health_if_hidden(false, cx);
         } else {
             self.rerun_search(cx);
         }
@@ -3180,6 +3230,8 @@ impl AppState {
     }
 
     fn run_search(&mut self, mut job: PageJob, cx: &mut Context<Self>) {
+        self.index_health_probe += 1;
+        self.index_health_probe_task = None;
         cx.notify();
         job.keywords_only = self.keywords_only(cx);
         if self.index_upgrade.progress_key().is_some() {

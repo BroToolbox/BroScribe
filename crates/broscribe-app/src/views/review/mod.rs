@@ -1516,6 +1516,7 @@ impl ReviewView {
                 self.live_evidence = snapshot.live_evidence;
                 self.latest_live_naming = snapshot.latest_live_naming;
                 self.identity.snapshot = snapshot.identity;
+                let old_check_naming_group = self.check_naming_group_index().map(|(ix, _)| ix);
                 if identity_checks::playable(&self.identity_checks)
                     != identity_checks::playable(&snapshot.identity_checks)
                 {
@@ -1589,7 +1590,18 @@ impl ReviewView {
                             Some((session.picker.read(cx).search_focus(cx), session.popover));
                         self.naming_generation += 1;
                     }
-                    self.end_naming(cx);
+                } else if let Some((group_ix, group_count)) = self.check_naming_group_index()
+                    && group_count >= render::VIRTUAL_QUEUE_MIN
+                    && (self.check_list.item_count() != group_count
+                        || old_check_naming_group != Some(group_ix))
+                {
+                    if self.check_list.item_count() != group_count {
+                        self.check_list.reset(group_count);
+                    }
+                    self.check_list.scroll_to(gpui::ListOffset {
+                        item_ix: group_ix,
+                        offset_in_item: px(0.),
+                    });
                 }
                 self.focus_sync(cx);
             }
@@ -3902,7 +3914,38 @@ mod tests {
 
     #[gpui::test]
     fn single_undo_dismiss_survives_library_busy_until_expiry_or_stale(cx: &mut TestAppContext) {
-        let (window, _app, lib, s, _dir) = open_review(cx);
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
+        let library = Library::open(dir.path().join("lib"))
+            .unwrap()
+            .with_lock_wait(std::time::Duration::ZERO);
+        let s = fixtures::seed(&library);
+        let lib = library.clone();
+        let app = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+                        dir.path(),
+                    ))
+                    .unwrap(),
+                    Default::default(),
+                    library,
+                    dir.path().join("no-such-cli"),
+                ),
+                cx,
+            )
+        });
+        app.update(cx, |st, cx| {
+            st.set_local_jobs_allowed(false, cx);
+            st.open_review(cx);
+        });
+        cx.update(gpui::init);
+        let window = cx.add_window({
+            let app = app.clone();
+            |window, cx| ReviewView::new(app, window, cx)
+        });
+        cx.run_until_parked();
+
         window
             .update(cx, |view, _, cx| view.dismiss_selected(cx))
             .unwrap();

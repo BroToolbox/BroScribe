@@ -439,8 +439,7 @@ impl Render for ReviewView {
         {
             let fallback = self.selected_list_focus().clone();
             window.defer(cx, move |window, cx| {
-                popover.dismiss(window, cx);
-                fallback.focus(window, cx);
+                popover.dismiss_detached(&fallback, window, cx);
             });
         }
         if std::mem::take(&mut self.reveal_selection) {
