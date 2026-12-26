@@ -588,15 +588,24 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
             let store = ModelStore::new(&data_dir);
             for (entry, roles) in needed {
                 let id = &entry.id;
-                let health = store.doctor(entry, false)?;
-                let mut detail = format!("{}: {id} {}", role_names(&roles), health_str(&health));
-                if health == Health::Missing {
-                    detail.push_str(&format!(" (run `{cli} models pull {id}`)"));
+                match store.doctor(entry, false) {
+                    Ok(health) => {
+                        let mut detail =
+                            format!("{}: {id} {}", role_names(&roles), health_str(&health));
+                        if health == Health::Missing {
+                            detail.push_str(&format!(" (run `{cli} models pull {id}`)"));
+                        }
+                        if !entry.license_verified {
+                            detail.push_str("; licence not verified");
+                        }
+                        checks.push(Check::new("model", health == Health::Installed, detail));
+                    }
+                    Err(e) => checks.push(Check::new(
+                        "model",
+                        false,
+                        format!("{}: {id} {e}", role_names(&roles)),
+                    )),
                 }
-                if !entry.license_verified {
-                    detail.push_str("; licence not verified");
-                }
-                checks.push(Check::new("model", health == Health::Installed, detail));
             }
         }
         Err(e) => checks.push(Check::new("models", false, e)),
@@ -604,33 +613,40 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
 
     let model = config.profile.speaker_embedding.as_str();
     let me = match &lib {
-        Some(l) => match l.self_person()? {
-            Some(p) => {
-                let n = l
-                    .load_voiceprints(&p.id)?
-                    .embeddings
-                    .iter()
-                    .filter(|v| v.model == model)
-                    .count();
-                if n > 0 {
-                    Check::new(
-                        "me",
-                        true,
-                        format!("{} ({}), {n} voiceprints for {model}", p.name, p.id),
-                    )
-                } else {
-                    Check::new(
-                        "me",
-                        false,
-                        format!(
-                            "{} ({}) has no voiceprint for {model}: `{cli} setup --enroll-me <meeting|file> --range a-b`",
-                            p.name, p.id
-                        ),
-                    )
+        Some(l) => (|| -> Result<Check> {
+            match l.self_person()? {
+                Some(p) => {
+                    let n = l
+                        .load_voiceprints(&p.id)?
+                        .embeddings
+                        .iter()
+                        .filter(|v| v.model == model)
+                        .count();
+                    if n > 0 {
+                        Ok(Check::new(
+                            "me",
+                            true,
+                            format!("{} ({}), {n} voiceprints for {model}", p.name, p.id),
+                        ))
+                    } else {
+                        Ok(Check::new(
+                            "me",
+                            false,
+                            format!(
+                                "{} ({}) has no voiceprint for {model}: `{cli} setup --enroll-me <meeting|file> --range a-b`",
+                                p.name, p.id
+                            ),
+                        ))
+                    }
                 }
+                None => Ok(Check::new(
+                    "me",
+                    false,
+                    format!("no Me person: `{cli} setup --name …`"),
+                )),
             }
-            None => Check::new("me", false, format!("no Me person: `{cli} setup --name …`")),
-        },
+        })()
+        .unwrap_or_else(|e| Check::new("me", false, e.to_string())),
         None => Check::new("me", false, "no library yet"),
     };
     checks.push(me);
@@ -692,13 +708,10 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
     let titles = NativePlatform::window_titles_available();
     checks.extend(capabilities);
 
-    // Recorded audio only: the journals' ledgers are bookkeeping.
+    // Recorded audio of unsaved journals only: skip `.ledger` bookkeeping and
+    // sessions proven finished by `lifecycle::retained_journal_is_finished`.
     let journal_root = lifecycle::journal_root(&data_dir);
-    let journal_bytes = directory_bytes(&journal_root).map(|all| {
-        all.saturating_sub(
-            directory_bytes(&journal_root.join(broscribe_core::ledger::JOURNAL_DIR)).unwrap_or(0),
-        )
-    });
+    let journal_bytes = pending_journal_bytes(&journal_root);
     checks.push(Check::optional(
         "pending_journal",
         State::of(journal_bytes.is_ok()),
@@ -1209,6 +1222,37 @@ fn maintain_vectors_after_repair(ctx: &Ctx<'_>, lib: &Library) -> Result<()> {
     Ok(())
 }
 
+fn pending_journal_bytes(journal_root: &std::path::Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(journal_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == broscribe_core::ledger::JOURNAL_DIR {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            let path = entry.path();
+            if path.join(lifecycle::SESSION_MANIFEST).is_file()
+                && matches!(lifecycle::retained_journal_is_finished(&path), Ok(true))
+            {
+                continue;
+            }
+            total = total.saturating_add(directory_bytes(&path)?);
+        } else if kind.is_file() {
+            // Query the entry directly instead of `DirEntry::metadata()` so
+            // Windows NTFS returns live MFT sizes after hard-link publication
+            // rather than stale `WIN32_FIND_DATA` directory entries.
+            total = total.saturating_add(std::fs::symlink_metadata(entry.path())?.len());
+        }
+    }
+    Ok(total)
+}
+
 fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
@@ -1222,7 +1266,10 @@ fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
         if kind.is_dir() {
             total = total.saturating_add(directory_bytes(&entry.path())?);
         } else if kind.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
+            // Query the entry directly instead of `DirEntry::metadata()` so
+            // Windows NTFS returns live MFT sizes after hard-link publication
+            // rather than stale `WIN32_FIND_DATA` directory entries.
+            total = total.saturating_add(std::fs::symlink_metadata(entry.path())?.len());
         }
     }
     Ok(total)
@@ -1549,5 +1596,162 @@ mod tests {
             maintain_vectors_after_repair(ctx, &lib).unwrap();
         });
         assert!(!VectorCache::needs_f32_conversion(lib.root()).unwrap());
+    }
+
+    #[test]
+    fn pending_journal_bytes_excludes_finished_retained_sessions_and_ledgers() {
+        let data = tempfile::tempdir().unwrap();
+        let root = lifecycle::journal_root(data.path());
+
+        let write_session = |id: &str, chunk: &[u8]| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(dir.join("mic")).unwrap();
+            let manifest = json!({
+                "version": lifecycle::SESSION_MANIFEST_VERSION,
+                "session_id": id,
+                "state": "stopped",
+                "owner_pid": 0,
+                "started_at": "2026-12-06T10:00:00Z",
+                "chunk_seconds": 5.0,
+                "mic": { "segments": [], "chunks": [{"seq": 0, "segment": 0, "host_start_ns": 0, "frames": 100}] },
+                "system": { "segments": [], "chunks": [] }
+            });
+            broscribe_core::fsutil::write_json_atomic(
+                &dir.join(lifecycle::SESSION_MANIFEST),
+                &manifest,
+            )
+            .unwrap();
+            std::fs::write(dir.join("mic/000000.f32"), chunk).unwrap();
+            dir
+        };
+
+        // Ledger bookkeeping must stay excluded.
+        let ledger_dir = root.join(broscribe_core::ledger::JOURNAL_DIR);
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        std::fs::write(ledger_dir.join("session-x.json"), [b'L'; 256]).unwrap();
+
+        // Proven-finished session is excluded entirely.
+        let finished = write_session("s-finished", &[b'F'; 1024]);
+        let mark = broscribe_core::ledger::capture_mark(&finished).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(
+            &finished.join(lifecycle::SAVED_JOURNAL),
+            &mark,
+        )
+        .unwrap();
+        assert_eq!(pending_journal_bytes(&root).unwrap(), 0);
+
+        // Missing marker, mismatched marker, and corrupt marker all stay counted.
+        let pending = write_session("s-pending", &[b'P'; 512]);
+        let mismatched = write_session("s-mismatched", &[b'M'; 256]);
+        broscribe_core::cleanup::write_journal_metadata(
+            &mismatched.join(lifecycle::SAVED_JOURNAL),
+            &mark,
+        )
+        .unwrap();
+        let corrupt = write_session("s-corrupt", &[b'C'; 128]);
+        std::fs::write(corrupt.join(lifecycle::SAVED_JOURNAL), b"{corrupt").unwrap();
+
+        let expected = directory_bytes(&pending).unwrap()
+            + directory_bytes(&mismatched).unwrap()
+            + directory_bytes(&corrupt).unwrap();
+        assert_eq!(pending_journal_bytes(&root).unwrap(), expected);
+        assert!(expected >= 512 + 256 + 128);
+    }
+
+    #[test]
+    fn doctor_completes_full_report_on_corrupt_me_voiceprints_and_unreadable_dirs() {
+        use broscribe_core::schema::Person;
+
+        let run_doctor = |root: &std::path::Path| {
+            let (code, value) = super::super::retention::tests::run(root, &["doctor"]);
+            assert_eq!(code, 0, "doctor must finish reporting: {value}");
+            assert_eq!(value["ok"], false, "{value}");
+            let checks = value["checks"].as_array().unwrap();
+            for expected in [
+                "config",
+                "library",
+                "me",
+                "ffmpeg",
+                "decoders",
+                "daemon",
+                "pending_journal",
+                "library_integrity",
+                "due_deletions",
+                "integrations",
+            ] {
+                assert!(
+                    checks.iter().any(|row| row["check"] == expected),
+                    "missing check {expected} in {value}"
+                );
+            }
+            value
+        };
+
+        // 1. Corrupt Me voiceprints.json fails the required `me` check without aborting doctor.
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut me = Person::new(lib.new_person_id(), "Alex Synthetic");
+        me.is_self = true;
+        lib.write(|tx| tx.save_person(&me)).unwrap();
+        std::fs::write(
+            lib.person_dir(&me.id)
+                .join(broscribe_core::paths::VOICEPRINTS_JSON),
+            b"{truncated-json",
+        )
+        .unwrap();
+        let report = run_doctor(tmp.path());
+        let me_row = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["check"] == "me")
+            .unwrap();
+        assert_eq!(me_row["state"], "problem", "{me_row}");
+        assert_eq!(me_row["required"], true, "{me_row}");
+
+        // 2. Unreadable `people/` (replaced by a file) fails `me` without aborting doctor.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::open(tmp2.path().join("library")).unwrap();
+        let people_path = lib2.root().join(broscribe_core::paths::PEOPLE_DIR);
+        let _ = std::fs::remove_dir_all(&people_path);
+        std::fs::write(&people_path, b"not-a-directory").unwrap();
+        let report2 = run_doctor(tmp2.path());
+        let me_row2 = report2["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["check"] == "me")
+            .unwrap();
+        assert_eq!(me_row2["state"], "problem", "{me_row2}");
+        assert_eq!(me_row2["required"], true, "{me_row2}");
+
+        // 3. Unreadable model replacement directory causes `store.doctor` to error;
+        //    doctor turns each error into a failing required `model` check and finishes.
+        let tmp3 = tempfile::tempdir().unwrap();
+        Library::open(tmp3.path().join("library")).unwrap();
+        let data3 = tmp3.path().join("data");
+        std::fs::create_dir_all(&data3).unwrap();
+        std::fs::write(data3.join(".model-replacements"), b"not-a-directory").unwrap();
+        let report3 = run_doctor(tmp3.path());
+        let failed_models: Vec<_> = report3["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["check"] == "model" && row["state"] == "problem" && row["required"] == true
+            })
+            .collect();
+        assert!(
+            !failed_models.is_empty(),
+            "expected required failing model rows: {report3}"
+        );
+        assert!(
+            failed_models.iter().any(|row| {
+                row["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("not a directory"))
+            }),
+            "expected store.doctor Err detail mentioning 'not a directory': {failed_models:?}"
+        );
     }
 }

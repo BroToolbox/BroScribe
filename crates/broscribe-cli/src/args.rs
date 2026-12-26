@@ -47,15 +47,24 @@ pub(crate) fn parse_time_bound_at(
     })
 }
 
-/// A date (`YYYY-MM-DD`, local midnight; with `end_of_day` the next
-/// midnight, so the day is included), `YYYY-MM-DD HH:MM` (local) or RFC 3339.
+/// A date (`YYYY-MM-DD`, earliest local time on that day; with `end_of_day`
+/// the earliest local time on the next day, so the day is included),
+/// `YYYY-MM-DD HH:MM` (local) or RFC 3339.
 fn absolute_time(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
+    absolute_time_in(s, end_of_day, &Local)
+}
+
+fn absolute_time_in<Tz: TimeZone>(
+    s: &str,
+    end_of_day: bool,
+    tz: &Tz,
+) -> Option<DateTime<FixedOffset>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Some(t);
     }
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         let date = if end_of_day { date.succ_opt()? } else { date };
-        return local(date.and_hms_opt(0, 0, 0)?);
+        return broscribe_core::activity::local_day_start_in(date, tz);
     }
     [
         "%Y-%m-%d %H:%M",
@@ -65,7 +74,11 @@ fn absolute_time(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
     ]
     .iter()
     .find_map(|fmt| NaiveDateTime::parse_from_str(s, fmt).ok())
-    .and_then(local)
+    .and_then(|t| {
+        tz.from_local_datetime(&t)
+            .earliest()
+            .map(|d| d.fixed_offset())
+    })
 }
 
 /// A meeting start for `import --date`: an [`absolute_time`], never an age.
@@ -75,13 +88,6 @@ pub(crate) fn parse_start(s: &str) -> Result<DateTime<FixedOffset>> {
             "not a date (expected YYYY-MM-DD, \"YYYY-MM-DD HH:MM\" or RFC 3339): {s:?}"
         ))
     })
-}
-
-fn local(t: NaiveDateTime) -> Option<DateTime<FixedOffset>> {
-    Local
-        .from_local_datetime(&t)
-        .earliest()
-        .map(|d| d.fixed_offset())
 }
 
 /// Seconds from `hh:mm:ss`, `mm:ss` or plain seconds (fractions allowed).
@@ -199,5 +205,94 @@ mod tests {
         let (add, remove) = split_tag_changes(&["+a".to_owned(), "b".to_owned(), "-c".to_owned()]);
         assert_eq!(add, ["a", "b"]);
         assert_eq!(remove, ["c"]);
+    }
+
+    #[test]
+    fn plain_dates_handle_midnight_dst_gap_while_explicit_nonexistent_times_fail() {
+        use chrono::MappedLocalTime;
+
+        #[derive(Clone, Copy)]
+        struct MidnightSpringForward {
+            gap_date: NaiveDate,
+            full_day_gap: bool,
+        }
+
+        impl TimeZone for MidnightSpringForward {
+            type Offset = FixedOffset;
+
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                unreachable!()
+            }
+
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<Self::Offset> {
+                unreachable!()
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> MappedLocalTime<Self::Offset> {
+                let winter = FixedOffset::west_opt(4 * 3600).unwrap();
+                let summer = FixedOffset::west_opt(3 * 3600).unwrap();
+                if local.date() < self.gap_date {
+                    MappedLocalTime::Single(winter)
+                } else if local.date() == self.gap_date {
+                    let gap_end = if self.full_day_gap {
+                        NaiveDateTime::MAX
+                    } else {
+                        self.gap_date.and_hms_opt(1, 0, 0).unwrap()
+                    };
+                    if *local < gap_end {
+                        MappedLocalTime::None
+                    } else {
+                        MappedLocalTime::Single(summer)
+                    }
+                } else {
+                    MappedLocalTime::Single(summer)
+                }
+            }
+
+            fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+                unreachable!()
+            }
+
+            fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+                unreachable!()
+            }
+        }
+
+        let gap_date = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let tz = MidnightSpringForward {
+            gap_date,
+            full_day_gap: false,
+        };
+        let expected_start = DateTime::parse_from_rfc3339("2026-09-06T01:00:00-03:00").unwrap();
+        assert_eq!(
+            absolute_time_in("2026-09-06", false, &tz),
+            Some(expected_start)
+        );
+        // Previous day's inclusive upper bound lands on the exact first instant of the gap day.
+        assert_eq!(
+            absolute_time_in("2026-09-05", true, &tz),
+            Some(expected_start)
+        );
+        let prev_last_second = DateTime::parse_from_rfc3339("2026-09-05T23:59:59-04:00").unwrap();
+        assert_eq!(expected_start - prev_last_second, Duration::seconds(1));
+
+        // Explicit nonexistent clock times inside the gap remain rejected.
+        assert_eq!(absolute_time_in("2026-09-06 00:00", false, &tz), None);
+        assert_eq!(absolute_time_in("2026-09-06 00:30", false, &tz), None);
+        assert_eq!(
+            absolute_time_in("2026-09-06 01:00", false, &tz),
+            Some(expected_start)
+        );
+
+        // Search never bleeds into the following calendar day when no minute exists on `gap_date`.
+        let impossible = MidnightSpringForward {
+            gap_date,
+            full_day_gap: true,
+        };
+        assert_eq!(absolute_time_in("2026-09-06", false, &impossible), None);
+        assert_eq!(absolute_time_in("2026-09-05", true, &impossible), None);
     }
 }

@@ -314,7 +314,12 @@ pub(super) fn retry(
                 );
             };
             match report.state {
-                DeleteState::Deleted => RetryOutcome::DeletedWithItems(report.left_in_place),
+                DeleteState::Deleted => {
+                    if report.people_affected > 0 {
+                        super::kick_recheck(ctx);
+                    }
+                    RetryOutcome::DeletedWithItems(report.left_in_place)
+                }
                 _ => {
                     left_in_place = report.left_in_place;
                     RetryOutcome::Pending(report.pending.unwrap_or(entry))

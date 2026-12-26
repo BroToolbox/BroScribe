@@ -680,6 +680,9 @@ pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
             LoginJob::Unknown
             | LoginJob::Idle {
                 serves_profile: None,
+            }
+            | LoginJob::Registered {
+                serves_profile: None,
             } => {
                 return Err(unverified_login_job(None));
             }

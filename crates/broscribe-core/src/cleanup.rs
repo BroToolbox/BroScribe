@@ -1718,6 +1718,10 @@ mod tests {
                 "broscribe-core/src/cleanup/removal.rs",
                 "pub fn write_new_private_file(",
             ),
+            (
+                "broscribe-core/src/cleanup/removal.rs",
+                "pub fn write_private_file(",
+            ),
             ("broscribe-core/src/library.rs", "pub fn save_meeting("),
             (
                 "broscribe-core/src/library.rs",

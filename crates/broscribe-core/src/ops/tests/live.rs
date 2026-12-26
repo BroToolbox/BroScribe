@@ -1616,7 +1616,7 @@ fn withdrawals_never_write_a_misplaced_voiceprints_file_over_its_owner() {
             }
             "live" => {
                 let naming = &crate::live_identity::speaker_namings(&m)[0];
-                undo_live_promotion(tx, index, &m.id, naming)
+                undo_live_promotion(tx, index, &m.id, naming).map(drop)
             }
             "group" => drop_member_auto_samples(tx, &m, &[sid(1), sid(2)]),
             "migrate" => {

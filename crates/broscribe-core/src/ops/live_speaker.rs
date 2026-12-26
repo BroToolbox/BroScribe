@@ -432,13 +432,20 @@ pub(super) fn withdraw_promotion_samples(
     models
 }
 
+/// Queued background work requested while undoing a live speaker promotion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UndoLivePromotionOutcome {
+    pub learning_requested: bool,
+    pub vectors_requested: bool,
+}
+
 /// Undo from speaker history. The independently named lines remain.
 pub fn undo_live_promotion(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     id: &MeetingId,
     naming: &LiveSpeakerNaming,
-) -> Result<()> {
+) -> Result<UndoLivePromotionOutcome> {
     let mut meeting = tx.library().load_meeting(id)?;
     Queue::open(tx.root())?.check_meeting_idle_except(&meeting, &[CONFIRM_KIND, VECTORS_KIND])?;
     let speaker = meeting
@@ -454,16 +461,23 @@ pub fn undo_live_promotion(
     mark_group_override(&mut meeting, naming.speaker_id);
     tx.begin_transcript_merge(id)?;
     let result = (|| {
-        let _ = remove_samples(tx, &meeting, &meeting, naming)?;
+        let removed = remove_samples(tx, &meeting, &meeting, naming)?;
         super::mark_generated_stale(&mut meeting);
         let _ = super::publish_and_index(tx, index, &mut meeting)?;
-        if let Err(error) = crate::queue::request_vectors(tx, id, None) {
-            tracing::warn!(
-                code = error.code(),
-                "live promotion undo saved; search refresh could not be queued"
-            );
-        }
-        Ok(())
+        let vectors_requested = match crate::queue::request_vectors(tx, id, None) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "live promotion undo saved; search refresh could not be queued"
+                );
+                false
+            }
+        };
+        Ok(UndoLivePromotionOutcome {
+            learning_requested: removed > 0,
+            vectors_requested,
+        })
     })();
     tx.finish_transcript_merge(result)
 }

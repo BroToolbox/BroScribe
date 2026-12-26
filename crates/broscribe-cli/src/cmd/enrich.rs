@@ -20,7 +20,11 @@
 //! enriched (and saved) before the interruption keep their results and get
 //! their search vectors and retention, the meeting in flight saved nothing
 //! and the rest were not started; the report says `"status":
-//! "interrupted"` and the exit code is 130.
+//! "interrupted"` and the exit code is 130. When an approval check
+//! (`confirmation_changed` or `template_changed`) stops `--all` after earlier
+//! outcomes, it keeps those outcomes, emits `"status": "refused"` with
+//! `"refused"` and any `"not_started"` IDs, and exits with 1 (a refusal before
+//! any outcome returns a plain error).
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -153,27 +157,79 @@ fn replacing_count(targets: &[EnrichTarget]) -> usize {
         .count()
 }
 
+/// A meeting folder or calendar branch that could not be read during a
+/// batch scan. Included in the preview digest so approval reflects what was
+/// omitted.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct UnreadableMeeting {
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EnrichSelection {
+    targets: Vec<EnrichTarget>,
+    unreadable: Vec<UnreadableMeeting>,
+}
+
 /// Meetings with transcript or user context and no current enrichment.
 /// Always scans the authoritative files for both preview and execution so a
 /// preview never opens or migrates the index and both scopes discover targets
 /// through the same path.
-fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<EnrichTarget>> {
-    let mut targets = Vec::new();
+///
+/// Scans in bounded parallel waves while preserving deterministic ID order.
+/// For `missing_only`, prefilters on metadata without materializing segments
+/// or words (`load_meeting_without_segments_at`) and fully loads only
+/// survivors. Unreadable calendar branches or meetings are collected in
+/// canonical order alongside targets instead of aborting the scan.
+fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<EnrichSelection> {
+    let scanned = if missing_only {
+        lib.filter_map_meeting_homes(
+            Library::load_meeting_without_segments_at,
+            |lib, dir, probe| {
+                if probe.import_kind != ImportKind::Meeting || probe.enrichment.is_some() {
+                    return Ok(None);
+                }
+                let meeting = lib.load_meeting_at(dir)?;
+                if meeting.id == probe.id && eligible_for_enrichment(&meeting, true) {
+                    Ok(Some(EnrichTarget::capture(&meeting)?))
+                } else {
+                    Ok(None)
+                }
+            },
+        )?
+    } else {
+        lib.filter_map_meeting_homes(Library::load_meeting_without_words_at, |lib, dir, probe| {
+            if !eligible_for_enrichment(&probe, false) {
+                return Ok(None);
+            }
+            let meeting = lib.load_meeting_at(dir)?;
+            if meeting.id == probe.id && eligible_for_enrichment(&meeting, false) {
+                Ok(Some(EnrichTarget::capture(&meeting)?))
+            } else {
+                Ok(None)
+            }
+        })?
+    };
+    let mut selection = EnrichSelection::default();
     let mut seen = std::collections::HashSet::new();
-    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
-        let (dir, probe) = home?;
-        if !eligible_for_enrichment(&probe, missing_only) {
-            continue;
-        }
-        let meeting = lib.load_meeting_at(&dir)?;
-        if meeting.id == probe.id
-            && eligible_for_enrichment(&meeting, missing_only)
-            && seen.insert(meeting.id.clone())
-        {
-            targets.push(EnrichTarget::capture(&meeting)?);
+    for item in scanned {
+        match item {
+            Ok(target) => {
+                if seen.insert(target.meeting().clone()) {
+                    selection.targets.push(target);
+                }
+            }
+            Err(error) => selection.unreadable.push(UnreadableMeeting {
+                code: error.code(),
+                message: error.to_string(),
+            }),
         }
     }
-    Ok(targets)
+    selection
+        .unreadable
+        .sort_by(|a, b| a.code.cmp(b.code).then_with(|| a.message.cmp(&b.message)));
+    Ok(selection)
 }
 
 fn manifest_entry_matches(
@@ -222,24 +278,35 @@ pub(super) fn unenriched_manifest_meetings(
         canonical_original: Option<std::path::PathBuf>,
     }
 
+    let scanned =
+        lib.filter_map_meeting_homes(Library::load_meeting_without_words_at, |_, dir, m| {
+            if m.processing.status == broscribe_core::schema::ProcessingStatus::Done
+                && eligible_for_enrichment(&m, false)
+                && let Some(recording) = m.recording
+            {
+                let canonical_original = recording
+                    .original_path
+                    .as_ref()
+                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+                Ok(Some(Candidate {
+                    dir: dir.to_path_buf(),
+                    id: m.id,
+                    source_id: m.source_id,
+                    recording,
+                    canonical_original,
+                }))
+            } else {
+                Ok(None)
+            }
+        })?;
     let mut candidates = Vec::new();
-    for home in lib.meeting_homes(Library::load_meeting_without_words_at)? {
-        let (dir, m) = home?;
-        if m.processing.status == broscribe_core::schema::ProcessingStatus::Done
-            && eligible_for_enrichment(&m, false)
-            && let Some(recording) = m.recording
-        {
-            let canonical_original = recording
-                .original_path
-                .as_ref()
-                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-            candidates.push(Candidate {
-                dir,
-                id: m.id,
-                source_id: m.source_id,
-                recording,
-                canonical_original,
-            });
+    for item in scanned {
+        match item {
+            Ok(candidate) => candidates.push(candidate),
+            Err(error) => tracing::warn!(
+                code = error.code(),
+                "skipping unreadable meeting while matching manifest for enrichment"
+            ),
         }
     }
     // Index lightweight candidates by digest, source_id and original path so
@@ -315,7 +382,16 @@ pub(super) fn unenriched_manifest_meetings(
             if seen_ids.contains(&c.id) {
                 continue;
             }
-            let full = lib.load_meeting_at(&c.dir)?;
+            let full = match lib.load_meeting_at(&c.dir) {
+                Ok(meeting) => meeting,
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        "skipping unreadable meeting while verifying manifest entry for enrichment"
+                    );
+                    continue;
+                }
+            };
             let full_original = full
                 .recording
                 .as_ref()
@@ -383,25 +459,59 @@ struct Batch {
     /// `{meeting_id, code, message}` (`--all` only; one meeting fails the
     /// command instead).
     failed: Vec<Value>,
+    /// `{meeting_id, code, message}` of the run whose approval refusal
+    /// (`confirmation_changed` or `template_changed`) stopped the batch after
+    /// earlier outcomes (`--all` only).
+    refused: Option<Value>,
     /// `{meeting_id, code, message}` of the run the interruption stopped:
     /// nothing was saved for it (`--all` only).
     interrupted: Option<Value>,
-    /// Meetings never started because of the interruption (`--all` only).
+    /// Whether a signal (`cancelled`) stopped the loop before finishing `ids`.
+    cancelled: bool,
+    /// Meetings never started because of an interruption or approval refusal
+    /// (`--all` only).
     not_started: Vec<MeetingId>,
 }
 
 impl Batch {
-    /// The interruption left work undone. A Ctrl-C after the last meeting
-    /// was saved stopped nothing.
+    fn has_outcomes(&self) -> bool {
+        !self.done.is_empty()
+            || !self.queued.is_empty()
+            || !self.failed.is_empty()
+            || self.skipped_existing > 0
+    }
+
+    /// A signal interruption left work undone. A Ctrl-C after the last
+    /// meeting was saved stopped nothing, and an approval refusal is not a
+    /// signal interruption.
     fn stopped(&self) -> bool {
-        self.interrupted.is_some() || !self.not_started.is_empty()
+        self.interrupted.is_some() || (self.cancelled && !self.not_started.is_empty())
+    }
+
+    /// An approval check (`confirmation_changed` or `template_changed`)
+    /// stopped the batch after earlier outcomes.
+    fn approval_refused(&self) -> bool {
+        self.refused.is_some()
+    }
+
+    fn status(&self) -> &'static str {
+        if self.stopped() {
+            "interrupted"
+        } else if self.approval_refused() {
+            "refused"
+        } else {
+            "complete"
+        }
     }
 }
 
-/// Runs `run_one` for each of `ids` in order until `cancelled`. With one
-/// meeting (`all == false`) any error is the command's error, as before;
-/// with `--all`, an error while `cancelled` is set is the interrupted run
-/// (the rest are `not_started`) and any other is listed under `failed`.
+/// Runs `run_one` for each of `ids` in order until `cancelled` or an approval
+/// refusal. With one meeting (`all == false`) any error is the command's
+/// error, as before; with `--all`, an approval refusal on the first outcome
+/// fails the command directly, while a mid-batch approval refusal preserves
+/// all earlier outcomes and stops without faking Ctrl-C. An error while
+/// `cancelled` is set is the interrupted run (the rest are `not_started`) and
+/// any other error is listed under `failed`.
 fn enrich_each(
     ids: &[MeetingId],
     all: bool,
@@ -411,6 +521,7 @@ fn enrich_each(
     let mut batch = Batch::default();
     for (i, id) in ids.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
+            batch.cancelled = true;
             batch.not_started.extend_from_slice(&ids[i..]);
             break;
         }
@@ -426,20 +537,22 @@ fn enrich_each(
             Err(e)
                 if !all
                     || (matches!(e.code(), confirmation::CHANGED_CODE | TEMPLATE_CHANGED)
-                        && batch.done.is_empty()
-                        && batch.queued.is_empty()) =>
+                        && !batch.has_outcomes()) =>
             {
                 return Err(e);
             }
             Err(e) if matches!(e.code(), confirmation::CHANGED_CODE | TEMPLATE_CHANGED) => {
-                batch
-                    .failed
-                    .push(json!({ "meeting_id": id, "code": e.code(), "message": e.to_string() }));
+                let refusal = json!({
+                    "meeting_id": id, "code": e.code(), "message": e.to_string()
+                });
+                batch.failed.push(refusal.clone());
+                batch.refused = Some(refusal);
                 batch.not_started.extend_from_slice(&ids[i + 1..]);
                 break;
             }
             Err(e) if e.code() == SUMMARY_ALREADY_EXISTS => batch.skipped_existing += 1,
             Err(e) if cancelled.load(Ordering::SeqCst) => {
+                batch.cancelled = true;
                 batch.interrupted = Some(json!({
                     "meeting_id": id, "code": e.code(), "message": e.to_string()
                 }));
@@ -473,13 +586,23 @@ fn summary_destinations(
     })
 }
 
+fn note_unreadable(ctx: &mut Ctx<'_>, unreadable: &[UnreadableMeeting]) {
+    for item in unreadable {
+        ctx.note(format!(
+            "note: skipped unreadable meeting: {}",
+            item.message
+        ));
+    }
+}
+
 fn bulk_preview(
     ctx: &Ctx<'_>,
     lib: &Library,
     config: &Config,
     a: &EnrichArgs,
-    targets: &[EnrichTarget],
+    selection: &EnrichSelection,
 ) -> Result<(Preview<Value>, TemplateSnapshot)> {
+    let targets = &selection.targets;
     let count = targets.len();
     let replacing = replacing_count(targets);
     let missing = count - replacing;
@@ -495,6 +618,7 @@ fn bulk_preview(
         "meetings": count,
         "missing": missing,
         "replacing": replacing,
+        "unreadable": selection.unreadable.len(),
         "template": tpl
             .id
             .as_deref()
@@ -521,6 +645,7 @@ fn bulk_preview(
         &(
             scope,
             targets,
+            &selection.unreadable,
             &a.provider,
             &a.model,
             tpl.id.as_deref(),
@@ -567,44 +692,51 @@ fn run_with_confirm(
     }
     let missing_only = a.missing_only_scope();
     let select_targets = || match (&a.meeting, a.all) {
-        (Some(m), false) => Ok(vec![EnrichTarget::capture(
-            &lib.load_meeting(&meeting_id(m)?)?,
-        )?]),
+        (Some(m), false) => Ok(EnrichSelection {
+            targets: vec![EnrichTarget::capture(&lib.load_meeting(&meeting_id(m)?)?)?],
+            unreadable: Vec::new(),
+        }),
         (None, true) => meetings_to_enrich(&lib, missing_only),
         _ => Err(Error::InvalidInput("give one meeting ID or --all".into())),
     };
     if a.dry_run {
-        let targets = select_targets()?;
-        let count = targets.len();
-        let replacing = replacing_count(&targets);
+        let selection = select_targets()?;
+        note_unreadable(ctx, &selection.unreadable);
+        let count = selection.targets.len();
+        let replacing = replacing_count(&selection.targets);
         let missing = count - replacing;
-        let (preview, _) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+        let unreadable = selection.unreadable.len();
+        let (preview, _) = bulk_preview(ctx, &lib, &config, &a, &selection)?;
         let value = super::preview_value(preview);
         return ctx.emit(value, |out| {
             if replacing > 0 {
                 writeln!(
                     out,
                     "{count} meeting(s) would be summarised ({missing} without a summary, {replacing} replacing outdated summaries)."
-                )
+                )?;
             } else {
-                writeln!(out, "{count} meeting(s) would be summarised.")
+                writeln!(out, "{count} meeting(s) would be summarised.")?;
             }
+            if unreadable > 0 {
+                writeln!(out, "Skipped {unreadable} unreadable meeting(s).")?;
+            }
+            Ok(())
         });
     }
-    let (config, targets, destinations, search, tpl) = if let Some(expected) = &a.expect_preview {
+    let (config, selection, destinations, search, tpl) = if let Some(expected) = &a.expect_preview {
         lib.admit(|| {
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
-            let targets = select_targets()?;
+            let selection = select_targets()?;
             let mut admitted_tpl = None;
             let shown = confirmation::admit(Some(expected.as_str()), || {
-                let (preview, tpl) = bulk_preview(ctx, &lib, &config, &a, &targets)?;
+                let (preview, tpl) = bulk_preview(ctx, &lib, &config, &a, &selection)?;
                 admitted_tpl = Some(tpl);
                 Ok(preview)
             })?
             .label;
             let tpl = admitted_tpl.ok_or_else(confirmation::changed)?;
-            let number = targets.len();
+            let number = selection.targets.len();
             let destinations = if number == 0 {
                 None
             } else {
@@ -630,13 +762,13 @@ fn run_with_confirm(
             {
                 return Err(confirmation::changed());
             }
-            Ok((config, targets, destinations, search.clone(), tpl))
+            Ok((config, selection, destinations, search.clone(), tpl))
         })?
     } else if a.expect_search.is_some() || a.expect_providers.is_some() {
         lib.admit(|| {
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
-            let targets = select_targets()?;
+            let selection = select_targets()?;
             let destinations =
                 summary_destinations(ctx, &config, &a, a.expect_providers.as_deref())?;
             let search = confirmation::admit(a.expect_search.as_deref(), || {
@@ -647,15 +779,20 @@ fn run_with_confirm(
                 "search_confirmation": search.token,
             });
             let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
-            Ok((config, targets, Some(destinations), search, tpl))
+            Ok((config, selection, Some(destinations), search, tpl))
         })?
     } else {
-        let targets = select_targets()?;
+        let selection = select_targets()?;
         let destinations = summary_destinations(ctx, &config, &a, None)?;
         let search = super::search_preview(ctx, &config)?;
         let tpl = resolve_template_snapshot(a.template_choice(), &config, ctx.data_dir())?;
-        (config, targets, Some(destinations), search, tpl)
+        (config, selection, Some(destinations), search, tpl)
     };
+    let EnrichSelection {
+        targets,
+        unreadable,
+    } = selection;
+    note_unreadable(ctx, &unreadable);
     let ids: Vec<_> = targets
         .iter()
         .map(|target| target.meeting().clone())
@@ -767,8 +904,9 @@ fn run_with_confirm(
         });
     }
     let stopped = batch.stopped();
+    let refused = batch.approval_refused();
     let mut value = json!({
-        "status": if stopped { "interrupted" } else { "complete" },
+        "status": batch.status(),
         "enriched": to_value(&batch.done)?,
         "failed": batch.failed,
     });
@@ -781,16 +919,29 @@ fn run_with_confirm(
     if a.all {
         value["queued"] = json!(batch.queued);
         value["interrupted"] = batch.interrupted.clone().unwrap_or(Value::Null);
+        if let Some(refusal) = &batch.refused {
+            value["refused"] = refusal.clone();
+        }
         value["not_started"] = json!(batch.not_started);
+        value["unreadable"] = json!(unreadable.len());
     }
-    ctx.emit(value, |out| write_batch(out, ids.is_empty(), &batch))?;
+    ctx.emit(value, |out| {
+        write_batch(out, ids.is_empty(), unreadable.len(), &batch)
+    })?;
     if stopped {
         ctx.exit_code = Some(INTERRUPTED_EXIT);
+    } else if refused {
+        ctx.exit_code = Some(1);
     }
     Ok(())
 }
 
-fn write_batch(out: &mut dyn std::io::Write, none: bool, b: &Batch) -> std::io::Result<()> {
+fn write_batch(
+    out: &mut dyn std::io::Write,
+    none: bool,
+    unreadable: usize,
+    b: &Batch,
+) -> std::io::Result<()> {
     if none {
         writeln!(out, "Nothing to enrich.")?;
     }
@@ -812,6 +963,9 @@ fn write_batch(out: &mut dyn std::io::Write, none: bool, b: &Batch) -> std::io::
             b.skipped_existing
         )?;
     }
+    if unreadable > 0 {
+        writeln!(out, "Skipped {unreadable} unreadable meeting(s).")?;
+    }
     for f in &b.failed {
         writeln!(
             out,
@@ -830,9 +984,14 @@ fn write_batch(out: &mut dyn std::io::Write, none: bool, b: &Batch) -> std::io::
     }
     if !b.not_started.is_empty() {
         let ids: Vec<String> = b.not_started.iter().map(ToString::to_string).collect();
+        let reason = if b.approval_refused() {
+            "approval changed"
+        } else {
+            "interrupted"
+        };
         writeln!(
             out,
-            "Not started (interrupted): {} meeting(s): {}",
+            "Not started ({reason}): {} meeting(s): {}",
             ids.len(),
             ids.join(", ")
         )?;
@@ -1216,7 +1375,7 @@ mod tests {
         std::fs::remove_dir_all(library.root().join(broscribe_core::paths::INDEX_DIR)).unwrap();
         assert!(!index.exists());
         assert_eq!(
-            meetings_to_enrich(&library, true).unwrap()[0].meeting(),
+            meetings_to_enrich(&library, true).unwrap().targets[0].meeting(),
             &expected
         );
         assert!(!index.exists(), "the preview must not create an index");
@@ -1283,12 +1442,12 @@ mod tests {
         let index = Index::path(library.root());
         assert!(!index.exists());
 
-        let only_missing = meetings_to_enrich(&library, true).unwrap();
+        let only_missing = meetings_to_enrich(&library, true).unwrap().targets;
         assert_eq!(only_missing.len(), 1);
         assert_eq!(only_missing[0].meeting(), &missing);
         assert!(only_missing[0].existing_enrichment.is_none());
 
-        let with_outdated = meetings_to_enrich(&library, false).unwrap();
+        let with_outdated = meetings_to_enrich(&library, false).unwrap().targets;
         let found: std::collections::HashMap<_, _> = with_outdated
             .iter()
             .map(|t| (t.meeting().clone(), t.existing_enrichment.is_some()))
@@ -1320,7 +1479,12 @@ mod tests {
             })
             .unwrap();
         reset_read_counters();
-        assert!(meetings_to_enrich(&library, false).unwrap().is_empty());
+        assert!(
+            meetings_to_enrich(&library, false)
+                .unwrap()
+                .targets
+                .is_empty()
+        );
         assert_eq!(meeting_reads(), 1);
     }
 
@@ -1358,7 +1522,7 @@ mod tests {
         assert!(batch.failed.is_empty(), "an interruption is not a failure");
         assert_eq!(batch.not_started, all[2..]);
         let mut text = Vec::new();
-        write_batch(&mut text, false, &batch).unwrap();
+        write_batch(&mut text, false, 0, &batch).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains("Enriched m-0000a1"), "{text}");
         assert!(text.contains("Interrupted m-0000a2"), "{text}");
@@ -1663,6 +1827,565 @@ mod tests {
                 .enrichment
                 .is_none()
         );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unreadable_meeting_is_reported_and_skipped_in_batch_and_manifest_enrich() {
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::schema::{
+            Handling, Note, ProcessingStatus, Recording, RecordingState, Source, now, sha256_hex,
+        };
+        use broscribe_pipeline::manifest::{Manifest, ManifestMeeting};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps::fake(root);
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.save(&paths.data_dir).unwrap();
+        let library = Library::open(&paths.default_library_dir).unwrap();
+
+        let audio_bytes = b"synthetic-manifest-audio";
+        let source_audio = root.join("synthetic-manifest.m4a");
+        std::fs::write(&source_audio, audio_bytes).unwrap();
+
+        let valid_id = MeetingId::parse("m-0000d1").unwrap();
+        let mut valid = Meeting::new(valid_id.clone(), Source::Import, now());
+        valid.processing.status = ProcessingStatus::Done;
+        valid.source_id = Some("src-valid-1".into());
+        valid.notes.push(Note {
+            at_s: 0.0,
+            text: "Synthetic note for valid meeting.".into(),
+        });
+        valid.recording = Some(Recording {
+            path: std::path::PathBuf::from("audio.m4a"),
+            handling: Handling::Copy,
+            original_path: Some(source_audio.clone()),
+            sha256: sha256_hex(audio_bytes),
+            source_sha256: None,
+            bytes: audio_bytes.len() as u64,
+            sources: Vec::new(),
+            state: RecordingState::Available,
+            retention_override: None,
+            delete_after: None,
+        });
+
+        let bad_id = MeetingId::parse("m-0000d2").unwrap();
+        let mut bad = Meeting::new(bad_id, Source::Import, now());
+        bad.processing.status = ProcessingStatus::Done;
+        let bad_dir = library
+            .write(|tx| {
+                tx.create_meeting_dir(&valid)?;
+                tx.save_meeting(&valid)?;
+                let bad_dir = tx.create_meeting_dir(&bad)?;
+                tx.save_meeting(&bad)?;
+                Ok(bad_dir)
+            })
+            .unwrap();
+        std::fs::write(
+            bad_dir.join(broscribe_core::paths::MEETING_JSON),
+            b"{truncated-meeting-json",
+        )
+        .unwrap();
+
+        let dry_preview = || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            Ctx::scoped(
+                &deps,
+                true,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    run(
+                        ctx,
+                        EnrichArgs {
+                            all: true,
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            (
+                serde_json::from_slice::<Value>(&out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        // 1. `enrich --all --dry-run` succeeds, reports `unreadable: 1`, and prints a note.
+        let (preview, err_text) = dry_preview();
+        assert_eq!(preview["meetings"], 1, "{preview}");
+        assert_eq!(preview["unreadable"], 1, "{preview}");
+        assert!(
+            preview["provider_confirmation"].is_string(),
+            "provider must be configured so approval tests bind unreadable entries: {preview}"
+        );
+        assert!(
+            err_text.contains("skipped unreadable meeting"),
+            "expected unreadable note on stderr: {err_text}"
+        );
+        let token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+        let (repeat_preview, _) = dry_preview();
+        assert_eq!(
+            repeat_preview["preview_confirmation"], token,
+            "unchanged unreadable omissions must keep a stable preview token"
+        );
+
+        // 2. Replacing the omitted home with a different unreadable meeting keeps
+        //    `unreadable: 1` but changes the preview token (exact omission binding).
+        std::fs::remove_dir_all(&bad_dir).unwrap();
+        let mut other_bad =
+            Meeting::new(MeetingId::parse("m-0000d3").unwrap(), Source::Import, now());
+        other_bad.processing.status = ProcessingStatus::Done;
+        let other_bad_dir = library
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&other_bad)?;
+                tx.save_meeting(&other_bad)?;
+                Ok(dir)
+            })
+            .unwrap();
+        std::fs::write(
+            other_bad_dir.join(broscribe_core::paths::MEETING_JSON),
+            b"{truncated-meeting-json",
+        )
+        .unwrap();
+        let (swapped_preview, _) = dry_preview();
+        assert_eq!(swapped_preview["unreadable"], 1, "{swapped_preview}");
+        assert_ne!(
+            swapped_preview["preview_confirmation"].as_str().unwrap(),
+            token,
+            "swapping which unreadable meeting was omitted must invalidate the token"
+        );
+
+        // 3. Removing the unreadable meeting invalidates the approval token on `--expect-preview`.
+        std::fs::remove_dir_all(&other_bad_dir).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        yes: true,
+                        expect_preview: Some(token),
+                        ..Default::default()
+                    },
+                )
+            },
+        );
+        assert_eq!(res.unwrap_err().code(), confirmation::CHANGED_CODE);
+
+        // 4. `unenriched_manifest_meetings` skips the unreadable folder and matches the valid one.
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            bad_dir.join(broscribe_core::paths::MEETING_JSON),
+            b"{truncated-meeting-json",
+        )
+        .unwrap();
+        let manifest = Manifest {
+            id: "0123456789abcdef".into(),
+            generated_at: None,
+            people: Vec::new(),
+            meetings: vec![ManifestMeeting {
+                index: 0,
+                audio_path: source_audio,
+                sources: Vec::new(),
+                per_participant: false,
+                source_id: Some("src-valid-1".into()),
+                title: None,
+                started_at: None,
+                ended_at: None,
+                duration_s: None,
+                language: None,
+                participants: Vec::new(),
+                hints: Vec::new(),
+            }],
+            issues: Vec::new(),
+        };
+        let revisions = unenriched_manifest_meetings(&library, &manifest).unwrap();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].meeting(), &valid_id);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn missing_only_prefilter_skips_segments_on_summarized_meetings_in_parallel() {
+        use broscribe_core::library::{reset_read_counters, transcript_reads};
+        use broscribe_core::schema::{Segment, Source, Word, now};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+
+        // 20 meetings (>= 16 exercises `read_each` multi-threaded workers):
+        // 18 already summarized (with segments/words) and 2 unsummarized.
+        let missing_ids = [
+            MeetingId::parse("m-000e00").unwrap(),
+            MeetingId::parse("m-000e12").unwrap(),
+        ];
+        library
+            .write(|tx| {
+                for n in 0..20usize {
+                    let id = MeetingId::parse(&format!("m-000e{n:02x}")).unwrap();
+                    let mut m = Meeting::new(id.clone(), Source::Import, now());
+                    m.segments.push(Segment {
+                        id: 1,
+                        track: "t0".into(),
+                        speaker: None,
+                        start: 0.0,
+                        end: 1.0,
+                        text: "First synthetic line.".into(),
+                        original_text: None,
+                        words: vec![Word {
+                            text: "First".into(),
+                            start: 0.0,
+                            end: 0.5,
+                        }],
+                        speech_overlap: Vec::new(),
+                    });
+                    m.segments.push(Segment {
+                        id: 2,
+                        track: "t0".into(),
+                        speaker: None,
+                        start: 1.0,
+                        end: 2.0,
+                        text: "Second synthetic line.".into(),
+                        original_text: None,
+                        words: vec![Word {
+                            text: "Second".into(),
+                            start: 1.0,
+                            end: 1.5,
+                        }],
+                        speech_overlap: Vec::new(),
+                    });
+                    if !missing_ids.contains(&id) {
+                        let rev = broscribe_core::index::meeting_window_revision(&m);
+                        m.enrichment = Some(
+                            serde_json::from_value(json!({
+                                "provider": "synthetic",
+                                "created_at": now(),
+                                "summary": "Already summarized.",
+                                "stale": false,
+                                "revision": rev
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    tx.create_meeting_dir(&m)?;
+                    tx.save_meeting(&m)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        reset_read_counters();
+        let selection = meetings_to_enrich(&library, true).unwrap();
+        assert!(selection.unreadable.is_empty());
+        let found: Vec<_> = selection
+            .targets
+            .iter()
+            .map(|t| t.meeting().clone())
+            .collect();
+        assert_eq!(found, missing_ids);
+        // Only the 2 unsummarized survivors materialize their segments/words (2 segs, 2 words each).
+        assert_eq!(transcript_reads(), (4, 4));
+    }
+
+    #[test]
+    fn approval_refusal_keeps_prior_outcomes_and_avoids_false_interrupt_exit() {
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::schema::{Note, Source, now};
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Unit checks on `enrich_each` (first, middle after failed/skipped, last, real cancel).
+        let all = ids(&["m-0000f1", "m-0000f2", "m-0000f3", "m-0000f4"]);
+        let cancelled = AtomicBool::new(false);
+
+        // First-row refusal returns `Err` directly when nothing was processed.
+        let err = enrich_each(&all, true, &cancelled, |_| {
+            Err(Error::Service {
+                code: TEMPLATE_CHANGED,
+                message: "template changed".into(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), TEMPLATE_CHANGED);
+
+        // Middle-row refusal after earlier `failed` + `skipped_existing` keeps all outcomes
+        // and reports `refused` rather than `interrupted`.
+        let mid = enrich_each(&all, true, &cancelled, |id| match id.as_str() {
+            "m-0000f1" => Err(Error::ConsentRequired("fake".into())),
+            "m-0000f2" => Err(Error::Service {
+                code: SUMMARY_ALREADY_EXISTS,
+                message: "already summarized".into(),
+            }),
+            "m-0000f3" => Err(confirmation::changed()),
+            _ => unreachable!("must stop after approval refusal"),
+        })
+        .unwrap();
+        assert!(!mid.stopped());
+        assert!(mid.approval_refused());
+        assert_eq!(mid.status(), "refused");
+        assert!(mid.interrupted.is_none());
+        assert_eq!(mid.skipped_existing, 1);
+        assert_eq!(mid.failed.len(), 2);
+        assert_eq!(mid.failed[0]["meeting_id"], "m-0000f1");
+        assert_eq!(mid.failed[1]["meeting_id"], "m-0000f3");
+        assert_eq!(
+            mid.refused.as_ref().unwrap()["code"],
+            confirmation::CHANGED_CODE
+        );
+        assert_eq!(mid.not_started, vec![all[3].clone()]);
+        let mut text = Vec::new();
+        write_batch(&mut text, false, 0, &mid).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("Not started (approval changed)"), "{text}");
+
+        // Last-row refusal still reports `refused` (never `complete`).
+        let last = enrich_each(&all[..2], true, &cancelled, |id| match id.as_str() {
+            "m-0000f1" => Ok(InteractiveEnrich::Ran(Box::new(outcome(
+                "m-0000f1",
+                Vec::new(),
+            )))),
+            _ => Err(Error::Service {
+                code: TEMPLATE_CHANGED,
+                message: "template changed".into(),
+            }),
+        })
+        .unwrap();
+        assert!(!last.stopped());
+        assert!(last.approval_refused());
+        assert_eq!(last.status(), "refused");
+        assert_eq!(last.done.len(), 1);
+        assert!(last.not_started.is_empty());
+
+        // Real Ctrl-C between meetings still reports `interrupted`.
+        let real_cancel = AtomicBool::new(false);
+        let interrupted_between = enrich_each(&all[..2], true, &real_cancel, |id| {
+            real_cancel.store(true, Ordering::SeqCst);
+            Ok(InteractiveEnrich::Ran(Box::new(outcome(
+                id.as_str(),
+                Vec::new(),
+            ))))
+        })
+        .unwrap();
+        assert!(interrupted_between.stopped());
+        assert!(!interrupted_between.approval_refused());
+        assert_eq!(interrupted_between.status(), "interrupted");
+        assert_eq!(interrupted_between.not_started, vec![all[1].clone()]);
+
+        // 2. End-to-end `run_with_confirm`: editing the template mid-batch exits 1
+        //    with `status: "refused"` for both middle-row and last-row refusals.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = crate::Deps::fake(root);
+        let mut paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        paths.data_dir = root.join("data");
+        paths.cache_dir = root.join("cache");
+        paths.library_from_env = None;
+        paths.default_library_dir = root.join("library");
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+
+        let library = Library::open(&paths.default_library_dir).unwrap();
+        library
+            .write(|tx| {
+                for id_str in ["m-0000f1", "m-0000f2", "m-0000f3"] {
+                    let mut m =
+                        Meeting::new(MeetingId::parse(id_str).unwrap(), Source::Import, now());
+                    m.notes.push(Note {
+                        at_s: 0.0,
+                        text: format!("Synthetic note for {id_str}."),
+                    });
+                    tx.create_meeting_dir(&m)?;
+                    tx.save_meeting(&m)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        templates::save_user(
+            &paths.data_dir,
+            "mid-edit",
+            "Mid edit",
+            "",
+            "Body version 1.",
+        )
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = hits.clone();
+        let stop_bg = stop.clone();
+        let data_bg = paths.data_dir.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let reply_json = json!({
+                "choices": [{
+                    "message": {
+                        "content": json!({
+                            "title": null,
+                            "summary": "Synthetic summary.",
+                            "decisions": [],
+                            "actions": [],
+                            "topics": [],
+                            "keywords": [],
+                            "tags": []
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = stream.unwrap();
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).unwrap();
+                // Mutate the template body after each completed provider call so
+                // the very next meeting in the batch hits `template_changed`.
+                templates::save_user(
+                    &data_bg,
+                    "mid-edit",
+                    "Mid edit",
+                    "",
+                    &format!("Mutated body after call {n}."),
+                )
+                .unwrap();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                    reply_json.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.enrichment.default_template = Some("mid-edit".into());
+        config.save(&paths.data_dir).unwrap();
+
+        // Run 1 (3 targets): m-0000f1 succeeds, m-0000f2 refused, m-0000f3 not_started -> exit 1.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut exit_code = None;
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        yes: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                exit_code = ctx.exit_code;
+            },
+        );
+        let first: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(exit_code, Some(1), "middle refusal must exit 1: {first}");
+        assert_eq!(first["status"], "refused", "{first}");
+        assert_eq!(first["enriched"].as_array().unwrap().len(), 1, "{first}");
+        assert_eq!(first["refused"]["meeting_id"], "m-0000f2", "{first}");
+        assert_eq!(first["refused"]["code"], TEMPLATE_CHANGED, "{first}");
+        assert!(first["interrupted"].is_null(), "{first}");
+        assert_eq!(first["not_started"], json!(["m-0000f3"]), "{first}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Run 2 (2 remaining targets: m-0000f2, m-0000f3): m-0000f2 succeeds, last-row m-0000f3
+        // refused with empty `not_started` -> still exits 1 with `status: "refused"`.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut exit_code = None;
+        Ctx::scoped(
+            &deps,
+            true,
+            None,
+            paths.clone(),
+            None,
+            &mut out,
+            &mut err,
+            |ctx| {
+                run(
+                    ctx,
+                    EnrichArgs {
+                        all: true,
+                        yes: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                exit_code = ctx.exit_code;
+            },
+        );
+        let second: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(exit_code, Some(1), "last-row refusal must exit 1: {second}");
+        assert_eq!(second["status"], "refused", "{second}");
+        assert_eq!(second["enriched"].as_array().unwrap().len(), 1, "{second}");
+        assert_eq!(second["refused"]["meeting_id"], "m-0000f3", "{second}");
+        assert_eq!(second["refused"]["code"], TEMPLATE_CHANGED, "{second}");
+        assert_eq!(second["not_started"], json!([]), "{second}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));

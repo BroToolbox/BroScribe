@@ -266,8 +266,27 @@ fn activity_outcome_in(
             })
         }
         Summarise => {
-            let (done, queued, failed, _) = summarise_counts(report)?;
+            let (done, queued, failed, skipped) = summarise_counts(report)?;
+            let unreadable = report["unreadable"].as_u64().unwrap_or(0);
+            let refused_code = (report["status"].as_str() == Some("refused"))
+                .then(|| report["refused_code"].as_str())
+                .flatten();
+            let not_started = report["not_started"].as_u64().unwrap_or(0);
+            if let Some(code) = refused_code {
+                return Some(if done + queued == 0 && skipped == 0 {
+                    Failed
+                } else {
+                    Partial(
+                        t_in(locale, Key::MaintenancePartialBulk),
+                        summarise_refused_text_in(locale, code, not_started),
+                    )
+                });
+            }
             Some(match (done + queued, failed) {
+                (_, 0) if unreadable > 0 => Partial(
+                    t_in(locale, Key::MaintenancePartialBulk),
+                    plural_in(locale, PluralKey::MaintenanceBulkUnreadable, unreadable),
+                ),
                 (_, 0) => Complete,
                 (0, _) => Failed,
                 _ => {
@@ -1359,6 +1378,13 @@ fn preview_spec_in(
                     },
                 ),
             ));
+            let unreadable = answer["unreadable"].as_u64().unwrap_or(0);
+            if unreadable > 0 {
+                spec.changes.push(line(
+                    "settings-summary-unreadable",
+                    plural_in(locale, PluralKey::MaintenanceBulkUnreadable, unreadable),
+                ));
+            }
             spec
         }
         Request::Rebuild => {
@@ -1513,15 +1539,27 @@ impl SettingsView {
                     && answer["dry_run"].as_bool() == Some(true)
                     && answer["meetings"].as_u64() == Some(0)
                 {
-                    let key = match request {
-                        Request::Summarise {
-                            include_outdated: true,
-                        } => Key::MaintenanceNoSummaryOrOutdated,
-                        _ => Key::MaintenanceNoSummary,
+                    let unreadable = answer["unreadable"].as_u64().unwrap_or(0);
+                    let (kind, key) = if unreadable > 0 {
+                        let key = match request {
+                            Request::Summarise {
+                                include_outdated: true,
+                            } => Key::MaintenanceNoSummaryOrOutdatedUnreadable,
+                            _ => Key::MaintenanceNoSummaryUnreadable,
+                        };
+                        (StatusKind::Attention, key)
+                    } else {
+                        let key = match request {
+                            Request::Summarise {
+                                include_outdated: true,
+                            } => Key::MaintenanceNoSummaryOrOutdated,
+                            _ => Key::MaintenanceNoSummary,
+                        };
+                        (StatusKind::Info, key)
                     };
                     this.maintenance
                         .feedback
-                        .insert(operation, CommandFeedback::Notice(StatusKind::Info, key));
+                        .insert(operation, CommandFeedback::Notice(kind, key));
                     return;
                 }
                 match preview_spec_in(&request, &answer, crate::i18n::locale(cx)) {
@@ -1898,11 +1936,15 @@ fn display_report(operation: Operation, value: &Value) -> Value {
 
     match operation {
         Summarise => json!({
+            "status": value["status"].as_str(),
             "enriched": value["enriched"].as_array().map(Vec::len),
             "queued": value["queued"].as_array().map(Vec::len),
             "failed": value["failed"].as_array().map(Vec::len),
             "first_error": value["failed"][0]["message"].as_str(),
+            "refused_code": value["refused"]["code"].as_str(),
+            "not_started": value["not_started"].as_array().map(Vec::len),
             "skipped_existing": value["skipped_existing"].as_u64(),
+            "unreadable": value["unreadable"].as_u64(),
             "retention": display_report(Retention, &value["retention"]),
         }),
         Recheck => json!({
@@ -2015,6 +2057,11 @@ fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedb
         Request::Recheck => recheck_feedback(locale, value)?,
         Request::Summarise { include_outdated } => {
             let (done, queued, failed, skipped) = summarise_counts(value)?;
+            let unreadable = value["unreadable"].as_u64().unwrap_or(0);
+            let refused_code = (value["status"].as_str() == Some("refused"))
+                .then(|| value["refused_code"].as_str())
+                .flatten();
+            let not_started = value["not_started"].as_u64().unwrap_or(0);
             let text = if *include_outdated && skipped == 0 {
                 fmt_in(
                     locale,
@@ -2037,7 +2084,24 @@ fn feedback_in(locale: Locale, request: &Request, value: &Value) -> Option<Feedb
                     ],
                 )
             };
-            (completion_kind(failed > 0), text)
+            let mut feedback = vec![(
+                completion_kind(failed > 0 || unreadable > 0 || refused_code.is_some()),
+                text,
+            )];
+            if let Some(code) = refused_code {
+                feedback.push((
+                    StatusKind::Attention,
+                    summarise_refused_text_in(locale, code, not_started),
+                ));
+            }
+            if unreadable > 0 {
+                feedback.push((
+                    StatusKind::Attention,
+                    plural_in(locale, PluralKey::MaintenanceBulkUnreadable, unreadable),
+                ));
+            }
+            feedback.extend(follow_up_retention(locale, value));
+            return Some(feedback);
         }
         Request::Retention(_) => retention_feedback(locale, value)?,
         Request::Repair(scopes) => return repair_result_feedback_in(locale, scopes, value),
@@ -2067,6 +2131,24 @@ fn completion_kind(incomplete: bool) -> StatusKind {
     } else {
         StatusKind::Done
     }
+}
+
+fn summarise_refused_text_in(locale: Locale, code: &str, not_started: u64) -> String {
+    let reason = if code == "template_changed" {
+        Key::MaintenanceBulkRefusedTemplate
+    } else {
+        Key::MaintenanceBulkRefusedApproval
+    };
+    let mut text = t_in(locale, reason).to_owned();
+    if not_started > 0 {
+        text.push(' ');
+        text.push_str(&plural_in(
+            locale,
+            PluralKey::MaintenanceBulkRefusedRemaining,
+            not_started,
+        ));
+    }
+    text
 }
 
 fn summarise_counts(value: &Value) -> Option<(usize, usize, usize, u64)> {
@@ -4043,5 +4125,223 @@ mod tests {
                 )]
             );
         });
+    }
+
+    #[gpui::test]
+    fn bulk_summary_surfaces_exit_one_refused_report_and_unreadable_counts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::tests::TestCli;
+
+        // 1. Final-row refusal on exit 1 after a saved result preserves partial
+        //    completion, approval reason, unreadable count, and retention receipt.
+        let dir = tempfile::tempdir().unwrap();
+        let refused_final = json!({
+            "status": "refused",
+            "enriched": [{"meeting_id": "m-0000a1"}],
+            "queued": [],
+            "failed": [{"meeting_id": "m-0000a2", "code": "template_changed", "message": "changed"}],
+            "refused": {"meeting_id": "m-0000a2", "code": "template_changed", "message": "changed"},
+            "interrupted": null,
+            "not_started": [],
+            "skipped_existing": 0,
+            "unreadable": 2,
+            "retention": {
+                "recordings": 1,
+                "enrollment_files_removed": 0,
+                "leftovers_removed": 0,
+                "due_dates_updated": 0,
+                "kept_for_live_jobs": 0,
+                "unreadable": 0,
+            },
+        });
+        let raw_final = serde_json::to_vec(&refused_final).unwrap();
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            if full.contains("enrich") && full.contains("--yes") {
+                crate::test_support::cli_result_raw(1, &raw_final)
+            } else {
+                Ok(json!({}))
+            }
+        });
+        let (state, view, visual) =
+            super::super::tests::settings_root_window_with(cx, dir.path(), Config::default(), cli);
+        let req = Request::Summarise {
+            include_outdated: false,
+        };
+        view.update_in(visual, |view, window, cx| {
+            view.set_page(req.owning_pane(), window, cx);
+            view.run_maintenance(req.clone(), cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |view, cx| {
+            let rendered = view.maintenance.feedback[&Summarise].render_in(Locale::EnUs, Summarise);
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(kind, text)| *kind == StatusKind::Attention
+                        && text.contains("Summarized 1")
+                        && text.contains("Failed 1")),
+                "{rendered:?}"
+            );
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(kind, text)| *kind == StatusKind::Attention
+                        && text.contains("chosen template changed")),
+                "{rendered:?}"
+            );
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(kind, text)| *kind == StatusKind::Attention
+                        && text.contains("2 meetings could not be read and were skipped")),
+                "{rendered:?}"
+            );
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(_, text)| text.contains("Recordings deleted · 1")),
+                "{rendered:?}"
+            );
+            let feed = state.read(cx).activity().read(cx);
+            assert!(
+                feed.items().iter().any(|item| {
+                    item.state == ActivityState::DoneWithProblems
+                        && item.progress.words.contains("chosen template changed")
+                        && item.progress.words.contains("Recordings deleted · 1")
+                }),
+                "{:?}",
+                feed.items()
+            );
+        });
+
+        // 2. Mid-batch approval refusal with unstarted tail reports remaining count.
+        let mid_refused = display_report(
+            Summarise,
+            &json!({
+                "status": "refused",
+                "enriched": [{}],
+                "queued": [],
+                "failed": [{"meeting_id": "m-0000a2", "code": "confirmation_changed", "message": "changed"}],
+                "refused": {"meeting_id": "m-0000a2", "code": "confirmation_changed", "message": "changed"},
+                "not_started": ["m-0000a3", "m-0000a4"],
+                "skipped_existing": 0,
+                "unreadable": 0,
+            }),
+        );
+        let mid_feedback = feedback_in(
+            Locale::EnUs,
+            &Request::Summarise {
+                include_outdated: false,
+            },
+            &mid_refused,
+        )
+        .unwrap();
+        assert!(
+            mid_feedback
+                .iter()
+                .any(|(_, text)| text.contains("approved settings changed")
+                    && text.contains("2 remaining meetings were not started")),
+            "{mid_feedback:?}"
+        );
+
+        // 3. Preview with `meetings: 0` and `unreadable > 0` shows an Attention notice
+        //    (never the ordinary empty-info notice), and `meetings > 0` with `unreadable > 0`
+        //    discloses the skipped count in the confirmation caveat without paths.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cli2 = TestCli::fake(|req, _| {
+            if req.full_joined().contains("--dry-run") {
+                Ok(json!({
+                    "dry_run": true,
+                    "scope": "missing_only",
+                    "meetings": 0,
+                    "missing": 0,
+                    "replacing": 0,
+                    "unreadable": 1,
+                    "preview_confirmation": "tok",
+                }))
+            } else {
+                Ok(json!({}))
+            }
+        });
+        let (_, view2, visual2) = super::super::tests::settings_root_window_with(
+            cx,
+            dir2.path(),
+            Config::default(),
+            cli2,
+        );
+        view2.update_in(visual2, |view, window, cx| {
+            view.set_page(SettingsPage::SummariesAndAi, window, cx);
+            view.request_maintenance(
+                Request::Summarise {
+                    include_outdated: false,
+                },
+                window,
+                cx,
+            );
+        });
+        visual2.run_until_parked();
+        view2.read_with(visual2, |view, _| {
+            assert_eq!(
+                view.maintenance.feedback[&Summarise].render_in(Locale::EnUs, Summarise),
+                vec![(
+                    StatusKind::Attention,
+                    t_in(Locale::EnUs, Key::MaintenanceNoSummaryUnreadable).to_owned()
+                )]
+            );
+        });
+
+        let preview_with_unreadable = preview_spec(
+            &Request::Summarise {
+                include_outdated: false,
+            },
+            &json!({
+                "dry_run": true,
+                "scope": "missing_only",
+                "meetings": 2,
+                "missing": 2,
+                "replacing": 0,
+                "unreadable": 1,
+                "summary_providers": ["Example Summary"],
+                "after_save": {
+                    "remote_search_provider": null,
+                    "retention": {
+                        "dry_run": true, "policy": "days:7", "recordings": 2,
+                        "kept_for_live_jobs": 0, "leftovers_removed": 0,
+                        "due_dates_updated": 0, "enrollment_files_removed": 0,
+                        "unreadable": 0, "unreadable_people": 0, "unreadable_jobs": 0,
+                    },
+                },
+            }),
+        )
+        .unwrap();
+        assert!(
+            preview_with_unreadable.changes.iter().any(|(id, text)| {
+                *id == gpui::ElementId::from("settings-summary-unreadable")
+                    && text == "1 meeting could not be read and was skipped."
+            }),
+            "{:?}",
+            preview_with_unreadable.changes
+        );
+        assert!(
+            preview_with_unreadable
+                .goes
+                .iter()
+                .any(|(_, text)| text.contains("2 recordings due")),
+            "{:?}",
+            preview_with_unreadable.goes
+        );
+        assert_eq!(
+            preview_with_unreadable
+                .caveat
+                .as_ref()
+                .map(|(id, text)| (id, text.as_str())),
+            Some((
+                &gpui::ElementId::from("settings-follow-up-backups"),
+                ssd_caveat_in(Locale::EnUs)
+            )),
+            "unreadable count must not overwrite the retention SSD/backup caveat"
+        );
     }
 }

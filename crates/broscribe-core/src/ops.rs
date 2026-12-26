@@ -101,8 +101,8 @@ pub use identity_review::{
     identify_batch,
 };
 pub use live_speaker::{
-    carry_live_speaker_overrides, reconcile_live_speakers, retract_live_samples,
-    sync_live_promotions, undo_live_promotion,
+    UndoLivePromotionOutcome, carry_live_speaker_overrides, reconcile_live_speakers,
+    retract_live_samples, sync_live_promotions, undo_live_promotion,
 };
 pub use meeting_edits::{
     ActionEdit, ActionOwnerExpectation, MeetingStart, NOTES_BODY_MAX_BYTES, NOTES_CHANGED,

@@ -514,11 +514,21 @@
   "maintenance.bulk_changes_outdated_only": "A prévia encontrou {replacing} em toda a biblioteca com resumo desatualizado que será substituído. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
   "maintenance.bulk_changes_with_outdated": "A prévia encontrou {meetings} em toda a biblioteca: {missing} sem resumo e {replacing} com resumo desatualizado que será substituído. O BroScribe verifica a biblioteca de novo ao iniciar o lote e confere a autorização do provedor antes de cada resumo. Quando a operação é bem-sucedida, salva o resumo e pode adicionar decisões, ações, assuntos e tags.",
   "maintenance.bulk_refresh_result": "Resumos gerados {done} · Na fila {queued} · Falhas {failed}.",
+  "maintenance.bulk_refused_approval": "Interrompido antes de enviar mais resumos porque as configurações aprovadas mudaram. Veja a prévia do lote novamente para continuar.",
+  "maintenance.bulk_refused_remaining": {
+    "one": "{n} reunião restante não foi iniciada.",
+    "other": "{n} reuniões restantes não foram iniciadas."
+  },
+  "maintenance.bulk_refused_template": "Interrompido antes de enviar mais resumos porque o modelo escolhido mudou. Veja a prévia do lote novamente para continuar.",
   "maintenance.bulk_result": "Resumos gerados {done} · Na fila {queued} · Resumos já salvos {skipped} · Falhas {failed}.",
   "maintenance.bulk_sharing": "O BroScribe pode enviar as datas das reuniões, o texto das transcrições, sua lista de palavras e o contexto em texto relacionado para {destinations}. O áudio e os dados de voz ficam neste computador.",
   "maintenance.bulk_stays": "Transcrições e resumos existentes.",
   "maintenance.bulk_stays_outdated": "Transcrições, resumos atualizados e suas edições manuais em itens de ação.",
   "maintenance.bulk_title": "Resumir reuniões em lote?",
+  "maintenance.bulk_unreadable": {
+    "one": "Não foi possível ler {n} reunião, que foi ignorada.",
+    "other": "Não foi possível ler {n} reuniões, que foram ignoradas."
+  },
   "maintenance.changed": "Reuniões alteradas desde a prévia",
   "maintenance.check": "Verificar a biblioteca",
   "maintenance.check_button": "Verificar biblioteca",
@@ -609,6 +619,8 @@
   "maintenance.newly_due": "Se a regra aguarda os nomes, identificar o último falante sem nome pode permitir a exclusão de uma gravação durante esta verificação.",
   "maintenance.no_summary": "Nenhuma reunião precisa de um primeiro resumo no momento.",
   "maintenance.no_summary_or_outdated": "Nenhuma reunião precisa de resumo ou tem um resumo desatualizado no momento.",
+  "maintenance.no_summary_or_outdated_unreadable": "Nenhuma reunião legível precisa de resumo ou tem um resumo desatualizado no momento. Não foi possível ler algumas reuniões.",
+  "maintenance.no_summary_unreadable": "Nenhuma reunião legível precisa de um primeiro resumo no momento. Não foi possível ler algumas reuniões.",
   "maintenance.not_indexed": {
     "one": "Não foi possível indexar {n} arquivo da biblioteca.",
     "other": "Não foi possível indexar {n} arquivos da biblioteca."

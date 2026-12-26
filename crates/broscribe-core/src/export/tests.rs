@@ -336,28 +336,6 @@ fn absent_sections_are_omitted_and_reported() {
 }
 
 #[test]
-fn exports_are_written_owner_only_and_atomically() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("meeting.md");
-    std::fs::write(&path, "old").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    write_export(&path, "new text").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new text");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-    // No temporary file is left behind.
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-
-#[test]
 fn parity_export_includes_detected_app_and_the_summarys_own_instructions() {
     let mut m = meeting();
     m.app = Some("synthetic-app".into());
@@ -1259,4 +1237,151 @@ fn f27_checked_export_dir_guards_roots_noclobber_mode_and_toctou_swap() {
         second_checked.identity(),
         "replacing an empty directory at the same path must produce a new identity"
     );
+}
+
+#[test]
+fn checked_export_dir_write_private_file_replaces_atomically_and_blocks_parent_swap() {
+    use crate::cleanup::CheckedExportDir;
+    use std::ffi::OsStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let lib = tmp.path().join("lib");
+    let out = tmp.path().join("exports");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+
+    let checked = CheckedExportDir::open_outside(&data, &lib, &out).unwrap();
+    let name = OsStr::new("meeting.md");
+    checked.write_private_file(name, b"first version").unwrap();
+    assert_eq!(std::fs::read(out.join(name)).unwrap(), b"first version");
+
+    // Replacing an existing file overwrites atomically, keeps mode 0600, and
+    // leaves no hidden scratch files behind.
+    checked.write_private_file(name, b"second version").unwrap();
+    assert_eq!(std::fs::read(out.join(name)).unwrap(), b"second version");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(out.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let entries: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![name.to_os_string()]);
+
+    // Replacing a symlink at the destination leaf replaces the link itself
+    // rather than following it into a protected folder.
+    #[cfg(unix)]
+    {
+        let protected = lib.join("meeting.json");
+        std::fs::write(&protected, b"protected").unwrap();
+        let link = OsStr::new("link.md");
+        std::os::unix::fs::symlink(&protected, out.join(link)).unwrap();
+        checked.write_private_file(link, b"export bytes").unwrap();
+        assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+        assert!(
+            std::fs::symlink_metadata(out.join(link))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(out.join(link)).unwrap(), b"export bytes");
+    }
+
+    // Swapping the validated parent to a symlink into library or data_dir fails
+    // closed with `destination_changed` and leaves both protected roots untouched.
+    #[cfg(unix)]
+    for (label, protected_root) in [("library", &lib), ("data_dir", &data)] {
+        let swap_dir = tmp.path().join(format!("swap-replace-{label}"));
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        let pinned = CheckedExportDir::open_outside(&data, &lib, &swap_dir).unwrap();
+        let moved = tmp.path().join(format!("swap-replace-{label}-orig"));
+        std::fs::rename(&swap_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(protected_root, &swap_dir).unwrap();
+        let leaf = OsStr::new("redirected.md");
+        let err = pinned.write_private_file(leaf, b"private").unwrap_err();
+        assert_eq!(err.code(), "destination_changed", "{label}: {err}");
+        assert!(!protected_root.join(leaf).exists());
+        assert!(!moved.join(leaf).exists());
+    }
+
+    // On Windows, `CheckedExportDir::open` refuses leaf and ancestor junctions
+    // while permitting non-name-surrogate cloud folders, and `write_private_file`
+    // atomically replaces open regular files (including 1-char names) while
+    // refusing pre-existing file symlinks.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const SHARE_ALL: u32 = 1 | 2 | 4;
+
+        let target = out.join("open-leaf.md");
+        checked
+            .write_private_file(OsStr::new("open-leaf.md"), b"before open")
+            .unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(&target)
+            .unwrap();
+        checked
+            .write_private_file(OsStr::new("open-leaf.md"), b"after open")
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"after open");
+
+        // 1-code-unit filename must satisfy NT's minimum FILE_RENAME_INFORMATION length.
+        checked
+            .write_private_file(OsStr::new("x"), b"single-char")
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("x")).unwrap(), b"single-char");
+
+        let protected = lib.join("meeting.json");
+        std::fs::write(&protected, b"protected").unwrap();
+        let link_leaf = out.join("reparse-leaf.md");
+        if std::os::windows::fs::symlink_file(&protected, &link_leaf).is_ok() {
+            assert!(
+                checked
+                    .write_private_file(OsStr::new("reparse-leaf.md"), b"blocked")
+                    .is_err()
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_leaf)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&protected).unwrap(), b"protected");
+        }
+
+        std::fs::create_dir_all(out.join("nested")).unwrap();
+        let junction = tmp.path().join("export-junction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        if status.success() {
+            assert!(
+                CheckedExportDir::open(junction.clone()).is_err(),
+                "CheckedExportDir::open must reject a leaf Windows directory junction"
+            );
+            assert!(
+                CheckedExportDir::open(junction.join("nested")).is_err(),
+                "CheckedExportDir::open must reject an intermediate ancestor junction"
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
+    }
 }

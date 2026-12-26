@@ -848,6 +848,10 @@ pub struct UngroupOutcome {
     /// The ungrouping is saved, but this work after it did not finish.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followup_warnings: Vec<&'static str>,
+    /// Whether ungrouping queued a background speaker recheck.
+    /// Kept off the serialized CLI/MCP JSON wire shape.
+    #[serde(skip)]
+    pub learning_requested: bool,
 }
 
 /// Unmerge: removes group `group_id` (e.g. `G2`, case-insensitive) of a
@@ -884,7 +888,7 @@ pub fn ungroup_speakers(
     }
     tx.begin_transcript_merge(meeting_id)?;
     let result = (|| {
-        let _ = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let evidence = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
         mark_grouping_stale(&mut meeting);
         let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(UngroupOutcome {
@@ -893,6 +897,7 @@ pub fn ungroup_speakers(
             not_same_added,
             grouping_revision: meeting.grouping_revision(),
             followup_warnings,
+            learning_requested: evidence.learning_requested,
         })
     })();
     tx.finish_transcript_merge(result)

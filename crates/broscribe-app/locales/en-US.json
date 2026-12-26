@@ -514,11 +514,21 @@
   "maintenance.bulk_changes_outdated_only": "The preview found {replacing} across the whole library with an outdated summary that will be replaced. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
   "maintenance.bulk_changes_with_outdated": "The preview found {meetings} across the whole library: {missing} without a summary and {replacing} with an outdated summary that will be replaced. BroScribe checks the library again when the batch starts and reads provider consent before each summary. A successful run saves a summary and may add decisions, action items, topics and tags.",
   "maintenance.bulk_refresh_result": "Summarized {done} · Queued {queued} · Failed {failed}.",
+  "maintenance.bulk_refused_approval": "Stopped before sending more summaries because the approved settings changed. Preview the batch again to continue.",
+  "maintenance.bulk_refused_remaining": {
+    "one": "{n} remaining meeting was not started.",
+    "other": "{n} remaining meetings were not started."
+  },
+  "maintenance.bulk_refused_template": "Stopped before sending more summaries because the chosen template changed. Preview the batch again to continue.",
   "maintenance.bulk_result": "Summarized {done} · Queued {queued} · Summaries already saved {skipped} · Failed {failed}.",
   "maintenance.bulk_sharing": "BroScribe can send meeting dates, transcript text, your word list and related text context to {destinations}. Audio and voice data stay on this computer.",
   "maintenance.bulk_stays": "Transcripts and existing summaries.",
   "maintenance.bulk_stays_outdated": "Transcripts, up-to-date summaries, and your manual edits to action items.",
   "maintenance.bulk_title": "Summarize meetings in bulk?",
+  "maintenance.bulk_unreadable": {
+    "one": "{n} meeting could not be read and was skipped.",
+    "other": "{n} meetings could not be read and were skipped."
+  },
   "maintenance.changed": "Meetings changed since preview",
   "maintenance.check": "Check the library",
   "maintenance.check_button": "Check library",
@@ -609,6 +619,8 @@
   "maintenance.newly_due": "When the rule waits for names, naming the last unresolved speaker can make a recording due during this recheck.",
   "maintenance.no_summary": "No meetings currently need a first summary.",
   "maintenance.no_summary_or_outdated": "No meetings currently need a summary or have an outdated summary.",
+  "maintenance.no_summary_or_outdated_unreadable": "No readable meetings currently need a summary or have an outdated summary. Some meetings could not be read.",
+  "maintenance.no_summary_unreadable": "No readable meetings currently need a first summary. Some meetings could not be read.",
   "maintenance.not_indexed": {
     "one": "{n} library file could not be indexed.",
     "other": "{n} library files could not be indexed."

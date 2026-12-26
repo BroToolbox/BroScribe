@@ -3165,11 +3165,25 @@ fn operation_name(args: &[OsString]) -> String {
 
 /// Interprets a `--json` command's exit status and stdout.
 fn cli_result(status: ExitStatus, out: &[u8]) -> std::result::Result<serde_json::Value, CliError> {
-    cli_result_inner(status.success(), || format!("{status}"), out)
+    cli_result_inner(status.success(), status.code(), || format!("{status}"), out)
+}
+
+fn is_partial_cli_report(exit_code: Option<i32>, report: &serde_json::Value) -> bool {
+    report["uninstall_report"] == true
+        || report["repair_report"] == true
+        || (exit_code == Some(1)
+            && report["status"].as_str() == Some("refused")
+            && report["refused"].is_object()
+            && report["refused"]["code"].is_string()
+            && report["enriched"].is_array()
+            && report["queued"].is_array()
+            && report["failed"].is_array()
+            && report["not_started"].is_array())
 }
 
 fn cli_result_inner(
     success: bool,
+    exit_code: Option<i32>,
     status_display: impl FnOnce() -> String,
     out: &[u8],
 ) -> std::result::Result<serde_json::Value, CliError> {
@@ -3180,9 +3194,9 @@ fn cli_result_inner(
         return Err(CliError::answered(code, message));
     }
     if !success
-        && !value.as_ref().is_some_and(|report| {
-            report["uninstall_report"] == true || report["repair_report"] == true
-        })
+        && !value
+            .as_ref()
+            .is_some_and(|report| is_partial_cli_report(exit_code, report))
     {
         return Err(CliError::new(
             "exit",
@@ -3222,6 +3236,7 @@ pub(crate) fn cli_result_raw(
     }
     cli_result_inner(
         exit_code == 0,
+        Some(exit_code),
         || {
             if cfg!(windows) {
                 let code = exit_code as u32;
@@ -3300,6 +3315,55 @@ mod tests {
         let status = ExitStatus::from_raw(1);
         let report = br#"{"repair_report":true,"status":"partly_done","scopes":{"index":{"status":"preview_changed"}}}"#;
         assert_eq!(cli_result(status, report).unwrap()["status"], "partly_done");
+    }
+
+    #[test]
+    fn settings_reads_a_refused_batch_summary_report_with_exit_one_and_rejects_ordinary_failures() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        let status_of = |code: i32| {
+            #[cfg(unix)]
+            {
+                ExitStatus::from_raw(code << 8)
+            }
+            #[cfg(windows)]
+            {
+                ExitStatus::from_raw(code as u32)
+            }
+        };
+        let status_1 = status_of(1);
+        let status_130 = status_of(130);
+
+        let refused = br#"{"status":"refused","enriched":[{"meeting_id":"m-0000a1"}],"failed":[{"meeting_id":"m-0000a2","code":"template_changed","message":"changed"}],"refused":{"meeting_id":"m-0000a2","code":"template_changed","message":"changed"},"queued":[],"not_started":[],"unreadable":0}"#;
+        let parsed = cli_result(status_1, refused).unwrap();
+        assert_eq!(parsed["status"], "refused");
+        assert_eq!(parsed["refused"]["code"], "template_changed");
+        assert_eq!(parsed["enriched"].as_array().unwrap().len(), 1);
+
+        // Exit 130 with an otherwise matching refused body is NOT admitted as a refusal report.
+        assert_eq!(cli_result(status_130, refused).unwrap_err().code, "exit");
+
+        // Top-level structured error takes precedence on exit 1.
+        let top_error = br#"{"error":{"code":"template_changed","message":"template changed"}}"#;
+        let err = cli_result(status_1, top_error).unwrap_err();
+        assert_eq!(err.code, "template_changed");
+
+        // Ordinary and malformed non-zero JSON without required arrays stay fatal.
+        let ordinary = br#"{"status":"failed","detail":"unexpected"}"#;
+        assert_eq!(cli_result(status_1, ordinary).unwrap_err().code, "exit");
+        let missing_refused_obj =
+            br#"{"status":"refused","enriched":[],"queued":[],"failed":[],"not_started":[]}"#;
+        assert_eq!(
+            cli_result(status_1, missing_refused_obj).unwrap_err().code,
+            "exit"
+        );
+        let missing_queued = br#"{"status":"refused","refused":{"code":"template_changed"},"enriched":[],"failed":[],"not_started":[]}"#;
+        assert_eq!(
+            cli_result(status_1, missing_queued).unwrap_err().code,
+            "exit"
+        );
     }
 
     /// WRT-04: every kind of failure has words of its own; none shows its
