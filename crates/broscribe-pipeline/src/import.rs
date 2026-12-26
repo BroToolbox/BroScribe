@@ -620,13 +620,10 @@ fn import_among(
     match &mut result {
         Ok(outcome) => {
             lease.release(env.lib)?;
+            let kind = job_kind(resolved.kind);
+            queue.warm_references_for(kind, env.probe);
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(
-                    tx,
-                    job_kind(resolved.kind),
-                    env.probe,
-                    &sources,
-                )
+                queue.remove_finished_preserving_report(tx, kind, env.probe, &sources)
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }
@@ -820,6 +817,7 @@ fn discard_setup_import(
     let released = lease.release(lib);
     committed?;
     released?;
+    queue.warm_references_for(&kind, probe);
     lib.write(|tx| queue.remove_finished_preserving(tx, &kind, probe, sources))
         .map(|_| ())
 }
@@ -1123,13 +1121,10 @@ fn finish_unfinished(
         Ok(outcome) => {
             lease.release(env.lib)?;
             let source = fsutil::stable_path(path);
+            let kind = job_kind(outcome.import_kind);
+            queue.warm_references_for(kind, env.probe);
             let cleaned = env.lib.write(|tx| {
-                queue.remove_finished_preserving_report(
-                    tx,
-                    job_kind(outcome.import_kind),
-                    env.probe,
-                    &[&source],
-                )
+                queue.remove_finished_preserving_report(tx, kind, env.probe, &[&source])
             })?;
             report_kept_job_folders(env, outcome, cleaned.kept);
         }

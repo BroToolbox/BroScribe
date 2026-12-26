@@ -208,6 +208,17 @@ pub fn write_atomic_checked(
     replace(path, bytes, None, true, None, replace_existing)
 }
 
+/// [`write_atomic_checked`] that also records whether the destination file
+/// was published before any post-publish folder sync error.
+pub(crate) fn write_atomic_checked_tracked(
+    path: &Path,
+    bytes: &[u8],
+    published: &mut bool,
+    replace_existing: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    replace(path, bytes, None, true, Some(published), replace_existing)
+}
+
 /// [`write_atomic_checked`] with Unix permission bits `mode` (e.g. `0o600`).
 pub fn write_atomic_checked_with_mode(
     path: &Path,

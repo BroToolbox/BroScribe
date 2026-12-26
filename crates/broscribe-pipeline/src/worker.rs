@@ -1355,6 +1355,7 @@ fn import_job(
         let sources: Vec<_> = std::iter::once(outcome.source_path.as_path())
             .chain(completed.iter().map(|r| r.source.as_path()))
             .collect();
+        queue.warm_references_for(&job.kind, env.probe);
         let cleaned = env.lib.write(|tx| {
             match queue.get(&job.id) {
                 Ok(j) if j.state != JobState::Done => {

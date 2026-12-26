@@ -2828,7 +2828,10 @@ fn read_record_reservation(
         Ok(None) => Ok(None),
         Err(error @ Error::AlreadyExists(_)) => {
             let job = Queue::open(lib.root())?.get(&lease.claimed_job().id)?;
-            if job.owned_staging || job.owned_files.contains_key(MEETING_ID_FILE) {
+            if job.owned_staging
+                || job.owned_files.contains_key(MEETING_ID_FILE)
+                || job.pending_metadata.contains_key(MEETING_ID_FILE)
+            {
                 return Err(error);
             }
             let path = lease.job_dir().join(MEETING_ID_FILE);
