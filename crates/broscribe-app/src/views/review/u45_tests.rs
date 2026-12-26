@@ -2497,3 +2497,104 @@ async fn review_surfaces_unreadable_profiles_notice_even_without_alerts(
     let notice = tree.find("identity-checks-incomplete-profiles");
     assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
 }
+
+#[gpui::test]
+fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut TestAppContext) {
+    use crate::ui::kit::dialog_gate::click;
+
+    let (window, lib, s, _dir) = open_double_check_review(cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(1800.)));
+    click(
+        &mut visual,
+        &format!("identity-check-toggle/{}", s.ana),
+        Role::Button,
+    );
+    click(&mut visual, "identity-check/m-000101/S1/name", Role::Button);
+    visual.run_until_parked();
+
+    // While check_naming is open, right-clicking a queue row must not open row_popup.
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(view.check_naming.is_some());
+            let row_key = view.rows()[0].key();
+            view.open_row_menu(row_key, gpui::point(px(20.), px(20.)), win, cx);
+            assert!(
+                view.row_popup.is_none(),
+                "row menu must stay closed while check_naming is active"
+            );
+        })
+        .unwrap();
+
+    // An external change resolves the alert out from under the open picker.
+    let m1 = MeetingId::parse("m-000101").unwrap();
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    ops::with_index(&lib, |tx, index| {
+        ops::name_speaker(tx, index, &m1, sid(1), s.jose.as_str(), vec![], &model)?;
+        Ok(())
+    })
+    .unwrap();
+    window
+        .update(&mut visual, |view, _, cx| view.reload(cx))
+        .unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(
+                view.check_naming.is_none(),
+                "stale check_naming session must end after alert disappears"
+            );
+            assert!(
+                view.focus_handle.contains_focused(win, cx),
+                "reachable review focus must be restored after stale check_naming closes"
+            );
+            assert!(view.undo_has_focus(win, cx));
+        })
+        .unwrap();
+
+    // Kept alerts also reconcile: keep m-000102, open check_naming on it, then
+    // alter its fence externally and reload.
+    click(&mut visual, "identity-check/m-000102/S1/keep", Role::Button);
+    visual.run_until_parked();
+    click(&mut visual, "identity-checks-kept-toggle", Role::Button);
+    visual.run_until_parked();
+    click(
+        &mut visual,
+        "identity-check/kept/m-000102/S1/name",
+        Role::Button,
+    );
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.check_naming.is_some())
+            .unwrap()
+    );
+    let m2 = MeetingId::parse("m-000102").unwrap();
+    ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&m2)?;
+        meeting.speaker_namespace = "reanalysed-fence".into();
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    window
+        .update(&mut visual, |view, _, cx| view.reload(cx))
+        .unwrap();
+    visual.run_until_parked();
+    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |view, win, cx| {
+            assert!(
+                view.check_naming.is_none(),
+                "stale kept check_naming session must end when speaker fence changes"
+            );
+            assert!(view.focus_handle.contains_focused(win, cx));
+        })
+        .unwrap();
+}

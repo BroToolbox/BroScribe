@@ -432,6 +432,17 @@ impl Render for ReviewView {
         if self.focus.is_some() {
             return self.render_focus(window, cx).into_any_element();
         }
+        if let Some((picker_focus, popover)) = self.stale_naming_popover.take()
+            && (popover.contains_focused(window, cx)
+                || picker_focus.contains_focused(window, cx)
+                || window.focused(cx).is_none())
+        {
+            let fallback = self.selected_list_focus().clone();
+            window.defer(cx, move |window, cx| {
+                popover.dismiss(window, cx);
+                fallback.focus(window, cx);
+            });
+        }
         if std::mem::take(&mut self.reveal_selection) {
             let view = cx.weak_entity();
             window.defer(cx, move |_, cx| {

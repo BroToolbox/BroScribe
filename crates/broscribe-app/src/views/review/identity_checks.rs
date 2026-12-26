@@ -107,6 +107,35 @@ impl ReviewView {
         }
     }
 
+    pub(super) fn check_naming_visible(&self) -> bool {
+        if self.tab != super::ReviewTab::Identify || self.focus.is_some() {
+            return false;
+        }
+        let Some(session) = self.check_naming.as_ref() else {
+            return false;
+        };
+        let Some(Ok(checks)) = self.identity_checks.as_ref() else {
+            return false;
+        };
+        let matches = |alert: &IdentityAlert| {
+            alert.decision == session.decision && alert.speaker_fence == session.speaker_fence
+        };
+        let in_open_group = self.open_identity_check.as_ref().is_some_and(|open| {
+            checks
+                .groups
+                .iter()
+                .find(|group| &group.person_id == open)
+                .is_some_and(|group| {
+                    group
+                        .alert_indices
+                        .iter()
+                        .any(|&index| matches(&checks.alerts[index]))
+                })
+        });
+        let in_kept = self.show_kept_identity_checks && checks.kept.iter().any(matches);
+        in_open_group || in_kept
+    }
+
     pub(super) fn cancel_check_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.check_naming.take() {
             session.popover.dismiss(window, cx);
@@ -127,6 +156,7 @@ impl ReviewView {
         }
         self.playback.stop(&self.state, cx);
         self.cancel_naming(window, cx);
+        self.stale_naming_popover = None;
         self.row_popup = None;
         self.naming_generation += 1;
         let generation = self.naming_generation;

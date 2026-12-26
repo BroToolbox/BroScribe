@@ -264,6 +264,10 @@ impl KitPopover {
         self.state.read(cx).is_open()
     }
 
+    pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        self.state.focus_handle(cx).contains_focused(window, cx)
+    }
+
     /// Toggle from the opener's click callback. Explicitly focus it for
     /// pointer and assistive-technology activation as well as keyboard use.
     pub fn toggle(&self, window: &mut Window, cx: &mut App) {
