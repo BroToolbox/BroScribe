@@ -517,6 +517,30 @@ impl<'a> Meetings<'a> {
 /// can write soon, and unchanged sweeps take few locks.
 pub(crate) const MAX_FAST_BATCH_TIME: Duration = Duration::from_millis(80);
 
+/// Per-`WriteTx`-turn cache shared across [`visit`] calls inside one exclusive
+/// library write batch so unchanged sweeps avoid re-reading every
+/// `people/*/person.md` and `voiceprints.json` on each meeting. Must not
+/// outlive a single write turn or a [`publish`] call.
+#[derive(Default)]
+pub(crate) struct VisitCache {
+    vp_cache: HashMap<PersonId, broscribe_core::schema::Voiceprints>,
+    people: Option<Vec<Person>>,
+}
+
+impl VisitCache {
+    fn people(&mut self, lib: &Library) -> Result<&mut Vec<Person>> {
+        if self.people.is_none() {
+            self.people = Some(lib.list_people()?);
+        }
+        Ok(self.people.as_mut().expect("loaded above"))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.vp_cache.clear();
+        self.people = None;
+    }
+}
+
 /// Under the caller's library write: reads meeting `id` as stored now
 /// (found through the pass's `meetings`), checks it is `done` and idle
 /// (ignoring [`IGNORED_BUSY`] jobs) and plans it ([`plan_meeting`]). The
@@ -534,6 +558,7 @@ pub(crate) fn visit(
     activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
     active_jobs: &ActiveJobSnapshot,
+    cache: &mut VisitCache,
 ) -> Result<Visit> {
     let lib = tx.library();
     let (dir, meeting) = match meetings.find_without_words(lib, id) {
@@ -551,21 +576,38 @@ pub(crate) fn visit(
         Err(e) => return Err(e),
     }
     let invitees = lib.invitees_for_suggestions();
-    let mut vp_cache = HashMap::new();
-    match plan_meeting(
-        lib,
-        &dir,
-        evidence.people(),
-        &meeting,
-        &evidence.model,
-        thresholds,
-        invitees,
-        live,
-        activity_mode,
-        None,
-        kept_captions,
-        &mut vp_cache,
-    ) {
+    let has_captions = broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl"));
+    // Caption replay only appends newly created people without mutating
+    // existing entries, so rollback via `truncate` keeps the shared turn cache
+    // clean across probes and meetings (same invariant as `plan_meetings`).
+    let mut run_plan = |target: &Meeting, kept: &mut Option<PathBuf>| -> Result<Option<Planned>> {
+        let saved_len = if has_captions {
+            Some(cache.people(lib)?.len())
+        } else {
+            None
+        };
+        let res = plan_meeting(
+            lib,
+            &dir,
+            evidence.people(),
+            target,
+            &evidence.model,
+            thresholds,
+            invitees,
+            live,
+            activity_mode,
+            saved_len.and(cache.people.as_mut()),
+            kept,
+            &mut cache.vp_cache,
+        );
+        if let Some(len) = saved_len
+            && let Some(people) = cache.people.as_mut()
+        {
+            people.truncate(len);
+        }
+        res
+    };
+    match run_plan(&meeting, kept_captions) {
         Ok(None) => Ok(Visit::Unchanged),
         Ok(Some(_)) => {
             // Reload the complete canonical meeting (including `words`) as a
@@ -581,20 +623,7 @@ pub(crate) fn visit(
             // `plan_meeting` call); reset it before re-planning on the full
             // meeting so the dry-run never leaks partial state into the commit.
             *kept_captions = None;
-            match plan_meeting(
-                lib,
-                &dir,
-                evidence.people(),
-                &full,
-                &evidence.model,
-                thresholds,
-                invitees,
-                live,
-                activity_mode,
-                None,
-                kept_captions,
-                &mut vp_cache,
-            ) {
+            match run_plan(&full, kept_captions) {
                 Ok(Some(p)) => Ok(Visit::Planned(Box::new(p))),
                 Ok(None) => Ok(Visit::Unchanged),
                 Err(e) if meeting_error(&e) => Ok(Visit::Unreadable(e)),
@@ -1092,6 +1121,7 @@ fn re_resolve_remaining(
             // meetings that need no change; a job can still be claimed.
             let active_jobs = Queue::open(lib.root())?.active_jobs()?;
             evidence.check(&lib)?;
+            let mut visit_cache = VisitCache::default();
             let started = Instant::now();
             while started.elapsed() < MAX_FAST_BATCH_TIME
                 && let Some((id, approved)) = targets.next()
@@ -1107,6 +1137,7 @@ fn re_resolve_remaining(
                     activity_mode,
                     &mut kept,
                     &active_jobs,
+                    &mut visit_cache,
                 )?;
                 if let Some(approved) = &approved {
                     bindings.retain(|_, bound| {
@@ -1172,6 +1203,7 @@ fn re_resolve_remaining(
                             let mut index = Index::open(tx.root())?;
                             let created = approved.is_some().then(|| plan.captions.created.clone());
                             publish(tx, &mut index, *plan, search_confirmation)?;
+                            visit_cache.clear();
                             if let Some(created) = created {
                                 bind_created_people(
                                     &mut bindings,
@@ -3469,6 +3501,7 @@ mod tests {
                     "reader-source rejection must reload strict Evidence"
                 );
                 let mut kept = None;
+                let mut cache = super::VisitCache::default();
                 super::visit(
                     tx,
                     &meetings,
@@ -3479,6 +3512,7 @@ mod tests {
                     broscribe_core::config::UiSpeakerNaming::Auto,
                     &mut kept,
                     &active,
+                    &mut cache,
                 )
             })
             .unwrap();
@@ -4009,5 +4043,168 @@ mod tests {
             Assignment::Auto,
             "uncacheable reload on Turn 2 must still exclude Target 1's own weak Auto sample"
         );
+    }
+
+    #[test]
+    fn visit_cache_reuses_voiceprints_and_lazy_people_and_rolls_back_probe_additions() {
+        use crate::caption_replay::tests::{caption_models, import_captioned};
+        use broscribe_core::config::UiSpeakerNaming;
+        use broscribe_core::queue::Queue;
+        use broscribe_core::schema::ProcessingStatus;
+
+        let fx = Fixture::new();
+        let lib = &fx.lib;
+        let model = caption_models().embedder.model_id().to_owned();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let ana = Person::new(lib.new_person_id(), "Ana Example");
+        let vp = broscribe_core::schema::Voiceprint {
+            id: "vp-ana-enroll".into(),
+            model: model.clone(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        let thresholds = Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        };
+        let mut m_plain = broscribe_core::schema::Meeting::new(
+            MeetingId::parse("m-000001").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            at("2026-01-01T10:00:00Z"),
+        );
+        m_plain.processing.status = ProcessingStatus::Done;
+        let sid = SpeakerId::new(1).unwrap();
+        let mut s = broscribe_core::schema::Speaker::new(sid, "system");
+        s.person_id = Some(ana.id.clone());
+        s.assignment = Assignment::Auto;
+        s.centroid = Some(broscribe_core::schema::Centroid {
+            model: model.clone(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            n_turns: 1,
+            ranges: vec![[0.0, 2.0]],
+        });
+        m_plain.speakers.push(s);
+        m_plain.segments.push(broscribe_core::schema::Segment {
+            id: 1,
+            track: "system".into(),
+            speaker: Some(sid),
+            start: 0.0,
+            end: 2.0,
+            text: "Hello everyone from synthetic test".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        ops::with_index(lib, |tx, index| {
+            tx.save_person(&ana)?;
+            index.upsert_person(tx, &ana)?;
+            tx.upsert_voiceprints(&ana.id, vec![vp])?;
+            tx.create_meeting_dir(&m_plain)?;
+            tx.save_meeting(&m_plain)?;
+            index.upsert_meeting(tx, &m_plain)?;
+            Ok(())
+        })
+        .unwrap();
+        // Settle `m_plain` once so subsequent visits are canonically `Unchanged`
+        // while keeping `ana` auto-assigned (exercising `vp_cache`).
+        re_resolve(lib, &model, Some(&thresholds)).unwrap();
+        assert_eq!(
+            lib.load_meeting(&m_plain.id).unwrap().speakers[0].assignment,
+            Assignment::Auto
+        );
+
+        // Add a second captioned meeting whose verified `captions.jsonl` names
+        // a brand-new person ("Morgan Caption"), so caption replay appends to
+        // `caption_people` during both probe and full-plan passes.
+        let m_captioned = import_captioned(&fx, "Morgan Caption");
+
+        let evidence = super::Evidence::load(lib, &model).unwrap();
+        let meetings = super::Meetings::list(lib).unwrap();
+        let active_jobs = Queue::open(lib.root()).unwrap().active_jobs().unwrap();
+        let live = broscribe_core::config::LiveConfig::default();
+
+        lib.write(|tx| {
+            let mut cache = super::VisitCache::default();
+            let mut kept = None;
+            // Non-captioned visit populates `vp_cache` without loading `people`.
+            let v1 = super::visit(
+                tx,
+                &meetings,
+                &m_plain.id,
+                &evidence,
+                Some(&thresholds),
+                &live,
+                UiSpeakerNaming::Auto,
+                &mut kept,
+                &active_jobs,
+                &mut cache,
+            )?;
+            assert!(matches!(v1, super::Visit::Unchanged));
+            assert!(cache.people.is_none(), "people must be loaded lazily");
+            assert!(cache.vp_cache.contains_key(&ana.id));
+
+            // Captioned visit loads `people` once and rolls back probe additions.
+            let v2 = super::visit(
+                tx,
+                &meetings,
+                &m_captioned,
+                &evidence,
+                Some(&thresholds),
+                &live,
+                UiSpeakerNaming::Auto,
+                &mut kept,
+                &active_jobs,
+                &mut cache,
+            )?;
+            let super::Visit::Planned(plan) = v2 else {
+                panic!("expected Planned for captioned meeting");
+            };
+            assert!(
+                plan.captions
+                    .created
+                    .iter()
+                    .any(|p| p.name == "Morgan Caption"),
+                "caption replay must plan creating Morgan Caption"
+            );
+            assert_eq!(
+                cache.people.as_ref().map(Vec::len),
+                Some(1),
+                "probe-created caption person must be rolled back via truncate"
+            );
+
+            // Visiting another non-captioned meeting preserves the cached people list.
+            let v3 = super::visit(
+                tx,
+                &meetings,
+                &m_plain.id,
+                &evidence,
+                Some(&thresholds),
+                &live,
+                UiSpeakerNaming::Auto,
+                &mut kept,
+                &active_jobs,
+                &mut cache,
+            )?;
+            assert!(matches!(v3, super::Visit::Unchanged));
+            assert_eq!(cache.people.as_ref().map(Vec::len), Some(1));
+
+            cache.clear();
+            assert!(cache.people.is_none());
+            assert!(cache.vp_cache.is_empty());
+            Ok(())
+        })
+        .unwrap();
     }
 }

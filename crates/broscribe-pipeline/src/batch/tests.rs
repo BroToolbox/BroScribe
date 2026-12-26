@@ -1222,7 +1222,7 @@ fn resume_never_enrolls_a_batch_paused_between_entries() {
     assert_eq!(batch.jobs.len(), 2);
     assert_eq!(batch.entries.len(), 2);
     assert!(!batch.phase1_complete);
-    let resumed = resume_batches(&fx.env(), &models()).unwrap();
+    let resumed = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(resumed.resolved, 0);
     assert!(resumed.people.is_empty());
     assert_eq!(batch_files(&fx.lib), 1);
@@ -1236,7 +1236,7 @@ fn resume_never_enrolls_a_batch_paused_between_entries() {
             fsutil::write_json_atomic(&batch_path(&q, &man.id), &unsealed)
         })
         .unwrap();
-    let resumed = resume_batches(&fx.env(), &models()).unwrap();
+    let resumed = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(resumed.resolved, 0);
     assert!(resumed.people.is_empty());
     let finished =
@@ -1282,7 +1282,7 @@ fn forget_between_entries_fences_the_whole_interrupted_batch() {
                 .all(|p| p.name.as_deref() != Some("Ana Example"))
         );
     }
-    let s = resume_batches(&fx.env(), &models()).unwrap();
+    let s = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(s.resolved, 2);
     assert!(fx.lib.find_person_by_name("Ana Example").unwrap().is_none());
 }
@@ -1388,7 +1388,7 @@ fn missing_batch_job_does_not_block_finishing_remaining_meetings() {
     let queue = Queue::open(fx.lib.root()).unwrap();
     let job = queue.list(MANIFEST_KIND).unwrap().remove(0);
     std::fs::remove_dir_all(queue.job_dir(&job.id)).unwrap();
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(result.resolved, 1);
     assert_eq!(result.busy, 0);
     assert_eq!(batch_files(&fx.lib), 0);
@@ -1404,7 +1404,7 @@ fn partial_cleanup_prunes_deleted_job_ids_from_batch_membership() {
     let mut meeting = meeting_by_source(&fx.lib, "other-tool-1");
     meeting.speakers[0].centroid.as_mut().unwrap().model = "foreign".into();
     fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(result.resolved, 1);
     let queue = Queue::open(fx.lib.root()).unwrap();
     assert!(result.rerun_requested, "{result:?}");
@@ -1447,7 +1447,7 @@ fn phase_three_failure_is_reported_and_other_meetings_finish() {
     let mut broken = meeting_by_source(&fx.lib, "other-tool-0");
     broken.speakers[0].centroid.as_mut().unwrap().vector_b64 = "invalid".into();
     fx.lib.write(|tx| tx.save_meeting(&broken)).unwrap();
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(result.failed.len(), 1);
     assert_eq!(result.failed[0].source_id.as_deref(), Some("other-tool-0"));
     assert_eq!(result.resolved, 1);
@@ -1473,7 +1473,7 @@ fn r43_resuming_manifest_keeps_staged_audio_referenced_by_another_meeting() {
     peer.recording.as_mut().unwrap().path = track.clone();
     fx.lib.write(|tx| tx.save_meeting(&peer)).unwrap();
 
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(result.jobs_removed, 1, "{result:?}");
     assert!(result.failed.is_empty(), "{result:?}");
     assert!(result.notes.iter().any(|note| note.contains(job.as_str())));
@@ -1497,7 +1497,7 @@ fn resuming_batch_never_enrolls_another_manifest_entries_hints() {
     let mut batch = load_batch(&queue, &second.id).unwrap().unwrap();
     batch.phase1_complete = false;
     fsutil::write_json_atomic(&batch_path(&queue, &second.id), &batch).unwrap();
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(result.resolved, 0);
     assert!(
         fx.lib
@@ -1569,7 +1569,7 @@ fn hints_replaced_after_the_readiness_check_are_not_enrolled() {
             replace_queue.write_metadata(id, HINTS_JSON, bytes).unwrap();
         }
     })));
-    let result = resume_batches(&fx.env(), &models()).unwrap();
+    let result = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert!(BEFORE_PHASE2.take().is_none(), "the hook ran");
     assert_eq!(result.resolved, 0);
     assert_eq!(result.voiceprints_added, 0);
@@ -1829,7 +1829,7 @@ fn interrupted_hinted_entry_fails_with_bounded_attempts_instead_of_looping() {
         .unwrap();
     // Each resume (one worker run) consumes one attempt and reports it.
     for round in 1..=MAX_ATTEMPTS {
-        let s = resume_batches(&fx.env(), &models()).unwrap();
+        let s = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
         assert_eq!(s.resolved, 0);
         assert!(
             s.failed
@@ -1843,7 +1843,7 @@ fn interrupted_hinted_entry_fails_with_bounded_attempts_instead_of_looping() {
     }
     // No attempt left: no worker takes it again, and resume leaves it alone.
     assert!(!q.get(&hinted.id).unwrap().is_claimable());
-    let s = resume_batches(&fx.env(), &models()).unwrap();
+    let s = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert!(s.failed.is_empty(), "{:?}", s.failed);
     assert_eq!(q.get(&hinted.id).unwrap().attempts, MAX_ATTEMPTS);
     // Running the manifest again restarts the entry and finishes the batch.
@@ -1863,7 +1863,7 @@ fn a_checkpoint_without_its_meeting_fails_once_and_the_batch_finishes() {
     import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap_err();
     let early = meeting_by_source(&fx.lib, "other-tool-0");
     std::fs::remove_dir_all(fx.lib.meeting_dir(&early.id).unwrap()).unwrap();
-    let s = resume_batches(&fx.env(), &models()).unwrap();
+    let s = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(s.busy, 0);
     assert!(
         !s.notes.iter().any(|n| n.contains("still being analyzed")),
@@ -1875,7 +1875,7 @@ fn a_checkpoint_without_its_meeting_fails_once_and_the_batch_finishes() {
     assert_eq!(s.resolved, 1);
     assert_eq!(queue_jobs(&fx.lib), 0);
     assert_eq!(batch_files(&fx.lib), 0);
-    let again = resume_batches(&fx.env(), &models()).unwrap();
+    let again = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert_eq!(again, BatchSummary::default());
 }
 
@@ -2510,7 +2510,7 @@ fn r66_manifest_resume_refuses_changed_hints_before_creating_people() {
             .unwrap()
             .is_none()
     );
-    let result = resume_batches(&fx.env(), &models());
+    let result = resume_batches(&fx.env(), models().embedder.as_ref());
     assert!(
         fx.lib
             .find_person_by_name("Restored Test Name")
@@ -2518,4 +2518,198 @@ fn r66_manifest_resume_refuses_changed_hints_before_creating_people() {
             .is_none(),
         "resume must not create people from a changed checkpoint: {result:?}"
     );
+}
+
+#[test]
+fn reembed_unavailable_worker_resume_bounds_attempts_and_skips_exhausted_scans() {
+    use broscribe_core::queue::MAX_ATTEMPTS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEmbedder {
+        inner: Box<dyn broscribe_models::SpeakerEmbedder + Send>,
+        calls: std::sync::Arc<AtomicUsize>,
+    }
+    impl broscribe_models::SpeakerEmbedder for CountingEmbedder {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+        fn embed(&self, samples_16k: &[f32]) -> Result<Option<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.embed(samples_16k)
+        }
+    }
+
+    // Part 1: Missing/deleted reference recording bounds worker resume attempts,
+    // respects an active live shared batch, skips exhausted entries on later
+    // unrelated batch scans, and still resolves on explicit manifest rerun once
+    // the recording returns.
+    let fx = Fixture::new();
+    let file = fx.wav("call.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+    let backup = fx.input.join("backup.wav");
+    std::fs::copy(&file, &backup).unwrap();
+    let copy = fx.input.join("copy.wav");
+    std::fs::copy(&file, &copy).unwrap();
+    let options = BatchOptions {
+        handling: Some(Handling::Reference),
+        ..Default::default()
+    };
+    let man_init = manifest(Vec::new(), vec![entry(0, &file, 1, Vec::new())]);
+    assert!(
+        import_manifest(&fx.env(), &mut models(), &man_init, &options)
+            .unwrap()
+            .failed
+            .is_empty()
+    );
+    let meeting_id = meeting_by_source(&fx.lib, "other-tool-0").id;
+    fx.lib
+        .write(|tx| {
+            tx.update_meeting(&meeting_id, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    // Remove the referenced recording so re-embedding is unavailable.
+    std::fs::remove_file(&file).unwrap();
+    let man_reimport = manifest(Vec::new(), vec![entry(0, &copy, 1, Vec::new())]);
+    let initial = import_manifest(&fx.env(), &mut models(), &man_reimport, &options).unwrap();
+    assert_eq!(
+        initial.retry_reason,
+        Some(BatchRetryReason::ReembedUnavailable)
+    );
+    assert!(initial.failed.is_empty());
+
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let job_id = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+    assert_eq!(queue.get(&job_id).unwrap().attempts, 0);
+
+    // Shared-batch guard: while another live batch lists this job, worker
+    // resume must not fail it.
+    let live_batch = BatchFile {
+        id: "live-shared-batch".into(),
+        created_at: schema::now(),
+        jobs: BTreeSet::from([job_id.clone()]),
+        entries: BTreeMap::new(),
+        sealed: true,
+        phase1_complete: false,
+        failed_jobs: BTreeSet::new(),
+        fingerprints: BTreeMap::new(),
+        owner: Some(fx.env().probe.current_pid()),
+        reembed: BTreeSet::new(),
+    };
+    fsutil::write_json_atomic(&batch_path(&queue, &live_batch.id), &live_batch).unwrap();
+    let guarded = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert!(guarded.failed.is_empty(), "{guarded:?}");
+    assert_eq!(queue.get(&job_id).unwrap().attempts, 0);
+    std::fs::remove_file(batch_path(&queue, &live_batch.id)).unwrap();
+
+    // Unowned worker resumes spend bounded attempts up to MAX_ATTEMPTS while
+    // retaining the checkpoint and batch record.
+    for round in 1..=MAX_ATTEMPTS {
+        let s = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+        assert_eq!(s.failed.len(), 1, "round {round}: {s:?}");
+        assert_eq!(s.failed[0].source_id.as_deref(), Some("other-tool-0"));
+        let job = queue.get(&job_id).unwrap();
+        assert_eq!((job.state, job.attempts), (JobState::Failed, round));
+        assert!(queue.job_dir(&job_id).join(HINTS_JSON).is_file());
+    }
+    assert!(!queue.get(&job_id).unwrap().is_claimable());
+
+    // An unrelated batch triggering `resume_batches` skips the exhausted entry
+    // cleanly without spending extra attempts or deleting its checkpoint.
+    let unrelated_wav = fx.wav("unrelated.wav", &[(Some(2), 4.0)]);
+    let mut unrelated = manifest(Vec::new(), vec![entry(0, &unrelated_wav, 1, Vec::new())]);
+    unrelated.id = "unrelated-batch".into();
+    unrelated.meetings[0].source_id = Some("other-tool-99".into());
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx.env(), &mut models(), &unrelated, &options).unwrap_err();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counting = CountingEmbedder {
+        inner: models().embedder,
+        calls: calls.clone(),
+    };
+    let s = resume_batches(&fx.env(), &counting).unwrap();
+    assert_eq!(s.resolved, 1);
+    assert!(s.failed.is_empty(), "{s:?}");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "exhausted entry must not trigger automatic re-embedding"
+    );
+    assert_eq!(queue.get(&job_id).unwrap().attempts, MAX_ATTEMPTS);
+    assert!(queue.job_dir(&job_id).join(HINTS_JSON).is_file());
+
+    // Restoring the recording and rerunning the manifest explicitly reuses the
+    // kept checkpoint, re-embeds, and resolves the meeting.
+    std::fs::copy(&backup, &file).unwrap();
+    let rerun = import_manifest(&fx.env(), &mut models(), &man_reimport, &options).unwrap();
+    assert!(rerun.failed.is_empty(), "{rerun:?}");
+    assert_eq!(rerun.reused, 1);
+    assert_eq!(rerun.resolved, 1);
+    assert_eq!(queue_jobs(&fx.lib), 0);
+    assert_eq!(batch_files(&fx.lib), 0);
+
+    // Part 2: NoUsableSpeech (readable recording whose re-embedding yields no
+    // speech): first worker resume records ReembedMeetings (0 attempts), then
+    // subsequent resumes hit NoUsableSpeech and stop at MAX_ATTEMPTS, and a
+    // later scan does not re-run the embedder.
+    let fx2 = Fixture::new();
+    let silent = fx2.wav("silent.wav", &[(Some(0), 4.0)]);
+    let man2 = manifest(Vec::new(), vec![entry(0, &silent, 1, Vec::new())]);
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx2.env(), &mut models(), &man2, &BatchOptions::default()).unwrap_err();
+    let mid2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
+    fx2.lib
+        .write(|tx| {
+            tx.update_meeting(&mid2, |m| {
+                for speaker in &mut m.speakers {
+                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+                }
+                // Remove spoken segments so re-embedding opens the file but
+                // finds no usable speech.
+                m.segments.clear();
+                Ok(())
+            })
+        })
+        .unwrap();
+    let q2 = Queue::open(fx2.lib.root()).unwrap();
+    let jid2 = JobId::for_key(MANIFEST_KIND, "other-tool-0");
+    // Round 0: first ReembedMeetings request spends 0 attempts.
+    let req = resume_batches(&fx2.env(), models().embedder.as_ref()).unwrap();
+    assert_eq!(req.retry_reason, Some(BatchRetryReason::ReembedMeetings));
+    assert!(req.failed.is_empty());
+    assert_eq!(q2.get(&jid2).unwrap().attempts, 0);
+    // Rounds 1..=MAX_ATTEMPTS: re-embed runs, hits NoUsableSpeech, bounds retries.
+    for round in 1..=MAX_ATTEMPTS {
+        let s = resume_batches(&fx2.env(), models().embedder.as_ref()).unwrap();
+        assert_eq!(s.retry_reason, Some(BatchRetryReason::ReembedUnavailable));
+        assert_eq!(
+            s.reembed_unavailable[0].reason,
+            UnavailableReason::NoUsableSpeech
+        );
+        assert_eq!(s.failed.len(), 1);
+        assert_eq!(
+            (
+                q2.get(&jid2).unwrap().state,
+                q2.get(&jid2).unwrap().attempts
+            ),
+            (JobState::Failed, round)
+        );
+    }
+    assert!(!q2.get(&jid2).unwrap().is_claimable());
+    let calls2 = std::sync::Arc::new(AtomicUsize::new(0));
+    let counting2 = CountingEmbedder {
+        inner: models().embedder,
+        calls: calls2.clone(),
+    };
+    let after = resume_batches(&fx2.env(), &counting2).unwrap();
+    assert!(after.failed.is_empty());
+    assert!(after.reembed_unavailable.is_empty());
+    assert_eq!(calls2.load(Ordering::Relaxed), 0);
+    assert!(q2.job_dir(&jid2).join(HINTS_JSON).is_file());
 }

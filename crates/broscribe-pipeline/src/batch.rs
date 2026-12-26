@@ -759,7 +759,7 @@ fn run_sealed(
         fsutil::write_json_atomic(&batch_path(&run.queue, &run.batch), &current)
     })?;
     failpoint(FailPoint::AfterPhase1)?;
-    run.finish_batch(&mut summary, models.embedder.as_ref())?;
+    run.finish_batch(&mut summary, models.embedder.as_ref(), false)?;
     Ok(summary)
 }
 
@@ -939,14 +939,19 @@ fn embed_one_source_hints(
 /// enrollment and resolution over each batch's own jobs (no inference). A
 /// batch with a meeting another live process is still analyzing is left
 /// for later, with a note.
-pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> {
+pub fn resume_batches(
+    env: &Env<'_>,
+    embedder: &dyn broscribe_models::SpeakerEmbedder,
+) -> Result<BatchSummary> {
     let queue = Queue::open(env.lib.root())?;
     let mut summary = BatchSummary::default();
+    let mut unavailable = BTreeMap::new();
+    let mut reembed_requested = BTreeSet::new();
     for batch in list_batches(&queue)? {
         let mut run = Run {
             env,
             queue: queue.clone(),
-            model: models.embedder.model_id().to_owned(),
+            model: embedder.model_id().to_owned(),
             handling: env.config.import_handling,
             batch: batch.id,
             started_at: batch.created_at,
@@ -956,9 +961,71 @@ pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> 
             encoder: None,
             redact_decode_errors: false,
         };
-        run.finish_batch(&mut summary, models.embedder.as_ref())?;
+        let outcome = run.finish_batch(&mut summary, embedder, true)?;
+        reembed_requested.extend(outcome.reembed_requested);
+        for (id, message) in outcome.unavailable {
+            unavailable.entry(id).or_insert(message);
+        }
     }
+    fail_unavailable_reembeds(env, &queue, &unavailable, &reembed_requested, &mut summary)?;
     Ok(summary)
+}
+
+/// Counts one bounded failure attempt per checkpointed job whose meeting hit
+/// `ReembedUnavailable` during a worker resume, stopping endless worker loops
+/// after `MAX_ATTEMPTS` while keeping checkpoints and batch records for
+/// explicit reruns and honouring shared-batch and live-holder guards.
+fn fail_unavailable_reembeds(
+    env: &Env<'_>,
+    queue: &Queue,
+    unavailable: &BTreeMap<JobId, String>,
+    reembed_requested: &BTreeSet<JobId>,
+    summary: &mut BatchSummary,
+) -> Result<()> {
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    let lib = env.lib;
+    let batches = list_batches(queue)?;
+    for (id, message) in unavailable {
+        if reembed_requested.contains(id) {
+            continue;
+        }
+        if !queue.job_dir(id).join(HINTS_JSON).is_file() {
+            continue;
+        }
+        let active_batch = batches
+            .iter()
+            .any(|b| b.jobs.contains(id) && owned(b, env.probe));
+        if active_batch {
+            continue;
+        }
+        let job = match queue.get(id) {
+            Ok(j) => j,
+            Err(Error::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if job.state == JobState::Done || queue.is_held(&job, env.probe) {
+            continue;
+        }
+        let Some(lease) = queue.claim(lib, id, env.probe)? else {
+            continue;
+        };
+        let error = Error::InvalidInput(message.clone());
+        let failed = lease.fail(lib, error.to_string());
+        let released = lease.release(lib);
+        failed?;
+        released?;
+        summary.failed.push(job_failure(&job, &error));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Phase3Outcome {
+    foreign: BTreeSet<MeetingId>,
+    unavailable: BTreeMap<JobId, String>,
+    reembed_requested: BTreeSet<JobId>,
 }
 
 /// Creates the `people[]` entries that match nobody; returns how many.
@@ -1632,13 +1699,14 @@ impl Run<'_, '_> {
         &mut self,
         summary: &mut BatchSummary,
         embedder: &dyn broscribe_models::SpeakerEmbedder,
-    ) -> Result<()> {
+        resuming: bool,
+    ) -> Result<Phase3Outcome> {
         let Some(batch) = load_batch(&self.queue, &self.batch)? else {
-            return Ok(());
+            return Ok(Phase3Outcome::default());
         };
         for id in &batch.jobs {
             match self.queue.get(id) {
-                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(()),
+                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(Phase3Outcome::default()),
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -1652,7 +1720,7 @@ impl Run<'_, '_> {
             if !owned(&batch, self.env.probe) {
                 self.fail_stranded(&batch, summary)?;
             }
-            return Ok(());
+            return Ok(Phase3Outcome::default());
         }
         let mut ready = Vec::new();
         let mut analyzing = 0;
@@ -1702,10 +1770,22 @@ impl Run<'_, '_> {
                 "{analyzing} meeting(s) of this batch are still being analyzed by another \
                  process; enrollment waits for every meeting of the batch: run it again later"
             ));
-            return Ok(());
+            return Ok(Phase3Outcome::default());
         }
         if stale_checkpoint_found {
-            return Ok(());
+            return Ok(Phase3Outcome::default());
+        }
+        // Skip batches whose remaining ready jobs are all exhausted on
+        // automatic worker resumes so unrelated batch scans never re-run
+        // enrollment or re-embedding on them, while preserving checkpoints for
+        // explicit manifest reruns.
+        if resuming
+            && !ready.is_empty()
+            && ready
+                .iter()
+                .all(|j| j.state == JobState::Failed && !j.claimable_state())
+        {
+            return Ok(Phase3Outcome::default());
         }
         self.env.say("enrolling people from hints");
         self.people = self.env.lib.list_people()?;
@@ -1714,17 +1794,17 @@ impl Run<'_, '_> {
             hook();
         }
         if !self.phase2(&ready, &batch.fingerprints, summary)? {
-            return Ok(());
+            return Ok(Phase3Outcome::default());
         }
         failpoint(FailPoint::AfterPhase2)?;
         self.env.say("resolving speakers");
-        let foreign = self.phase3(&ready, summary, embedder, &batch.reembed)?;
-        if foreign != batch.reembed {
+        let outcome = self.phase3(&ready, summary, embedder, &batch.reembed, resuming)?;
+        if outcome.foreign != batch.reembed {
             self.env.lib.write(|_| {
                 let Some(mut current) = load_batch(&self.queue, &self.batch)? else {
                     return Ok(());
                 };
-                current.reembed = foreign;
+                current.reembed.clone_from(&outcome.foreign);
                 fsutil::write_json_atomic(&batch_path(&self.queue, &self.batch), &current)
             })?;
         }
@@ -1732,7 +1812,7 @@ impl Run<'_, '_> {
             "done: {} resolved, {} named automatically, {} suggested",
             summary.resolved, summary.auto_named, summary.suggested
         ));
-        Ok(())
+        Ok(outcome)
     }
 
     /// Whether an import running in another process lists `id`: its phase 1
@@ -2116,16 +2196,18 @@ impl Run<'_, '_> {
     /// embedding model are skipped with a note, and keep the batch open.
     /// A meeting with centroids of another model is re-embedded first when
     /// the previous run asked for it (`reembed`, the batch record), else it
-    /// is named for the next run. Returns the meetings to re-embed then.
+    /// is named for the next run. Returns the meetings to re-embed then, plus
+    /// per-job unavailable and first-request classifications.
     fn phase3(
         &self,
         jobs: &[Job],
         summary: &mut BatchSummary,
         embedder: &dyn broscribe_models::SpeakerEmbedder,
         reembed: &BTreeSet<MeetingId>,
-    ) -> Result<BTreeSet<MeetingId>> {
+        resuming: bool,
+    ) -> Result<Phase3Outcome> {
         let lib = self.env.lib;
-        let mut foreign = BTreeSet::new();
+        let mut outcome = Phase3Outcome::default();
         let thresholds = self.env.thresholds(&self.model);
         let mut people_cache = CachedPeopleSamples::new(&self.model);
         let mut unfinished = false;
@@ -2134,6 +2216,17 @@ impl Run<'_, '_> {
                 let Some((hints, _)) = self.read_verified_hints(&job.id)? else {
                     return Ok(());
                 };
+                // Skip exhausted jobs during automatic worker resumes so
+                // unrelated scans never re-run re-embedding on them, while
+                // keeping their checkpoint and `reembed` entry for explicit
+                // manifest reruns.
+                if resuming && job.state == JobState::Failed && !job.claimable_state() {
+                    if reembed.contains(&hints.meeting_id) {
+                        outcome.foreign.insert(hints.meeting_id);
+                    }
+                    unfinished = true;
+                    return Ok(());
+                }
                 let load = || match lib.load_meeting(&hints.meeting_id) {
                     Ok(meeting) => Ok(Some(meeting)),
                     Err(Error::NotFound(_)) => Ok(None),
@@ -2158,7 +2251,7 @@ impl Run<'_, '_> {
                 if let Some(found) = meeting.as_ref()
                     && let Some(other) = foreign_model(found, &self.model)
                 {
-                    foreign.insert(hints.meeting_id.clone());
+                    outcome.foreign.insert(hints.meeting_id.clone());
                     unfinished = true;
                     // A rerun can only re-embed a recording that opens; one
                     // that is gone, or was replaced, is no step to offer
@@ -2189,11 +2282,13 @@ impl Run<'_, '_> {
                             "its recording file is missing: put it back where it was, then run \
                              the manifest again"
                         };
-                        summary.notes.push(format!(
+                        let note = format!(
                             "meeting {}{named} has speaker centroids of {other}, not {}, and \
                              cannot be re-embedded: {step}",
                             hints.meeting_id, self.model
-                        ));
+                        );
+                        outcome.unavailable.insert(job.id.clone(), note.clone());
+                        summary.notes.push(note);
                         return Ok(());
                     }
                     if tried {
@@ -2208,17 +2303,20 @@ impl Run<'_, '_> {
                             title: found.title.clone(),
                             reason: UnavailableReason::NoUsableSpeech,
                         });
-                        summary.notes.push(format!(
+                        let note = format!(
                             "meeting {} still has speaker centroids of {other}, not {}: \
                              re-embedding found no speech it could use, so its voices stay with \
                              that model",
                             hints.meeting_id, self.model
-                        ));
+                        );
+                        outcome.unavailable.insert(job.id.clone(), note.clone());
+                        summary.notes.push(note);
                         return Ok(());
                     }
                     summary.rerun_requested = true;
                     summary.retry_reason = Some(BatchRetryReason::ReembedMeetings);
                     summary.reembed_meetings.push(hints.meeting_id.clone());
+                    outcome.reembed_requested.insert(job.id.clone());
                     summary.notes.push(format!(
                         "meeting {} has speaker centroids of {other}, not {}: not resolved \
                          yet; run the batch again to re-embed it with {} and resolve it",
@@ -2296,7 +2394,7 @@ impl Run<'_, '_> {
             hook();
         }
         summary.jobs_removed += self.cleanup(jobs, !unfinished, &mut summary.notes)?;
-        Ok(foreign)
+        Ok(outcome)
     }
 
     /// Removes the batch's `done` job folders that no live holder has and no

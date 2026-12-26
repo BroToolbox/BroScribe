@@ -532,6 +532,14 @@ impl<S: PcmSink> PcmSink for CancelSink<'_, S> {
         self.inner.format(sample_rate)
     }
 
+    fn reserve_hint(&mut self, frames: usize) {
+        self.inner.reserve_hint(frames);
+    }
+
+    fn lost(&mut self, frames: u64) {
+        self.inner.lost(frames);
+    }
+
     fn samples(&mut self, mono: &[f32]) -> Result<()> {
         if (self.stop)() {
             return Err(clip_cancelled());
@@ -1025,5 +1033,69 @@ mod tests {
             let past = playback_clip(&lib, &chain, &m, end..end + 1).unwrap();
             assert_eq!(past, None, "{offset_s}");
         }
+    }
+
+    #[test]
+    fn cancel_sink_forwards_reserve_hint_and_lost_while_preserving_stop_checks() {
+        #[derive(Default)]
+        struct ProbeSink {
+            rate: Option<u32>,
+            hints: Vec<usize>,
+            lost: Vec<u64>,
+            samples: Vec<f32>,
+        }
+        impl PcmSink for ProbeSink {
+            fn format(&mut self, sample_rate: u32) -> Result<()> {
+                self.rate = Some(sample_rate);
+                Ok(())
+            }
+            fn reserve_hint(&mut self, frames: usize) {
+                self.hints.push(frames);
+            }
+            fn lost(&mut self, frames: u64) {
+                self.lost.push(frames);
+            }
+            fn samples(&mut self, mono: &[f32]) -> Result<()> {
+                self.samples.extend_from_slice(mono);
+                Ok(())
+            }
+        }
+
+        let stopped = std::cell::Cell::new(false);
+        let stop = || stopped.get();
+        let mut sink = CancelSink {
+            inner: ProbeSink::default(),
+            stop: &stop,
+        };
+        sink.format(48_000).unwrap();
+        sink.reserve_hint(96_000);
+        sink.lost(128);
+        sink.samples(&[0.25, -0.25]).unwrap();
+        assert_eq!(sink.inner.rate, Some(48_000));
+        assert_eq!(sink.inner.hints, [96_000]);
+        assert_eq!(sink.inner.lost, [128]);
+        assert_eq!(sink.inner.samples, [0.25, -0.25]);
+
+        stopped.set(true);
+        assert_eq!(sink.samples(&[0.5]).unwrap_err().code(), "cancelled");
+
+        // Whole-track wrapper passes reserve_hint all the way into Resample16k.
+        let mut resampler_sink = CancelSink {
+            inner: Resample16k::new(),
+            stop: &|| false,
+        };
+        resampler_sink.format(16_000).unwrap();
+        resampler_sink.reserve_hint(64_000);
+        assert!(resampler_sink.inner.take_samples().capacity() >= 64_000);
+
+        // RangeSink deliberately keeps its no-op reserve_hint so clipped decodes
+        // stay bounded to the requested ranges.
+        let mut range_sink = CancelSink {
+            inner: RangeSink::new(&[], usize::MAX),
+            stop: &|| false,
+        };
+        range_sink.format(16_000).unwrap();
+        range_sink.reserve_hint(1_000_000);
+        assert_eq!(range_sink.inner.resample.take_samples().capacity(), 0);
     }
 }
