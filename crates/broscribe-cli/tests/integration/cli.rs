@@ -16644,6 +16644,19 @@ fn setup_spec_blank_expected_absent_validates_fence_without_creating_empty_me() 
         "blank expected_absent must never create a nameless Me person"
     );
 
+    // Whitespace-only emails also normalize to blank and create no nameless Me.
+    let (ok, reply) = in_process_stdin(
+        root,
+        &["setup", "--non-interactive", "--spec-stdin"],
+        r#"{"emails":[" "],"expected_absent":true}"#,
+    );
+    assert!(ok, "{reply}");
+    assert!(reply.get("me").is_none(), "{reply}");
+    assert!(
+        lib.list_people().unwrap().is_empty(),
+        "whitespace-only emails with expected_absent must not create a nameless Me"
+    );
+
     // Once a Me person exists, the same blank expected_absent spec fails with stale_person.
     let mut me = broscribe_core::schema::Person::new(lib.new_person_id(), "Existing Me");
     me.is_self = true;

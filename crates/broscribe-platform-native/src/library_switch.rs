@@ -99,6 +99,20 @@ impl SwitchPhaseGate {
         }
     }
 
+    /// Claims the commit phase if still pre-commit. Returns `true` if this
+    /// call transitioned `PRE_COMMIT -> COMMITTING`, or `false` if already
+    /// cancelled, withdrawn, or committing.
+    pub fn try_enter_commit(&self) -> bool {
+        self.0
+            .compare_exchange(
+                PHASE_PRE_COMMIT,
+                PHASE_COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     fn check_pre_commit(&self) -> std::result::Result<(), SwitchError> {
         match self.0.load(Ordering::Acquire) {
             PHASE_CANCELLED => Err(SwitchError::cancelled(Error::Service {
@@ -516,6 +530,9 @@ pub fn switch_library(
 
     gate.check_pre_commit()?;
     check_external_cancel(check_cancelled)?;
+    if remaining().is_zero() {
+        return Err(SwitchError::retryable_busy(wait_error()));
+    }
     if let Some(confirm_ready) = &request.confirm_ready_before_commit
         && !confirm_ready()
     {
@@ -538,6 +555,13 @@ pub fn switch_library(
             return Err(Error::LibraryBusy(
                 "the saved library changed while waiting".into(),
             ));
+        }
+        if remaining().is_zero() {
+            gate_error = Some(SwitchError::retryable_busy(wait_error()));
+            return Err(Error::Service {
+                code: "cancelled",
+                message: "library switch timed out before commit".into(),
+            });
         }
         if let Err(err) = gate.enter_commit() {
             gate_error = Some(err);
@@ -690,8 +714,19 @@ fn jobs_busy(state: &Value) -> bool {
             .is_some_and(|deferred| deferred > 0)
 }
 
+fn active_install_hold(state: &Value) -> bool {
+    let install = &state["install"];
+    if install.is_null() {
+        return false;
+    }
+    // A damaged install-admission record is reported with `fence: 0`; let it
+    // proceed to `LibrarySwitchAcquire` so the agent returns
+    // `update_admission_damaged` instead of polling as temporarily busy.
+    install["fence"].as_u64() != Some(0)
+}
+
 fn library_switch_busy(state: &Value) -> bool {
-    !state["recording"].is_null() || !state["install"].is_null() || jobs_busy(state)
+    !state["recording"].is_null() || active_install_hold(state) || jobs_busy(state)
 }
 
 fn call_error(error: CallError) -> Error {
@@ -1381,5 +1416,101 @@ mod tests {
         .unwrap_err();
         assert!(!refused_err.config_saved);
         assert_eq!(refused_err.kind, SwitchErrorKind::Refused);
+    }
+
+    #[test]
+    fn library_switch_busy_passes_damaged_admission_fence_zero_to_acquire() {
+        use serde_json::json;
+
+        let idle = json!({
+            "recording": null,
+            "install": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 }
+        });
+        assert!(!library_switch_busy(&idle));
+
+        let damaged = json!({
+            "recording": null,
+            "install": { "fence": 0, "durable": true },
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 }
+        });
+        assert!(
+            !library_switch_busy(&damaged),
+            "damaged admission (fence 0) must reach LibrarySwitchAcquire for authoritative refusal"
+        );
+
+        let active = json!({
+            "recording": null,
+            "install": { "fence": 1, "durable": true },
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 }
+        });
+        assert!(library_switch_busy(&active));
+    }
+
+    #[test]
+    fn budget_expiry_while_waiting_for_config_lock_aborts_before_commit() {
+        use broscribe_core::config::CONFIG_LOCK_FILE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let old = Library::open(dir.path().join("lib-a")).unwrap();
+        let new_dir = dir.path().join("lib-b");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        Config::update(&data, |c| {
+            c.library = Some(old.root().to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        let config_lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(data.join(CONFIG_LOCK_FILE))
+            .unwrap();
+        config_lock.try_lock().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let holder = std::thread::spawn(move || {
+            let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(800));
+            config_lock.unlock().unwrap();
+        });
+
+        let gate = SwitchPhaseGate::new();
+        let confirm_gate = gate.clone();
+        let err = switch_library(
+            SwitchRequest {
+                data_dir: &data,
+                old_library: old.root(),
+                expected_saved_library: Some(old.root()),
+                target: &new_dir,
+                timeout: Duration::from_millis(600),
+                coordinate_app: None,
+                phase_gate: Some(gate),
+                confirm_ready_before_commit: Some(Arc::new(move || {
+                    assert!(confirm_gate.try_enter_commit());
+                    let _ = entered_tx.send(());
+                    true
+                })),
+            },
+            SwitchDeps {
+                autostart: &FakeAutostart::default(),
+                agent_instance: &FakeAgentInstanceProbe::default(),
+                process: &FakeProcessProbe::new(1),
+            },
+            &mut || Ok(()),
+            &mut |p| Library::open(p),
+        )
+        .unwrap_err();
+        holder.join().unwrap();
+
+        assert!(
+            !err.config_saved,
+            "must not save config after budget expiry"
+        );
+        assert_eq!(err.kind, SwitchErrorKind::RetryableBusy);
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(old.root().to_path_buf())
+        );
     }
 }

@@ -1219,9 +1219,17 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // 4. Your voice: the Me person.
     let mut self_present = false;
     let mut enrolled_me_id = None;
+    let emails: Vec<String> = a
+        .emails
+        .iter()
+        .map(|e| e.trim())
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
+        .collect();
     let expect = a.expected.as_deref().map(MeExpectation::from_args);
-    let blank_absent_check =
-        name.is_none() && a.emails.is_empty() && expect.is_some_and(|e| e.absent);
+    let blank_absent_check = name.is_none()
+        && emails.is_empty()
+        && expect.is_some_and(|e| e.absent && e.self_id.is_none());
     if blank_absent_check {
         ops::with_index_checked(
             &lib,
@@ -1237,18 +1245,16 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
                 Ok(())
             },
         )?;
-    } else if name.is_some() || !a.emails.is_empty() || expect.is_some() {
+    } else if name.is_some() || !emails.is_empty() || expect.is_some() {
         let (me, created) = ops::with_index_checked(
             &lib,
             || ctx.check_request_cancelled(),
-            |tx, index| {
-                upsert_me_checked(tx, index, name, &a.emails, expect, a.enroll_me.is_some())
-            },
+            |tx, index| upsert_me_checked(tx, index, name, &emails, expect, a.enroll_me.is_some()),
         )?;
         self_present = true;
         enrolled_me_id = Some(me.id.clone());
         config = Config::update(&data_dir, |c| {
-            remember_me(c, name, &a.emails);
+            remember_me(c, name, &emails);
             mark(c, "me");
             Ok(())
         })?
@@ -1286,7 +1292,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             source,
             range,
             name,
-            &a.emails,
+            &emails,
             enrolled_me_id.as_ref(),
             expect,
         )?;

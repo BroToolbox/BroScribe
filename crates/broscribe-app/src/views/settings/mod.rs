@@ -3529,18 +3529,27 @@ impl SettingsView {
         let admission = state.cli().admission();
         // Synchronous pre-commit readiness handshake on the UI thread (run
         // before taking the config lock) so unobserved window-local drafts
-        // (Meeting Notes, People) cannot slip between poll ticks.
+        // (Meeting Notes, People) cannot slip between poll ticks, and commit
+        // entry is claimed atomically in the exact same foreground turn.
         let (ready_req_tx, ready_req_rx) =
             futures::channel::oneshot::channel::<std::sync::mpsc::SyncSender<bool>>();
+        let ready_gate = gate.clone();
         let ready_guard = cx.spawn(async move |this, cx| {
             let Ok(reply_tx) = ready_req_rx.await else {
                 return;
             };
             let ready = this
-                .read_with(cx, |this, cx| {
-                    matches!(this.library_switch, LibrarySwitch::Switching { .. })
+                .update(cx, |this, cx| {
+                    let can_commit = matches!(this.library_switch, LibrarySwitch::Switching { .. })
                         && !this.library_switch_quit_prompt
-                        && !this.library_switch_local_busy(cx)
+                        && !this.library_switch_local_busy(cx);
+                    if can_commit && ready_gate.try_enter_commit() {
+                        cx.notify();
+                        true
+                    } else {
+                        let _ = ready_gate.try_withdraw();
+                        false
+                    }
                 })
                 .unwrap_or(false);
             let _ = reply_tx.send(ready);
@@ -11804,6 +11813,185 @@ mod tests {
         agent_a.join().unwrap();
         if let Some(h) = agent_b_slot.lock().unwrap().take() {
             h.join().unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn library_switch_foreground_reply_claims_commit_and_defers_late_notes_draft(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        use broscribe_core::config::CONFIG_LOCK_FILE;
+        use broscribe_platform::fakes::{FakeAgentInstanceProbe, FakeAutostart, FakeProcessProbe};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, visual) =
+            settings_root_window_with(cx, dir.path(), Config::default(), synthetic_cli(dir.path()));
+        let data = state.read_with(visual, |s, _| s.paths().data_dir.clone());
+        let lib = state.read_with(visual, |s, _| s.library().clone());
+        let old_lib = lib.root().to_path_buf();
+        Config::update(&data, |c| {
+            c.library = Some(old_lib.clone());
+            Ok(())
+        })
+        .unwrap();
+        let meeting = broscribe_core::schema::Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            broscribe_core::schema::Source::Import,
+            broscribe_core::schema::now(),
+        );
+        let meeting_id = meeting.id.clone();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let meeting_win = visual.add_window(|window, cx| {
+            crate::views::meeting::MeetingView::new(state.clone(), meeting_id.clone(), window, cx)
+        });
+        wait_until_cx(visual, "meeting view loaded", |cx| {
+            meeting_win
+                .update(cx, |view, _, _| view.data().is_some())
+                .unwrap()
+        });
+
+        let target = dir.path().join("lib-b");
+        std::fs::create_dir(&target).unwrap();
+
+        // Hold the config lock so the worker pauses immediately after GPUI's
+        // foreground readiness reply and before `Config::update_tracked` writes.
+        let config_lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(data.join(CONFIG_LOCK_FILE))
+            .unwrap();
+        config_lock.try_lock().unwrap();
+
+        let deps_factory: LibrarySwitchDepsFactory = Arc::new(|| OwnedSwitchDeps {
+            autostart: Box::new(FakeAutostart::default()),
+            agent_instance: Box::new(FakeAgentInstanceProbe::default()),
+            process: Box::new(FakeProcessProbe::new(1)),
+            timeout: Duration::from_secs(15),
+        });
+        let restarts = std::rc::Rc::new(Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = visual.update(|_, cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+
+        visual.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::Storage, window, cx);
+                this.library_switch_deps = Some(deps_factory);
+                this.select_library(target.clone(), cx);
+            });
+        });
+
+        // Wait until the foreground readiness reply has atomically claimed commit
+        // while the config lock is STILL held (config.toml not yet rewritten).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            if view.read_with(visual, |this, _| this.library_switch_committing()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for foreground readiness reply to claim commit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(old_lib),
+            "config lock must still hold the write while commit is already claimed"
+        );
+        view.read_with(visual, |this, _| {
+            assert!(this.library_switch_committing());
+            assert!(this.library_switch_blocks_leave());
+        });
+        // Cancel button is already hidden and status copy reflects committing phase.
+        draw_twice(visual);
+        assert!(
+            visual
+                .debug_bounds("settings-library-switch-cancel")
+                .is_none(),
+            "Cancel must disappear immediately once foreground turn claims commit"
+        );
+        visual.update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            let a11y = window.debug_a11y_tree_json().unwrap();
+            assert!(
+                a11y.contains("You can quit when it finishes."),
+                "expected committing status copy once foreground turn claimed commit: {a11y}"
+            );
+        });
+        view.update(visual, |this, cx| {
+            this.cancel_library_switch(cx);
+            assert!(this.library_switch_committing());
+        });
+
+        // Dirty Meeting Notes while commit is in flight, then release the config lock:
+        // commit completes and restart defers in non-cancellable Restarting until draft clears.
+        meeting_win
+            .update(visual, |view, window, cx| {
+                view.set_notes_for_test("Late draft during commit", window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.update(|_, cx| crate::views::meeting::pending_notes(cx).is_some()));
+        config_lock.unlock().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            if view.read_with(visual, |this, _| {
+                this.library_switch == LibrarySwitch::Restarting(target.clone())
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for committed switch to defer restart in Restarting"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(restarts.get(), 0, "must not restart over late Notes draft");
+        assert_eq!(
+            Config::load(&data).unwrap().library,
+            Some(broscribe_platform::plain_verbatim(
+                &target.canonicalize().unwrap()
+            ))
+        );
+        view.update(visual, |this, cx| {
+            this.cancel_library_switch(cx);
+            assert_eq!(
+                this.library_switch,
+                LibrarySwitch::Restarting(target.clone())
+            );
+        });
+
+        // Clearing the Notes draft allows UI restart to proceed cleanly.
+        meeting_win
+            .update(visual, |view, window, cx| {
+                view.set_notes_for_test("", window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(250));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            if restarts.get() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for deferred restart after Notes draft cleared"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
