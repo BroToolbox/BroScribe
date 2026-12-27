@@ -40,12 +40,33 @@ pub struct DictationStarted {
     pub dictation_id: DictationId,
 }
 
+/// Private capture evidence. The meter can be flat both before the first
+/// callback and while a working microphone is quiet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictationInput {
+    /// Time since the first valid block containing a non-zero sample.
+    pub first_signal_age_ms: Option<u64>,
+    /// The pinned input was unavailable, so the system default was opened.
+    pub mic_fallback: bool,
+}
+
+impl DictationInput {
+    /// Estimate from the client's trigger, including any chime. Subtract the
+    /// agent's wait for the next meter tick without comparing process clocks.
+    pub fn first_signal_ms(self, elapsed: Duration) -> Option<u64> {
+        self.first_signal_age_ms
+            .map(|age| (elapsed.as_millis() as u64).saturating_sub(age))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DictationEvent {
     Level {
         dictation_id: DictationId,
         level: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<DictationInput>,
     },
     Partial {
         dictation_id: DictationId,

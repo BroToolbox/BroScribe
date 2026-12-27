@@ -546,8 +546,22 @@ fn popup_says_each_state_and_keeps_the_notch_black_in_both_themes(cx: &mut TestA
     cx.run_until_parked();
     let (_, vcx) = popup(&fakes, false, cx);
     assert_eq!(text(vcx, "dictation-popup-bar"), "Getting the mic ready…");
-    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
-    assert_eq!(text(vcx, "dictation-popup-bar"), "Listening");
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
+    assert_eq!(text(vcx, "dictation-popup-bar"), "Getting the mic ready…");
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id,
+            level: 0.,
+            input: Some(broscribe_ipc::dictation::DictationInput {
+                first_signal_age_ms: Some(0),
+                mic_fallback: true,
+            }),
+        }),
+        vcx,
+    );
+    assert_eq!(text(vcx, "dictation-popup-bar"), "Speak now · default mic");
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Processing {
@@ -564,7 +578,7 @@ fn popup_says_each_state_and_keeps_the_notch_black_in_both_themes(cx: &mut TestA
         }),
         vcx,
     );
-    assert_eq!(text(vcx, "dictation-popup-bar"), "No sound from the mic");
+    assert_eq!(text(vcx, "dictation-popup-bar"), "No text from dictation");
 }
 
 #[gpui::test]
@@ -809,8 +823,21 @@ fn the_tab_says_what_a_dictation_is_doing_and_esc_cancels_a_test(cx: &mut TestAp
     );
     click_id(vcx, "dictation-try");
     assert_eq!(text(vcx, "dictation-live-state"), "Getting the mic ready…");
-    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
-    assert_eq!(text(vcx, "dictation-live-state"), "Listening");
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id,
+            level: 0.,
+            input: Some(broscribe_ipc::dictation::DictationInput {
+                first_signal_age_ms: Some(0),
+                mic_fallback: false,
+            }),
+        }),
+        vcx,
+    );
+    assert!(text(vcx, "dictation-live-state").starts_with("Speak now · First signal"));
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     assert_eq!(fakes.link.session().1, [LinkCommand::Cancel]);
@@ -930,7 +957,17 @@ fn the_meter_and_preview_redraw_the_popup_and_not_the_tab(cx: &mut TestAppContex
     fakes.controller.update(vcx, |ctl, cx| ctl.try_it(cx));
     vcx.run_until_parked();
     let (popup, vcx) = popup(&fakes, false, vcx);
-    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id.clone(),
+            level: 0.,
+            input: None,
+        }),
+        vcx,
+    );
     assert_eq!(text(vcx, "dictation-popup-bar"), "Listening");
     let redraws = [0, 0].map(|n| Rc::new(std::cell::Cell::new(n)));
     let _watch = vcx.update(|_, cx| {
@@ -944,8 +981,9 @@ fn the_meter_and_preview_redraw_the_popup_and_not_the_tab(cx: &mut TestAppContex
         send(
             &fakes,
             LinkEvent::Dictation(DictationEvent::Level {
-                dictation_id: DictationId::generate(),
+                dictation_id: id.clone(),
                 level,
+                input: None,
             }),
             vcx,
         );
@@ -975,14 +1013,16 @@ fn the_popup_keeps_its_notch_look_until_it_moves(cx: &mut TestAppContext) {
     fakes.controller.update(cx, |ctl, cx| ctl.try_it(cx));
     cx.run_until_parked();
     let (view, vcx) = popup(&fakes, true, cx);
-    send(&fakes, LinkEvent::Started(DictationId::generate()), vcx);
+    let id = DictationId::generate();
+    send(&fakes, LinkEvent::Started(id.clone()), vcx);
     // The pointer goes to a display without a notch; the popup stays.
     overlay.notch.set(false);
     send(
         &fakes,
         LinkEvent::Dictation(DictationEvent::Level {
-            dictation_id: DictationId::generate(),
+            dictation_id: id,
             level: 0.5,
+            input: None,
         }),
         vcx,
     );

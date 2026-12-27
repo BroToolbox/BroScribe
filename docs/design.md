@@ -1281,6 +1281,18 @@ sweeps remove abandoned scratch WAVs. `uninstall --remove-data` removes the
 Recents store, its audio, the mute marker, scratch WAVs and recognized
 atomic-write files.
 
+The start chime precedes microphone opening. Its bounded wait ends even if
+playback stalls. The agent opens the input before muting system output and
+attempts to restore output when capture stops, before the completion chime.
+Only the owning connection receives microphone readiness on level events.
+The agent reports a missing pinned device when it opens the default input.
+“Speak now” requires a valid block with at least one nonzero sample in this
+capture. It confirms a signal, which may be background noise. The agent keeps
+audio from the first block, including leading silence. Clients with an older
+agent show a neutral listening state. No blocks, digital silence and empty
+final text after processing have distinct errors. Cancelling discards the session.
+Bluetooth startup and first-word retention on physical devices remain *verify*.
+
 Recognized and finished dictations keep the requested language in
 `source_language`. Recovery from a partial alone leaves it unset. Local
 hesitation removal uses the decoder's decision for each nonempty window.
@@ -1934,7 +1946,12 @@ The agenda reports the selected policy or the configured app default in `policy`
 `broscribe settings dictation-literal [--hold on|off] [--toggle on|off]`
 reports both shortcut preferences and updates only the ones supplied.
 `broscribe dictate start [--ai] [--translate <tag>] [--duration <secs>]`
-captures microphone audio and prints the final text.
+captures microphone audio and prints the final text. If a signal report
+arrives during capture, JSON adds `input.first_signal_ms` and
+`input.mic_fallback`. The desktop measures from the shortcut or test button
+and the CLI from the start request. Each subtracts the age reported by the
+agent to exclude its meter interval. Transport and scheduling can add delay.
+The estimate stays out of Recent, shared status and MCP.
 `broscribe dictate start --literal [--duration <secs>]` prints the recognizer's
 text regardless of desktop preferences. At a terminal, Enter finishes an
 untimed capture. Ctrl+C closes the connection and cancels it. The CLI leaves

@@ -317,6 +317,12 @@ impl SettingsView {
                     }
                 },
             ))
+            .children(
+                controller
+                    .as_ref()
+                    .and_then(|ctl| ctl.read(cx).session())
+                    .map(|s| crate::views::dictation::live_status(s, cx)),
+            )
     }
 
     fn render_shortcut_row(

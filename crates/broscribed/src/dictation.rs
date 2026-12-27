@@ -20,10 +20,10 @@ use broscribe_core::dictation_config::{
 use broscribe_core::schema::now;
 use broscribe_ipc::IpcError;
 use broscribe_ipc::dictation::{
-    DictationEvent, DictationMetrics, DictationMode, DictationRecentsPage, DictationStart,
-    DictationStarted, DictationState, DictationStatus, DictationText, DictationWorkerState,
-    MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT, TRANSFORMS_TIMEOUT, WORKER_TIMEOUT, WorkerFence,
-    WorkerReply, WorkerRequest,
+    DictationEvent, DictationInput, DictationMetrics, DictationMode, DictationRecentsPage,
+    DictationStart, DictationStarted, DictationState, DictationStatus, DictationText,
+    DictationWorkerState, MAX_CAPTURE_SECONDS, RECOGNITION_TIMEOUT, TRANSFORMS_TIMEOUT,
+    WORKER_TIMEOUT, WorkerFence, WorkerReply, WorkerRequest,
 };
 use broscribe_platform::dictation::MuteOutcome;
 use broscribe_platform::process_tree::{ProcessTreeHandle, wait_tree};
@@ -104,6 +104,7 @@ struct Active {
     deadline: Instant,
     recording: bool,
     muted: bool,
+    mic_fallback: bool,
     audio: Arc<Mutex<Audio>>,
     last_level: Instant,
     partial_end: usize,
@@ -115,8 +116,69 @@ struct Active {
 #[derive(Default)]
 struct Audio {
     source_rate: Option<u32>,
+    source_remaining: usize,
+    first_signal: Option<Instant>,
     resampler: broscribe_capture::resample::Resample16k,
-    rate_changed: bool,
+    invalid_input: bool,
+}
+
+impl Audio {
+    fn receive(&mut self, chunk: broscribe_platform::MicChunk, arrived: Instant, limit: Duration) {
+        use broscribe_platform::PcmSink as _;
+        let samples = &chunk.samples_mono_f32;
+        if samples.is_empty() || self.invalid_input {
+            return;
+        }
+        let rate = chunk.sample_rate;
+        if self.source_rate.is_none() {
+            let max_16k = (limit.as_secs_f64()
+                * f64::from(broscribe_capture::resample::TARGET_RATE))
+            .ceil() as usize;
+            self.resampler.set_max_out_samples(max_16k);
+            if !(1..=MAX_SAMPLE_RATE).contains(&rate) || self.resampler.format(rate).is_err() {
+                self.invalid_input = true;
+                return;
+            }
+            self.source_rate = Some(rate);
+            self.source_remaining = (limit.as_secs_f64() * f64::from(rate)).ceil() as usize;
+        }
+        // A callback can straddle the limit. Keep its discarded tail out of
+        // both the signal detector and the resampling filter.
+        if self.source_remaining == 0 {
+            return;
+        }
+        let samples = &samples[..samples.len().min(self.source_remaining)];
+        self.source_remaining -= samples.len();
+        if self.source_rate != Some(rate)
+            || samples.iter().any(|s| !s.is_finite())
+            || self.resampler.samples(samples).is_err()
+        {
+            self.invalid_input = true;
+        } else if self.first_signal.is_none() && samples.iter().any(|&s| s != 0.) {
+            self.first_signal = Some(arrived);
+        }
+    }
+
+    fn input(&self, time: Instant, mic_fallback: bool) -> DictationInput {
+        DictationInput {
+            first_signal_age_ms: self
+                .first_signal
+                .map(|first| time.saturating_duration_since(first).as_millis() as u64),
+            mic_fallback,
+        }
+    }
+
+    fn capture_error(&self) -> Option<&'static str> {
+        if self.invalid_input {
+            Some("dictation_microphone")
+        } else if self.source_rate.is_none() {
+            Some("dictation_no_input")
+        } else if self.first_signal.is_none() {
+            Some("dictation_zero_input")
+        } else {
+            None
+        }
+    }
 }
 
 impl Manager {
@@ -329,32 +391,8 @@ impl Manager {
             .start(
                 mic.as_ref().map(|device| device.id.as_str()),
                 Box::new(move |chunk| {
-                    use broscribe_platform::PcmSink as _;
-                    let mut audio = lock(&sink_audio);
-                    let rate = match audio.source_rate {
-                        Some(rate) => rate,
-                        None => {
-                            if !(1..=MAX_SAMPLE_RATE).contains(&chunk.sample_rate) {
-                                audio.rate_changed = true;
-                                return;
-                            }
-                            let max_16k = (limit.as_secs_f64()
-                                * f64::from(broscribe_capture::resample::TARGET_RATE))
-                            .ceil() as usize;
-                            audio.resampler.set_max_out_samples(max_16k);
-                            if audio.resampler.format(chunk.sample_rate).is_err() {
-                                audio.rate_changed = true;
-                                return;
-                            }
-                            audio.source_rate = Some(chunk.sample_rate);
-                            chunk.sample_rate
-                        }
-                    };
-                    if chunk.sample_rate != rate {
-                        audio.rate_changed = true;
-                        return;
-                    }
-                    let _ = audio.resampler.samples(&chunk.samples_mono_f32);
+                    let arrived = Instant::now();
+                    lock(&sink_audio).receive(chunk, arrived, limit);
                 }),
             )
             .map_err(|error| {
@@ -364,11 +402,11 @@ impl Manager {
                     "Could not start the dictation microphone.",
                 )
             })?;
-        if !(1..=MAX_SAMPLE_RATE).contains(&capture.sample_rate()) || lock(&audio).rate_changed {
+        if !(1..=MAX_SAMPLE_RATE).contains(&capture.sample_rate()) || lock(&audio).invalid_input {
             let _ = capture.stop();
             return Err(IpcError::new(
                 "dictation_microphone",
-                "The dictation microphone rate is unsupported or changed.",
+                "The dictation microphone returned invalid audio or changed its sample rate.",
             ));
         }
         let start = Instant::now();
@@ -383,6 +421,7 @@ impl Manager {
             deadline: start + limit,
             recording: true,
             muted: false,
+            mic_fallback: config.dictation.mic.is_some() && mic.is_none(),
             audio,
             last_level: start,
             partial_end: 0,
@@ -518,8 +557,13 @@ impl Manager {
             let (id, events) = (active.id.clone(), active.events.clone());
             drop(state);
             let capture = lock(&self.capture).take();
-            if self.stop_capture(capture, muted) || lock(&audio).rate_changed {
-                self.end(End::Failed("dictation_microphone"));
+            let error = if self.stop_capture(capture, muted) {
+                Some("dictation_microphone")
+            } else {
+                lock(&audio).capture_error()
+            };
+            if let Some(code) = error {
+                self.end(End::Failed(code));
                 return false;
             }
             let _ = events.try_send(DictationEvent::Processing { dictation_id: id });
@@ -808,7 +852,6 @@ impl Manager {
         let (end, mut active, mut worker) = {
             let mut state = lock(&self.state);
             let active = state.active.take();
-            state.pending_unload = false;
             let end = if active.as_ref().is_some_and(|active| active.meeting_pending) {
                 End::Meeting
             } else {
@@ -824,7 +867,21 @@ impl Manager {
                 }
                 _ => {}
             }
-            (end, active, state.worker.take())
+            // An empty input does not invalidate a warm model or a warmup.
+            // Never orphan a request whose reply needs this session's fence.
+            let worker = if matches!(
+                end,
+                End::Failed("dictation_no_input" | "dictation_zero_input")
+            ) && matches!(
+                state.worker.as_ref().and_then(|w| w.pending.as_ref()),
+                None | Some(Pending::Warmup)
+            ) {
+                state.take_invalidated_worker()
+            } else {
+                state.pending_unload = false;
+                state.worker.take()
+            };
+            (end, active, worker)
         };
         let mut finished = None;
         if matches!(end, End::Meeting | End::Failed(_))
@@ -1051,7 +1108,7 @@ impl Manager {
                 })
         };
         let capture_failed = audio.is_some_and(|audio| {
-            let changed = lock(&audio).rate_changed;
+            let changed = lock(&audio).invalid_input;
             changed
                 || lock(&self.capture)
                     .as_ref()
@@ -1216,10 +1273,7 @@ impl Manager {
 
     fn complete(&self, active: Active, result: DictationText, wav: Option<&Path>) {
         if result.text.trim().is_empty() {
-            lock(&self.state).metrics.cancelled += 1;
-            active.send(DictationEvent::Cancelled {
-                dictation_id: active.id.clone(),
-            });
+            self.report_failure(&active, "dictation_no_speech");
             return;
         }
         match self.save(&active, result, None, wav) {
@@ -1231,25 +1285,28 @@ impl Manager {
                 });
             }
             Err(error) => {
-                let code = error.code();
-                let message = failure_message(code);
-                let mut state = lock(&self.state);
-                state.metrics.failed += 1;
-                state.last_issue = Some(format!("{message} ({code})"));
-                drop(state);
                 // A failed Recents write may already have committed. Never
                 // append the same dictation again with a different result.
-                active.send(DictationEvent::Failed {
-                    dictation_id: active.id.clone(),
-                    code: code.into(),
-                    message: message.into(),
-                });
+                self.report_failure(&active, error.code());
             }
         }
     }
 
+    fn report_failure(&self, active: &Active, code: &'static str) {
+        let message = failure_message(code);
+        let mut state = lock(&self.state);
+        state.metrics.failed += 1;
+        state.last_issue = Some(format!("{message} ({code})"));
+        drop(state);
+        active.send(DictationEvent::Failed {
+            dictation_id: active.id.clone(),
+            code: code.into(),
+            message: message.into(),
+        });
+    }
+
     fn send_audio(&self, time: Instant) -> broscribe_core::Result<()> {
-        let (audio, recording, meter_due, partial_start, send) = {
+        let (audio, recording, meter_due, mic_fallback, partial_start, send) = {
             let state = lock(&self.state);
             let Some(active) = state.active.as_ref() else {
                 return Ok(());
@@ -1258,6 +1315,7 @@ impl Manager {
                 active.audio.clone(),
                 active.recording,
                 active.recording && time.duration_since(active.last_level) >= LEVEL_INTERVAL,
+                active.mic_fallback,
                 active.params.emit_partials.then_some(active.partial_end),
                 !active.final_sent
                     && !active.disconnected
@@ -1276,7 +1334,9 @@ impl Manager {
             let level = meter_due.then(|| {
                 let count = (u64::from(rate) * LEVEL_INTERVAL.as_millis() as u64 / 1000) as usize;
                 let buf = audio.resampler.output();
-                broscribe_platform::capture::levels(&buf[buf.len().saturating_sub(count)..]).1
+                let level =
+                    broscribe_platform::capture::levels(&buf[buf.len().saturating_sub(count)..]).1;
+                (level, audio.input(time, mic_fallback))
             });
             let samples = if !send {
                 None
@@ -1302,12 +1362,13 @@ impl Manager {
         if active.disconnected || active.meeting_pending {
             return Ok(());
         }
-        if let Some(level) = level {
+        if let Some((level, input)) = level {
             active.last_level = time;
             if level.is_finite() {
                 active.send(DictationEvent::Level {
                     dictation_id: active.id.clone(),
                     level: level.clamp(0., 1.),
+                    input: Some(input),
                 });
             }
         }
@@ -1316,17 +1377,18 @@ impl Manager {
         };
         if samples.is_empty() {
             let active = state.active.take().expect("dictation active");
-            state.metrics.cancelled += 1;
             let worker = state.take_invalidated_worker();
             drop(state);
-            active.send(DictationEvent::Cancelled {
-                dictation_id: active.id.clone(),
-            });
+            self.report_failure(&active, "dictation_no_input");
             drop(worker);
             return Ok(());
         }
         if recording {
             active.partial_end += samples.len();
+            // Advance over silent windows without writing a scratch WAV.
+            if samples.iter().all(|&sample| sample == 0.) {
+                return Ok(());
+            }
         }
         let mut worker = worker.take().expect("worker ready");
         let fence = WorkerFence {
@@ -1409,6 +1471,9 @@ fn failure_message(code: &str) -> &'static str {
     match code {
         "model_missing" => "Install the selected dictation ASR model and try again.",
         "dictation_microphone" => "The dictation microphone stopped unexpectedly.",
+        "dictation_no_input" => "The microphone did not send any audio.",
+        "dictation_zero_input" => "The microphone sent only silence. Check whether it is muted.",
+        "dictation_no_speech" => "Audio was received but dictation produced no text.",
         "consent_required" => "The dictation text provider needs current consent.",
         "dictation_worker_timeout" => "Dictation processing timed out.",
         _ => "Dictation processing failed.",
@@ -1855,12 +1920,146 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let (_id, _events) = fixture.start();
+        let (id, mut events) = fixture.start();
         assert_eq!(*lock(&fixture.mic.started), [None]);
+        fixture
+            .manager
+            .send_audio(Instant::now() + LEVEL_INTERVAL)
+            .unwrap();
+        assert!(matches!(events.try_recv().unwrap(), DictationEvent::Level {
+            dictation_id, input: Some(input), ..
+        } if dictation_id == id && input.mic_fallback));
         assert_eq!(fixture.manager.tick(), Duration::from_millis(50));
         fixture.manager.disconnect(OWNER);
         lock(&fixture.manager.state).checked_config = None;
         assert!(fixture.manager.tick() > Duration::from_secs(30));
+    }
+
+    #[test]
+    fn delayed_signal_keeps_the_first_samples_even_if_the_meter_is_quiet_again() {
+        use broscribe_platform::MicChunk;
+        let mut fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let mut mic = FakeMicCapture::new(16_000);
+        mic.chunks = 0;
+        fixture.manager.mic = Arc::new(mic);
+        let (id, mut events) = fixture.start();
+        let audio = lock(&fixture.manager.state)
+            .active
+            .as_ref()
+            .unwrap()
+            .audio
+            .clone();
+        let trigger = Instant::now();
+        let mut meter = |millis| {
+            let elapsed = Duration::from_millis(millis);
+            fixture.manager.send_audio(trigger + elapsed).unwrap();
+            let DictationEvent::Level {
+                level,
+                input: Some(input),
+                ..
+            } = events.try_recv().unwrap()
+            else {
+                panic!("expected private microphone status")
+            };
+            assert_eq!(level, 0.);
+            input.first_signal_ms(elapsed)
+        };
+        let push = |samples, millis| {
+            lock(&audio).receive(
+                MicChunk::new(samples, 16_000),
+                trigger + Duration::from_millis(millis),
+                CAPTURE_LIMIT,
+            )
+        };
+        push(vec![], 50);
+        assert_eq!(meter(100), None);
+        push(vec![0.; 16], 120);
+        assert_eq!(meter(200), None);
+        push(vec![0.25, -0.5], 350);
+        push(vec![0.; 1600], 450);
+        assert_eq!(meter(750), Some(350));
+        fixture.finish(&id);
+        let requests = lock(&fixture.requests);
+        let [WorkerRequest::Finish { wav, .. }] = requests.as_slice() else {
+            panic!("expected the entire capture")
+        };
+        let wav = std::fs::read(wav).unwrap();
+        let marker = 44 + 16 * 4;
+        assert_eq!(
+            &wav[marker..marker + 8],
+            &[0.25_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn signal_past_the_capture_limit_cannot_end_silence() {
+        let mut audio = Audio::default();
+        let mut samples = vec![0.; 4_800];
+        samples.push(0.25);
+        audio.receive(
+            broscribe_platform::MicChunk::new(samples, 48_000),
+            Instant::now(),
+            Duration::from_millis(100),
+        );
+        assert_eq!(audio.capture_error(), Some("dictation_zero_input"));
+        audio.resampler.flush();
+        assert_eq!(audio.resampler.output(), &[0.; 1_600]);
+    }
+
+    #[test]
+    fn no_blocks_zero_samples_and_empty_recognition_are_not_cancellation() {
+        for (chunks, amplitude, expected) in [
+            (0, 0., "dictation_no_input"),
+            (40, 0., "dictation_zero_input"),
+            (1, 0.1, "dictation_no_speech"),
+        ] {
+            let mut fixture = Fixture::new(true, CAPTURE_LIMIT);
+            let mut mic = FakeMicCapture::new(16_000);
+            mic.chunks = chunks;
+            mic.amplitude = amplitude;
+            fixture.manager.mic = Arc::new(mic);
+            let before_start = Instant::now();
+            let (id, mut events) = fixture.start();
+            lock(&fixture.manager.state)
+                .active
+                .as_mut()
+                .unwrap()
+                .params
+                .emit_partials = true;
+            fixture.manager.send_audio(before_start).unwrap();
+            assert!(lock(&fixture.requests).is_empty());
+            let processing = fixture.manager.finish(OWNER, &id).unwrap();
+            assert!(!fixture.muter.muted());
+            assert_eq!(processing, amplitude > 0.);
+            if processing {
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(DictationEvent::Processing { .. })
+                ));
+                fixture.manager.tick();
+                fixture
+                    .replies
+                    .send(WorkerReply::Finished {
+                        fence: fixture.fence(),
+                        result: DictationText {
+                            text: " ".into(),
+                            original_text: None,
+                            source_language: None,
+                            target_language: None,
+                            ai_rewritten: false,
+                        },
+                    })
+                    .unwrap();
+                fixture.manager.tick();
+            }
+            assert!(
+                matches!(events.try_recv(), Ok(DictationEvent::Failed { code, .. }) if code == expected)
+            );
+            let metrics = fixture.manager.status().metrics;
+            assert_eq!((metrics.failed, metrics.cancelled), (1, 0));
+            assert!(lock(&fixture.manager.state).worker.is_some());
+            assert!(fixture.manager.store.list().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1891,7 +2090,7 @@ mod tests {
             .last_level = Instant::now() - LEVEL_INTERVAL;
         fixture.manager.tick();
         assert!(
-            matches!(rec.try_recv().unwrap(), DictationEvent::Level { dictation_id, level } if dictation_id == id && level > 0.0)
+            matches!(rec.try_recv().unwrap(), DictationEvent::Level { dictation_id, level, input: Some(input) } if dictation_id == id && level > 0.0 && input.first_signal_age_ms.is_some() && !input.mic_fallback)
         );
         fixture.manager.disconnect(OTHER);
         assert!(fixture.muter.muted());

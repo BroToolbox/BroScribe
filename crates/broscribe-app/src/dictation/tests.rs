@@ -169,7 +169,20 @@ fn a_shortcut_dictation_captures_the_target_first_and_pastes_with_the_settings(
     assert!(start.emit_partials);
     assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
 
-    started(&fakes, cx);
+    let id = started(&fakes, cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id,
+            level: 0.,
+            input: Some(broscribe_ipc::dictation::DictationInput {
+                first_signal_age_ms: Some(0),
+                mic_fallback: false,
+            }),
+        }),
+        cx,
+    );
     assert_eq!(phase(&fakes, cx), Some(Phase::Listening));
     assert_eq!(
         fakes.monitor.calls().last(),
@@ -576,7 +589,7 @@ fn failures_say_what_happened_and_keep_text_in_recent(cx: &mut TestAppContext) {
             LinkEvent::Dictation(DictationEvent::Cancelled {
                 dictation_id: DictationId::generate(),
             }),
-            Failure::NoSound,
+            Failure::NoSpeech,
         ),
         (
             LinkEvent::Dictation(DictationEvent::Preempted {
@@ -698,6 +711,38 @@ fn a_quick_tap_before_the_microphone_opens_writes_nothing(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn mic_readiness_is_bound_to_the_open_session_and_stops_at_release(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, fakes) = setup(cx, dir.path(), quiet);
+    let evidence = |id, age| {
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id,
+            level: 0.9,
+            input: Some(broscribe_ipc::dictation::DictationInput {
+                mic_fallback: true,
+                first_signal_age_ms: age,
+            }),
+        })
+    };
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    cx.run_until_parked();
+    let stale = started(&fakes, cx);
+    let old = fakes.link.session().0;
+    fakes.monitor.emit(HotkeyAction::Cancel);
+    fakes.monitor.emit(HotkeyAction::HoldDown);
+    cx.run_until_parked();
+    let id = started(&fakes, cx);
+    old.unbounded_send(evidence(id.clone(), Some(0))).unwrap();
+    send(&fakes, evidence(stale, Some(0)), cx);
+    send(&fakes, evidence(id.clone(), None), cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Arming));
+    fakes.monitor.emit(HotkeyAction::HoldUp);
+    send(&fakes, evidence(id, Some(10)), cx);
+    assert_eq!(phase(&fakes, cx), Some(Phase::Writing));
+    assert_eq!(commands(&fakes), [LinkCommand::Finish]);
+}
+
+#[gpui::test]
 fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
     assert_eq!(quantize(0.0), 0);
     assert_eq!(quantize(0.01), 0);
@@ -707,7 +752,16 @@ fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
     let (_, fakes) = setup(cx, dir.path(), quiet);
     fakes.monitor.emit(HotkeyAction::Toggle);
     cx.run_until_parked();
-    started(&fakes, cx);
+    let id = started(&fakes, cx);
+    send(
+        &fakes,
+        LinkEvent::Dictation(DictationEvent::Level {
+            dictation_id: id.clone(),
+            level: 0.,
+            input: None,
+        }),
+        cx,
+    );
     let notified = std::rc::Rc::new(std::cell::Cell::new(0));
     let _watch = cx.update(|cx| {
         let notified = notified.clone();
@@ -719,8 +773,9 @@ fn levels_repaint_only_when_their_step_changes(cx: &mut TestAppContext) {
         send(
             &fakes,
             LinkEvent::Dictation(DictationEvent::Level {
-                dictation_id: DictationId::generate(),
+                dictation_id: id.clone(),
                 level,
+                input: None,
             }),
             cx,
         );

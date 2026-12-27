@@ -182,7 +182,7 @@ pub(crate) fn content_size(
     has_text: bool,
 ) -> Size<Pixels> {
     let Some(session) = session else {
-        return size(px(300.), px(44.));
+        return size(px(360.), px(44.));
     };
     if session.languages_open {
         return size(px(360.), px(356.));
@@ -191,7 +191,7 @@ pub(crate) fn content_size(
         Phase::Done(Done::Pasted | Done::Saved) => size(px(220.), px(44.)),
         Phase::Done(_) | Phase::Failed(_) => size(px(360.), px(44.)),
         _ if mode == DictationPopupMode::WithText && has_text => size(px(400.), px(112.)),
-        _ => size(px(300.), px(44.)),
+        _ => size(px(360.), px(44.)),
     }
 }
 
@@ -741,6 +741,7 @@ pub(crate) fn level_bars(level: u8, palette: Palette) -> gpui::Div {
     let scale = f32::from(level.min(LEVEL_STEPS)) / f32::from(LEVEL_STEPS);
     div()
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(2.))
         .h(rems(1.))
@@ -766,6 +767,8 @@ pub(crate) fn done_key(done: Done) -> Key {
 pub(crate) fn failure_key(failure: Failure) -> Key {
     match failure {
         Failure::NoSound => Key::DictationPopupNoSound,
+        Failure::NoInput => Key::DictationPopupNoInput,
+        Failure::NoSpeech => Key::DictationPopupNoSpeech,
         Failure::Microphone => Key::DictationPopupMicrophone,
         Failure::Agent => Key::DictationPopupAgent,
         Failure::ShortcutInterrupted => Key::DictationShortcutInterrupted,
@@ -775,6 +778,16 @@ pub(crate) fn failure_key(failure: Failure) -> Key {
         Failure::Delivery => Key::DictationDeliveryFailed,
         Failure::KeptInRecent => Key::DictationPopupKept,
         Failure::Failed => Key::DictationPopupFailed,
+    }
+}
+
+pub(crate) fn input_key(session: &Session) -> Key {
+    match (session.phase, session.mic_fallback) {
+        (Phase::Arming, true) => Key::DictationPopupPreparingDefault,
+        (Phase::Arming, false) => Key::DictationPopupArming,
+        (_, true) if session.first_signal_ms.is_some() => Key::DictationPopupReadyDefault,
+        _ if session.first_signal_ms.is_some() => Key::DictationPopupReady,
+        _ => Key::DictationPopupListening,
     }
 }
 
@@ -877,14 +890,28 @@ impl Render for DictationPopup {
             )
         };
         let (signal, label): (gpui::AnyElement, SharedString) = match phase {
-            Phase::Arming => (
-                level_bars(0, palette).into_any_element(),
-                i18n::t_in(locale, Key::DictationPopupArming).into(),
-            ),
-            Phase::Listening => (
-                level_bars(session.level, palette).into_any_element(),
-                i18n::t_in(locale, Key::DictationPopupListening).into(),
-            ),
+            Phase::Arming | Phase::Listening => {
+                let words = i18n::t_in(locale, input_key(session));
+                (
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_role(TextRole::Caption)
+                                .child(words),
+                        )
+                        .when(phase == Phase::Listening, |el| {
+                            el.child(level_bars(session.level, palette))
+                        })
+                        .into_any_element(),
+                    words.into(),
+                )
+            }
             Phase::Writing => {
                 let words = i18n::t_in(locale, Key::DictationPopupWriting);
                 (
