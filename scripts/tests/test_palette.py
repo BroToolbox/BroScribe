@@ -11,7 +11,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from support import REPO
 
@@ -29,6 +31,20 @@ class PaletteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.palette = load_palette()
+
+    def test_write_needs_one_complete_scales_block(self):
+        palette = load_palette()
+        with tempfile.TemporaryDirectory() as tmp:
+            palette.CSS = Path(tmp) / "color.css"
+            block = palette.scales_css()
+            for css in (block.replace("/* scales:end */", ""), block + block):
+                palette.CSS.write_text(css, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "exactly one"):
+                    palette.write()
+                self.assertEqual(palette.CSS.read_text(encoding="utf-8"), css)
+            palette.CSS.write_text(block, encoding="utf-8")
+            palette.write()
+            self.assertEqual(palette.CSS.read_text(encoding="utf-8"), block)
 
     def test_the_app_files_match_color_css(self):
         for path, text in self.palette.generated().items():

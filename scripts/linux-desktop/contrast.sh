@@ -11,6 +11,8 @@ read_portal() {
 snap() {
   import -window "$window" "$1"
 }
+original_contrast="$(gsettings get org.gnome.desktop.a11y.interface high-contrast)"
+trap 'gsettings set org.gnome.desktop.a11y.interface high-contrast "$original_contrast"' EXIT
 gsettings set org.gnome.desktop.interface color-scheme "prefer-$appearance"
 gsettings set org.gnome.desktop.a11y.interface high-contrast false
 sleep 5.3
@@ -33,4 +35,3 @@ for _ in {1..30}; do
 done
 "$changed"
 top -b -p "$pid" -d 1 -n 12
-gsettings set org.gnome.desktop.a11y.interface high-contrast false

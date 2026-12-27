@@ -32,6 +32,45 @@ spec.loader.exec_module(shots)
 
 
 class AccessibilityLookupTests(unittest.TestCase):
+    def test_click_never_replays_when_the_target_disappears(self):
+        class GLibError(Exception):
+            pass
+
+        node = mock.MagicMock()
+        node.get_process_id.return_value = 42
+        node.getRoleName.return_value = "button"
+        node.name, node.description = "Expand view", ""
+        node.getState().contains.return_value = False
+        node.getAttributes.return_value = []
+        actions = node.queryAction.return_value
+        actions.nActions = 1
+        actions.getName.return_value = "click"
+        registry = mock.Mock()
+        registry.getDesktop.return_value = [node]
+        modules = {
+            "pyatspi": SimpleNamespace(Registry=registry, STATE_FOCUSED=1),
+            "gi.repository": SimpleNamespace(GLib=SimpleNamespace(Error=GLibError)),
+        }
+        script = str(HARNESS / "a11y.py")
+        for delivered in (True, False):
+            def activate(index):
+                node.getRoleName.side_effect = GLibError("Unknown object")
+                if not delivered:
+                    raise GLibError("The application no longer exists")
+                return True
+
+            node.getRoleName.side_effect = None
+            actions.doAction.side_effect = activate
+            registry.reset_mock()
+            actions.doAction.reset_mock()
+            with (self.subTest(delivered=delivered), mock.patch.dict(sys.modules, modules),
+                  mock.patch.object(sys, "argv", [script, "42", "click", node.name, "--timeout", "0.2"]),
+                  mock.patch("builtins.print"), self.assertRaises(SystemExit) as result):
+                runpy.run_path(script, run_name="__main__")
+            self.assertEqual(result.exception.code == 0, delivered)
+            actions.doAction.assert_called_once_with(0)
+            registry.getDesktop.assert_called_once_with(0)
+
     def test_find_refreshes_the_tree_when_a_node_disappears(self):
         class GLibError(Exception):
             pass
@@ -493,6 +532,38 @@ class Workflow(unittest.TestCase):
             self.assertIn(f"BROSCRIBE_LINUX_{name}\n", self.jobs["capture"])
         for job in ("comment", "publish"):
             self.assertNotIn("actions/cache", self.jobs[job])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires POSIX modes and bash")
+    def test_private_desktop_mount_and_separate_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in (("docker", 'printf "%s\\n" "$@"'), ("timeout", "exit 17")):
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BROSCRIBE_LINUX_")}
+            env.update(PATH=f"{tmp}{os.pathsep}{env['PATH']}", BROSCRIBE_XFCE_EVIDENCE=tmp,
+                       BROSCRIBE_SHOT_COMMIT=COMMIT, TMPDIR=tmp)
+
+            def run(name, *args):
+                return subprocess.run(["bash", str(HARNESS / name), *args], env=env, capture_output=True, text=True)
+
+            desktop = run("run.sh")
+            self.assertEqual(desktop.returncode, 0, desktop.stderr)
+            volume = next(line for line in desktop.stdout.splitlines() if line.endswith(":/evidence"))
+            mount = Path(volume.removesuffix(":/evidence"))
+            self.assertTrue(mount.resolve().is_relative_to(root.resolve()))
+            self.assertEqual(mount.parent.stat().st_mode & 0o077, 0)
+            self.assertEqual(mount.stat().st_mode & 0o007, 0o007)
+
+            # Fail capture before copying any images. Its logs should still be collected.
+            out = root / "shots"
+            capture = run("screenshots.sh", f"{out}/")
+            self.assertEqual(capture.returncode, 17, capture.stderr)
+            self.assertTrue((root / "shots.diagnostics/session.log").exists())
+            self.assertFalse(out.exists())
+            nested = run("screenshots.sh", out, out / "logs")
+            self.assertIn("diagnostics must be outside", nested.stderr)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash is required")
     def test_build_uses_the_given_folders_and_skips_the_speech_helper_when_seeded(self):

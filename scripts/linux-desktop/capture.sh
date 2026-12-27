@@ -167,14 +167,19 @@ wait_meeting_summary() {
 # A named, visible window without _NET_WM_PID cannot be attributed, so it
 # fails too.
 assert_only_app_windows() {
-  local window pid
-  for window in $(xdotool search --onlyvisible --name '.' 2>/dev/null); do
+  local windows window pid found_app=false
+  windows="$(xdotool search --onlyvisible --name '.')" || fail "could not enumerate visible windows"
+  for window in $windows; do
     pid="$(xdotool getwindowpid "$window" 2>/dev/null || :)"
     [[ -n "$pid" ]] || fail "window $window ($(xdotool getwindowname "$window" 2>/dev/null || :)) has no _NET_WM_PID"
-    [[ "$pid" == "$app_pid" ]] && continue
+    if [[ "$pid" == "$app_pid" ]]; then
+      found_app=true
+      continue
+    fi
     [[ "$(ps -o comm= -p "$pid")" == xfwm4 ]] && continue
     fail "unexpected window $window ($(xdotool getwindowname "$window")) from $(ps -o comm= -p "$pid")"
   done
+  "$found_app" || fail "no visible window for broscribe-app ($app_pid)"
 }
 
 # No loading, offline or error state, and no "no tray icons" banner (or any
