@@ -645,17 +645,22 @@ DESKTOP_TARGETS = {
 ENVELOPE_ASSET = "broscribe-update.json"
 
 
-def _resolve_release_version(tag: str, channel: str, version: str | None) -> str:
+def _resolve_release_version(tag: str, channel: str, version: str | None, *, assets: bool = False) -> str:
     if channel == "stable":
         if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
+            if assets:
+                raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
             raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
         if version is not None and version != tag[1:]:
-            raise MetadataError(f"expected version {version} disagrees with release tag {tag}")
+            label = "version" if assets else "expected version"
+            raise MetadataError(f"{label} {version} disagrees with release tag {tag}")
         return tag[1:]
     if channel == "nightly":
         if tag != "nightly":
             raise MetadataError("nightly packages require --tag nightly")
         if version is None or not RELEASE_VERSION.fullmatch(version):
+            if assets:
+                raise MetadataError("a nightly release requires --version MAJOR.MINOR.PATCH")
             raise MetadataError("nightly packages require --expected-version MAJOR.MINOR.PATCH")
         return version
     raise MetadataError("--packages supports only the stable and nightly channels")
@@ -670,16 +675,8 @@ def release_layout(tag: str, assets: list[str], envelope: bool | None = None, *,
     (`macos-arm64-adhoc`) never a disk image. All share one build, and nothing
     else is allowed except `broscribe-update.json` (required when `envelope`
     is True, refused when False, optional when None)."""
-    if tag == "nightly":
-        if version is None or not RELEASE_VERSION.fullmatch(version):
-            raise MetadataError("a nightly release requires --version MAJOR.MINOR.PATCH")
-        release_ver = version
-    else:
-        if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
-            raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
-        if version is not None and version != tag[1:]:
-            raise MetadataError(f"version {version} disagrees with release tag {tag}")
-        release_ver = tag[1:]
+    channel = "nightly" if tag == "nightly" else "stable"
+    release_ver = _resolve_release_version(tag, channel, version, assets=True)
     if len(set(assets)) != len(assets):
         raise MetadataError("release contains duplicate asset names")
     names = set(assets)
@@ -758,6 +755,19 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool, *, version: 
     return names
 
 
+def check_expected_identity(record: dict, expected_commit: str | None, expected_build: int | None,
+                            expected_cargo_lock_sha256: str | None) -> None:
+    if expected_commit is not None:
+        git = record.get("git")
+        commit = git.get("commit") if isinstance(git, dict) else None
+        if commit != expected_commit:
+            raise MetadataError(f"release provenance is for commit {commit}, expected {expected_commit}")
+    if expected_build is not None and record["build"] != expected_build:
+        raise MetadataError(f"release provenance is for build {record['build']}, expected {expected_build}")
+    if expected_cargo_lock_sha256 is not None and record.get("cargo_lock_sha256") != expected_cargo_lock_sha256:
+        raise MetadataError("release provenance disagrees with the checked-out Cargo.lock SHA-256")
+
+
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
                       allow_legacy_layout: bool = False, release_notes: str | None = None,
                       release_notes_i18n: dict[str, dict] | None = None,
@@ -787,8 +797,8 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
         if (record.get("schema"), record.get("product"), record.get("version"), record.get("target")) != (
                 1, "BroScribe", release_ver, target) or type(build) is not int or build <= 0:
             raise MetadataError(f"{artifact.name} provenance disagrees with the release identity")
-        git = record.get("git", {})
-        if git.get("dirty") is not False or not is_hex(git.get("commit"), 40):
+        git = record.get("git")
+        if not isinstance(git, dict) or git.get("dirty") is not False or not is_hex(git.get("commit"), 40):
             raise MetadataError(f"{artifact.name} does not identify a clean release commit")
         records.append(record)
         adhoc = mac and folder.name == "macos-arm64-adhoc"
@@ -835,9 +845,12 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                     or not is_hex(disk_image.get("sha256"), 64)
                     or sha256_file(dmg) != disk_image["sha256"]):
                 raise MetadataError(f"{dmg.name} disagrees with provenance disk_image")
-            if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
+            signing = record.get("signing")
+            if not isinstance(signing, dict):
+                raise MetadataError(f"{artifact.name} provenance is missing signing metadata")
+            if signing.get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
-            dmg_meta_problems = disk_image_problems(disk_image, record.get("signing"), MACOS_TEAM)
+            dmg_meta_problems = disk_image_problems(disk_image, signing, MACOS_TEAM)
             if dmg_meta_problems:
                 raise MetadataError("; ".join(dmg_meta_problems))
             artifacts.append(macos_update_artifact(artifact, record, url))
@@ -862,12 +875,7 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
     identity = lambda record: (record["build"], record["git"]["commit"], record["cargo_lock_sha256"])
     if any(identity(record) != identity(first) for record in records[1:]):
         raise MetadataError("verified packages are from different builds, commits or lockfiles")
-    if expected_commit is not None and first["git"]["commit"] != expected_commit:
-        raise MetadataError(f"verified packages are for commit {first['git']['commit']}, expected {expected_commit}")
-    if expected_build is not None and first["build"] != expected_build:
-        raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
-    if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
-        raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
+    check_expected_identity(first, expected_commit, expected_build, expected_cargo_lock_sha256)
     return manifest_document(first, artifacts, channel, expires_days, now,
                              release_notes=release_notes, release_notes_i18n=release_notes_i18n)
 
@@ -886,6 +894,9 @@ def write_manifest(args) -> None:
         if notes is None:
             notes = english_notes
     expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
+    expected_commit = getattr(args, "expected_commit", None)
+    expected_build = getattr(args, "expected_build", None)
+    expected_version = getattr(args, "expected_version", None)
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel not in ("stable", "nightly"):
             raise MetadataError("--packages requires --tag and the stable or nightly channel")
@@ -893,11 +904,11 @@ def write_manifest(args) -> None:
             args.packages, args.tag, now, args.expires_days,
             release_notes=notes,
             release_notes_i18n=notes_i18n,
-            expected_commit=getattr(args, "expected_commit", None),
-            expected_build=getattr(args, "expected_build", None),
+            expected_commit=expected_commit,
+            expected_build=expected_build,
             expected_cargo_lock_sha256=expected_lock,
             channel=args.channel,
-            expected_version=getattr(args, "expected_version", None),
+            expected_version=expected_version,
         )
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
@@ -905,6 +916,9 @@ def write_manifest(args) -> None:
         record = json.loads(args.provenance.read_text(encoding="utf-8"))
         manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
                                     release_notes=notes, release_notes_i18n=notes_i18n)
+        if expected_version is not None and record["version"] != expected_version:
+            raise MetadataError(f"release provenance is for version {record['version']}, expected {expected_version}")
+        check_expected_identity(record, expected_commit, expected_build, expected_lock)
     args.out.write_bytes(json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
 
 

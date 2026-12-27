@@ -21,18 +21,10 @@ use crate::dictation_policy::{
 use super::x11::{self, Keyboard, error};
 use super::{poll, unsupported};
 
+#[derive(Default)]
 pub struct LinuxDictationOutput {
     x11: Mutex<Option<SelectionWorker>>,
     wayland: Mutex<Option<super::wayland::Clipboard>>,
-}
-
-impl Default for LinuxDictationOutput {
-    fn default() -> Self {
-        Self {
-            x11: Mutex::new(None),
-            wayland: Mutex::new(None),
-        }
-    }
 }
 
 static DELIVERY_GENERATION: DeliveryGeneration = DeliveryGeneration::new();
@@ -312,6 +304,19 @@ struct Transfer {
     enter: Option<(TargetApp, u64)>,
 }
 
+impl Transfer {
+    fn private(bytes: Vec<u8>, previous: Option<Vec<u8>>) -> Self {
+        Self {
+            bytes,
+            previous,
+            secret: true,
+            target_pid: None,
+            timing: TransferTiming::default(),
+            enter: None,
+        }
+    }
+}
+
 struct Selection {
     conn: RustConnection,
     root: u32,
@@ -320,27 +325,32 @@ struct Selection {
     current: Option<Transfer>,
 }
 
+fn input_window(conn: &RustConnection, root: u32) -> Result<u32> {
+    let window = conn.generate_id().map_err(error)?;
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        xproto::WindowClass::INPUT_ONLY,
+        0,
+        &xproto::CreateWindowAux::new(),
+    )
+    .map_err(error)?
+    .check()
+    .map_err(error)?;
+    Ok(window)
+}
+
 impl Selection {
     fn new() -> Result<Self> {
         let (conn, root) = x11::connect()?;
         let at = Atoms::new(&conn).map_err(error)?.reply().map_err(error)?;
-        let owner = conn.generate_id().map_err(error)?;
-        conn.create_window(
-            0,
-            owner,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            xproto::WindowClass::INPUT_ONLY,
-            0,
-            &xproto::CreateWindowAux::new(),
-        )
-        .map_err(error)?
-        .check()
-        .map_err(error)?;
+        let owner = input_window(&conn, root)?;
         Ok(Self {
             conn,
             root,
@@ -375,24 +385,7 @@ impl Selection {
         }
         // Use a fresh requestor so a late reply after timeout cannot satisfy a
         // later GetSelection conversion. X11 INCR snapshots are refused.
-        let window = self.conn.generate_id().map_err(error)?;
-        self.conn
-            .create_window(
-                0,
-                window,
-                self.root,
-                0,
-                0,
-                1,
-                1,
-                0,
-                xproto::WindowClass::INPUT_ONLY,
-                0,
-                &xproto::CreateWindowAux::new(),
-            )
-            .map_err(error)?
-            .check()
-            .map_err(error)?;
+        let window = input_window(&self.conn, self.root)?;
         let result = self.read_utf8(window);
         if let Ok(cookie) = self.conn.destroy_window(window) {
             cookie.ignore_error();
@@ -600,16 +593,9 @@ impl Selection {
             return Err(unsupported("X11 dictation delivery was superseded"));
         }
         self.claim(previous_owner, self.owner)?;
-        self.current = Some(Transfer {
-            bytes: text,
-            previous,
-            // The worker only serves requests after delivery resolves. Keep the
-            // claimed payload private until a copy fallback is committed.
-            secret: true,
-            target_pid: None,
-            timing: TransferTiming::default(),
-            enter: None,
-        });
+        // The worker only serves requests after delivery resolves. Keep the
+        // claimed payload private until a copy fallback is committed.
+        self.current = Some(Transfer::private(text, previous));
 
         let resolved = (|| {
             let state = self.focus_state(pinned.as_ref(), reason)?;
@@ -814,14 +800,7 @@ impl Selection {
         let old = self.current.take().and_then(|transfer| transfer.previous);
         if self.owner()? == self.owner {
             if let Some(bytes) = old {
-                self.current = Some(Transfer {
-                    bytes,
-                    previous: None,
-                    secret: true,
-                    target_pid: None,
-                    timing: TransferTiming::default(),
-                    enter: None,
-                });
+                self.current = Some(Transfer::private(bytes, None));
             } else {
                 self.claim(self.owner, x11rb::NONE)?;
             }

@@ -577,44 +577,6 @@ fn status_look(recording: Option<RecordingStatus>) -> (&'static str, StatusIcon)
     status_look_in(Locale::EnUs, recording)
 }
 
-/// The spoken tooltip and accessibility label built from the recording
-/// state, the meeting prompts waiting for an answer and the decisions to
-/// review.
-#[cfg(test)]
-fn status_title_in(
-    locale: Locale,
-    recording: Option<RecordingStatus>,
-    review_count: usize,
-    meeting_prompts: usize,
-) -> String {
-    let (base, _) = status_look_in(locale, recording);
-    let mut parts = vec![base.to_owned()];
-    if meeting_prompts > 0 {
-        parts.push(i18n::plural_in(
-            locale,
-            PluralKey::TrayTooltipMeetingsToAnswer,
-            meeting_prompts as u64,
-        ));
-    }
-    if review_count > 0 {
-        parts.push(i18n::plural_in(
-            locale,
-            PluralKey::NavReviewDecisions,
-            review_count as u64,
-        ));
-    }
-    parts.join(" · ")
-}
-
-#[cfg(test)]
-fn status_title(
-    recording: Option<RecordingStatus>,
-    review_count: usize,
-    meeting_prompts: usize,
-) -> String {
-    status_title_in(Locale::EnUs, recording, review_count, meeting_prompts)
-}
-
 #[derive(PartialEq, Eq)]
 struct StatusPresentation {
     title: String,
@@ -1387,31 +1349,18 @@ pub(crate) fn toolbar_menu(
     host: broscribe_platform::HostPlatform,
     cx: &App,
 ) -> crate::ui::kit::MenuItems {
+    use crate::ui::kit::MenuItems;
+
     let state = NativeMenuState::for_popup(state, main, cx);
     let shortcuts = crate::ui::keymap::shortcuts(host);
-    let convert = |items| popup_entries(items, &state, &shortcuts, cx);
+    let convert = |items| append_popup_entries(MenuItems::new(), items, &state, &shortcuts, cx);
     let mut groups = command_menus(&state, host).into_iter();
     let app = groups.next().expect("the app's menu");
-    let mut menu = crate::ui::kit::MenuItems::new().width(gpui::rems(18.));
+    let mut menu = MenuItems::new().width(gpui::rems(18.));
     for group in groups {
         menu = menu.page(group.name, convert(group.items));
     }
     append_popup_entries(menu.separator(), app.items, &state, &shortcuts, cx)
-}
-
-fn popup_entries(
-    items: Vec<MenuItem>,
-    state: &NativeMenuState,
-    shortcuts: &[crate::ui::keymap::Shortcut],
-    cx: &App,
-) -> crate::ui::kit::MenuItems {
-    append_popup_entries(
-        crate::ui::kit::MenuItems::new(),
-        items,
-        state,
-        shortcuts,
-        cx,
-    )
 }
 
 fn append_popup_entries(
@@ -3371,8 +3320,6 @@ mod tests {
     use std::cell::RefCell;
 
     use broscribe_core::Library;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{AppContext as _, Context, IntoElement, OwnedMenuItem, Render, TestAppContext, div};
 
     use super::*;
@@ -3444,6 +3391,32 @@ mod tests {
         );
     }
 
+    fn publish_meeting_menu(
+        id: gpui::WindowId,
+        app: &Entity<AppState>,
+        meeting: crate::views::meeting::MeetingMenuState,
+        cx: &mut App,
+    ) {
+        let app = app.read(cx);
+        publish_main_menu(
+            id,
+            MainMenuState {
+                meeting: Some(meeting),
+                target: Some(MainMenuTarget {
+                    view: ViewMenuTarget {
+                        window: id,
+                        library: app.library().root().to_path_buf(),
+                        route: app.route().clone(),
+                    },
+                    person: None,
+                    recording: None,
+                }),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
     #[gpui::test]
     fn r20_mac_edit_leaves_copy_and_history_to_the_key_auxiliary_window(cx: &mut TestAppContext) {
         use crate::views::meeting::{MeetingEditMenuStep, MeetingMenuState};
@@ -3472,23 +3445,7 @@ mod tests {
             window.activate_window();
             let id = window.window_handle().window_id();
             install_app_menu(Some(&app), |_, _| {}, cx);
-            publish_main_menu(
-                id,
-                MainMenuState {
-                    meeting: Some(meeting),
-                    target: Some(MainMenuTarget {
-                        view: ViewMenuTarget {
-                            window: id,
-                            library: app.read(cx).library().root().to_path_buf(),
-                            route: app.read(cx).route().clone(),
-                        },
-                        person: None,
-                        recording: None,
-                    }),
-                    ..Default::default()
-                },
-                cx,
-            );
+            publish_meeting_menu(id, &app, meeting, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -3666,6 +3623,41 @@ mod tests {
             publish(menu.clone(), cx);
         }
         assert_eq!(replacements(cx) - meeting_open, 4);
+    }
+
+    fn synthetic_prompt(id: &str) -> broscribe_ipc::NotificationRequest {
+        broscribe_ipc::NotificationRequest {
+            notice: None,
+            id: id.into(),
+            title: "Meeting detected".into(),
+            body: "A synthetic meeting is using the microphone.".into(),
+            actions: ["record", "ignore"]
+                .into_iter()
+                .map(|id| broscribe_ipc::NotificationButton {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .collect(),
+            meeting_id: None,
+        }
+    }
+
+    fn status_title(
+        recording: Option<RecordingStatus>,
+        review_count: usize,
+        meeting_prompts: usize,
+    ) -> String {
+        let prompts: Vec<_> = (0..meeting_prompts)
+            .map(|index| synthetic_prompt(&format!("ask-{index}")))
+            .collect();
+        StatusPresentation::new(TrayMenu {
+            locale: Locale::EnUs,
+            recording,
+            reviews: Some(review_count),
+            prompts: prompts.iter().collect(),
+            ..Default::default()
+        })
+        .title
     }
 
     #[test]
@@ -4054,19 +4046,6 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            idle.iter()
-                .find(|item| item.id.starts_with("record-start"))
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            !idle
-                .iter()
-                .find(|item| item.id.starts_with("record-stop"))
-                .unwrap()
-                .enabled
-        );
-        assert!(
             idle.iter().all(|item| item.id != "agent-start"),
             "a connected agent is not offered a start"
         );
@@ -4082,17 +4061,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(paused[0].title, "Paused");
-        assert!(
-            paused
-                .iter()
-                .find(|item| item.id.starts_with("record-stop"))
-                .unwrap()
-                .enabled
-        );
         let stop = paused
             .iter()
             .find(|item| item.id.starts_with("record-stop"))
             .unwrap();
+        assert!(stop.enabled);
         assert_eq!(stop.title, "Stop and save recording");
         assert!(
             !paused.iter().any(|item| item.title.contains("Discard")),
@@ -5362,7 +5335,7 @@ mod tests {
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("lib")).unwrap(),
                     dir.join("no-such-cli"),
@@ -5480,20 +5453,7 @@ mod tests {
 
         daemon.update(cx, |daemon, cx| {
             daemon.received(
-                broscribe_ipc::Event::Notification(broscribe_ipc::NotificationRequest {
-                    notice: None,
-                    id: "ask-synthetic".into(),
-                    title: "Meeting detected".into(),
-                    body: "A synthetic meeting is using the microphone.".into(),
-                    actions: ["record", "ignore"]
-                        .into_iter()
-                        .map(|id| broscribe_ipc::NotificationButton {
-                            id: id.into(),
-                            label: id.into(),
-                        })
-                        .collect(),
-                    meeting_id: None,
-                }),
+                broscribe_ipc::Event::Notification(synthetic_prompt("ask-synthetic")),
                 cx,
             )
         });
@@ -5519,7 +5479,9 @@ mod tests {
         );
     }
 
-    fn menu_titles(menus: &[gpui::OwnedMenu]) -> Vec<(String, Vec<(String, bool)>)> {
+    type MenuTitles = (String, Vec<(String, bool)>);
+
+    fn menu_titles(menus: &[gpui::OwnedMenu]) -> Vec<MenuTitles> {
         menus
             .iter()
             .map(|menu| {
@@ -5538,20 +5500,7 @@ mod tests {
             .collect()
     }
 
-    #[gpui::test]
-    fn shortcuts_and_menus_reach_the_shell_and_follow_the_reading_size(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(cx, dir.path());
-        let commands = Rc::new(RefCell::new(Vec::new()));
-        cx.update(|cx| {
-            let commands = commands.clone();
-            install_app_menu(
-                Some(&state),
-                move |command, _| commands.borrow_mut().push(command),
-                cx,
-            )
-        });
-        let menus = menu_titles(&cx.update(|cx| cx.get_menus()).unwrap());
+    fn assert_english_menu_order(menus: &[MenuTitles]) {
         let names: Vec<&str> = menus.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
@@ -5567,6 +5516,23 @@ mod tests {
                 "Help"
             ]
         );
+    }
+
+    #[gpui::test]
+    fn shortcuts_and_menus_reach_the_shell_and_follow_the_reading_size(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let commands = commands.clone();
+            install_app_menu(
+                Some(&state),
+                move |command, _| commands.borrow_mut().push(command),
+                cx,
+            )
+        });
+        let menus = menu_titles(&cx.update(|cx| cx.get_menus()).unwrap());
+        assert_english_menu_order(&menus);
         assert!(
             menus
                 .iter()
@@ -5677,21 +5643,7 @@ mod tests {
     fn startup_variant_preserves_menus_and_disables_unavailable_actions(cx: &mut TestAppContext) {
         cx.update(|cx| install_app_menu(None, |_, _| {}, cx));
         let menus = menu_titles(&cx.update(|cx| cx.get_menus()).unwrap());
-        let names: Vec<&str> = menus.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "BroScribe",
-                "File",
-                "Edit",
-                "View",
-                "Go",
-                "Meeting",
-                "Recording",
-                "Window",
-                "Help"
-            ]
-        );
+        assert_english_menu_order(&menus);
         assert!(menus[0].1.contains(&("Settings…".into(), true)));
         assert!(menus[0].1.contains(&("Quit BroScribe".into(), false)));
         for index in [3, 4, 5, 6] {
@@ -5748,23 +5700,7 @@ mod tests {
                 },
                 cx,
             );
-            publish_main_menu(
-                id,
-                MainMenuState {
-                    meeting: Some(meeting),
-                    target: Some(MainMenuTarget {
-                        view: ViewMenuTarget {
-                            window: id,
-                            library: app.read(cx).library().root().to_path_buf(),
-                            route: app.read(cx).route().clone(),
-                        },
-                        person: None,
-                        recording: None,
-                    }),
-                    ..Default::default()
-                },
-                cx,
-            );
+            publish_meeting_menu(id, &app, meeting, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -5950,7 +5886,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),

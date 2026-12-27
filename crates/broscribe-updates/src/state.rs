@@ -252,20 +252,7 @@ pub(crate) fn remove_stage(staging: &Path) -> Result<()> {
         let path = entry.path();
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|error| Error::io_at(&path, error))?;
-        let known = [
-            STAGE_OWNER,
-            STAGE_OWNER_TEMP,
-            ARCHIVE_ENTRIES,
-            ARCHIVE_ENTRIES_TEMP,
-            "download.zip",
-        ]
-        .iter()
-        .any(|file| name == *file)
-            || RELEASE_SLOTS.iter().any(|slot| {
-                name == deletion_record(slot).as_str()
-                    || name == format!("{}.tmp", deletion_record(slot)).as_str()
-            });
-        if !known
+        if !is_stage_file_name(&name)
             || !metadata.is_file()
             || broscribe_platform::release_layout::is_reparse(&metadata)
         {
@@ -402,12 +389,7 @@ impl StateDir {
     }
 
     pub fn clear_journal(&self, platform: &dyn UpdatePlatform) -> Result<()> {
-        let path = self.dir.join(JOURNAL);
-        match std::fs::remove_file(&path) {
-            Ok(()) => platform.sync_dir(&self.dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io_at(&path, e)),
-        }
+        self.remove_record(JOURNAL, platform)
     }
 
     pub fn installed_inventory(
@@ -496,7 +478,11 @@ impl StateDir {
     }
 
     pub fn clear_feed_cache(&self, platform: &dyn UpdatePlatform) -> Result<()> {
-        let path = self.dir.join(FEED_CACHE);
+        self.remove_record(FEED_CACHE, platform)
+    }
+
+    fn remove_record(&self, name: &str, platform: &dyn UpdatePlatform) -> Result<()> {
+        let path = self.dir.join(name);
         match std::fs::remove_file(&path) {
             Ok(()) => platform.sync_dir(&self.dir),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -809,6 +795,19 @@ fn deletion_record(slot: &str) -> String {
     format!("deleting-{slot}.json")
 }
 
+fn is_stage_file_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    matches!(
+        name,
+        STAGE_OWNER | STAGE_OWNER_TEMP | ARCHIVE_ENTRIES | ARCHIVE_ENTRIES_TEMP | "download.zip"
+    ) || RELEASE_SLOTS.iter().any(|slot| {
+        let record = deletion_record(slot);
+        name == record || name == format!("{record}.tmp")
+    })
+}
+
 fn tombstone(staging: &Path, slot: &str) -> PathBuf {
     staging.join(format!("deleting-{slot}"))
 }
@@ -851,21 +850,8 @@ pub(crate) fn check_cleanup_slots(
         let directory = RELEASE_SLOTS
             .iter()
             .any(|slot| name == *slot || name == format!("deleting-{slot}").as_str());
-        let state_file = [
-            STAGE_OWNER,
-            STAGE_OWNER_TEMP,
-            ARCHIVE_ENTRIES,
-            ARCHIVE_ENTRIES_TEMP,
-            "download.zip",
-        ]
-        .iter()
-        .any(|slot| name == *slot)
-            || RELEASE_SLOTS.iter().any(|slot| {
-                name == deletion_record(slot).as_str()
-                    || name == format!("{}.tmp", deletion_record(slot)).as_str()
-            });
         if !directory
-            && (!state_file
+            && (!is_stage_file_name(&name)
                 || !entry
                     .file_type()
                     .map_err(|error| Error::io_at(&entry.path(), error))?
@@ -988,15 +974,18 @@ pub fn remove_owned_stage(
     state_dirs: &[PathBuf],
     platform: &dyn UpdatePlatform,
 ) -> Result<bool> {
-    if !matches!(
-        stage_claim(staging, None, |owner| state_dirs
-            .iter()
-            .any(|dir| same_path(dir, owner)))?,
-        StageClaim::Ours
-    ) {
+    let owns = |owner: &Path| state_dirs.iter().any(|dir| same_path(dir, owner));
+    if !matches!(stage_claim(staging, None, owns)?, StageClaim::Ours) {
         return Ok(false);
     }
-    let owner: StageOwner = read_json(staging, STAGE_OWNER)?.expect("owned staging has a record");
+    let owner = read_json::<StageOwner>(staging, STAGE_OWNER)?
+        .filter(|owner| owner.schema == 1 && owns(&owner.state_dir))
+        .ok_or_else(|| {
+            fail(
+                codes::RECOVERY_FAILED,
+                "the staging folder no longer has a matching owner record; nothing was changed",
+            )
+        })?;
     if let Some(journal) = StateDir::read_journal(&owner.state_dir)? {
         crate::updater::check_layout(&journal)?;
         if !same_path(&journal.staging, staging)

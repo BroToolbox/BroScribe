@@ -299,6 +299,16 @@ pub fn calibrate(
     let mut hinted: Vec<(&ManifestMeeting, String, u64)> = Vec::new();
     let mut checked = CheckedFiles::default();
     for entry in manifest.meetings.iter().filter(|m| !m.hints.is_empty()) {
+        if entry.per_participant || !entry.sources.is_empty() {
+            report.failed.push(failure(
+                entry,
+                &Error::Unsupported(
+                    "calibration needs a mixed audio_path without sources or per-participant tracks"
+                        .into(),
+                ),
+            ));
+            continue;
+        }
         let (sha, bytes) = match checked.hash(&entry.audio_path) {
             Ok(x) => x,
             Err(e) => {
@@ -376,8 +386,6 @@ pub fn calibrate(
             m.models = models_used(env, &model, false);
             m.processing = Processing {
                 status: ProcessingStatus::Analyzed,
-                duration_ms: None,
-                error: None,
                 ..Default::default()
             };
             let ext = crate::finish::audio_ext(&entry.audio_path);
@@ -528,10 +536,9 @@ pub fn calibrate(
     }
     report.fitting.trials = trials.len();
     report.fitting.impostor_trials = trials.iter().filter(|t| t.truth.is_none()).count();
-    let Some(mut thresholds) = identity::fit_thresholds(&trials) else {
-        report.reason = Some("no calibration trial has an enrolled person".into());
-        return Ok(report);
-    };
+    let mut thresholds = identity::fit_thresholds(&trials).ok_or_else(|| {
+        Error::Internal("threshold fitting rejected trials with an enrolled person".into())
+    })?;
     thresholds.merge = merge;
     report.fitted_thresholds = Some(thresholds);
 
@@ -553,16 +560,23 @@ pub fn calibrate(
     let (config, thresholds) = Config::update(data_dir, |config| {
         Ok(config.set_calibrated_thresholds(&model, thresholds))
     })?;
+    let config = config.into_effective(data_dir);
     report.written = true;
     report.thresholds = Some(thresholds);
     report_retained_naming_preset(env, &config, &model);
+    if model != config.profile.speaker_embedding {
+        env.say(format_args!(
+            "thresholds for {model} stored (used when it becomes the active model)"
+        ));
+        return Ok(report);
+    }
     env.say("thresholds written; re-resolving unconfirmed speakers");
     report.changes = crate::reresolve::re_resolve_with_live(
         env.lib,
         &model,
         Some(&thresholds),
-        &env.config.live,
-        env.config.readers.speaker_activity_mode(),
+        &config.live,
+        config.readers.speaker_activity_mode(),
     )?
     .into_iter()
     .flat_map(|p| p.changes)
@@ -758,21 +772,12 @@ fn eval_intervals(
             cuts.dedup();
             for w in cuts.windows(2) {
                 let (lo, hi) = (w[0], w[1]);
-                if hi <= lo {
-                    continue;
-                }
                 let mid = (lo + hi) / 2.0;
                 let cover = turns
                     .iter()
                     .filter(|t| t.start <= mid && mid < t.end)
                     .map(|t| t.speaker)
-                    .max_by(|x, y| {
-                        share
-                            .get(x)
-                            .unwrap_or(&0.0)
-                            .total_cmp(share.get(y).unwrap_or(&0.0))
-                            .then(y.cmp(x))
-                    });
+                    .max_by(|x, y| share[x].total_cmp(&share[y]).then(y.cmp(x)));
                 out.push(EvalInterval {
                     hinted: hinted.clone(),
                     enrolled: enrolled_ids.contains(&pid),
@@ -793,10 +798,7 @@ mod tests {
 
     use crate::import::{ImportOptions, import_file};
     use crate::manifest::{ManifestMeeting, ManifestPerson, SpeakerHint};
-    use crate::testutil::{Fixture, conversation, models, write_wav};
-    use broscribe_platform::DecoderChain;
-    use broscribe_platform::fakes::FakeProcessProbe;
-    use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
+    use crate::testutil::{Fixture, models};
     use chrono::DateTime;
 
     fn entry(i: usize, path: &Path, day: u32, hints: Vec<SpeakerHint>) -> ManifestMeeting {
@@ -829,28 +831,12 @@ mod tests {
 
     #[test]
     fn guard_writes_nothing_when_the_calibration_set_has_no_enrolled_person() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path().join("lib")).unwrap();
-        let data = tmp.path().join("data");
-        let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
-        let probe = FakeProcessProbe::new(std::process::id());
-        let config = Config::default();
-        let execution = crate::testutil::execution();
-        let env = Env {
-            lib: &lib,
-            config: &config,
-            decoders: &chain,
-            probe: &probe,
-            execution: &execution,
-            progress: None,
-        };
+        let fx = Fixture::new();
+        let data = fx._tmp.path().join("data");
+        let env = fx.env();
+        let lib = &fx.lib;
         // A meeting already in the user's library, unnamed.
-        let existing = tmp.path().join("existing.wav");
-        write_wav(
-            &existing,
-            16_000,
-            &conversation(&[(Some(0), 4.0), (Some(1), 4.0)]),
-        );
+        let existing = fx.wav("existing.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
         let mut m = models();
         let imported = import_file(&env, &mut m, &existing, &ImportOptions::default()).unwrap();
         let before = lib.load_meeting(&imported.meeting_id).unwrap();
@@ -859,7 +845,6 @@ mod tests {
         // and Dora (never enrolled) in the later ones.
         let mut meetings = Vec::new();
         for i in 0..5 {
-            let p = tmp.path().join(format!("cal{i}.wav"));
             let (a, b, na, nb) = if i < 3 {
                 (0, 1, "Ana Example", "Bea Example")
             } else {
@@ -867,10 +852,9 @@ mod tests {
             };
             // Trailing silence of different lengths keeps the files distinct.
             let pad = 0.25 * (i + 1) as f64;
-            write_wav(
-                &p,
-                16_000,
-                &conversation(&[(Some(a), 4.0), (Some(b), 4.0), (None, pad)]),
+            let p = fx.wav(
+                &format!("cal{i}.wav"),
+                &[(Some(a), 4.0), (Some(b), 4.0), (None, pad)],
             );
             meetings.push(entry(
                 i,
@@ -916,20 +900,25 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn repeated_recordings_are_analyzed_once() {
-        let fx = Fixture::new();
-        let hints = || {
-            vec![
-                hint("Ana Example", &[(0.0, 4.0)]),
-                hint("Bea Example", &[(4.0, 8.0)]),
-            ]
-        };
-        let mut meetings: Vec<ManifestMeeting> = recordings(&fx)
+    fn hints() -> Vec<SpeakerHint> {
+        vec![
+            hint("Ana Example", &[(0.0, 4.0)]),
+            hint("Bea Example", &[(4.0, 8.0)]),
+        ]
+    }
+
+    fn hinted_recordings(fx: &Fixture) -> Vec<ManifestMeeting> {
+        recordings(fx)
             .iter()
             .enumerate()
             .map(|(i, p)| entry(i, p, u32::try_from(i + 1).unwrap(), hints()))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn repeated_recordings_are_analyzed_once() {
+        let fx = Fixture::new();
+        let mut meetings = hinted_recordings(&fx);
         // The same entry again (same path and metadata) …
         let mut repeat = meetings[0].clone();
         repeat.index = 5;
@@ -938,6 +927,20 @@ mod tests {
         std::fs::copy(&meetings[1].audio_path, &copy).unwrap();
         let moved = entry(6, &copy, 9, hints());
         meetings.extend([repeat, moved]);
+        // A shared primary path doesn't make these single-track duplicates.
+        let mut pair = entry(7, &meetings[0].audio_path, 10, hints());
+        for (i, role) in [TrackRole::Mic, TrackRole::System].into_iter().enumerate() {
+            pair.sources.push(crate::manifest::ManifestSource {
+                path: meetings[i].audio_path.clone(),
+                audio_track_index: Some(0),
+                offset_s: i as f64,
+                role,
+                person_hint: None,
+            });
+        }
+        let mut container = entry(8, &meetings[0].audio_path, 11, hints());
+        container.per_participant = true;
+        meetings.extend([pair, container]);
         let manifest = Manifest {
             id: "calibration".into(),
             generated_at: None,
@@ -955,6 +958,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.analyzed, 5, "{r:?}");
+        assert_eq!(r.failed.iter().map(|f| f.index).collect::<Vec<_>>(), [7, 8]);
+        assert!(
+            r.failed
+                .iter()
+                .all(|f| f.message.contains("mixed audio_path"))
+        );
         assert_eq!(r.splits.enroll + r.splits.calibrate + r.splits.evaluate, 5);
         assert_eq!(
             r.duplicates,
@@ -971,6 +980,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn calibration_stores_but_does_not_apply_an_inactive_model() {
+        let fx = Fixture::new();
+        let data = fx._tmp.path().join("data");
+        let manifest = Manifest {
+            id: "calibration".into(),
+            generated_at: None,
+            people: Vec::new(),
+            meetings: hinted_recordings(&fx),
+            issues: Vec::new(),
+        };
+        // Re-resolution would demote this unsupported automatic name.
+        let id = import_file(
+            &fx.env(),
+            &mut models(),
+            &manifest.meetings[0].audio_path,
+            &ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let person = Person::new(fx.lib.new_person_id(), "Other Example");
+        fx.lib
+            .write(|tx| {
+                tx.save_person(&person)?;
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.speakers[0].assignment = Assignment::Auto;
+                meeting.speakers[0].person_id = Some(person.id.clone());
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        Config::update(&data, |config| {
+            config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
+            Ok(())
+        })
+        .unwrap();
+        let report = calibrate(
+            &fx.env(),
+            &mut models(),
+            &manifest,
+            &data,
+            &CalibrateOptions::default(),
+        )
+        .unwrap();
+        assert!(report.written);
+        assert!(report.changes.is_empty());
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
     }
 
     #[test]

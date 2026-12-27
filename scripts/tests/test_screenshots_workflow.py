@@ -15,7 +15,6 @@ import sys
 import tempfile
 import textwrap
 import threading
-import time
 import unittest
 import zlib
 from pathlib import Path
@@ -32,6 +31,45 @@ spec.loader.exec_module(shots)
 
 
 class AccessibilityLookupTests(unittest.TestCase):
+    def test_click_never_replays_when_the_target_disappears(self):
+        class GLibError(Exception):
+            pass
+
+        node = mock.MagicMock()
+        node.get_process_id.return_value = 42
+        node.getRoleName.return_value = "button"
+        node.name, node.description = "Expand view", ""
+        node.getState().contains.return_value = False
+        node.getAttributes.return_value = []
+        actions = node.queryAction.return_value
+        actions.nActions = 1
+        actions.getName.return_value = "click"
+        registry = mock.Mock()
+        registry.getDesktop.return_value = [node]
+        modules = {
+            "pyatspi": SimpleNamespace(Registry=registry, STATE_FOCUSED=1),
+            "gi.repository": SimpleNamespace(GLib=SimpleNamespace(Error=GLibError)),
+        }
+        script = str(HARNESS / "a11y.py")
+        for delivered in (True, False):
+            def activate(index):
+                node.getRoleName.side_effect = GLibError("Unknown object")
+                if not delivered:
+                    raise GLibError("The application no longer exists")
+                return True
+
+            node.getRoleName.side_effect = None
+            actions.doAction.side_effect = activate
+            registry.reset_mock()
+            actions.doAction.reset_mock()
+            with (self.subTest(delivered=delivered), mock.patch.dict(sys.modules, modules),
+                  mock.patch.object(sys, "argv", [script, "42", "click", node.name, "--timeout", "0.2"]),
+                  mock.patch("builtins.print"), self.assertRaises(SystemExit) as result):
+                runpy.run_path(script, run_name="__main__")
+            self.assertEqual(result.exception.code == 0, delivered)
+            actions.doAction.assert_called_once_with(0)
+            registry.getDesktop.assert_called_once_with(0)
+
     def test_find_refreshes_the_tree_when_a_node_disappears(self):
         class GLibError(Exception):
             pass
@@ -486,6 +524,8 @@ class Workflow(unittest.TestCase):
 
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         linux = ci.split("\n  linux:\n", 1)[1].split("\n  windows:\n", 1)[0]
+        registry = ci.split("with: &registry_cache", 1)[1].split("\n\n", 1)[0]
+        linux = linux.replace("with: *registry_cache", "with:" + registry)
         self.assertEqual(cache_steps(linux).replace("${{ matrix.arch }}", "arm64"), cache_steps(self.jobs["capture"]))
         for name in ("CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry",
                      "TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target"):
@@ -493,6 +533,38 @@ class Workflow(unittest.TestCase):
             self.assertIn(f"BROSCRIBE_LINUX_{name}\n", self.jobs["capture"])
         for job in ("comment", "publish"):
             self.assertNotIn("actions/cache", self.jobs[job])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires POSIX modes and bash")
+    def test_private_desktop_mount_and_separate_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in (("docker", 'printf "%s\\n" "$@"'), ("timeout", "exit 17")):
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BROSCRIBE_LINUX_")}
+            env.update(PATH=f"{tmp}{os.pathsep}{env['PATH']}", BROSCRIBE_XFCE_EVIDENCE=tmp,
+                       BROSCRIBE_SHOT_COMMIT=COMMIT, TMPDIR=tmp)
+
+            def run(name, *args):
+                return subprocess.run(["bash", str(HARNESS / name), *args], env=env, capture_output=True, text=True)
+
+            desktop = run("run.sh")
+            self.assertEqual(desktop.returncode, 0, desktop.stderr)
+            volume = next(line for line in desktop.stdout.splitlines() if line.endswith(":/evidence"))
+            mount = Path(volume.removesuffix(":/evidence"))
+            self.assertTrue(mount.resolve().is_relative_to(root.resolve()))
+            self.assertEqual(mount.parent.stat().st_mode & 0o077, 0)
+            self.assertEqual(mount.stat().st_mode & 0o007, 0o007)
+
+            # Fail capture before copying any images. Its logs should still be collected.
+            out = root / "shots"
+            capture = run("screenshots.sh", f"{out}/")
+            self.assertEqual(capture.returncode, 17, capture.stderr)
+            self.assertTrue((root / "shots.diagnostics/session.log").exists())
+            self.assertFalse(out.exists())
+            nested = run("screenshots.sh", out, out / "logs")
+            self.assertIn("diagnostics must be outside", nested.stderr)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash is required")
     def test_build_uses_the_given_folders_and_skips_the_speech_helper_when_seeded(self):
@@ -531,8 +603,10 @@ class Workflow(unittest.TestCase):
         # The supply-chain job fetches the parent for planning. Compare the
         # single-commit checkout used by the platform jobs.
         ci_checkout = ci.split(marker, 3)[2].split("      - name:", 1)[0]
-        for job in ("capture", "comment", "publish"):
-            self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
+        self.assertEqual(ci_checkout, self.jobs["capture"].split(marker, 1)[1].split("      - name:", 1)[0])
+        checkout_alias = ci_checkout.split("run: &checkout_sha |", 1)[0] + "run: *checkout_sha\n\n"
+        for job in ("comment", "publish"):
+            self.assertEqual(checkout_alias, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
         for section in (
             self.jobs["comment"].split("      - name: Check PR head and fetch baseline", 1)[1].split(
                 "      - name: Upload changed screenshots to R2", 1
@@ -619,14 +693,10 @@ class Workflow(unittest.TestCase):
     os.name == "posix" and shutil.which("bash") and shutil.which("git"),
     "POSIX bash and git are required",
 )
-class PublishStep(unittest.TestCase):
-    """Run the publish step's script against a local bare repository."""
-
+class WorkflowRepository(unittest.TestCase):
     def setUp(self):
-        workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
-        step = workflow.split("      - name: Replace the screenshots branch when the pixels changed\n", 1)[1]
-        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.server = self.root / "server"
         self.remote = self.server / "owner/repo.git"
@@ -637,15 +707,22 @@ class PublishStep(unittest.TestCase):
         (self.source / "scripts/linux-desktop").mkdir(parents=True)
         shutil.copy(HARNESS / "shots.py", self.source / "scripts/linux-desktop/shots.py")
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def git(self, *args, cwd=None):
         env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
                "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
                               capture_output=True, text=True).stdout.strip()
+
+
+class PublishStep(WorkflowRepository):
+    """Run the publish step's script against a local bare repository."""
+
+    def setUp(self):
+        workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
+        step = workflow.split("      - name: Replace the screenshots branch when the pixels changed\n", 1)[1]
+        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        super().setUp()
 
     def commit_main(self, label, path="crates/change.txt"):
         # By default a screenshot input changes (a crate), as in a run that
@@ -695,6 +772,7 @@ class PublishStep(unittest.TestCase):
         return tip, files, parents, manifest["source_commit"]
 
     def test_publishes_changes_once_as_a_single_orphan_commit(self):
+        self.assertIsNone(self.branch())
         first = self.commit_main("first")
         self.assertIn("Published", self.publish(first, 10))
         tip, files, parents, source = self.branch()
@@ -765,12 +843,6 @@ class PublishStep(unittest.TestCase):
         self.git("commit", "--quiet", "--all", "--amend", "-m", "rewritten", cwd=work)
         self.git("push", "--quiet", "--force", "origin", "HEAD:refs/heads/screenshots", cwd=work)
         shutil.rmtree(work)
-
-    def test_first_creation_uses_an_empty_lease(self):
-        self.assertIsNone(self.branch())
-        first = self.commit_main("first")
-        self.assertIn("Published", self.publish(first, 10))
-        self.assertEqual(first, self.branch()[3])
 
     def test_lease_refuses_a_branch_that_changed_after_it_was_read(self):
         # A wrapper creates or moves the branch just before the push, as a
@@ -974,7 +1046,6 @@ class R2Upload(unittest.TestCase):
         empty_sha256 = hashlib.sha256(b"").hexdigest()
         signed_headers, authorization = shots._sign_sigv4(
             method="GET",
-            host="examplebucket.s3.amazonaws.com",
             canonical_uri="/test.txt",
             headers={
                 "host": "examplebucket.s3.amazonaws.com",
@@ -997,7 +1068,7 @@ class R2Upload(unittest.TestCase):
             authorization,
         )
 
-    def start_server(self, statuses, *, delay=0.0):
+    def start_server(self, statuses):
         received = []
         queue = list(statuses)
 
@@ -1012,8 +1083,6 @@ class R2Upload(unittest.TestCase):
                         "body": body,
                     }
                 )
-                if delay > 0:
-                    time.sleep(delay)
                 code = queue.pop(0) if queue else 200
                 try:
                     self.send_response(code)
@@ -1174,11 +1243,7 @@ class R2Upload(unittest.TestCase):
             self.assertEqual(1, len(received))
 
 
-@unittest.skipUnless(
-    os.name == "posix" and shutil.which("bash") and shutil.which("git"),
-    "POSIX bash and git are required",
-)
-class CommentStep(unittest.TestCase):
+class CommentStep(WorkflowRepository):
     """Run the PR comment steps' scripts against a local bare repository and stub gh CLI."""
 
     def setUp(self):
@@ -1194,30 +1259,11 @@ class CommentStep(unittest.TestCase):
         self.prep_script = textwrap.dedent(prep.split("        run: |\n", 1)[1])
         self.r2_script = textwrap.dedent(r2.split("        run: |\n", 1)[1])
         self.post_script = textwrap.dedent(post.split("        run: |\n", 1)[1])
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.server = self.root / "server"
-        self.remote = self.server / "owner/repo.git"
-        self.git("init", "--quiet", "--bare", "--initial-branch=main", str(self.remote))
-        self.git("-C", str(self.remote), "config", "uploadpack.allowAnySHA1InWant", "true")
-        self.source = self.root / "source"
-        self.git("init", "--quiet", "--initial-branch=main", str(self.source))
-        (self.source / "scripts/linux-desktop").mkdir(parents=True)
-        shutil.copy(HARNESS / "shots.py", self.source / "scripts/linux-desktop/shots.py")
+        super().setUp()
         self.git("add", "--all", cwd=self.source)
         self.git("commit", "--quiet", "-m", "init", cwd=self.source)
         self.git("push", "--quiet", str(self.remote), "HEAD:refs/heads/main", cwd=self.source)
         self.base_commit = self.git("rev-parse", "HEAD", cwd=self.source)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def git(self, *args, cwd=None):
-        env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
-               "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
-               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
-                              capture_output=True, text=True).stdout.strip()
 
     def publish_baseline(self, shade=10):
         branch = self.root / "screenshots-branch"
@@ -1238,7 +1284,6 @@ class CommentStep(unittest.TestCase):
         existing_comments=None,
         artifact_id="777",
         extra_env=None,
-        succeed=True,
     ):
         self.runs = getattr(self, "runs", 0) + 1
         run = self.root / f"run-{self.runs}"
@@ -1334,10 +1379,7 @@ class CommentStep(unittest.TestCase):
         }
         prep_res = subprocess.run(["bash", "-c", self.prep_script], cwd=checkout, env=prep_env, capture_output=True, text=True)
         combined = prep_res.stdout + prep_res.stderr
-        if succeed:
-            self.assertEqual(0, prep_res.returncode, combined)
-        elif prep_res.returncode != 0:
-            return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
+        self.assertEqual(0, prep_res.returncode, combined)
         prep_outputs = parse_outputs(prep_out)
 
         if prep_outputs.get("skip") != "true":
@@ -1369,10 +1411,7 @@ class CommentStep(unittest.TestCase):
             }
             post_res = subprocess.run(["bash", "-c", self.post_script], cwd=checkout, env=post_env, capture_output=True, text=True)
             combined += post_res.stdout + post_res.stderr
-            if succeed:
-                self.assertEqual(0, post_res.returncode, combined)
-            else:
-                self.assertNotEqual(0, post_res.returncode, combined)
+            self.assertEqual(0, post_res.returncode, combined)
 
         self.assertNotIn("synthetic-gh-token", combined)
         self.assertNotIn("synthetic-read-token", combined)

@@ -1136,9 +1136,9 @@ pub(crate) fn transcript_command(
 
 #[cfg(test)]
 mod tests {
+    use super::super::index_meeting;
     use broscribe_core::Library;
-    use broscribe_core::schema::{Meeting, Source};
-    use chrono::TimeDelta;
+    use broscribe_core::schema::Source;
 
     use super::*;
 
@@ -1190,21 +1190,6 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg == "--needs-names=true"));
         assert!(args.iter().any(|arg| arg == "--has-summary=false"));
-    }
-
-    /// Indexes a meeting with only a title, `minutes_ago` minutes old.
-    fn index_meeting(lib: &Library, title: &str, minutes_ago: i64, source: Source) -> MeetingId {
-        let started = broscribe_core::schema::now() - TimeDelta::minutes(minutes_ago);
-        let mut meeting = Meeting::new(MeetingId::random(), source, started);
-        meeting.title = Some(title.into());
-        broscribe_core::ops::with_index(lib, |tx, index| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            index.upsert_meeting(tx, &meeting)?;
-            Ok(())
-        })
-        .unwrap();
-        meeting.id
     }
 
     fn library(dir: &Path) -> Library {
@@ -2005,12 +1990,6 @@ mod tests {
         // Late partial batch with transcript_error from the superseded query
         // must not overwrite the newer query's results or errors.
         let stale_batch = PageBatch {
-            replace: true,
-            hits: Vec::new(),
-            snippets: Vec::new(),
-            next: None,
-            listed: BTreeSet::new(),
-            matched: BTreeSet::new(),
             transcript_error: Some(TranscriptError {
                 cause: SearchCause::Command(CliError::answered("internal", "late error")),
                 retry_more: false,

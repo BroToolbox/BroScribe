@@ -371,24 +371,33 @@ fn has_marker(text: &str) -> bool {
 }
 
 /// The state of a real skill folder at `dir`.
-fn folder_state(dir: &Path, rendered: &str) -> SkillState {
+fn folder_state(dir: &Path, rendered: &str) -> Result<SkillState> {
     let file = dir.join("SKILL.md");
-    match std::fs::symlink_metadata(&file) {
-        Ok(m) if m.is_file() => match std::fs::read_to_string(&file) {
-            Ok(text) if text == rendered => SkillState::Current,
-            Ok(text) if has_marker(&text) => SkillState::Outdated,
-            _ => SkillState::Foreign,
-        },
+    Ok(match std::fs::symlink_metadata(&file) {
+        Ok(m) if m.is_file() => {
+            let text = std::fs::read_to_string(&file).map_err(|e| Error::io_at(&file, e))?;
+            if text == rendered {
+                SkillState::Current
+            } else if has_marker(&text) {
+                SkillState::Outdated
+            } else {
+                SkillState::Foreign
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // An empty folder holds nothing to keep.
-            if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()) {
+            let first = std::fs::read_dir(dir)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(|e| Error::io_at(dir, e))?;
+            if first.is_none() {
                 SkillState::Missing
             } else {
                 SkillState::Foreign
             }
         }
-        _ => SkillState::Foreign,
-    }
+        Err(e) => return Err(Error::io_at(&file, e)),
+        Ok(_) => SkillState::Foreign,
+    })
 }
 
 /// Whether `a` and `b` resolve to the same existing folder.
@@ -434,15 +443,13 @@ fn skill_state(
     t: &SkillTarget,
     canonical: &Path,
     rendered: &str,
-) -> (SkillState, Option<Layout>) {
-    let state = match links.inspect(&t.dir) {
-        Ok(DirEntryKind::Missing) => return (SkillState::Missing, None),
-        Ok(DirEntryKind::Link { target })
-            if !t.canonical && links_to(&t.dir, &target, canonical) =>
-        {
+) -> Result<(SkillState, Option<Layout>)> {
+    let state = match links.inspect(&t.dir)? {
+        DirEntryKind::Missing => return Ok((SkillState::Missing, None)),
+        DirEntryKind::Link { target } if !t.canonical && links_to(&t.dir, &target, canonical) => {
             // The link is ours; what it shows is the canonical folder's.
-            let shown = match links.inspect(canonical) {
-                Ok(DirEntryKind::Directory) => folder_state(canonical, rendered),
+            let shown = match links.inspect(canonical)? {
+                DirEntryKind::Directory => folder_state(canonical, rendered)?,
                 _ => SkillState::Foreign,
             };
             let state = if shown == SkillState::Current {
@@ -450,9 +457,9 @@ fn skill_state(
             } else {
                 SkillState::Outdated
             };
-            return (state, Some(Layout::Link));
+            return Ok((state, Some(Layout::Link)));
         }
-        Ok(DirEntryKind::Directory) => folder_state(&t.dir, rendered),
+        DirEntryKind::Directory => folder_state(&t.dir, rendered)?,
         _ => SkillState::Foreign,
     };
     let layout = if t.canonical {
@@ -460,7 +467,7 @@ fn skill_state(
     } else {
         Layout::Copy
     };
-    (state, state.ours().then_some(layout))
+    Ok((state, state.ours().then_some(layout)))
 }
 
 /// Writes the marked copy into the real folder `dir`.
@@ -536,7 +543,7 @@ fn install_skill(
     if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
         return Ok(());
     }
-    let (state, layout) = skill_state(links, t, canonical_dir, rendered);
+    let (state, layout) = skill_state(links, t, canonical_dir, rendered)?;
     match (state, layout) {
         (SkillState::Foreign, _) => Err(Error::AlreadyExists(format!(
             "{} holds a skill BroScribe did not write; left alone",
@@ -573,7 +580,7 @@ fn uninstall_skill(
     if !t.canonical && shares_canonical_folder(&t.dir, canonical_dir) {
         return Ok(());
     }
-    match skill_state(links, t, canonical_dir, rendered) {
+    match skill_state(links, t, canonical_dir, rendered)? {
         // Only the link itself; never what it points at.
         (_, Some(Layout::Link)) => links.remove_dir_link(&t.dir),
         (state, _) if state.ours() => {
@@ -599,13 +606,17 @@ fn status_value(ctx: &Ctx<'_>) -> Result<Value> {
     let skills: Vec<Value> = skill_targets(home, env.links.as_ref(), &agents)
         .into_iter()
         .map(|t| {
-            let (state, layout) = skill_state(env.links.as_ref(), &t, &canonical, &rendered);
-            json!({
-                "target": t.target,
-                "path": text(&t.dir.join("SKILL.md")),
-                "state": state.as_str(),
-                "layout": layout.map(Layout::as_str),
-            })
+            let path = text(&t.dir.join("SKILL.md"));
+            match skill_state(env.links.as_ref(), &t, &canonical, &rendered) {
+                Ok((state, layout)) => json!({
+                    "target": t.target, "path": path,
+                    "state": state.as_str(), "layout": layout.map(Layout::as_str),
+                }),
+                Err(e) => json!({
+                    "target": t.target, "path": path, "state": "unreadable",
+                    "layout": null, "error_code": e.code(), "error": e.to_string(),
+                }),
+            }
         })
         .collect();
     let config = ctx.config()?;
@@ -643,6 +654,10 @@ fn write_status(out: &mut dyn std::io::Write, status: &Value) -> std::io::Result
         writeln!(out, "Skill: turned off")?;
     }
     for s in status["skills"].as_array().into_iter().flatten() {
+        if let Some(error) = s["error"].as_str() {
+            writeln!(out, "Skill {}: {error}", text(&s["path"]))?;
+            continue;
+        }
         match s["layout"].as_str() {
             Some(layout @ ("link" | "copy")) => writeln!(
                 out,
@@ -704,7 +719,7 @@ fn check_location(env: &AgentEnv) -> Result<()> {
 /// makes the link, the canonical folder and the agents' folders. Removal
 /// covers every agent in the registry, detected or not, in reverse: the
 /// agents' links and copies, then the canonical folder, then the link.
-fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
+pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
     let home = home(env)?;
     if install {
         check_location(env)?;
@@ -745,10 +760,6 @@ fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
         results.push(item_row("link", &link, uninstall_link(&link, &env.cli)));
     }
     Ok(results)
-}
-
-pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
-    change(env, install)
 }
 
 pub(super) fn unregister_all(deps: &crate::Deps) -> Vec<(String, std::result::Result<(), String>)> {
@@ -810,7 +821,7 @@ pub(super) fn install(ctx: &mut Ctx<'_>, change_kind: Change) -> Result<()> {
             ));
         }
     }
-    let mut results = change(&ctx.deps.agents, install)?;
+    let mut results = change_agent_tools(&ctx.deps.agents, install)?;
     results.extend(setting);
     // The items above already changed the disk: a status that cannot be
     // read (an unreadable config or registration record) is reported beside
@@ -906,11 +917,7 @@ fn vendor(
         None => format!("exited with {}", out.status),
     };
     if message.len() > MESSAGE_MAX {
-        let mut end = MESSAGE_MAX;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
+        message.truncate(message.floor_char_boundary(MESSAGE_MAX));
         message.push('…');
     }
     Err(VendorFailure {
@@ -942,6 +949,25 @@ fn register(
     }
 }
 
+/// A missing runtime or config file is a failure, even if another line
+/// of the vendor output names the server we tried to remove.
+fn registration_absent(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.replace(['\'', '"', '`', ':'], "");
+        [
+            "no mcp server named broscribe found",
+            "no mcp server found with name broscribe",
+            "mcp server broscribe not found",
+            "mcp server broscribe does not exist",
+        ]
+        .iter()
+        .any(|&message| {
+            line.split_once(message)
+                .is_some_and(|(_, tail)| tail.is_empty() || tail.starts_with([' ', '.']))
+        })
+    })
+}
+
 /// `mcp remove`; an entry that is not there counts as removed.
 fn unregister(
     env: &AgentEnv,
@@ -951,13 +977,7 @@ fn unregister(
     let program = agent.binary.as_deref().unwrap_or(&agent.path);
     match vendor(env, execution, program, &remove_args(agent.spec)) {
         Ok(()) => Ok(()),
-        Err(f)
-            if ["not found", "does not exist", "no mcp server"]
-                .iter()
-                .any(|s| f.output.contains(s)) =>
-        {
-            Ok(())
-        }
+        Err(f) if registration_absent(&f.output) => Ok(()),
         Err(f) => Err(f.message),
     }
 }
@@ -1570,12 +1590,17 @@ mod tests {
         // The real names are unique per call and hidden beside the link.
         let names: Vec<PathBuf> = temp_link_names(&link).collect();
         assert!(names.len() > 1);
-        assert!(names.iter().all(|n| n.parent() == Some(dir)));
-        assert_ne!(names[0], names[1]);
-        assert_ne!(
-            names[0],
-            link.with_file_name(format!(".broscribe.tmp-{}", std::process::id()))
-        );
+        let mut unique = std::collections::HashSet::new();
+        let legacy = link.with_file_name(format!(".broscribe.tmp-{}", std::process::id()));
+        for name in &names {
+            assert_ne!(name, &legacy);
+            assert_eq!(name.parent(), Some(dir));
+            assert!(
+                name.file_name().unwrap().to_string_lossy().starts_with('.'),
+                "{name:?}"
+            );
+            assert!(unique.insert(name), "duplicate temporary name {name:?}");
+        }
     }
 
     #[test]
@@ -1700,7 +1725,7 @@ mod tests {
         }
 
         fn state(&self, links: &dyn DirLink, t: &SkillTarget) -> (SkillState, Option<Layout>) {
-            skill_state(links, t, &self.canonical(), &self.rendered)
+            skill_state(links, t, &self.canonical(), &self.rendered).unwrap()
         }
 
         fn install(&self, links: &dyn DirLink, t: &SkillTarget) -> Result<()> {
@@ -1780,7 +1805,7 @@ mod tests {
         // A new CLI path re-renders the copy.
         let moved = render_skill(Path::new("/synthetic/moved/broscribe"));
         assert_eq!(
-            skill_state(&links, &t, &s.canonical(), &moved).0,
+            skill_state(&links, &t, &s.canonical(), &moved).unwrap().0,
             SkillState::Outdated
         );
         let canonical = s.canonical();

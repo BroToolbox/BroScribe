@@ -81,6 +81,14 @@ struct Preview {
     notices: Mutex<Vec<CaptureNotice>>,
     notices_changed: Condvar,
 }
+impl Preview {
+    fn outputs(self: &Arc<Self>) -> CaptureOutputs {
+        CaptureOutputs {
+            live: self.clone(),
+            events: self.clone(),
+        }
+    }
+}
 impl LiveSink for Preview {
     fn push(&self, frame: LiveFrame) {
         self.frames.lock().unwrap().push(frame);
@@ -124,13 +132,7 @@ fn process_now_preserves_post_cutoff_audio_and_all_session_metadata() {
         Arc::new(FakeProcessPriority::default()),
     );
     let mut session = recorder
-        .start(
-            config(root.path()),
-            CaptureOutputs {
-                live: preview.clone(),
-                events: preview.clone(),
-            },
-        )
+        .start(config(root.path()), preview.outputs())
         .unwrap();
     let first = Instant::now();
     mic.push(first, vec![0.5; 1600]);
@@ -249,13 +251,7 @@ fn disk_guard_rejects_start_without_opening_devices() {
     let preview = Arc::new(Preview::default());
     assert!(
         recorder
-            .start(
-                config(root.path()),
-                CaptureOutputs {
-                    live: preview.clone(),
-                    events: preview
-                }
-            )
+            .start(config(root.path()), preview.outputs())
             .is_err()
     );
     assert!(mic.0.lock().unwrap().is_none());
@@ -276,13 +272,7 @@ fn dropping_handle_closes_a_recoverable_journal() {
     );
     let preview = Arc::new(Preview::default());
     let mut session = recorder
-        .start(
-            config(root.path()),
-            CaptureOutputs {
-                live: preview.clone(),
-                events: preview,
-            },
-        )
+        .start(config(root.path()), preview.outputs())
         .unwrap();
     mic.push(Instant::now(), vec![0.25; 1600]);
     session.add_tags(&[]).unwrap();
@@ -434,13 +424,7 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
         Arc::new(FakeProcessPriority::default()),
     )
     .with_timings(fast_timings())
-    .start(
-        config(root.path()),
-        CaptureOutputs {
-            live: preview.clone(),
-            events: preview.clone(),
-        },
-    )
+    .start(config(root.path()), preview.outputs())
     .unwrap();
     mic.push(vec![0.25; 160]);
     system.push(Instant::now(), vec![0.5; 160]);
@@ -615,13 +599,7 @@ fn low_disk_warns_once_before_the_protective_stop() {
         Arc::new(FakeProcessPriority::default()),
     )
     .with_timings(fast_timings())
-    .start(
-        config(root.path()),
-        CaptureOutputs {
-            live: preview.clone(),
-            events: preview.clone(),
-        },
-    )
+    .start(config(root.path()), preview.outputs())
     .unwrap();
     filling.admitted.store(true, Ordering::Release);
     wait_until("the protective stop", || {
@@ -672,13 +650,7 @@ fn delayed_paused_callback_never_reaches_the_journal() {
     );
     let preview = Arc::new(Preview::default());
     let mut session = recorder
-        .start(
-            config(root.path()),
-            CaptureOutputs {
-                live: preview.clone(),
-                events: preview,
-            },
-        )
+        .start(config(root.path()), preview.outputs())
         .unwrap();
     session.pause().unwrap();
     let captured_during_pause = Instant::now();
@@ -715,13 +687,7 @@ fn record_failed_device_start_removes_empty_journal() {
     );
     assert!(
         recorder
-            .start(
-                config(root.path()),
-                CaptureOutputs {
-                    live: preview.clone(),
-                    events: preview.clone()
-                }
-            )
+            .start(config(root.path()), preview.outputs())
             .is_err()
     );
     assert!(!root.path().join("synthetic-session").exists());
@@ -808,10 +774,7 @@ fn start_on_thread(
         Arc::new(FakeProcessPriority::default()),
     )
     .with_timings(fast_timings());
-    let outputs = CaptureOutputs {
-        live: preview.clone(),
-        events: preview.clone(),
-    };
+    let outputs = preview.outputs();
     let cfg = config(root);
     std::thread::spawn(move || recorder.start(cfg, outputs))
 }
@@ -999,10 +962,7 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             priority,
         )
         .with_timings(fast_timings());
-        let outputs = CaptureOutputs {
-            live: preview.clone(),
-            events: preview.clone(),
-        };
+        let outputs = preview.outputs();
         let cfg = config(root.path());
         let (outcome, started) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -1218,13 +1178,7 @@ fn meeting_app_seen_reaches_the_session_manifest_while_recording() {
     );
     let preview = Arc::new(Preview::default());
     let mut session = recorder
-        .start(
-            config(root.path()),
-            CaptureOutputs {
-                live: preview.clone(),
-                events: preview,
-            },
-        )
+        .start(config(root.path()), preview.outputs())
         .unwrap();
     let dir = root.path().join("synthetic-session");
     assert!(dir.join(journal::MANIFEST_FILE).is_file());

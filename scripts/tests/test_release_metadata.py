@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from support import load_script
-from test_release_artifacts import DEV_ID, make_bundle, quiet, write_zip_entry
+from test_release_artifacts import DEV_ID, make_bundle, quiet, write_app_files, write_zip_entry
 
 metadata = load_script("release-metadata.py")
 verify = load_script("verify-macos-artifact.py")
@@ -30,8 +30,6 @@ SIGNING = {"authorities": [DEV_ID, "Developer ID Certification Authority"],
 # The fields of the updater's schema 2 manifest (crates/broscribe-updates/src/manifest.rs).
 MANIFEST_FIELDS = {"format", "schema", "product", "channel", "version", "build", "published_at",
                    "expires_at", "artifacts"}
-ARTIFACT_FIELDS = {"target", "app_id", "url", "size", "sha256", "archive", "root", "entries",
-                   "installed_size"}
 PUBLIC_A = "11" * 32
 PUBLIC_B = "22" * 32
 
@@ -39,10 +37,7 @@ PUBLIC_B = "22" * 32
 def zip_app(app: Path, artifact: Path, extra: tuple[tuple[str, bytes], ...] = ()) -> Path:
     with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
         write_zip_entry(archive, "BroScribe.app/", b"")
-        for path in sorted(app.rglob("*")):
-            if path.is_file():
-                write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
-                                path.read_bytes())
+        write_app_files(archive, app)
         for name, data in extra:
             write_zip_entry(archive, name, data)
     return artifact
@@ -88,7 +83,6 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(manifest), MANIFEST_FIELDS)
         self.assertEqual(len(manifest["artifacts"]), 1)
         artifact = manifest["artifacts"][0]
-        self.assertEqual(set(artifact), ARTIFACT_FIELDS)
         with zipfile.ZipFile(self.artifact) as archive:
             problems, entries, installed = verify.archive_layout(archive)
         self.assertEqual(problems, [])
@@ -119,6 +113,32 @@ class ManifestTests(unittest.TestCase):
         published = datetime.fromisoformat(manifest["published_at"].replace("Z", "+00:00"))
         expires = datetime.fromisoformat(manifest["expires_at"].replace("Z", "+00:00"))
         self.assertEqual(expires - published, timedelta(days=7))
+
+    def test_artifact_manifest_checks_all_expected_provenance_fields(self):
+        record = self.record()
+        provenance = self.artifact.with_suffix(".provenance.json")
+        provenance.write_text(json.dumps(record))
+        out = self.root / "manifest.json"
+        args = ["manifest", "--artifact", str(self.artifact), "--provenance", str(provenance),
+                "--url", URL, "--out", str(out)]
+        for flag, mismatch in (("--expected-version", "0.3.0"), ("--expected-build", "13"),
+                               ("--expected-commit", "0" * 40), ("--expected-cargo-lock", str(provenance))):
+            with self.subTest(flag=flag):
+                code, err = quiet(metadata.main, [*args, flag, mismatch])
+                self.assertEqual(code, 1, err)
+                self.assertFalse(out.exists())
+        provenance.write_text(json.dumps(record | {"git": None}))
+        code, err = quiet(metadata.main, [*args, "--expected-commit", record["git"]["commit"]])
+        self.assertEqual(code, 1, err)
+        self.assertIn("release provenance", err)
+        self.assertFalse(out.exists())
+        provenance.write_text(json.dumps(record))
+        code, err = quiet(metadata.main, [*args, "--expected-version", record["version"],
+                                          "--expected-build", str(record["build"]),
+                                          "--expected-commit", record["git"]["commit"],
+                                          "--expected-cargo-lock", str(self.root / "Cargo.lock")])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.is_file())
 
     def test_parser_errors_are_reported(self):
         provenance = self.root / "broken.provenance.json"

@@ -25,12 +25,11 @@ use broscribe_core::maintenance::ModeLease;
 use broscribe_core::ops;
 use broscribe_core::queue::{JobId, JobState, Queue, RECORD_FINAL_KIND};
 use broscribe_core::schema::{
-    self, Handling, Meeting, Processing, ProcessingStatus, Recording, RecordingState, Source,
+    self, Handling, Meeting, Processing, ProcessingStatus, RecordingState, Source,
 };
 use broscribe_core::{Library, MeetingId};
 use broscribe_ipc::{
-    CaptureEngine, CaptureOutputs, OrphanFailure, OrphanRecovery, RecordJobInput, SessionConfig,
-    SessionHandle, StoppedSession,
+    CaptureEngine, CaptureOutputs, OrphanRecovery, RecordJobInput, SessionConfig, SessionHandle,
 };
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_models::{ExecutionContext, ModelProvider};
@@ -40,7 +39,8 @@ use broscribe_pipeline::retention::{self, Locations, RecordingOutcome, Retention
 use broscribe_pipeline::worker::{WorkerOptions, wav_16k_bytes, work_queue};
 use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
 use broscribe_platform::fakes::{
-    FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
+    FakeCapture, FakeMicCapture, FakeProcessPriority, FakeProcessProbe, FakeProcessTreeControl,
+    FakeSecretStore, FakeSystemInfo, FakeTrustStore,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 use broscribe_platform::uninstall::FakeDesktopUninstall;
@@ -51,20 +51,8 @@ use proptest::prelude::*;
 use serde_json::Value;
 
 fn proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-    let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-        && let Ok(parsed) = raw.parse::<u32>()
-    {
-        parsed
-    } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0")
-    {
-        long_cases
-    } else {
-        default_cases
-    };
     ProptestConfig {
-        cases,
+        cases: broscribe_core::test_support::proptest_cases(default_cases, long_cases),
         max_shrink_iters: 256,
         failure_persistence: Some(Box::new(
             proptest::test_runner::FileFailurePersistence::Direct(
@@ -75,7 +63,7 @@ fn proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
     }
 }
 
-/// Real orphan-recovery adapter matching `broscribe-capture/src/session.rs` without touching OS audio.
+/// Use the recorder's startup recovery without allowing a capture to start.
 struct RecoveryCaptureEngine;
 
 impl CaptureEngine for RecoveryCaptureEngine {
@@ -94,33 +82,13 @@ impl CaptureEngine for RecoveryCaptureEngine {
         root: &Path,
         library_root: &Path,
     ) -> broscribe_core::Result<OrphanRecovery> {
-        let recovery = journal::recover_orphans(root, library_root)?;
-        let failed = recovery
-            .failed
-            .iter()
-            .map(|failure| {
-                let session_id = failure
-                    .dir
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                OrphanFailure {
-                    session_id,
-                    journal_dir: failure.dir.clone(),
-                    code: failure.error.code().to_owned(),
-                    corrupt: failure.corrupt(),
-                }
-            })
-            .collect();
-        let recovered = recovery
-            .recovered
-            .into_iter()
-            .map(|session| StoppedSession {
-                session_id: session.manifest.session_id,
-                journal_dir: session.dir,
-            })
-            .collect();
-        Ok(OrphanRecovery { recovered, failed })
+        broscribe_capture::Recorder::new(
+            Arc::new(FakeMicCapture::new(16_000)),
+            Arc::new(FakeCapture::new(16_000, Vec::new())),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        )
+        .recover_orphans(root, library_root)
     }
 }
 
@@ -281,10 +249,6 @@ fn isolated_cli_deps(home_root: &Path) -> Deps {
         ..Default::default()
     });
     Deps {
-        decoder: DecoderChain::new(vec![
-            Box::new(FakeEncodedDecoder),
-            Box::new(SymphoniaDecoder::new()),
-        ]),
         agents,
         ..Deps::fake(home_root)
     }
@@ -317,12 +281,11 @@ struct TrackedFile {
     len: u64,
     mutated_outside: bool,
     consumed_by_move: bool,
-    removed_by_harness: bool,
 }
 
 impl TrackedFile {
     fn is_strictly_protected(&self) -> bool {
-        if self.removed_by_harness || self.consumed_by_move {
+        if self.consumed_by_move {
             return false;
         }
         match self.origin {
@@ -507,35 +470,60 @@ impl FullHarness {
         }
     }
 
+    fn worker_options(&self) -> WorkerOptions {
+        WorkerOptions::new(
+            self.cache_dir.clone(),
+            self.encoder.clone(),
+            self.data_dir.clone(),
+            self.secrets.clone(),
+            Arc::new(UnsupportedCalendarAuthority),
+        )
+    }
+
     fn track(&mut self, path: PathBuf, origin: FileOrigin, role: FileRole) {
-        if let Some((sha256, len)) = sha256_file(&path) {
-            self.files.insert(
-                path.clone(),
-                TrackedFile {
-                    path,
-                    origin,
-                    role,
-                    sha256,
-                    len,
-                    mutated_outside: false,
-                    consumed_by_move: false,
-                    removed_by_harness: false,
-                },
-            );
-        }
+        let (sha256, len) =
+            sha256_file(&path).unwrap_or_else(|| panic!("could not hash fixture {path:?}"));
+        self.files.insert(
+            path.clone(),
+            TrackedFile {
+                path,
+                origin,
+                role,
+                sha256,
+                len,
+                mutated_outside: false,
+                consumed_by_move: false,
+            },
+        );
     }
 
     fn track_dir_recursive(&mut self, dir: &Path, origin: FileOrigin, role: FileRole) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                self.track_dir_recursive(&p, origin, role);
-            } else if p.is_file() {
-                self.track(p, origin, role);
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::metadata(&path).unwrap();
+            if metadata.is_dir() {
+                self.track_dir_recursive(&path, origin, role);
+            } else if metadata.is_file() {
+                self.track(path, origin, role);
             }
+        }
+    }
+
+    fn track_meeting_files(&mut self, dir: &Path, meeting: &Meeting) {
+        self.track(
+            dir.join(broscribe_core::paths::MEETING_JSON),
+            FileOrigin::ThisVersion,
+            FileRole::MeetingRecord,
+        );
+        // A worker can apply immediate retention before returning its summary.
+        let available = meeting
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.state == RecordingState::Available);
+        if let Some(path) = lifecycle::owned_recording_file(dir, meeting)
+            && (available || path.try_exists().unwrap())
+        {
+            self.track(path, FileOrigin::ThisVersion, FileRole::Recording);
         }
     }
 
@@ -619,24 +607,23 @@ impl FullHarness {
         (session_id, dir)
     }
 
+    fn add_unsaved_journal(&mut self, finish: bool) {
+        let (session_id, journal_dir) = self.create_journal(finish);
+        self.sessions.push(SessionInfo {
+            session_id,
+            journal_dir,
+            saved_meeting: None,
+            discarded: false,
+            corrupt_manifest: false,
+        });
+    }
+
     fn reconcile_worker_summary(&mut self, summary: &broscribe_pipeline::worker::WorkerSummary) {
         for meeting_id in &summary.imported {
             if let Ok(dir) = self.lib.meeting_dir(meeting_id)
                 && let Ok(m) = self.lib.load_meeting(meeting_id)
             {
-                let rec = lifecycle::owned_recording_file(&dir, &m);
-                self.track(
-                    dir.join(broscribe_core::paths::MEETING_JSON),
-                    FileOrigin::ThisVersion,
-                    FileRole::MeetingRecord,
-                );
-                if let Some(rec_path) = &rec {
-                    self.track(
-                        rec_path.clone(),
-                        FileOrigin::ThisVersion,
-                        FileRole::Recording,
-                    );
-                }
+                self.track_meeting_files(&dir, &m);
                 if let Some(sid) = lifecycle::recording_session(&m)
                     && let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == sid)
                 {
@@ -683,17 +670,9 @@ impl FullHarness {
                 )
             })
             .unwrap();
-        let opts = WorkerOptions::new(
-            self.cache_dir.clone(),
-            self.encoder.clone(),
-            self.data_dir.clone(),
-            self.secrets.clone(),
-            Arc::new(UnsupportedCalendarAuthority),
-        );
+        let opts = self.worker_options();
         let provider = FakeModelProvider::default();
-        let mut events = Vec::new();
-        let mut collect = |ev: &broscribe_pipeline::worker::WorkerEvent| events.push(ev.clone());
-        let summary = work_queue(&self.env(), &provider, &opts, &mut collect).unwrap();
+        let summary = work_queue(&self.env(), &provider, &opts, &mut |_| {}).unwrap();
         self.reconcile_worker_summary(&summary);
         let saved = self
             .sessions
@@ -702,12 +681,14 @@ impl FullHarness {
             .and_then(|s| s.saved_meeting.as_ref());
         assert!(
             saved.is_some(),
-            "RecordAndSave worker did not publish {session_id}: summary={summary:?} events={events:?}"
+            "RecordAndSave did not publish the recording ({} done, {} failed, {} busy)",
+            summary.done,
+            summary.failed,
+            summary.busy
         );
     }
 
     fn act_restart_agent_recovery(&mut self, ctx: &str) {
-        // Real `broscribed::Daemon` startup recovery pass!
         let cfg = DaemonConfig::new(
             self.lib_root.clone(),
             self.data_dir.clone(),
@@ -727,44 +708,34 @@ impl FullHarness {
             state.stopped.iter().map(|s| s.session_id.clone()).collect();
         let queue = Queue::open(self.lib.root()).unwrap();
 
-        for s in &self.sessions {
+        for (slot, s) in self.sessions.iter().enumerate() {
             if s.saved_meeting.is_some() {
-                // Property 6a: startup recovery MUST NEVER turn a saved recording back into unsaved!
                 assert!(
                     !stopped_ids.contains(&s.session_id),
-                    "Property 6 violated after {ctx}: Daemon startup recovery turned saved session {} back into unsaved (state.stopped={:?})",
-                    s.session_id,
-                    state.stopped,
+                    "Property 6 after {ctx}: saved recording at slot {slot} resurfaced as unsaved"
                 );
-                // Property 6b: no fresh Queued final job created for an already-saved recording.
                 let job_id = JobId::for_key(RECORD_FINAL_KIND, &s.session_id);
                 if let Ok(job) = queue.get(&job_id) {
                     assert_ne!(
                         job.state,
                         JobState::Queued,
-                        "Property 6 violated after {ctx}: saved session {} was re-queued after Daemon restart",
-                        s.session_id,
+                        "Property 6 after {ctx}: restart re-queued saved recording at slot {slot}"
                     );
                 }
             } else if !s.discarded && !s.corrupt_manifest {
-                // Property 6c: unsaved recording must NOT be lost!
                 assert!(
                     s.journal_dir.exists(),
-                    "Property 6 violated after {ctx}: unsaved journal {:?} vanished on Daemon startup recovery",
-                    s.journal_dir,
+                    "Property 6 after {ctx}: restart lost unsaved journal at slot {slot}"
                 );
                 let manifest = journal::load_manifest(&s.journal_dir).unwrap();
                 assert_eq!(
                     manifest.state,
                     SessionState::Stopped,
-                    "Property 6 violated after {ctx}: crashed journal {} not transitioned to Stopped",
-                    s.session_id,
+                    "Property 6 after {ctx}: crashed journal at slot {slot} was not stopped"
                 );
                 assert!(
                     stopped_ids.contains(&s.session_id),
-                    "Property 6 violated after {ctx}: unsaved recording {} missing from Daemon state.stopped ({:?})",
-                    s.session_id,
-                    state.stopped,
+                    "Property 6 after {ctx}: unsaved recording at slot {slot} missing from daemon state"
                 );
             }
         }
@@ -893,11 +864,26 @@ impl FullHarness {
         copy
     }
 
+    fn active_recording(&self, slot: usize) -> Option<(usize, MeetingId, Meeting)> {
+        let candidates: Vec<_> = self
+            .meetings
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.deleted && !m.recording_deleted)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let (idx, info) = candidates[slot % candidates.len()];
+        let meeting = self.lib.load_meeting(&info.id).ok()?;
+        Some((idx, info.id.clone(), meeting))
+    }
+
     fn execute(&mut self, action: &FullAction, step: usize) {
         let ctx = format!("step {step} ({action:?})");
         match action {
             FullAction::RecordAndSave => self.act_record_and_save(),
-            FullAction::RecordCrashedUnfinished => {
+            FullAction::RecordCrashedUnfinished | FullAction::RecordStoppedUnqueued => {
                 if self
                     .sessions
                     .iter()
@@ -905,32 +891,7 @@ impl FullHarness {
                     .count()
                     < 3
                 {
-                    let (session_id, journal_dir) = self.create_journal(false);
-                    self.sessions.push(SessionInfo {
-                        session_id,
-                        journal_dir,
-                        saved_meeting: None,
-                        discarded: false,
-                        corrupt_manifest: false,
-                    });
-                }
-            }
-            FullAction::RecordStoppedUnqueued => {
-                if self
-                    .sessions
-                    .iter()
-                    .filter(|s| !s.discarded && s.saved_meeting.is_none())
-                    .count()
-                    < 3
-                {
-                    let (session_id, journal_dir) = self.create_journal(true);
-                    self.sessions.push(SessionInfo {
-                        session_id,
-                        journal_dir,
-                        saved_meeting: None,
-                        discarded: false,
-                        corrupt_manifest: false,
-                    });
+                    self.add_unsaved_journal(matches!(action, FullAction::RecordStoppedUnqueued));
                 }
             }
             FullAction::ImportCopyOrMove { is_move } => {
@@ -958,19 +919,7 @@ impl FullHarness {
                     let id = outcome.meeting_id;
                     let dir = self.lib.meeting_dir(&id).unwrap();
                     let m = self.lib.load_meeting(&id).unwrap();
-                    let rec = lifecycle::owned_recording_file(&dir, &m);
-                    self.track(
-                        dir.join(broscribe_core::paths::MEETING_JSON),
-                        FileOrigin::ThisVersion,
-                        FileRole::MeetingRecord,
-                    );
-                    if let Some(rec_path) = &rec {
-                        self.track(
-                            rec_path.clone(),
-                            FileOrigin::ThisVersion,
-                            FileRole::Recording,
-                        );
-                    }
+                    self.track_meeting_files(&dir, &m);
                     if *is_move && let Some(tf) = self.files.get_mut(&src) {
                         tf.consumed_by_move = true;
                     }
@@ -995,30 +944,12 @@ impl FullHarness {
                     status: ProcessingStatus::Done,
                     ..Processing::default()
                 };
-                let dir = self
-                    .lib
-                    .write(|tx| {
-                        let dir = tx.create_meeting_dir(&meeting)?;
-                        let audio_path = dir.join("audio.wav");
-                        write_fast_wav(&audio_path, n);
-                        let bytes = fs::read(&audio_path).unwrap();
-                        let sha = schema::sha256_hex(&bytes);
-                        meeting.recording = Some(Recording {
-                            state: RecordingState::Available,
-                            handling: Handling::Copy,
-                            path: PathBuf::from("audio.wav"),
-                            original_path: None,
-                            sha256: sha,
-                            source_sha256: None,
-                            sources: Vec::new(),
-                            bytes: bytes.len() as u64,
-                            retention_override: None,
-                            delete_after: None,
-                        });
-                        tx.save_meeting(&meeting)?;
-                        Ok(dir)
-                    })
-                    .unwrap();
+                let dir = broscribe_core::test_support::write_legacy_recording(
+                    &self.lib,
+                    &mut meeting,
+                    |path| write_fast_wav(path, n),
+                )
+                .unwrap();
                 let lib_store = Store::library(self.lib.root());
                 let _ = fs::remove_file(lib_store.file(&Owner::Meeting(id.clone())));
                 if let Ok(Some(legacy)) = ledger::migrated_ledger(&self.lib, &dir, &meeting) {
@@ -1153,19 +1084,7 @@ impl FullHarness {
                 }
             }
             FullAction::DeleteRecording { slot } => {
-                let candidates: Vec<usize> = self
-                    .meetings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| !m.deleted && !m.recording_deleted)
-                    .map(|(i, _)| i)
-                    .collect();
-                if candidates.is_empty() {
-                    return;
-                }
-                let idx = candidates[*slot % candidates.len()];
-                let id = self.meetings[idx].id.clone();
-                let Ok(m) = self.lib.load_meeting(&id) else {
+                let Some((idx, id, m)) = self.active_recording(*slot) else {
                     return;
                 };
                 if let Ok((_, Some(preview))) = retention::explain_delete_now(
@@ -1233,19 +1152,7 @@ impl FullHarness {
                 }
             }
             FullAction::PrepareAudio { slot } => {
-                let candidates: Vec<usize> = self
-                    .meetings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| !m.deleted && !m.recording_deleted)
-                    .map(|(i, _)| i)
-                    .collect();
-                if candidates.is_empty() {
-                    return;
-                }
-                let idx = candidates[*slot % candidates.len()];
-                let id = self.meetings[idx].id.clone();
-                let Ok(m) = self.lib.load_meeting(&id) else {
+                let Some((_, id, m)) = self.active_recording(*slot) else {
                     return;
                 };
                 let Some(rec) = m
@@ -1258,13 +1165,7 @@ impl FullHarness {
                 if ops::enqueue_playback_cache(&self.lib, &id, &rec.sha256).is_err() {
                     return;
                 }
-                let opts = WorkerOptions::new(
-                    self.cache_dir.clone(),
-                    self.encoder.clone(),
-                    self.data_dir.clone(),
-                    self.secrets.clone(),
-                    Arc::new(UnsupportedCalendarAuthority),
-                );
+                let opts = self.worker_options();
                 let provider = FakeModelProvider::default();
                 let mut noop = |_ev: &broscribe_pipeline::worker::WorkerEvent| {};
                 if let Ok(summary) = work_queue(&self.env(), &provider, &opts, &mut noop) {
@@ -1396,25 +1297,10 @@ proptest! {
         for _ in 0..saved_count {
             h.act_record_and_save();
         }
-        for _ in 0..crashed_count {
-            let (sid, dir) = h.create_journal(false);
-            h.sessions.push(SessionInfo {
-                session_id: sid,
-                journal_dir: dir,
-                saved_meeting: None,
-                discarded: false,
-                corrupt_manifest: false,
-            });
-        }
-        for _ in 0..stopped_count {
-            let (sid, dir) = h.create_journal(true);
-            h.sessions.push(SessionInfo {
-                session_id: sid,
-                journal_dir: dir,
-                saved_meeting: None,
-                discarded: false,
-                corrupt_manifest: false,
-            });
+        for (count, finish) in [(crashed_count, false), (stopped_count, true)] {
+            for _ in 0..count {
+                h.add_unsaved_journal(finish);
+            }
         }
         for _ in 0..discarded_count {
             let (sid, dir) = h.create_journal(true);
@@ -1522,12 +1408,9 @@ fn prop_uninstall_remove_data_preserves_every_outside_and_changed_file() {
     }
 }
 
-/// Minimal fixed regression for Property 1 failure found by `prop_daemon_restart_and_uninstall_state_machine`:
-/// Overwriting a crashed/open journal chunk (`mic/000000.f32`) in place under the same name
-/// (preserving the inode's `dev:ino` `file_identity`) with non-4-byte-aligned outside bytes
-/// causes `broscribed::Daemon::finish_startup()` -> `journal::recover_orphans` -> `journal::recover`
-/// (`crates/broscribe-capture/src/journal.rs:624-633`, `created_chunk` at `678-692`) to truncate
-/// the outside file (`file.set_len(len - len % 4)`) and stamp it with a fresh `chunk.mark`.
+/// The state-machine test caught a Property 1 regression after an in-place
+/// overwrite preserved the file identity. Startup recovery used to truncate the
+/// open chunk to whole frames and mark the outside bytes as its own.
 #[test]
 fn known_inplace_overwritten_open_chunk_truncated_by_startup_recovery() {
     let mut h = FullHarness::new();
@@ -1561,7 +1444,7 @@ fn known_inplace_overwritten_open_chunk_truncated_by_startup_recovery() {
     assert_eq!(
         sha256_file(&chunk),
         Some(expected),
-        "Property 1 violated: startup recovery truncated in-place-overwritten outside chunk {chunk:?}"
+        "Property 1: startup recovery changed an externally overwritten chunk"
     );
 }
 

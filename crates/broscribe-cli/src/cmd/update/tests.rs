@@ -3,11 +3,10 @@
 //! synthetic release key kept in a fake secret store, and a synthetic agent
 //! that speaks the real protocol over the real endpoint of a temporary data
 //! folder and models install admission (connection-bound until confirmed,
-//! durable afterwards, capture refused while held). Where the platform
-//! replaces only after exit, the handoff the command writes is run by the
-//! update runner's own [`run_handoff`] in this process instead of a runner
-//! process. No real key, feed, signature, agent, runner process or
-//! installation is involved.
+//! durable afterwards). Where the platform replaces only after exit, the
+//! handoff the command writes is run by the update runner's own [`run_handoff`]
+//! in this process instead of a runner process. No real key, feed, signature,
+//! agent, runner process or installation is involved.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -187,14 +186,6 @@ impl AgentModel {
     fn closed(&mut self, connection: u64) {
         if matches!(self.held, Some((_, false, holder)) if holder == connection) {
             self.held = None;
-        }
-    }
-
-    /// A capture start, refused while an admission is held.
-    fn start_capture(&self) -> Result<(), &'static str> {
-        match self.held {
-            Some(_) => Err(IpcError::INSTALLING),
-            None => Ok(()),
         }
     }
 
@@ -459,6 +450,12 @@ impl World {
         Self::replacing_at(replacement, tmp, root)
     }
 
+    fn installed_at(relative_root: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(relative_root);
+        Self::replacing_at(Replacement::InPlace, tmp, root)
+    }
+
     fn replacing_at(replacement: Replacement, tmp: tempfile::TempDir, root: PathBuf) -> Self {
         FakeUpdatePlatform::write_payload(&root, &identity(10), SIGNER).unwrap();
         let secrets = Arc::new(FakeSecretStore::default());
@@ -511,9 +508,13 @@ impl World {
 
     /// Publishes build `build` as a signed release with an honest archive.
     fn publish(&self, build: u64) {
+        self.publish_with(build, |_| {});
+    }
+
+    fn publish_with(&self, build: u64, customize: impl FnOnce(&mut Value)) {
         let (bytes, entries, installed) = archive(&identity(build));
         let now = Utc::now();
-        let manifest = json!({
+        let mut manifest = json!({
             "format": MANIFEST_FORMAT,
             "schema": 2,
             "product": "BroScribe",
@@ -534,6 +535,7 @@ impl World {
                 "installed_size": installed,
             }],
         });
+        customize(&mut manifest);
         let signed = sign_manifest(
             self.secrets.as_ref(),
             &[ReleaseKeyLabel::parse("test-release").unwrap()],
@@ -546,22 +548,21 @@ impl World {
         self.transport.serve(ARTIFACT, bytes);
     }
 
+    fn agent_service(&self, registered: bool) -> AgentService {
+        AgentService {
+            model: Arc::clone(&self.agent().model),
+            registered,
+            start_error: None,
+            rebind_at_confirmation: false,
+            job_without_manager: None,
+            platform: self.platform.clone(),
+            root: self.root.clone(),
+        }
+    }
+
     fn deps(&self, registered: bool) -> Deps {
-        let model = self
-            .agent
-            .as_ref()
-            .map(|agent| Arc::clone(&agent.model))
-            .unwrap_or_default();
         let autostart: Box<dyn Autostart> = if self.agent.is_some() {
-            Box::new(AgentService {
-                model,
-                registered,
-                start_error: None,
-                rebind_at_confirmation: false,
-                job_without_manager: None,
-                platform: self.platform.clone(),
-                root: self.root.clone(),
-            })
+            Box::new(self.agent_service(registered))
         } else {
             Box::new(FakeAutostart::default())
         };
@@ -578,19 +579,13 @@ impl World {
     /// Runs `broscribe --json <args…>` with the agent registered, ignoring
     /// ambient `BROSCRIBE_DATA_DIR` / `BROSCRIBE_LIBRARY`.
     fn run(&self, args: &[&str]) -> (i32, Value) {
-        self.run_with(&self.deps(true), args)
+        run_cli(&self.deps(true), args)
     }
 
     /// Like [`World::run`], but honors process `BROSCRIBE_DATA_DIR` /
     /// `BROSCRIBE_LIBRARY` (for subprocess tests that explicitly set them).
     fn run_with_env(&self, args: &[&str]) -> (i32, Value) {
         run_cli_with_env(&self.deps(true), args)
-    }
-
-    /// Runs the command on this thread, where a handed-off step starts no
-    /// runner process ([`started_runner`]).
-    fn run_with(&self, deps: &Deps, args: &[&str]) -> (i32, Value) {
-        run_cli(deps, args)
     }
 
     /// The enabled settings [`World::enable`] saves: the synthetic feed,
@@ -656,12 +651,31 @@ impl World {
         fence
     }
 
+    /// The synthetic agent keeps its holds in memory. Give the detached
+    /// runner the agent's actual state, even when it differs from the handoff.
+    fn persist_agent_admission(&self) {
+        use broscribe_ipc::install_admission::Persisted;
+        let admission = {
+            let model = self.agent().model();
+            Persisted {
+                last_fence: model.last_fence,
+                held: model
+                    .held
+                    .map(|(fence, durable, _)| broscribe_ipc::InstallHold { fence, durable }),
+            }
+        };
+        let path = Persisted::path(&self.data_dir());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        broscribe_core::fsutil::write_json_atomic(&path, &admission).unwrap();
+    }
+
     /// Runs the handoff the command left, as the runner process does, with
     /// `probe` telling which processes it waits for still run.
     fn run_runner(&self, probe: &FakeProcessProbe) -> (RunnerReport, RunnerService) {
         let handoff = Handoff::load(&self.data_dir())
             .unwrap()
             .expect("a handed-off step");
+        self.persist_agent_admission();
         let service = RunnerService {
             model: Arc::clone(&self.agent().model),
             platform: Arc::clone(&self.platform),
@@ -690,13 +704,9 @@ impl World {
         (report, service)
     }
 
-    /// The agent is held at `fence`, so no capture starts.
+    /// The agent still holds a durable admission at `fence`.
     fn assert_held(&self, fence: u64) {
         assert_eq!(self.agent().hold(), Some((fence, true)));
-        assert_eq!(
-            self.agent().model().start_capture(),
-            Err(IpcError::INSTALLING)
-        );
     }
 
     /// Every one of `changes` to the update settings, made at the
@@ -710,6 +720,11 @@ impl World {
         refusal: &str,
         fence: u64,
     ) {
+        self.assert_settings_refused(changes, revision, refusal);
+        self.assert_held(fence);
+    }
+
+    fn assert_settings_refused(&self, changes: &[UpdateSettings], revision: u64, refusal: &str) {
         for change in changes {
             let (status, value) = set_settings(&self.deps(true), change, Some(revision));
             assert_eq!(status, 1, "{change:?}: {value}");
@@ -719,7 +734,6 @@ impl World {
             self.shown_settings(),
             (revision, settings_value(&self.settings()))
         );
-        self.assert_held(fence);
     }
 }
 
@@ -1423,7 +1437,6 @@ fn signed_update_restart_leaves_another_profiles_recording_login_job_running() {
     let mut other = World::new();
     other.enable();
     other.start_agent();
-    other.publish(11);
     other.stage(11);
 
     let mut deps = other.deps(true);
@@ -1431,7 +1444,7 @@ fn signed_update_restart_leaves_another_profiles_recording_login_job_running() {
         path: owner.data_dir().join("shared-agent-registration.lock"),
         pid: owner_pid,
     });
-    let (status, value) = other.run_with(&deps, &["update", "install", "--yes"]);
+    let (status, value) = run_cli(&deps, &["update", "install", "--yes"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), "login_job_unverified");
     assert!(owner.agent().model().recording);
@@ -1447,7 +1460,7 @@ fn signed_update_restarts_a_managed_agent_with_login_autostart_off() {
     let deps = world.deps(false);
     assert!(!deps.autostart.is_enabled().unwrap());
 
-    let (status, value) = world.run_with(&deps, &["update", "install", "--yes"]);
+    let (status, value) = run_cli(&deps, &["update", "install", "--yes"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["agent"]["proven"], true, "{value}");
     assert_ne!(world.agent().model().pid, FIRST_AGENT_PID);
@@ -1480,17 +1493,11 @@ fn a_signed_update_installs_under_the_agents_admission_and_confirms() {
         Some((fence, true)),
         "durable after restart"
     );
-    assert_eq!(
-        world.agent().model().start_capture(),
-        Err(IpcError::INSTALLING),
-        "no capture between replacement and confirmation"
-    );
 
     let (status, value) = world.run(&["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "confirmed");
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
     assert!(!world.staging().exists(), "the previous copy is removed");
     let (_, value) = world.run(&["update", "status"]);
     assert_eq!(value["update"]["state"], "idle");
@@ -1498,10 +1505,7 @@ fn a_signed_update_installs_under_the_agents_admission_and_confirms() {
 
 #[test]
 fn portable_installation_at_the_default_library_is_refused_before_staging() {
-    let mut world = World::new();
-    world.root = world.tmp.path().join("root/library");
-    Arc::get_mut(&mut world.platform).unwrap().installed_root = world.root.clone();
-    FakeUpdatePlatform::write_payload(&world.root, &identity(10), SIGNER).unwrap();
+    let world = World::installed_at("root/library");
     let meeting = world.root.join("synthetic-meeting.md");
     std::fs::write(&meeting, "Keep this meeting").unwrap();
     world.enable();
@@ -1522,10 +1526,7 @@ fn portable_installation_at_the_default_library_is_refused_before_staging() {
 fn an_installation_inside_the_home_folder_updates() {
     // The standard per-user layouts (`~/.local/lib/broscribe`,
     // `%LOCALAPPDATA%\\Programs\\BroScribe`) live inside the home folder.
-    let mut world = World::new();
-    world.root = world.tmp.path().join("home/.local/lib/broscribe");
-    Arc::get_mut(&mut world.platform).unwrap().installed_root = world.root.clone();
-    FakeUpdatePlatform::write_payload(&world.root, &identity(10), SIGNER).unwrap();
+    let world = World::installed_at("home/.local/lib/broscribe");
     world.enable();
     world.publish(11);
 
@@ -1536,10 +1537,7 @@ fn an_installation_inside_the_home_folder_updates() {
 
 #[test]
 fn an_installation_that_is_the_home_folder_is_refused() {
-    let mut world = World::new();
-    world.root = world.tmp.path().join("home");
-    Arc::get_mut(&mut world.platform).unwrap().installed_root = world.root.clone();
-    FakeUpdatePlatform::write_payload(&world.root, &identity(10), SIGNER).unwrap();
+    let world = World::installed_at("home");
     let note = world.root.join("synthetic-note.txt");
     std::fs::write(&note, "Keep this file").unwrap();
     world.enable();
@@ -1713,15 +1711,10 @@ fn in_place_update_refuses_a_library_the_service_restart_would_not_use() {
         .unwrap();
         let mut deps = world.deps(true);
         deps.autostart = Box::new(AgentService {
-            model: Arc::clone(&world.agent().model),
-            registered: job.is_none(),
-            start_error: None,
-            rebind_at_confirmation: false,
             job_without_manager: job,
-            platform: world.platform.clone(),
-            root: world.root.clone(),
+            ..world.agent_service(job.is_none())
         });
-        let (status, value) = world.run_with(&deps, &["update", "install", "--yes"]);
+        let (status, value) = run_cli(&deps, &["update", "install", "--yes"]);
         assert_eq!(status, 1, "{value}");
         assert_eq!(code(&value), super::RESTART_LIBRARY_MISMATCH);
         assert_eq!(
@@ -1736,7 +1729,7 @@ fn in_place_update_refuses_a_library_the_service_restart_would_not_use() {
         assert!(world.platform.log().is_empty());
         assert_eq!(world.installed(), identity(10));
         world.agent().model().library = configured;
-        assert_eq!(world.run_with(&deps, &["update", "install", "--yes"]).0, 0);
+        assert_eq!(run_cli(&deps, &["update", "install", "--yes"]).0, 0);
         assert_eq!(world.installed(), identity(11));
     }
 }
@@ -1784,7 +1777,7 @@ fn stopped_windows_run_library_is_protected_by_cli_and_rediscovered_by_runner() 
     };
     let mut deps = world.deps(true);
     deps.autostart = Box::new(registry());
-    let (status, value) = world.run_with(&deps, &["update", "install", "--yes"]);
+    let (status, value) = run_cli(&deps, &["update", "install", "--yes"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), broscribe_updates::codes::LOCATION_UNSUPPORTED);
     assert!(world.agent().hold().is_none());
@@ -1794,6 +1787,7 @@ fn stopped_windows_run_library_is_protected_by_cli_and_rediscovered_by_runner() 
     let (status, value) = world.run(&["update", "install", "--yes"]);
     assert_eq!(status, 0, "{value}");
     let handoff = Handoff::load(&world.data_dir()).unwrap().unwrap();
+    world.persist_agent_admission();
     let report = run_handoff(
         &handoff,
         &RunnerDeps {
@@ -2074,7 +2068,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         } else {
             &["uninstall", "--yes", "--remove-data"]
         };
-        let (code, report) = world.run_with(&deps, flags);
+        let (code, report) = run_cli(&deps, flags);
         assert_eq!(code, 0, "{report}");
         assert!(data.join(broscribe_core::maintenance::LOCK_FILE).is_file());
         assert_eq!(Config::path(&data).exists(), from_settings, "{report}");
@@ -2087,7 +2081,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
             }),
             "{report}"
         );
-        let (code, report) = world.run_with(&deps, &["uninstall", "--keep-app"]);
+        let (code, report) = run_cli(&deps, &["uninstall", "--keep-app"]);
         assert_eq!(code, 2, "{report}");
         assert!(report.to_string().contains("still running"));
 
@@ -2097,7 +2091,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
             .unwrap()
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(17 * 60))
             .unwrap();
-        let (code, report) = world.run_with(&deps, &["uninstall", "--keep-app"]);
+        let (code, report) = run_cli(&deps, &["uninstall", "--keep-app"]);
         assert_eq!(code, 0, "{report}");
         assert!(reference.is_file() && run.is_dir());
 
@@ -2107,7 +2101,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         std::fs::create_dir_all(&journal).unwrap();
         std::fs::write(journal.join("session.json"), b"synthetic manifest").unwrap();
         let retry = &["uninstall", "--yes", "--keep-app"];
-        let (code, report) = world.run_with(&deps, retry);
+        let (code, report) = run_cli(&deps, retry);
         assert_eq!(code, 1, "{report}");
         assert!(
             report
@@ -2116,7 +2110,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         );
         assert!(reference.is_file() && run.join("uninstall-after-exit.ps1").is_file());
         std::fs::remove_dir_all(journal).unwrap();
-        let (code, report) = world.run_with(&deps, retry);
+        let (code, report) = run_cli(&deps, retry);
         assert_eq!(code, 0, "{report}");
         assert!(!reference.exists() && !run.exists());
 
@@ -2131,7 +2125,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         let saved = serde_json::to_vec(&foreign_receipt).unwrap();
         std::fs::write(&reference, &saved).unwrap();
         for args in [&["uninstall", "--keep-app"][..], &retry[..]] {
-            let (code, report) = world.run_with(&deps, args);
+            let (code, report) = run_cli(&deps, args);
             assert_eq!(
                 code,
                 if args.contains(&"--yes") { 1 } else { 2 },
@@ -2154,14 +2148,14 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
             assert!(foreign_receipt.is_file());
         }
         std::fs::remove_dir_all(&foreign_run).unwrap();
-        let (code, report) = world.run_with(&deps, &["uninstall", "--keep-app"]);
+        let (code, report) = run_cli(&deps, &["uninstall", "--keep-app"]);
         assert_eq!(code, 0, "{report}");
         assert!(
             report.to_string().contains("clears the obsolete reference"),
             "{report}"
         );
         assert_eq!(std::fs::read(&reference).unwrap(), saved);
-        let (code, report) = world.run_with(&deps, retry);
+        let (code, report) = run_cli(&deps, retry);
         assert_eq!(code, 0, "{report}");
         assert!(
             report["steps"].as_array().unwrap().iter().any(|step| {
@@ -2173,7 +2167,7 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         assert!(!reference.exists());
 
         std::fs::create_dir(&reference).unwrap();
-        let (code, report) = world.run_with(&deps, retry);
+        let (code, report) = run_cli(&deps, retry);
         assert_eq!(code, 1, "{report}");
         assert!(
             helper_inspection_detail(&report)
@@ -2248,37 +2242,32 @@ fn confirmation_waits_for_a_restarted_agent() {
     world.stage(11);
     let mut failed_restart = world.deps(true);
     failed_restart.autostart = Box::new(AgentService {
-        model: Arc::clone(&world.agent().model),
-        registered: true,
         start_error: Some(super::AGENT_UNPROVEN),
-        rebind_at_confirmation: false,
-        job_without_manager: None,
-        platform: world.platform.clone(),
-        root: world.root.clone(),
+        ..world.agent_service(true)
     });
-    let (status, value) = world.run_with(&failed_restart, &["update", "install", "--yes"]);
+    let (status, value) = run_cli(&failed_restart, &["update", "install", "--yes"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["agent"]["proven"], false);
     assert_eq!(value["agent"]["code"], "update_agent_unproven");
 
-    let (status, value) = world.run_with(&failed_restart, &["update", "confirm"]);
+    let (status, value) = run_cli(&failed_restart, &["update", "confirm"]);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "update_agent_unproven");
     assert!(world.agent().hold().is_some_and(|(_, durable)| durable));
 
     // An agent that cannot tell its build proves nothing.
     world.agent().model().restart(None);
-    let (status, value) = world.run_with(&failed_restart, &["update", "confirm"]);
+    let (status, value) = run_cli(&failed_restart, &["update", "confirm"]);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "update_agent_unproven");
     // Same version, previous build: still not the installed one.
     world.agent().model().restart(Some(10));
-    let (status, value) = world.run_with(&failed_restart, &["update", "confirm"]);
+    let (status, value) = run_cli(&failed_restart, &["update", "confirm"]);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "update_agent_unproven");
 
     world.agent().model().restart(Some(11));
-    let (status, value) = world.run_with(&failed_restart, &["update", "confirm"]);
+    let (status, value) = run_cli(&failed_restart, &["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(world.agent().hold(), None);
 }
@@ -2300,25 +2289,20 @@ fn confirmation_rebinds_the_previous_build_under_its_existing_admission() {
 
     let mut deps = world.deps(true);
     deps.autostart = Box::new(AgentService {
-        model: Arc::clone(&world.agent().model),
-        registered: true,
-        start_error: None,
         rebind_at_confirmation: true,
-        job_without_manager: None,
-        platform: world.platform.clone(),
-        root: world.root.clone(),
+        ..world.agent_service(true)
     });
 
     let library = world.agent().model().library.clone();
     world.agent().model.lock().unwrap().library = world.tmp.path().join("wrong-library");
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::AGENT_UNPROVEN);
     assert_eq!(world.agent().model().pid, old_pid);
     world.assert_held(fence);
 
     world.agent().model.lock().unwrap().library = library;
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "confirmed");
     assert_ne!(world.agent().model().pid, old_pid);
@@ -2433,7 +2417,7 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
         registered: registered.clone(),
     });
 
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::AGENT_REGISTRATION_REQUIRED);
     assert!(
@@ -2445,7 +2429,7 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
     assert!(super::agent_state(&data).unwrap().is_none());
     assert!(world.staging().exists());
 
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::codes::ADMISSION_LOST);
     assert!(super::agent_state(&data).unwrap().is_none());
@@ -2465,7 +2449,7 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
         .unwrap(),
     )
     .unwrap();
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::AGENT_REGISTRATION_REQUIRED);
     let instruction = value["error"]["message"].as_str().unwrap();
@@ -2486,7 +2470,7 @@ fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
 
     // Once the owner restores login registration, retry can start the agent.
     registered.store(true, Ordering::SeqCst);
-    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    let (status, value) = run_cli(&deps, &["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "confirmed");
     assert!(model.lock().unwrap().held.is_none());
@@ -2547,24 +2531,6 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
             }));
             world.platform.set_fault(None);
             assert!(crashed.is_err());
-            if detached {
-                // The simulated agent keeps holds in memory. Persist the one
-                // the detached runner needs while that agent is stopped.
-                use broscribe_ipc::install_admission::Persisted;
-                let path = Persisted::path(&world.data_dir());
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                broscribe_core::fsutil::write_json_atomic(
-                    &path,
-                    &Persisted {
-                        last_fence: fence,
-                        held: Some(broscribe_ipc::InstallHold {
-                            fence,
-                            durable: true,
-                        }),
-                    },
-                )
-                .unwrap();
-            }
         }
         let library = broscribe_core::Library::open(world.agent().model().library.clone()).unwrap();
         let mut person =
@@ -2592,7 +2558,7 @@ fn refused_legacy_rollback_preserves_confirmation_and_releases_recording_on_conf
         let (status, value) = world.run(&["update", "confirm"]);
         assert_eq!(status, 0, "{value}");
         assert_eq!(world.installed(), identity(11));
-        assert_eq!(world.agent().model().start_capture(), Ok(()));
+        assert!(world.agent().hold().is_none());
         assert_eq!(
             library.load_person(&person.id).unwrap().company,
             person.company
@@ -2621,7 +2587,7 @@ fn detached_rollback_can_recover_an_unusable_confirmation_record() {
     let (status, value) = world.run(&["update", "recover"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(world.installed(), identity(10));
-    assert_eq!(world.agent().model().start_capture(), Ok(()));
+    assert!(world.agent().hold().is_none());
 }
 
 #[test]
@@ -2751,16 +2717,12 @@ fn rollback_to_a_legacy_bundle_requires_starting_its_agent_before_recovery() {
     deps.agents.cli =
         PathBuf::from("/Applications/Restored BroScribe.app/Contents/MacOS/broscribe");
     deps.autostart = Box::new(AgentService {
-        model: world.agent().model.clone(),
-        registered: true,
         start_error: Some(super::RESTORED_AGENT_START_REQUIRED),
         rebind_at_confirmation: true,
-        job_without_manager: None,
-        platform: world.platform.clone(),
-        root: world.root.clone(),
+        ..world.agent_service(true)
     });
 
-    let (status, value) = world.run_with(&deps, &["update", "rollback", "--yes"]);
+    let (status, value) = run_cli(&deps, &["update", "rollback", "--yes"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::RESTORED_AGENT_START_REQUIRED);
     let message = value["error"]["message"].as_str().unwrap();
@@ -2815,10 +2777,6 @@ fn a_rollback_to_another_protocol_keeps_the_admission_for_the_restored_cli() {
         "the restored agent was asked once, not polled until the deadline"
     );
     assert_eq!(world.agent().hold(), Some((fence, true)), "still held");
-    assert_eq!(
-        world.agent().model().start_capture(),
-        Err(IpcError::INSTALLING)
-    );
     let (revision, _) = world.shown_settings();
     let off = UpdateSettings {
         enabled: false,
@@ -2854,7 +2812,6 @@ fn a_rollback_to_another_protocol_keeps_the_admission_for_the_restored_cli() {
     assert_eq!(value["state"], "clean");
     assert_eq!(value["admission"]["released"], fence);
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 
     let (status, value) = set_settings(&world.deps(true), &off, Some(revision));
     assert_eq!(status, 0, "{value}");
@@ -2873,7 +2830,7 @@ fn a_crash_mid_replacement_keeps_capture_off_until_recovered() {
         .set_fault(Some(FakeFault::CrashBeforeChange(0)));
     let deps = world.deps(true);
     let crashed = catch_unwind(AssertUnwindSafe(|| {
-        world.run_with(&deps, &["update", "install", "--yes"])
+        run_cli(&deps, &["update", "install", "--yes"])
     }));
     assert!(crashed.is_err(), "the simulated crash unwinds");
     world.platform.set_fault(None);
@@ -2883,10 +2840,6 @@ fn a_crash_mid_replacement_keeps_capture_off_until_recovered() {
         .hold()
         .expect("the admission outlives the crash");
     assert!(durable);
-    assert_eq!(
-        world.agent().model().start_capture(),
-        Err(IpcError::INSTALLING)
-    );
     let (_, value) = world.run(&["update", "status"]);
     assert_eq!(value["update"]["state"], "interrupted");
     let acquired = world.agent().model().acquires();
@@ -2922,7 +2875,6 @@ fn a_crash_mid_replacement_keeps_capture_off_until_recovered() {
         "fence {fence} reattached"
     );
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 }
 
 #[test]
@@ -3035,7 +2987,7 @@ fn a_handoff_that_gave_up_on_the_exit_barrier_recovers_onto_the_unchanged_build(
     let probe = FakeProcessProbe::new(std::process::id());
     probe.set_alive(RUNNER_PID, true);
     deps.process = Box::new(probe);
-    let (status, value) = world.run_with(&deps, &["update", "recover"]);
+    let (status, value) = run_cli(&deps, &["update", "recover"]);
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), broscribe_updates::codes::BUSY);
     let (_, value) = world.run(&["update", "status"]);
@@ -3068,7 +3020,6 @@ fn a_handoff_that_gave_up_on_the_exit_barrier_recovers_onto_the_unchanged_build(
         "the runner's restart already proved a new process"
     );
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
     let (_, value) = world.run(&["update", "status"]);
     assert_eq!(value["update"]["state"], "idle");
     assert!(value["runner"].is_null(), "{value}");
@@ -3149,7 +3100,6 @@ fn a_failed_handoff_keeps_the_admission_until_its_own_fence_and_build_are_proven
     assert_eq!(value["state"], "clean");
     assert_eq!(value["admission"]["released"], fence);
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 
     let (status, value) = set_settings(&world.deps(true), &changes[0], Some(revision));
     assert_eq!(status, 0, "{value}");
@@ -3175,14 +3125,13 @@ fn a_handoff_that_failed_before_stopping_the_agent_recovers_after_a_restart() {
     assert_eq!(world.agent().model().pid, FIRST_AGENT_PID);
     world.assert_held(fence);
 
-    let (status, value) = world.run_with(&world.deps(false), &["update", "recover"]);
+    let (status, value) = run_cli(&world.deps(false), &["update", "recover"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "discarded_staged");
     assert_eq!(value["admission"]["released"], fence);
     assert_ne!(world.agent().model().pid, FIRST_AGENT_PID);
     assert_eq!(world.installed(), identity(10));
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 }
 
 fn recovery_stops_an_agent_without_a_manager(job: broscribe_platform::LoginJob) {
@@ -3194,22 +3143,17 @@ fn recovery_stops_an_agent_without_a_manager(job: broscribe_platform::LoginJob) 
     assert_eq!(runner_failure(&report), "update_runner_timeout");
     let mut deps = world.deps(true);
     deps.autostart = Box::new(AgentService {
-        model: Arc::clone(&world.agent().model),
-        registered: !matches!(job, broscribe_platform::LoginJob::Absent),
-        start_error: None,
-        rebind_at_confirmation: false,
         job_without_manager: Some(job),
-        platform: world.platform.clone(),
-        root: world.root.clone(),
+        ..world.agent_service(!matches!(job, broscribe_platform::LoginJob::Absent))
     });
 
-    let (status, value) = world.run_with(&deps, &["update", "recover"]);
+    let (status, value) = run_cli(&deps, &["update", "recover"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["admission"]["released"], fence);
     let model = world.agent().model();
     assert_ne!(model.pid, FIRST_AGENT_PID);
     assert!(model.calls.contains(&Call::Shutdown));
-    assert!(model.start_capture().is_ok());
+    assert!(model.held.is_none());
 }
 
 #[test]
@@ -3263,7 +3207,6 @@ fn a_handed_off_install_the_updater_undid_recovers_onto_the_restored_build() {
     assert_eq!(value["state"], "clean");
     assert_eq!(value["admission"]["released"], fence);
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 }
 
 #[test]
@@ -3297,6 +3240,73 @@ fn discard_removes_the_download_and_release_keys_show_public_halves_only() {
     assert_eq!(code(&value), "update_signing_key_exists");
 }
 
+#[test]
+fn manual_admission_keeps_its_owner_through_confirmation_and_cleanup() {
+    const ACQUIRE: &[&str] = &["update", "admission", "acquire"];
+    for enabled in [true, false] {
+        let mut world = World::new();
+        world.start_agent();
+        if enabled {
+            world.enable();
+        } else {
+            Config::update(&world.data_dir(), |config| {
+                config.updates.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let compete = |at| {
+            let deps = world.deps(true);
+            let data = world.data_dir();
+            race_at(at, move || {
+                if at == Pause::ManualRecorded {
+                    // Lose the unconfirmed fence before the agent confirms it.
+                    let record = super::AdmissionRecord::load(&data).unwrap().unwrap();
+                    super::release(&data, record.fence).unwrap();
+                }
+                vec![run_cli(&deps, ACQUIRE)]
+            })
+        };
+        let owner = || {
+            super::AdmissionRecord::load(&world.data_dir())
+                .unwrap()
+                .map(|r| r.fence)
+        };
+
+        let refused = compete(Pause::ManualRecorded);
+        let (status, error) = world.run(ACQUIRE);
+        assert_eq!(status, 1, "{error}");
+        assert_eq!(code(&error), super::codes::ADMISSION_LOST);
+        assert_eq!(owner(), None);
+        assert_eq!(world.agent().hold(), None);
+
+        let idle = compete(Pause::ManualIdle);
+        let (status, value) = world.run(ACQUIRE);
+        assert_eq!(status, 0, "{value}");
+        let fence = value["fence"].as_u64().unwrap();
+        world.assert_held(fence);
+        assert_eq!(owner(), Some(fence));
+
+        let released = compete(Pause::ManualReleased);
+        let (status, value) = world.run(&[
+            "update",
+            "admission",
+            "release",
+            "--fence",
+            &fence.to_string(),
+        ]);
+        assert_eq!(status, 0, "{value}");
+        assert_eq!(owner(), None);
+        assert_eq!(world.agent().hold(), None);
+        for attempts in [refused, idle, released] {
+            let attempts = attempts.borrow();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].0, 1);
+            assert_eq!(code(&attempts[0].1), IpcError::BUSY);
+        }
+    }
+}
+
 /// The manual upgrade's admission: durable before the command exits,
 /// never ended by `update recover`, and released only once the agent runs
 /// exactly the installation in place, as a new process when it changed.
@@ -3323,10 +3333,6 @@ fn a_manual_upgrade_admission_holds_until_the_replaced_agent_proves_itself() {
     assert_eq!(value["installed"], json!(identity(10)));
     let fence = value["fence"].as_u64().unwrap();
     assert_eq!(world.agent().hold(), Some((fence, true)), "durable at exit");
-    assert_eq!(
-        world.agent().model().start_capture(),
-        Err(IpcError::INSTALLING)
-    );
     let (status, value) = world.run(&["update", "admission", "acquire"]);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "busy", "never reattached");
@@ -3367,7 +3373,6 @@ fn a_manual_upgrade_admission_holds_until_the_replaced_agent_proves_itself() {
                 "agent": { "pid": pid, "version": VERSION, "build": 11, "target": TARGET } })
     );
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
     let (status, value) = world.run(&release);
     assert_eq!(status, 1);
     assert_eq!(code(&value), "update_admission_lost", "released once");
@@ -3412,7 +3417,6 @@ fn turning_updates_off_holds_the_update_state_until_it_is_saved() {
     assert!(!world.staging().exists(), "nothing was staged");
     assert_eq!(world.installed(), identity(10));
     assert_eq!(world.agent().hold(), None, "no admission was taken");
-    assert!(world.agent().model().start_capture().is_ok());
     let (_, value) = world.run(&["update", "status"]);
     assert_eq!(value["update"]["state"], "off");
 }
@@ -3517,31 +3521,19 @@ fn a_pending_update_keeps_its_settings_until_it_is_confirmed() {
         assert_eq!(code(value), "update_busy", "{value}");
     }
 
-    let refused = |world: &World| {
-        for change in &changes {
-            let (status, value) = set_settings(&world.deps(true), change, Some(revision));
-            assert_eq!(status, 1, "{change:?}: {value}");
-            assert_eq!(code(&value), "update_pending", "{value}");
-        }
-        assert_eq!(
-            world.shown_settings(),
-            (revision, settings_value(&original))
-        );
-    };
-    refused(&world);
+    world.assert_settings_refused(&changes, revision, "update_pending");
     let (status, value) = world.run(&["update", "install", "--yes"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "awaiting_confirmation");
     let fence = value["fence"].as_u64().unwrap();
     world.assert_held(fence);
-    refused(&world);
+    world.assert_settings_refused(&changes, revision, "update_pending");
 
     let (status, value) = world.run(&["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "confirmed");
     assert_eq!(world.installed(), identity(11));
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 
     let (status, value) = set_settings(&world.deps(true), &changes[0], Some(revision));
     assert_eq!(status, 0, "{value}");
@@ -3598,7 +3590,6 @@ fn a_settings_change_read_before_another_is_refused_at_its_save() {
     assert_eq!(value["state"], "confirmed");
     assert_eq!(world.installed(), identity(11));
     assert_eq!(world.agent().hold(), None);
-    assert!(world.agent().model().start_capture().is_ok());
 }
 
 #[cfg(unix)]
@@ -3840,7 +3831,7 @@ fn orphan_journal_blocks_uninstall_and_blocked_preview_still_emits_its_report() 
     for (flags, expected) in [(&["--dry-run"][..], 2), (&[][..], 2), (&["--yes"][..], 1)] {
         let mut args = vec!["uninstall", "--keep-app", "--remove-data"];
         args.extend(flags);
-        let (code, report) = world.run_with(&deps, &args);
+        let (code, report) = run_cli(&deps, &args);
         assert_eq!(code, expected, "{report}");
         assert_eq!(report["uninstall_report"], true);
         assert_eq!(report["dry_run"], expected == 2);
@@ -3854,7 +3845,7 @@ fn orphan_journal_blocks_uninstall_and_blocked_preview_still_emits_its_report() 
         assert!(report.to_string().contains("Move this folder away"));
         assert!(chunk.is_file());
     }
-    let (code, report) = world.run_with(
+    let (code, report) = run_cli(
         &deps,
         &[
             "uninstall",
@@ -3867,11 +3858,11 @@ fn orphan_journal_blocks_uninstall_and_blocked_preview_still_emits_its_report() 
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["ready"], true);
     assert!(chunk.is_file());
-    let (code, report) = world.run_with(&deps, &["uninstall", "--keep-app", "--yes"]);
+    let (code, report) = run_cli(&deps, &["uninstall", "--keep-app", "--yes"]);
     assert_eq!(code, 0, "{report}");
     assert!(chunk.is_file());
     std::fs::remove_file(chunk).unwrap();
-    let (code, report) = world.run_with(
+    let (code, report) = run_cli(
         &deps,
         &["uninstall", "--keep-app", "--remove-data", "--yes"],
     );
@@ -3902,7 +3893,7 @@ fn linked_journal_or_session_blocks_uninstall_without_following_the_link() {
         for flags in [&[][..], &["--remove-data", "--discard-unsaved"][..]] {
             let mut args = vec!["uninstall", "--keep-app"];
             args.extend(flags);
-            let (code, report) = world.run_with(&deps, &args);
+            let (code, report) = run_cli(&deps, &args);
             assert_eq!(code, 2, "{report}");
             assert!(report.to_string().contains("Cannot verify journals"));
             assert!(report.to_string().contains(link.to_str().unwrap()));
@@ -3986,7 +3977,7 @@ fn refused_linux_installation_keeps_the_root_and_removes_verified_launchers() {
         root: root.clone(),
         launcher: launcher.clone(),
     });
-    let (code, report) = world.run_with(&deps, &["uninstall", "--yes", "--skip-credentials"]);
+    let (code, report) = run_cli(&deps, &["uninstall", "--yes", "--skip-credentials"]);
     assert_eq!(code, 1, "{report}");
     assert!(!launcher.exists() && unrelated.exists());
     assert_eq!(
@@ -4008,7 +3999,7 @@ fn refused_linux_installation_keeps_the_root_and_removes_verified_launchers() {
         "{report}"
     );
     std::fs::create_dir(&launcher).unwrap();
-    let (code, report) = world.run_with(&deps, &["uninstall", "--skip-credentials"]);
+    let (code, report) = run_cli(&deps, &["uninstall", "--skip-credentials"]);
     assert_eq!(code, 2, "{report}");
     assert_eq!(report["uninstall_report"], true);
     assert_eq!(report["ready"], false);
@@ -4040,7 +4031,7 @@ fn refused_macos_installation_keeps_the_app_without_a_shell_retry_omission() {
         ..Default::default()
     });
 
-    let (code, report) = world.run_with(&deps, &["uninstall", "--yes", "--skip-credentials"]);
+    let (code, report) = run_cli(&deps, &["uninstall", "--yes", "--skip-credentials"]);
     assert_eq!(code, 1, "{report}");
     assert!(keep.is_file());
     let detail = report["steps"]
@@ -4457,7 +4448,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
         let mut config = Config::default();
         config.updates = world.settings();
         config.save(&data).unwrap();
-        let (code, registration) = world.run_with(&deps, &["mcp", "disable"]);
+        let (code, registration) = run_cli(&deps, &["mcp", "disable"]);
         assert_eq!(code, 0, "{registration}");
         assert!(data.join("mcp-registrations.json").is_file());
         assert!(maintenance::profile_id(&data).unwrap().is_some());
@@ -4656,7 +4647,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             })
             .unwrap();
         std::fs::remove_file(md_dir.join("meeting.json")).unwrap();
-        let (code, added) = world.run_with(
+        let (code, added) = run_cli(
             &deps,
             &[
                 "bench",
@@ -4902,7 +4893,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
                 .collect::<Vec<_>>(),
         ));
 
-        let (code, report) = world.run_with(
+        let (code, report) = run_cli(
             &deps,
             &[
                 "uninstall",
@@ -5302,23 +5293,22 @@ fn update_skip_mutates_top_level_table_independently_of_pending_updates_and_sett
     // Discard staged update and replace [updates] via --spec-stdin: [update_skips] must stay untouched!
     let (code, _) = world.run(&["update", "discard"]);
     assert_eq!(code, 0);
-    let replacement = UpdateSettings {
-        enabled: true,
-        feed_url: Some(FEED.into()),
-        channel: "stable".into(),
-        trusted_keys: vec![world.public_key.clone()],
-        signer: Some(SIGNER.into()),
-    };
-    let (code, saved) = set_settings(&world.deps(false), &replacement, None);
-    assert_eq!(code, 0, "{saved}");
-    assert_eq!(
-        Config::load(&world.data_dir())
-            .unwrap()
-            .update_skips
-            .get(&expected_scope),
-        Some(&11),
-        "update settings set --spec-stdin must never clobber [update_skips]"
-    );
+    // Cover both an unchanged save and a change that takes the updater lock.
+    for enabled in [true, false] {
+        let replacement = UpdateSettings {
+            enabled,
+            ..world.settings()
+        };
+        let (code, saved) = set_settings(&world.deps(false), &replacement, None);
+        assert_eq!(code, 0, "{saved}");
+        let cfg = Config::load(&world.data_dir()).unwrap();
+        assert_eq!(cfg.updates, replacement);
+        assert_eq!(
+            cfg.update_skips.get(&expected_scope),
+            Some(&11),
+            "update settings set --spec-stdin must never clobber [update_skips]"
+        );
+    }
 
     // Clear removes the skip entry.
     let (code, cleared) = world.run(&["update", "skip", "--clear"]);
@@ -5337,45 +5327,14 @@ fn update_skip_mutates_top_level_table_independently_of_pending_updates_and_sett
 fn update_check_json_surfaces_schema_2_release_notes_i18n() {
     let world = World::new();
     world.enable();
-    let (bytes, entries, installed) = archive(&identity(11));
-    let now = Utc::now();
-    let manifest = json!({
-        "format": MANIFEST_FORMAT,
-        "schema": 2,
-        "product": "BroScribe",
-        "channel": "stable",
-        "version": VERSION,
-        "build": 11,
-        "published_at": (now - Span::hours(1)).to_rfc3339(),
-        "expires_at": (now + Span::days(30)).to_rfc3339(),
-        "release_notes": "- Faster transcription",
-        "release_notes_i18n": {
+    world.publish_with(11, |manifest| {
+        manifest["release_notes"] = json!("- Faster transcription");
+        manifest["release_notes_i18n"] = json!({
             "en": { "highlights": ["Faster transcription"], "body": "- Faster transcription" },
             "pt-BR": { "highlights": ["Transcrição mais rápida"], "body": "- Transcrição mais rápida" },
             "fr": { "highlights": ["Transcription plus rapide"], "body": "- Transcription plus rapide" }
-        },
-        "artifacts": [{
-            "target": TARGET,
-            "app_id": APP_ID,
-            "url": ARTIFACT,
-            "size": bytes.len(),
-            "sha256": Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "archive": "zip",
-            "root": "BroScribe.app",
-            "entries": entries,
-            "installed_size": installed,
-        }],
+        });
     });
-    let signed = sign_manifest(
-        world.secrets.as_ref(),
-        &[ReleaseKeyLabel::parse("test-release").unwrap()],
-        &manifest.to_string(),
-        now,
-        &Cancel::new(),
-    )
-    .unwrap();
-    world.transport.serve(FEED, signed.envelope.into_bytes());
-    world.transport.serve(ARTIFACT, bytes);
 
     let (code, checked) = world.run(&["update", "check"]);
     assert_eq!(code, 0, "{checked}");

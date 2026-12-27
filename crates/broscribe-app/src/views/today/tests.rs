@@ -1,4 +1,3 @@
-#[cfg(test)]
 mod cases {
     use std::cell::Cell;
     use std::path::Path;
@@ -16,10 +15,7 @@ mod cases {
         Call, CaptureAccess, CapturePermission, DaemonState, Event, IpcError, SavedRecording,
         StoppedRecording, StoppedRecordingState,
     };
-    use broscribe_platform::{
-        fakes::{FakeBrowserLauncher, FakePaths},
-        resolve_paths,
-    };
+    use broscribe_platform::fakes::FakeBrowserLauncher;
     use chrono::{DateTime, TimeDelta, Utc};
     use gpui::{
         AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext,
@@ -40,13 +36,24 @@ mod cases {
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     Library::open(dir.join("library")).unwrap(),
                     dir.join("no-cli"),
                 ),
                 cx,
             )
+        })
+    }
+
+    fn active_today(
+        cx: &mut TestAppContext,
+        state: Entity<AppState>,
+    ) -> (Entity<TodayView>, &mut VisualTestContext) {
+        cx.add_window_view(|window, cx| {
+            let mut view = TodayView::new(state, cx);
+            view.set_active(true, window, cx);
+            view
         })
     }
 
@@ -77,8 +84,9 @@ mod cases {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path()).unwrap();
         let mut config = Config::default();
+        let today = crate::ui::format::start_of_day(chrono::Local::now().date_naive()).unwrap();
         for index in 0..2 {
-            let start = (Utc::now() - TimeDelta::days(index)).fixed_offset();
+            let start = today - TimeDelta::days(index);
             let mut meeting = Meeting::new(MeetingId::random(), Source::Import, start);
             meeting.title = Some(format!("Fictional review session {index}"));
             meeting.processing.status = ProcessingStatus::Done;
@@ -144,7 +152,6 @@ mod cases {
 
     #[test]
     fn my_items_follow_the_profile_files_before_the_index() {
-        use broscribe_core::schema::{Meeting, Person, Source};
         use broscribe_core::{PersonId, index::Index, paths::PERSON_MD};
 
         let (dir, edited) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -368,17 +375,12 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::index::Index;
-        use broscribe_core::schema::{Meeting, Source};
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
         let library = state.read_with(cx, |state, _| state.library().clone());
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state.clone());
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
@@ -465,7 +467,6 @@ mod cases {
     ) {
         use broscribe_core::PersonId;
         use broscribe_core::index::Index;
-        use broscribe_core::schema::{Meeting, Person, Source};
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -535,11 +536,7 @@ mod cases {
             Index::rebuild(tx)
         })
         .unwrap();
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (_, visual) = active_today(cx, state);
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
@@ -580,11 +577,7 @@ mod cases {
             index.upsert_meeting(tx, &meeting)
         })
         .unwrap();
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state, cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state);
         visual.run_until_parked();
         let item = view.read_with(visual, |v, _| {
             v.rows.as_ref().unwrap().actions.today[0].clone()
@@ -675,11 +668,7 @@ mod cases {
             )
         })
         .unwrap();
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state, cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state);
         visual.run_until_parked();
         let db = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
         db.execute_batch(
@@ -733,7 +722,6 @@ mod cases {
 
     #[gpui::test]
     fn largest_today_keeps_needs_and_actions_before_scrollable_recent(cx: &mut TestAppContext) {
-        use broscribe_core::config::ReadingSize;
         use broscribe_core::index::Index;
         use broscribe_core::schema::{
             Assignment, Meeting, Person, ProcessingStatus, Segment, Source, Speaker, Suggestion,
@@ -933,8 +921,6 @@ mod cases {
 
     #[gpui::test]
     fn integ15_today_tab_reveals_recent_meetings(cx: &mut TestAppContext) {
-        use broscribe_core::schema::{Meeting, Source};
-
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
@@ -977,9 +963,7 @@ mod cases {
     fn recent_preview_paints_at_most_two_lines_and_describes_the_full_excerpt(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::config::ReadingSize;
         use broscribe_core::index::Index;
-        use broscribe_core::schema::{Meeting, Source};
 
         const EXCERPT: &str = "The observing schedule includes independent calibration passes for every telescope in the northern hemisphere. Volunteers will compare measurements at sunrise and send the resulting charts.";
         cx.update(crate::ui::theme::init);
@@ -1008,11 +992,7 @@ mod cases {
                 Index::rebuild(tx)
             })
             .unwrap();
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state, cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (_, visual) = active_today(cx, state);
         visual.simulate_resize(gpui::size(1440., 900.).map(gpui::px));
         visual.run_until_parked();
         for reading in [ReadingSize::Standard, ReadingSize::Largest] {
@@ -1085,6 +1065,19 @@ mod cases {
         }
     }
 
+    fn daemon_report(canonical_root: &Path) -> DaemonState {
+        serde_json::from_value(json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": canonical_root,
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap()
+    }
+
     #[gpui::test]
     fn r74_saved_session_actions_require_a_current_match_at_render_and_activation(
         cx: &mut TestAppContext,
@@ -1093,8 +1086,6 @@ mod cases {
             ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityState,
             ActivityVerb, FINAL_SAVE_FAILED,
         };
-
-        use broscribe_core::schema::{Meeting, Source};
 
         cx.update(|cx| {
             crate::ui::theme::init(cx);
@@ -1115,16 +1106,7 @@ mod cases {
             index.upsert_meeting(tx, &published)
         })
         .unwrap();
-        let mut report: DaemonState = serde_json::from_value(json!({
-            "pid": 123,
-            "version": "synthetic",
-            "protocol": broscribe_ipc::PROTOCOL_VERSION,
-            "library": state.read_with(cx, |state, _| state.library().root().canonicalize().unwrap()),
-            "recording": null,
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
+        let mut report = daemon_report(&library.root().canonicalize().unwrap());
         report.stopped.push(StoppedRecording {
             session_id: "failed".into(),
             title: None,
@@ -1168,11 +1150,7 @@ mod cases {
             daemon.panel.stopped = report.stopped.clone();
             daemon.panel.saved = report.saved.clone();
         });
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state.clone());
         state
             .read_with(visual, |state, _| state.activity().clone())
             .update(visual, |feed, cx| {
@@ -1674,6 +1652,30 @@ mod cases {
         let said = tree.read(tree.find("today-join-failed")).1;
         assert!(said.contains("Couldn't open this link"), "{said}");
         assert!(!said.contains("zoom.us"), "{said}");
+
+        // Start both launches before either completion can reach the view.
+        let working = today.browser.clone();
+        today.view.update(today.visual, |view, cx| {
+            view.join(button.clone(), link.into(), cx);
+            view.state.update(cx, |state, _| state.set_browser(working));
+            view.join(button.clone(), link.into(), cx);
+        });
+        today.visual.run_until_parked();
+        assert_eq!(today.opened(), [link, link]);
+        assert!(today.show(0, &[&next]).all("today-join-failed").is_empty());
+
+        today.view.update_in(today.visual, |view, window, cx| {
+            view.state
+                .update(cx, |state, _| state.set_browser(Arc::new(Broken)));
+            view.join(button, link.into(), cx);
+            view.set_active(false, window, cx);
+        });
+        today.visual.run_until_parked();
+        assert!(
+            today
+                .view
+                .read_with(today.visual, |view, _| view.join_failed.is_none())
+        );
     }
 
     #[gpui::test]
@@ -1727,6 +1729,23 @@ mod cases {
             today.click(&format!("today-join-Call-{}-{copy}", event.start));
             assert_eq!(today.opened().last(), event.join_links.last());
         }
+
+        // Copy 1 becomes copy 0. Enter must not inherit the removed link's focus.
+        today.view.update_in(today.visual, |view, window, cx| {
+            view.agenda_focus[&format!("today-join-Call-{}-0", a.start)]
+                .focus
+                .focus(window, cx);
+        });
+        let opened = today.opened();
+        today.show(41, &[&b]);
+        press(today.visual, "enter");
+        today.visual.run_until_parked();
+        assert_eq!(today.opened(), opened);
+        assert!(
+            today
+                .visual
+                .update(|window, _| at_agenda.is_focused(window))
+        );
 
         // The same for a guest, once the next event has other ones.
         let other = today.event("Review", 60, "https://zoom.us/j/2", json!([]));
@@ -2000,7 +2019,6 @@ mod cases {
         cx: &mut TestAppContext,
     ) {
         use crate::ui::kit;
-        use broscribe_core::schema::{Meeting, Source};
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
@@ -2052,25 +2070,12 @@ mod cases {
                 read_at: now,
                 sources: vec![],
                 events: vec![UpcomingEvent {
-                    conflicting_start: false,
-                    details_omitted: false,
                     // The recording kept the ID the meeting has in another source.
                     event_id: Some("b".repeat(64)),
                     other_event_ids: vec![occurrence],
                     title: linked.title.clone(),
                     start: now - TimeDelta::minutes(1),
                     end: now + TimeDelta::minutes(10),
-                    join_links: vec![],
-                    app: None,
-                    attendees: vec![],
-                    meeting_app_detected: false,
-                    policy: None,
-                    app_policy: None,
-                    effective_policy: None,
-                    policy_overridden: false,
-                    explicit_override: false,
-                    policy_applies: false,
-                    policy_label: String::new(),
                     ..Default::default()
                 }],
             });
@@ -2111,17 +2116,10 @@ mod cases {
                 read_at: now,
                 sources: vec![],
                 events: vec![UpcomingEvent {
-                    conflicting_start: false,
-                    details_omitted: false,
                     event_id: Some(event_id.clone()),
-                    other_event_ids: vec![],
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
                     end: now + TimeDelta::hours(27),
-                    join_links: vec![],
-                    app: None,
-                    meeting_app_detected: false,
-                    attendees: vec![],
                     policy: Some(EventRecordingPolicy::Auto),
                     app_policy: None,
                     policy_overridden: false,
@@ -2140,11 +2138,7 @@ mod cases {
             daemon.panel.access = permission_granted();
         });
         state.update(cx, |state, cx| state.attach_daemon(daemon, cx));
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state.clone());
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
@@ -2280,17 +2274,11 @@ mod cases {
                 read_at: now,
                 sources: vec![],
                 events: vec![UpcomingEvent {
-                    conflicting_start: false,
-                    details_omitted: false,
                     event_id: Some(event_id.clone()),
-                    other_event_ids: vec![],
                     title: Some("Workshop planning".into()),
                     start: now + TimeDelta::hours(1),
                     end: now + TimeDelta::hours(2),
-                    join_links: vec![],
                     app: Some("teams".into()),
-                    meeting_app_detected: false,
-                    attendees: vec![],
                     policy: Some(EventRecordingPolicy::Auto),
                     app_policy: Some(EventRecordingPolicy::Ask),
                     policy_overridden: true,
@@ -2312,11 +2300,7 @@ mod cases {
             daemon.panel.access = permission_granted();
         });
         state.update(cx, |state, cx| state.attach_daemon(daemon, cx));
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state.clone());
         visual.run_until_parked();
         visual.update(|window, cx| {
             view.read(cx).policy_opener.clone().focus(window, cx);
@@ -2583,18 +2567,11 @@ mod cases {
         });
     }
 
-    #[gpui::test]
-    fn p3c_today_library_blocked_combined_and_standalone_across_authority_states(
+    fn connect_agent(
         cx: &mut TestAppContext,
-    ) {
-        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
-        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
-
-        cx.update(crate::ui::theme::init);
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let state = state(cx, dir.path());
-        let now = Utc::now();
+        state: &Entity<AppState>,
+        now: DateTime<Utc>,
+    ) -> (Arc<TestAgent>, Entity<DaemonClient>) {
         let agent = Arc::new(TestAgent {
             agenda: UpcomingCalendar {
                 read_at: now,
@@ -2608,24 +2585,24 @@ mod cases {
         daemon.update(cx, |daemon, _| {
             daemon.connected = true;
         });
-        let (_view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        (agent, daemon)
+    }
 
-        let make_report = |library_root: &std::path::Path| -> DaemonState {
-            serde_json::from_value(json!({
-                "pid": 123,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": library_root.canonicalize().unwrap(),
-                "recording": null,
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" }
-            }))
-            .unwrap()
-        };
+    #[gpui::test]
+    fn p3c_today_library_blocked_combined_and_standalone_across_authority_states(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_ipc::JournalIssue;
+        use broscribe_ipc::recording_words::{JOURNAL_LIBRARY_MISMATCH, JOURNAL_LIBRARY_UNKNOWN};
+
+        cx.update(crate::ui::theme::init);
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let state = state(cx, dir.path());
+        let now = Utc::now();
+        let (_agent, daemon) = connect_agent(cx, &state, now);
+        let (_view, visual) = active_today(cx, state.clone());
+
         let open_root = state.read_with(visual, |state, _| state.library().root().to_path_buf());
 
         for (code, expected_detail) in [
@@ -2636,7 +2613,7 @@ mod cases {
             (JOURNAL_LIBRARY_MISMATCH, "another library"),
         ] {
             for standalone in [false, true] {
-                let mut report = make_report(&open_root);
+                let mut report = daemon_report(&open_root.canonicalize().unwrap());
                 report.journal_issues.push(JournalIssue {
                     session_id: "s-tier-b".into(),
                     code: code.into(),
@@ -2695,7 +2672,7 @@ mod cases {
                 });
 
                 // 3. Foreign library: visor remains readable, Recording controls button absent.
-                let mut foreign = make_report(other.path());
+                let mut foreign = daemon_report(&other.path().canonicalize().unwrap());
                 foreign.journal_issues = report.journal_issues;
                 foreign.stopped = report.stopped;
                 daemon.update(visual, |daemon, cx| {
@@ -2712,6 +2689,47 @@ mod cases {
         }
     }
 
+    fn recording_override(
+        root: &Path,
+        kind: &str,
+        session: &str,
+        now: DateTime<Utc>,
+        title: &str,
+    ) -> DaemonState {
+        use broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN;
+
+        let mut report = daemon_report(root);
+        let state = match kind {
+            "library_blocked" => {
+                report.journal_issues.push(broscribe_ipc::JournalIssue {
+                    session_id: session.into(),
+                    code: JOURNAL_LIBRARY_UNKNOWN.into(),
+                    corrupt: false,
+                });
+                return report;
+            }
+            "tier_c" => StoppedRecordingState::Retrying {
+                attempts: 1,
+                retry_in_s: 30,
+                error: Some("io".into()),
+            },
+            "discarding" => StoppedRecordingState::Discarding {
+                inspection_error: None,
+            },
+            _ => unreachable!(),
+        };
+        report.stopped.push(StoppedRecording {
+            session_id: session.into(),
+            title: Some(title.into()),
+            tags: vec![],
+            stopped_at: now,
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state,
+        });
+        report
+    }
+
     #[gpui::test]
     fn p3c_today_cold_start_and_authoritative_overrides_suppress_stale_failed_cards(
         cx: &mut TestAppContext,
@@ -2721,9 +2739,6 @@ mod cases {
             FINAL_SAVE_FAILED,
         };
         use broscribe_core::queue::{JobId, RECORD_FINAL_KIND, REPROCESS_KIND};
-        use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
-        use broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN;
-        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         cx.update(crate::ui::theme::init);
@@ -2744,25 +2759,9 @@ mod cases {
         .unwrap();
 
         let state = state(cx, dir.path());
-        let agent = Arc::new(TestAgent {
-            agenda: UpcomingCalendar {
-                read_at: now,
-                sources: vec![],
-                events: vec![],
-            },
-            calls: Mutex::default(),
-        });
-        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
-        daemon.update(cx, |daemon, _| {
-            daemon.connected = true;
-        });
+        let (_agent, daemon) = connect_agent(cx, &state, now);
 
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (view, visual) = active_today(cx, state.clone());
         visual.run_until_parked();
 
         // Sanity: without any override, indexed recent_failed renders today-failed-open-{id}.
@@ -2781,61 +2780,6 @@ mod cases {
         let open_root = state.read_with(visual, |state, _| {
             state.library().root().canonicalize().unwrap()
         });
-        let base_report = || -> DaemonState {
-            serde_json::from_value(json!({
-                "pid": 123,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": open_root,
-                "recording": null,
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" }
-            }))
-            .unwrap()
-        };
-        let make_override_state = |kind: &str| {
-            let mut report = base_report();
-            match kind {
-                "library_blocked" => {
-                    report.journal_issues.push(JournalIssue {
-                        session_id: session.into(),
-                        code: JOURNAL_LIBRARY_UNKNOWN.into(),
-                        corrupt: false,
-                    });
-                }
-                "tier_c" => {
-                    report.stopped.push(StoppedRecording {
-                        session_id: session.into(),
-                        title: Some("Recorded workshop".into()),
-                        tags: vec![],
-                        stopped_at: now,
-                        stop_reason: None,
-                        frozen_journal_folder: None,
-                        state: StoppedRecordingState::Retrying {
-                            attempts: 1,
-                            retry_in_s: 30,
-                            error: Some("io".into()),
-                        },
-                    });
-                }
-                "discarding" => {
-                    report.stopped.push(StoppedRecording {
-                        session_id: session.into(),
-                        title: Some("Recorded workshop".into()),
-                        tags: vec![],
-                        stopped_at: now,
-                        stop_reason: None,
-                        frozen_journal_folder: None,
-                        state: StoppedRecordingState::Discarding {
-                            inspection_error: None,
-                        },
-                    });
-                }
-                _ => unreachable!(),
-            }
-            report
-        };
-
         let make_failed_final_item = || ActivityItem {
             meeting: Some(ActivityMeeting {
                 id: meeting_id.clone(),
@@ -2867,10 +2811,14 @@ mod cases {
                 );
             });
             daemon.update(visual, |daemon, cx| {
-                daemon.received(
-                    Event::State(Box::new(make_override_state(override_kind))),
-                    cx,
+                let report = recording_override(
+                    &open_root,
+                    override_kind,
+                    session,
+                    now,
+                    "Recorded workshop",
                 );
+                daemon.received(Event::State(Box::new(report)), cx);
             });
             visual.run_until_parked();
             visual.update(|window, cx| {
@@ -2950,7 +2898,7 @@ mod cases {
         }
 
         // 3. Done final save does NOT hide an indexed recent_failed card.
-        let mut done_report = base_report();
+        let mut done_report = daemon_report(&open_root);
         done_report.saved.push(broscribe_ipc::SavedRecording {
             session_id: session.into(),
             meeting_id: meeting_id.to_string(),
@@ -3047,31 +2995,14 @@ mod cases {
             ActivityCopyMeta, ActivityItem, ActivityKind, ActivityState,
         };
         use broscribe_core::queue::RECORD_FINAL_KIND;
-        use broscribe_ipc::{DaemonState, StoppedRecording, StoppedRecordingState};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = state(cx, dir.path());
         let now = Utc::now();
-        let agent = Arc::new(TestAgent {
-            agenda: UpcomingCalendar {
-                read_at: now,
-                sources: vec![],
-                events: vec![],
-            },
-            calls: Mutex::default(),
-        });
-        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
-        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
-        daemon.update(cx, |daemon, _| {
-            daemon.connected = true;
-        });
-        let (view, visual) = cx.add_window_view(|window, cx| {
-            let mut view = TodayView::new(state.clone(), cx);
-            view.set_active(true, window, cx);
-            view
-        });
+        let (agent, daemon) = connect_agent(cx, &state, now);
+        let (view, visual) = active_today(cx, state.clone());
         let open_root = state.read_with(visual, |state, _| {
             state.library().root().canonicalize().unwrap()
         });
@@ -3080,16 +3011,7 @@ mod cases {
         // 1. Authorized Today shows a queue-only pending recording (absent from
         //    daemon.panel.stopped) AND hides a daemon stopped row superseded by
         //    an authoritative cleanup-session:<sid> row!
-        let mut report: DaemonState = serde_json::from_value(json!({
-            "pid": 123,
-            "version": "synthetic",
-            "protocol": broscribe_ipc::PROTOCOL_VERSION,
-            "library": open_root,
-            "recording": null,
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
+        let mut report = daemon_report(&open_root);
         report.stopped.push(StoppedRecording {
             session_id: "s-superseded".into(),
             title: Some("Superseded call".into()),
@@ -3256,10 +3178,6 @@ mod cases {
     fn p3c_today_true_cold_start_never_flashes_stale_failed_card_before_initial_queue_read(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_core::schema::{Meeting, ProcessingStatus, Source};
-        use broscribe_ipc::recording_words::JOURNAL_LIBRARY_UNKNOWN;
-        use broscribe_ipc::{DaemonState, JournalIssue, StoppedRecording, StoppedRecordingState};
-
         cx.update(crate::ui::theme::init);
         for override_kind in ["library_blocked", "tier_c", "discarding"] {
             let dir = tempfile::tempdir().unwrap();
@@ -3281,54 +3199,13 @@ mod cases {
 
             let state = state(cx, dir.path());
             let open_root = state.read_with(cx, |s, _| s.library().root().canonicalize().unwrap());
-            let mut report: DaemonState = serde_json::from_value(json!({
-                "pid": 123,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": open_root,
-                "recording": null,
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" }
-            }))
-            .unwrap();
-            match override_kind {
-                "library_blocked" => {
-                    report.journal_issues.push(JournalIssue {
-                        session_id: session.clone(),
-                        code: JOURNAL_LIBRARY_UNKNOWN.into(),
-                        corrupt: false,
-                    });
-                }
-                "tier_c" => {
-                    report.stopped.push(StoppedRecording {
-                        session_id: session.clone(),
-                        title: Some("Cold start meeting".into()),
-                        tags: vec![],
-                        stopped_at: now,
-                        stop_reason: None,
-                        frozen_journal_folder: None,
-                        state: StoppedRecordingState::Retrying {
-                            attempts: 1,
-                            retry_in_s: 30,
-                            error: Some("io".into()),
-                        },
-                    });
-                }
-                "discarding" => {
-                    report.stopped.push(StoppedRecording {
-                        session_id: session.clone(),
-                        title: Some("Cold start meeting".into()),
-                        tags: vec![],
-                        stopped_at: now,
-                        stop_reason: None,
-                        frozen_journal_folder: None,
-                        state: StoppedRecordingState::Discarding {
-                            inspection_error: None,
-                        },
-                    });
-                }
-                _ => unreachable!(),
-            }
+            let report = recording_override(
+                &open_root,
+                override_kind,
+                &session,
+                now,
+                "Cold start meeting",
+            );
             // Authorize the daemon snapshot BEFORE mounting TodayView while keeping
             // the Activity queue snapshot explicitly Unloaded (true cold start!).
             let activity = state.read_with(cx, |s, _| s.activity().clone());
@@ -3345,11 +3222,7 @@ mod cases {
 
             // Mount a brand-new TodayView and let ONLY Today's index read run
             // while queue_snapshot_state remains Unloaded.
-            let (view, visual) = cx.add_window_view(|window, cx| {
-                let mut view = TodayView::new(state.clone(), cx);
-                view.set_active(true, window, cx);
-                view
-            });
+            let (view, visual) = active_today(cx, state);
             visual.run_until_parked();
             assert_eq!(
                 activity.read_with(visual, |f, _| f.queue_snapshot_state().clone()),
@@ -3369,11 +3242,10 @@ mod cases {
             // flash a stale red card!
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
+                let card = tree.find(&format!("today-recent-card-{meeting_id}"));
                 assert!(
-                    tree.nodes
-                        .iter()
-                        .any(|n| n.name.contains("Cold start meeting")),
-                    "positive check: Recent meeting must be rendered on the first cold-start frame"
+                    tree.nodes[card].name.contains("Cold start meeting"),
+                    "missing title on the first cold-start Recent card for {override_kind}"
                 );
                 assert!(
                     tree.all(&format!("today-failed-open-{meeting_id}"))

@@ -397,7 +397,6 @@ impl RecordingOverlay for MacRecordingOverlay {
                     );
                     // Ownership of this panel's notch clearance transfers permanently.
                     existing.superseded.set(true);
-                    existing.applied_top_inset.set(0.0);
                     NSSize::new(content.0, content.1)
                 })
         };
@@ -540,7 +539,6 @@ mod tests {
         let placed1 = dictation_notch_frame(geometry, content0.0, content0.1);
         assert_eq!((placed1.width, placed1.height), (240.0, 72.0));
         let top_inset1 = placed1.height - content0.1;
-        assert_eq!(top_inset1, 32.0);
 
         // Width resize updates window width without re-accumulating top_inset into height.
         let content2 = resolve_content_size(

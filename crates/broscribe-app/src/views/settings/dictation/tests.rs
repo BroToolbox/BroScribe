@@ -458,9 +458,8 @@ fn the_recorder_pauses_shortcuts_and_ends_when_focus_or_the_page_moves(cx: &mut 
     // Focus events reach only an active window, as a real one is.
     visual.update(|window, _| window.activate_window());
     visual.run_until_parked();
-    let recording = |visual: &mut VisualTestContext| {
-        view.read_with(visual, |view, _| view.dictation.recording())
-    };
+    let recording =
+        |visual: &mut VisualTestContext| view.read_with(visual, |view, _| view.dictation.recording);
     click_id(visual, "settings-dictation-change-1");
     draw_twice(visual);
     assert_eq!(recording(visual), Some(Shortcut::Toggle));
@@ -835,13 +834,15 @@ fn dictation_model_picker_lists_supported_custom_asr_rows_and_preserves_override
         !options.iter().any(|n| n.contains("VAD Only")),
         "non-ASR rows must not appear: {options:?}"
     );
+    let meeting_rows: Vec<_> = options
+        .iter()
+        .filter(|n| n.contains("Meeting ASR"))
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        options
-            .iter()
-            .filter(|n| n.contains("Meeting ASR") && !n.contains("Same as meetings"))
-            .count(),
-        0,
-        "meeting ASR model must stay deduplicated under Same as meetings"
+        meeting_rows,
+        ["Same as meetings (Meeting ASR)"],
+        "{options:?}"
     );
 }
 

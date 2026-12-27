@@ -353,11 +353,13 @@ impl MeetingView {
                             )
                         }),
                 )
-                .children(self.edit_line(
-                    &EditTarget::Processing,
-                    "meeting-transcription-write",
-                    cx,
-                ))
+                .when(phase == ProcessingStatus::Failed, |body| {
+                    body.children(self.edit_line(
+                        &EditTarget::Processing,
+                        "meeting-transcription-write",
+                        cx,
+                    ))
+                })
                 .when(failed && can_retry, |body| {
                     body.child(
                         button(

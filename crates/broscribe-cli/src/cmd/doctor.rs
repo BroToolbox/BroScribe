@@ -504,57 +504,55 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
     }
 
     let (lib_path, source) = ctx.library_path(&config);
-    let not_created = || {
-        Check::new(
-            "library",
-            true,
-            format!(
-                "{} (from {}), not created yet",
-                lib_path.display(),
-                source.as_str()
-            ),
-        )
-    };
-    let mut lib = None;
-    if lib_path.is_dir() {
-        match Library::open_existing(&lib_path)
-            .and_then(|l| l.list_meeting_dirs().map(|d| (l, d.len())))
-        {
-            Ok((l, n)) => {
-                checks.push(Check::new(
-                    "library",
-                    true,
+    let lib = match super::diagnostics::open_library(&lib_path)
+        .and_then(|l| l.list_meeting_dirs().map(|d| (l, d.len())))
+    {
+        Ok((l, n)) => {
+            checks.push(Check::new(
+                "library",
+                true,
+                format!(
+                    "{} (from {}), {n} meetings",
+                    lib_path.display(),
+                    source.as_str()
+                ),
+            ));
+            // Whether the database answers searches; what is pending is
+            // part of `library_integrity` below.
+            checks.push(match Index::health(l.root()).map(|h| h.database) {
+                Ok(IndexDatabase::Ready) => Check::new("index", true, "ready"),
+                Ok(IndexDatabase::NotNeeded) => {
+                    Check::new("index", true, "not needed yet: nothing to index")
+                }
+                Ok(database) => Check::new(
+                    "index",
+                    false,
                     format!(
-                        "{} (from {}), {n} meetings",
-                        lib_path.display(),
-                        source.as_str()
+                        "{}: run `{cli} library repair --only index --yes`",
+                        name_of(database)
                     ),
-                ));
-                // Whether the database answers searches; what is pending is
-                // part of `library_integrity` below.
-                checks.push(match Index::health(l.root()).map(|h| h.database) {
-                    Ok(IndexDatabase::Ready) => Check::new("index", true, "ready"),
-                    Ok(IndexDatabase::NotNeeded) => {
-                        Check::new("index", true, "not needed yet: nothing to index")
-                    }
-                    Ok(database) => Check::new(
-                        "index",
-                        false,
-                        format!(
-                            "{}: run `{cli} library repair --only index --yes`",
-                            name_of(database)
-                        ),
-                    ),
-                    Err(e) => Check::new("index", false, e.to_string()),
-                });
-                lib = Some(l);
-            }
-            Err(Error::NotFound(_)) => checks.push(not_created()),
-            Err(e) => checks.push(Check::new("library", false, e.to_string())),
+                ),
+                Err(e) => Check::new("index", false, e.to_string()),
+            });
+            Ok(Some(l))
         }
-    } else {
-        checks.push(not_created());
-    }
+        Err(Error::NotFound(_)) => {
+            checks.push(Check::new(
+                "library",
+                true,
+                format!(
+                    "{} (from {}), not created yet",
+                    lib_path.display(),
+                    source.as_str()
+                ),
+            ));
+            Ok(None)
+        }
+        Err(e) => {
+            checks.push(Check::new("library", false, e.to_string()));
+            Err(e.code())
+        }
+    };
 
     // Every model the active profile needs, the live preview's included; an
     // invalid profile (unknown model, wrong role, no live model) fails.
@@ -613,7 +611,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
 
     let model = config.profile.speaker_embedding.as_str();
     let me = match &lib {
-        Some(l) => (|| -> Result<Check> {
+        Ok(Some(l)) => (|| -> Result<Check> {
             match l.self_person()? {
                 Some(p) => {
                     let n = l
@@ -647,7 +645,8 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
             }
         })()
         .unwrap_or_else(|e| Check::new("me", false, e.to_string())),
-        None => Check::new("me", false, "no library yet"),
+        Ok(None) => Check::new("me", false, "no library yet"),
+        Err(code) => Check::new("me", false, format!("cannot read the library ({code})")),
     };
     checks.push(me);
 
@@ -743,31 +742,31 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
         }
     }
 
-    let library_check = lib.as_ref().map(|lib| {
-        check_library(
-            lib,
-            &config,
-            &data_dir,
-            Some(&ctx.paths.cache_dir),
-            ctx.deps.process.as_ref(),
-            false,
-            &cli,
-        )
-    });
-    let due_deletions = match &library_check {
-        Some(check) => match check.value["retention"]["due_deletions"].as_u64() {
-            Some(count) => json!({"count": count, "dry_run": true}),
-            None => json!({"error": check.value["retention"]["error"], "dry_run": true}),
-        },
-        None => json!({"count": 0, "dry_run": true}),
+    let (library_check, due_deletions) = match &lib {
+        Ok(Some(lib)) => {
+            let check = check_library(
+                lib,
+                &config,
+                &data_dir,
+                Some(&ctx.paths.cache_dir),
+                ctx.deps.process.as_ref(),
+                false,
+                &cli,
+            );
+            let due = match check.value["retention"]["due_deletions"].as_u64() {
+                Some(count) => json!({"count": count, "dry_run": true}),
+                None => json!({"error": check.value["retention"]["error"], "dry_run": true}),
+            };
+            checks.push(Check::optional(
+                "library_integrity",
+                State::of(check.clean),
+                library_summary(&check, &cli),
+            ));
+            (Some(check.value), due)
+        }
+        Ok(None) => (None, json!({"count": 0, "dry_run": true})),
+        Err(code) => (None, json!({"error": code, "dry_run": true})),
     };
-    if let Some(check) = &library_check {
-        checks.push(Check::optional(
-            "library_integrity",
-            State::of(check.clean),
-            library_summary(check, &cli),
-        ));
-    }
     checks.push(Check::optional(
         "due_deletions",
         State::of(due_deletions["error"].is_null()),
@@ -813,7 +812,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
         "window_titles_available": titles,
         "pending_journal_bytes": journal_bytes.ok(),
         "due_deletions": due_deletions,
-        "library_check": library_check.as_ref().map(|c| &c.value),
+        "library_check": library_check,
         "integrations": integrations,
     });
     ctx.emit(value, |out| {
@@ -1223,37 +1222,10 @@ fn maintain_vectors_after_repair(ctx: &Ctx<'_>, lib: &Library) -> Result<()> {
 }
 
 fn pending_journal_bytes(journal_root: &std::path::Path) -> std::io::Result<u64> {
-    let entries = match std::fs::read_dir(journal_root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut total = 0u64;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name() == broscribe_core::ledger::JOURNAL_DIR {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            let path = entry.path();
-            if path.join(lifecycle::SESSION_MANIFEST).is_file()
-                && matches!(lifecycle::retained_journal_is_finished(&path), Ok(true))
-            {
-                continue;
-            }
-            total = total.saturating_add(directory_bytes(&path)?);
-        } else if kind.is_file() {
-            // Query the entry directly instead of `DirEntry::metadata()` so
-            // Windows NTFS returns live MFT sizes after hard-link publication
-            // rather than stale `WIN32_FIND_DATA` directory entries.
-            total = total.saturating_add(std::fs::symlink_metadata(entry.path())?.len());
-        }
-    }
-    Ok(total)
+    directory_bytes(journal_root, true)
 }
 
-fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+fn directory_bytes(path: &std::path::Path, journal_root: bool) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1262,9 +1234,19 @@ fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     let mut total = 0u64;
     for entry in entries {
         let entry = entry?;
+        if journal_root && entry.file_name() == broscribe_core::ledger::JOURNAL_DIR {
+            continue;
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            total = total.saturating_add(directory_bytes(&entry.path())?);
+            let path = entry.path();
+            if journal_root
+                && path.join(lifecycle::SESSION_MANIFEST).is_file()
+                && matches!(lifecycle::retained_journal_is_finished(&path), Ok(true))
+            {
+                continue;
+            }
+            total = total.saturating_add(directory_bytes(&path, false)?);
         } else if kind.is_file() {
             // Query the entry directly instead of `DirEntry::metadata()` so
             // Windows NTFS returns live MFT sizes after hard-link publication
@@ -1651,11 +1633,49 @@ mod tests {
         let corrupt = write_session("s-corrupt", &[b'C'; 128]);
         std::fs::write(corrupt.join(lifecycle::SAVED_JOURNAL), b"{corrupt").unwrap();
 
-        let expected = directory_bytes(&pending).unwrap()
-            + directory_bytes(&mismatched).unwrap()
-            + directory_bytes(&corrupt).unwrap();
+        let expected = directory_bytes(&pending, false).unwrap()
+            + directory_bytes(&mismatched, false).unwrap()
+            + directory_bytes(&corrupt, false).unwrap();
         assert_eq!(pending_journal_bytes(&root).unwrap(), expected);
         assert!(expected >= 512 + 256 + 128);
+    }
+
+    #[test]
+    fn doctor_distinguishes_an_absent_library_from_failed_deletion_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("library");
+        let check = |expected: Option<&str>| {
+            let (code, report) = super::super::retention::tests::run(tmp.path(), &["doctor"]);
+            assert_eq!(code, 0, "{report}");
+            for name in ["library", "due_deletions"] {
+                let row = report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["check"] == name)
+                    .unwrap();
+                assert_eq!(row["ok"], expected.is_none(), "{row}");
+            }
+            let due = match expected {
+                Some(code) => json!({"error": code, "dry_run": true}),
+                None => json!({"count": 0, "dry_run": true}),
+            };
+            assert_eq!(report["due_deletions"], due);
+        };
+        check(None);
+        assert!(!library.exists());
+        std::fs::write(&library, b"not a library").unwrap();
+        check(Some("invalid_input"));
+
+        #[cfg(unix)]
+        {
+            // Opening succeeds, but listing meetings fails on the looping link.
+            std::fs::remove_file(&library).unwrap();
+            let folder = library.join("2026/01/example-000001");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::os::unix::fs::symlink("meeting.json", folder.join("meeting.json")).unwrap();
+            check(Some("io"));
+        }
     }
 
     #[test]
@@ -1687,6 +1707,18 @@ mod tests {
             value
         };
 
+        let assert_me_problem = |root: &std::path::Path| {
+            let report = run_doctor(root);
+            let me_row = report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["check"] == "me")
+                .unwrap();
+            assert_eq!(me_row["state"], "problem", "{root:?}: {me_row}");
+            assert_eq!(me_row["required"], true, "{root:?}: {me_row}");
+        };
+
         // 1. Corrupt Me voiceprints.json fails the required `me` check without aborting doctor.
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path().join("library")).unwrap();
@@ -1699,15 +1731,7 @@ mod tests {
             b"{truncated-json",
         )
         .unwrap();
-        let report = run_doctor(tmp.path());
-        let me_row = report["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["check"] == "me")
-            .unwrap();
-        assert_eq!(me_row["state"], "problem", "{me_row}");
-        assert_eq!(me_row["required"], true, "{me_row}");
+        assert_me_problem(tmp.path());
 
         // 2. Unreadable `people/` (replaced by a file) fails `me` without aborting doctor.
         let tmp2 = tempfile::tempdir().unwrap();
@@ -1715,15 +1739,7 @@ mod tests {
         let people_path = lib2.root().join(broscribe_core::paths::PEOPLE_DIR);
         let _ = std::fs::remove_dir_all(&people_path);
         std::fs::write(&people_path, b"not-a-directory").unwrap();
-        let report2 = run_doctor(tmp2.path());
-        let me_row2 = report2["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["check"] == "me")
-            .unwrap();
-        assert_eq!(me_row2["state"], "problem", "{me_row2}");
-        assert_eq!(me_row2["required"], true, "{me_row2}");
+        assert_me_problem(tmp2.path());
 
         // 3. Unreadable model replacement directory causes `store.doctor` to error;
         //    doctor turns each error into a failing required `model` check and finishes.

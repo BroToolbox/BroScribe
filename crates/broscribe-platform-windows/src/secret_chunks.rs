@@ -135,7 +135,6 @@ pub(crate) fn checksum(value: &str) -> u64 {
 
 /// Reads `key`, reassembling a chunked secret.
 pub(crate) fn read<S: Slots>(slots: &S, key: &str) -> Result<Option<String>, ChunkError<S::Error>> {
-    let mut last = ChunkError::Corrupt("secret changed while it was read");
     for _ in 0..READ_ATTEMPTS {
         let Some(stored) = slots.get(key).map_err(ChunkError::Store)? else {
             return Ok(None);
@@ -145,14 +144,13 @@ pub(crate) fn read<S: Slots>(slots: &S, key: &str) -> Result<Option<String>, Chu
         }
         let manifest =
             Manifest::parse(&stored).ok_or(ChunkError::Corrupt("unreadable secret manifest"))?;
-        match assemble(slots, key, &manifest)? {
-            Some(value) => return Ok(Some(value)),
-            // A chunk vanished or did not match: a writer replaced the
-            // secret meanwhile; read its new manifest.
-            None => last = ChunkError::Corrupt("secret chunks are missing or damaged"),
+        if let Some(value) = assemble(slots, key, &manifest)? {
+            return Ok(Some(value));
         }
+        // A writer may have replaced the secret while we read its chunks.
+        // Retry with the new manifest.
     }
-    Err(last)
+    Err(ChunkError::Corrupt("secret chunks are missing or damaged"))
 }
 
 fn assemble<S: Slots>(
@@ -518,10 +516,8 @@ mod tests {
         let value = read(&*slots, "k").unwrap().unwrap();
         let manifest = current_manifest(&*slots, "k").unwrap().unwrap();
         assert!(
-            (0..4)
-                .any(|n| (0..5)
-                    .any(|round| value == format!("{n}-{round}-{}", token(3000 + n * 100)))),
-            "the stored value is not one writer's whole value"
+            (0..4).any(|n| value == format!("{n}-4-{}", token(3000 + n * 100))),
+            "the stored value is not one writer's whole final value"
         );
         // Exactly the live generation's chunks remain.
         let mut expected: Vec<String> = (0..manifest.count)

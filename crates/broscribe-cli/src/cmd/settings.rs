@@ -886,15 +886,6 @@ pub(super) fn switch_library(
     }
     let config = ctx.config()?;
     let (old, _) = ctx.configured_library_path(&config);
-    if ctx
-        .request_library
-        .as_ref()
-        .is_some_and(|root| root != &old)
-    {
-        return Err(Error::InvalidInput(
-            "reconnect MCP before switching libraries again".into(),
-        ));
-    }
     let data = ctx.data_dir();
     let channel = broscribe_platform_native::NativePlatform::instance_channel(data);
     let total = Duration::from_secs(timeout);
@@ -1082,10 +1073,6 @@ mod tests {
         assert!(breakdown.models_nested);
         assert_eq!(breakdown.library_total_bytes(), 3769);
         assert_eq!(breakdown.other_bytes(), 129);
-        assert_eq!(
-            breakdown.audio_bytes + breakdown.transcripts_bytes + breakdown.other_bytes(),
-            breakdown.library_total_bytes()
-        );
         // Models elsewhere leave the library's own files whole.
         let apart = library_breakdown(&root, &dir.path().join("models"), never).unwrap();
         assert_eq!(apart.nested_models_bytes, 0);

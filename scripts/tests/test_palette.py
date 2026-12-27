@@ -8,27 +8,31 @@ when a contrast or colour-vision promise breaks.
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from support import REPO
-
-PALETTE = REPO / "scripts" / "palette.py"
-
-
-def load_palette():
-    spec = importlib.util.spec_from_file_location("palette", PALETTE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from support import load_script
 
 
 class PaletteTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.palette = load_palette()
+    palette = load_script("palette.py")
+
+    def test_write_needs_one_complete_scales_block(self):
+        palette = self.palette
+        with tempfile.TemporaryDirectory() as tmp, patch.object(palette, "CSS", Path(tmp) / "color.css"):
+            block = palette.scales_css()
+            for css in (block.replace("/* scales:end */", ""), block + block):
+                palette.CSS.write_text(css, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "exactly one"):
+                    palette.write()
+                self.assertEqual(palette.CSS.read_text(encoding="utf-8"), css)
+            palette.CSS.write_text(block, encoding="utf-8")
+            palette.write()
+            self.assertEqual(palette.CSS.read_text(encoding="utf-8"), block)
 
     def test_the_app_files_match_color_css(self):
         for path, text in self.palette.generated().items():

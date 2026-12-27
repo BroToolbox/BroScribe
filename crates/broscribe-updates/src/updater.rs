@@ -514,36 +514,31 @@ impl<'a> Updater<'a> {
             cached.as_ref().and_then(|c| c.last_modified.as_deref()),
             cached.as_ref().and_then(|c| c.resource_id.as_deref()),
         );
-        if let Ok(FetchOutcome::NotModified) = outcome {
-            if let Some(cache) = cached {
-                match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now)
-                {
-                    Ok(manifest) => {
-                        if manifest_has_query_urls(&manifest) {
-                            let _ = self.state.clear_feed_cache(self.platform);
-                        }
-                        return Ok(Some(manifest));
-                    }
-                    Err(error) if error.code() == codes::EXPIRED => return Ok(None),
-                    Err(_) => {
-                        // Tampered or corrupt cached envelope: discard and fall back once
-                        // to an unconditional fetch.
+        if let Ok(FetchOutcome::NotModified) = outcome
+            && let Some(cache) = cached
+        {
+            match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now) {
+                Ok(manifest) => {
+                    if manifest_has_query_urls(&manifest) {
                         let _ = self.state.clear_feed_cache(self.platform);
-                        let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
-                        return self.verify_and_cache_fetched(
-                            fallback_outcome,
-                            &fallback_body,
-                            scope,
-                            limits,
-                            now,
-                        );
                     }
+                    return Ok(Some(manifest));
+                }
+                Err(error) if error.code() == codes::EXPIRED => return Ok(None),
+                Err(_) => {
+                    // Tampered or corrupt cached envelope: discard and fall back once
+                    // to an unconditional fetch.
+                    let _ = self.state.clear_feed_cache(self.platform);
+                    let (fallback_outcome, fallback_body) = fetch_once(None, None, None);
+                    return self.verify_and_cache_fetched(
+                        fallback_outcome,
+                        &fallback_body,
+                        scope,
+                        limits,
+                        now,
+                    );
                 }
             }
-            return Err(fail(
-                codes::TRANSFER_FAILED,
-                "the server answered 304 without a conditional request",
-            ));
         }
         self.verify_and_cache_fetched(outcome, &body, scope, limits, now)
     }
@@ -591,7 +586,6 @@ impl<'a> Updater<'a> {
             && resource_id.is_some()
             && (etag.is_some() || last_modified.is_some())
             && let Ok(envelope) = std::str::from_utf8(body)
-            && !envelope.is_empty()
         {
             let cache = FeedCache {
                 schema: FEED_CACHE_SCHEMA,
@@ -637,7 +631,6 @@ impl<'a> Updater<'a> {
                 "the installation changed since the update was offered",
             ));
         }
-        self.check_location(&installation.root)?;
         self.lock_installation(&installation.root)?;
         self.check_location(&installation.root)?;
         let staging = staging_dir(&installation.root)?;
@@ -880,7 +873,6 @@ impl<'a> Updater<'a> {
         expected: Option<&UpdateExpectation>,
     ) -> Result<StagedUpdate> {
         let journal = self.journal_in(Phase::Staged)?;
-        self.check_location(&journal.install_root)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
         self.check_release_tree(&journal.install_root, &journal, &journal.from)?;
@@ -949,7 +941,6 @@ impl<'a> Updater<'a> {
         cancel: &Cancel,
     ) -> Result<InstallOutcome> {
         let mut journal = self.journal_in(Phase::Staged)?;
-        self.check_location(&journal.install_root)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
         check_expected(expected, &journal)?;
@@ -960,12 +951,7 @@ impl<'a> Updater<'a> {
         journal.preserved_files = self.platform.preserved_files(&root)?;
         cancel.check()?;
         lease.confirm()?;
-        if let Err(error) = self.verify_inventory(&journal, &incoming, cancel) {
-            if cancel.check().is_err() {
-                return Err(error);
-            }
-            return self.discard_changed_stage(&journal, error);
-        }
+        self.verify_inventory(&journal, &incoming, cancel)?;
         if let Err(error) = self.copy_preserved_files(&journal, &incoming) {
             return self.discard_changed_stage(&journal, error);
         }
@@ -1277,7 +1263,7 @@ impl<'a> Updater<'a> {
     /// in an active staging slot and passes release-tree validation before a
     /// requested rollback stops the agent, confirms the lease, or switches the
     /// journal out of `Committed`.
-    fn require_restorable_from(&self, journal: &Journal) -> Result<PathBuf> {
+    fn require_restorable_from(&self, journal: &Journal) -> Result<()> {
         let old = self.find_previous_slot(journal).ok_or_else(|| {
             fail(
                 codes::RECOVERY_FAILED,
@@ -1288,8 +1274,7 @@ impl<'a> Updater<'a> {
                 ),
             )
         })?;
-        self.check_release_tree(&old, journal, &journal.from)?;
-        Ok(old)
+        self.check_release_tree(&old, journal, &journal.from)
     }
 
     /// Puts `journal.from` back at the installation root from wherever it
@@ -1565,21 +1550,7 @@ impl<'a> Updater<'a> {
             Ok(incoming) => incoming,
             Err(error) => return self.discard_changed_stage(journal, error),
         };
-        if journal.inventory.is_none() {
-            return self.discard_changed_stage(
-                journal,
-                fail(
-                    codes::VERIFICATION_FAILED,
-                    "the staged update must be downloaded again to verify its contents",
-                ),
-            );
-        }
-        if let Err(error) = self.verify_inventory(journal, &incoming, cancel) {
-            if cancel.check().is_err() {
-                return Err(error);
-            }
-            return self.discard_changed_stage(journal, error);
-        }
+        self.verify_inventory(journal, &incoming, cancel)?;
         self.verify_staged_payload(journal, incoming)
     }
 
@@ -1618,15 +1589,27 @@ impl<'a> Updater<'a> {
     }
 
     fn verify_inventory(&self, journal: &Journal, incoming: &Path, cancel: &Cancel) -> Result<()> {
-        if let Some(expected) = &journal.inventory
-            && inventory::capture(incoming, &self.config.limits, cancel)? == *expected
-        {
-            return Ok(());
+        let Some(expected) = &journal.inventory else {
+            return self.discard_changed_stage(
+                journal,
+                fail(
+                    codes::VERIFICATION_FAILED,
+                    "the staged update must be downloaded again to verify its contents",
+                ),
+            );
+        };
+        let error = match inventory::capture(incoming, &self.config.limits, cancel) {
+            Ok(actual) if actual == *expected => return Ok(()),
+            Ok(_) => fail(
+                codes::VERIFICATION_FAILED,
+                "the staged update no longer matches the verified download; review the staged files before retrying",
+            ),
+            Err(error) => error,
+        };
+        if cancel.check().is_err() {
+            return Err(error);
         }
-        Err(fail(
-            codes::VERIFICATION_FAILED,
-            "the staged update no longer matches the verified download; review the staged files before retrying",
-        ))
+        self.discard_changed_stage(journal, error)
     }
 
     fn check_no_retired_installation(&self, journal: &Journal) -> Result<()> {
@@ -2019,32 +2002,23 @@ impl Write for HashingSink<'_, '_> {
 
 impl BodySink for HashingSink<'_, '_> {
     fn on_headers(&mut self, validators: &ResponseValidators) {
-        if validators.etag.is_some() {
-            self.saw_etag = true;
+        self.on_response_headers(validators, validators.etag.is_some());
+    }
+
+    fn on_response_headers(&mut self, validators: &ResponseValidators, etag_present: bool) {
+        self.saw_etag |= etag_present;
+        if self.saw_etag {
+            // Once any ETag is seen, discard a date and never adopt another
+            // for this representation. Keep a strong tag across partial replies.
+            if self.if_range.as_deref().is_some_and(|v| !is_strong_etag(v)) {
+                self.if_range = None;
+            }
+            if validators.etag.is_none() {
+                return;
+            }
         }
-        match select_if_range(validators) {
-            Some(candidate) => {
-                // RFC 9110 §13.1.5: once an ETag has been seen for this
-                // representation, never adopt or downgrade to a Last-Modified
-                // If-Range on a subsequent 206 Partial Content response.
-                if self.saw_etag && !is_strong_etag(&candidate) {
-                    return;
-                }
-                self.if_range = Some(candidate);
-            }
-            None => {
-                // Preserve any previously accepted strong validator across 206
-                // responses that omit headers, unless an ETag (e.g. weak) later
-                // appears for a representation previously using HTTP-date.
-                if validators.etag.is_some()
-                    && self
-                        .if_range
-                        .as_deref()
-                        .is_some_and(|current| !is_strong_etag(current))
-                {
-                    self.if_range = None;
-                }
-            }
+        if let Some(candidate) = select_if_range(validators) {
+            self.if_range = Some(candidate);
         }
     }
 
@@ -2181,11 +2155,18 @@ mod tests {
 
         // 4. After another reset, a fresh 200 without ETag can adopt strong Last-Modified again.
         sink.reset().unwrap();
-        sink.on_headers(&ResponseValidators {
+        let dated = ResponseValidators {
             etag: None,
             last_modified: Some(lm.into()),
             date: Some(strong_date.into()),
-        });
+        };
+        sink.on_headers(&dated);
         assert_eq!(sink.if_range.as_deref(), Some(lm));
+
+        // An unusable ETag on a 206 also retires a date from an earlier response.
+        sink.on_response_headers(&dated, true);
+        assert_eq!(sink.if_range, None);
+        sink.on_headers(&dated);
+        assert_eq!(sink.if_range, None);
     }
 }

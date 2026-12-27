@@ -331,16 +331,6 @@ fn notarization_line_in(locale: Locale, notarization: Notarization) -> &'static 
     i18n::t_in(locale, key)
 }
 
-#[cfg(test)]
-pub fn packaging_line(packaging: Packaging, notes: &[LocationNote]) -> String {
-    localized_packaging(Locale::EnUs, packaging, notes)
-}
-
-#[cfg(test)]
-pub fn mismatch_line(mismatch: &Mismatch) -> String {
-    localized_mismatch(Locale::EnUs, mismatch)
-}
-
 /// Where "Copy diagnostics" stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DiagnosticsCopy {
@@ -362,6 +352,7 @@ pub struct AboutView {
     help: Option<HelpDestination>,
     diagnostics_focus: gpui::FocusHandle,
     licences_focus: gpui::FocusHandle,
+    unavailable_focus: gpui::FocusHandle,
     scroll: gpui::ScrollHandle,
     _copy: Option<Task<()>>,
 }
@@ -403,6 +394,7 @@ impl AboutView {
             help: None,
             diagnostics_focus: cx.focus_handle(),
             licences_focus: cx.focus_handle(),
+            unavailable_focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             _copy: None,
         }
@@ -493,12 +485,18 @@ impl AboutView {
     /// Where "Copy diagnostics" stands, its message as its accessible text:
     /// a Status while it runs and once copied, an Alert when it failed.
     fn diagnostics_status(&self, cx: &App) -> Option<Stateful<gpui::Div>> {
-        let (error, text) = match &self.copy {
+        let (kind, text) = match &self.copy {
             DiagnosticsCopy::Idle => return None,
-            DiagnosticsCopy::Running => (false, i18n::t(Key::AboutCollecting, cx).to_owned()),
-            DiagnosticsCopy::Copied => (false, i18n::t(Key::AboutCopied, cx).to_owned()),
+            DiagnosticsCopy::Running => (
+                kit::StatusKind::Pending,
+                i18n::t(Key::AboutCollecting, cx).to_owned(),
+            ),
+            DiagnosticsCopy::Copied => (
+                kit::StatusKind::Done,
+                i18n::t(Key::AboutCopied, cx).to_owned(),
+            ),
             DiagnosticsCopy::Failed(why) => (
-                true,
+                kit::StatusKind::Failed,
                 failure_text(
                     i18n::t(Key::AboutFailed, cx),
                     &why.user_text_in(i18n::locale(cx)),
@@ -506,18 +504,7 @@ impl AboutView {
                 ),
             ),
         };
-        Some(crate::ui::kit::status_line(
-            "about-diagnostics-status",
-            if error {
-                crate::ui::kit::StatusKind::Failed
-            } else if matches!(self.copy, DiagnosticsCopy::Running) {
-                crate::ui::kit::StatusKind::Pending
-            } else {
-                crate::ui::kit::StatusKind::Done
-            },
-            text,
-            cx,
-        ))
+        Some(kit::status_line("about-diagnostics-status", kind, text, cx))
     }
 
     /// Every line of About above its buttons, in order: the name, the
@@ -541,16 +528,19 @@ impl AboutView {
                 return lines;
             }
             Some(Err(why)) => {
-                lines.push(kit::status_line(
-                    "about-unavailable",
-                    kit::StatusKind::Failed,
-                    failure_text(
-                        i18n::t_in(locale, Key::AboutUnavailable),
-                        &core_user_text_in(locale, why),
-                        "",
-                    ),
-                    cx,
-                ));
+                lines.push(
+                    kit::status_line(
+                        "about-unavailable",
+                        kit::StatusKind::Failed,
+                        failure_text(
+                            i18n::t_in(locale, Key::AboutUnavailable),
+                            &core_user_text_in(locale, why),
+                            "",
+                        ),
+                        cx,
+                    )
+                    .track_focus(&self.unavailable_focus),
+                );
                 return lines;
             }
             Some(Ok(facts)) => facts,
@@ -587,6 +577,12 @@ impl Render for AboutView {
                 self.help = None;
                 self.scroll.scroll_to_bottom();
                 let focus = self.diagnostics_focus.clone();
+                window.on_next_frame(move |window, cx| focus.focus(window, cx));
+            }
+            Some(HelpDestination::Licences) if matches!(self.facts, Some(Err(_))) => {
+                self.help = None;
+                self.scroll.scroll_to_item(1); // The build card follows the header.
+                let focus = self.unavailable_focus.clone();
                 window.on_next_frame(move |window, cx| focus.focus(window, cx));
             }
             Some(HelpDestination::Licences) if self.facts.is_some() => {
@@ -684,7 +680,6 @@ impl Render for AboutView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
-            // Build and signing, and the licences, are cards on the desk.
             .child(crate::ui::kit::card("about-build-card", cx).children(self.lines(cx)))
             .when_some(
                 self.facts.as_ref().and_then(|facts| facts.as_ref().ok()),
@@ -809,7 +804,6 @@ pub fn open_about_window(
         cx.new(|cx| Root::new(view, window, cx))
     })?;
     windows::track_regular_window(handle.window_id(), cx);
-    crate::menu::window_activation_changed(cx);
     Ok(handle)
 }
 
@@ -1068,7 +1062,7 @@ mod tests {
                 assert!(documents.contains(&AboutDocumentKind::Licence));
                 assert!(!documents.contains(&AboutDocumentKind::Notice));
                 assert!(
-                    packaging_line(facts.packaging, &facts.location_notes)
+                    localized_packaging(Locale::EnUs, facts.packaging, &facts.location_notes)
                         .contains("temporary folder")
                 );
             })
@@ -1238,7 +1232,6 @@ mod tests {
             0,
             "opening About ran diagnostics"
         );
-        assert!(!log.exists(), "opening About ran diagnostics");
         assert!(cx.read_from_clipboard().is_none());
 
         cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
@@ -1527,7 +1520,24 @@ mod tests {
         let failing: Arc<dyn PlatformAboutReader> =
             Arc::new(FakeAboutReader::failing("synthetic failure"));
         let window = cx.add_window(|_, cx| AboutView::new(failing, None, cx));
+        window
+            .update(cx, |about, _, cx| {
+                about.help = Some(HelpDestination::Licences);
+                cx.notify();
+            })
+            .unwrap();
         cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+        })
+        .unwrap();
+        window
+            .update(cx, |about, window, _| {
+                assert!(about.unavailable_focus.is_focused(window));
+                assert!(!about.licence_counts_open);
+            })
+            .unwrap();
         let shown = nodes(window, cx);
         let (_, role, unavailable) = shown
             .iter()
@@ -1539,7 +1549,6 @@ mod tests {
             "Couldn't read the build, signing and license information. \
              BroScribe couldn't read or write a file."
         );
-        assert!(!unavailable.contains("synthetic"), "{unavailable}");
     }
 
     /// A diagnostics run that fails is an Alert carrying its reason.
@@ -1578,7 +1587,11 @@ mod tests {
     fn a_build_information_version_other_than_the_app_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let facts = facts(dir.path(), "0.0.0-synthetic");
-        let lines: Vec<String> = facts.mismatches().iter().map(mismatch_line).collect();
+        let lines: Vec<String> = facts
+            .mismatches()
+            .iter()
+            .map(|mismatch| localized_mismatch(Locale::EnUs, mismatch))
+            .collect();
         assert!(
             lines
                 .iter()

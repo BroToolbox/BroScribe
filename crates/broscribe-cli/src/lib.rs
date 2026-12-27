@@ -24,6 +24,9 @@ use broscribe_platform::{
 mod args;
 mod cli;
 mod cmd;
+#[cfg(test)]
+#[path = "../tests/support/loopback.rs"]
+mod loopback;
 pub mod mcp;
 mod query;
 
@@ -948,11 +951,7 @@ impl Ctx<'_> {
         value: impl FnOnce() -> serde_json::Value,
         human: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
-        if self.json {
-            self.emit_json(value())
-        } else {
-            human(self.out).map_err(|e| Error::io("writing output", e))
-        }
+        self.emit_try_lazy(|| Ok(value()), human)
     }
 
     /// Like [`Self::emit_lazy`], for JSON builders that return [`Result`].
@@ -1273,11 +1272,9 @@ mod tests {
         let mut out = Vec::new();
         print_json(&mut out, &payload).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.ends_with('\n'));
-        assert_eq!(text.lines().count(), 1);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
-            payload
+            text,
+            format!("{}\n", serde_json::to_string(&payload).unwrap())
         );
     }
 

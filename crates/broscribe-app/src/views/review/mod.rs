@@ -40,7 +40,8 @@ mod live_conflicts;
 mod render;
 mod short_reviews;
 
-pub(crate) use render::{render, render_identify};
+// Identify and Review share the same entity and identity session.
+pub(crate) use render::{render, render as render_identify};
 
 #[cfg(test)]
 use gpui::AppContext as _;
@@ -609,8 +610,8 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
             activity,
             source: meeting.as_ref().and_then(|(m, _)| sample_source(m)),
             samples: meeting
-                .as_ref()
-                .map(|(m, _)| review_samples(m, clips, item.speaker_id))
+                .zip(clips)
+                .map(|((m, _), clips)| review_samples(m, clips, item.speaker_id))
                 .unwrap_or_default(),
             fence: meeting.as_ref().map(|(_, fence)| Arc::clone(fence)),
             voice_meeting: slim_voice_meetings.get(&item.meeting_id).map(Arc::clone),
@@ -655,7 +656,7 @@ fn load_review_with_identity(lib: &Library, config: &Config) -> Result<ReviewSna
 
 fn review_samples(
     meeting: &Meeting,
-    clips: Option<&ops::MeetingSampleClips<'_>>,
+    clips: &ops::MeetingSampleClips<'_>,
     speaker: SpeakerId,
 ) -> Vec<SampleClip> {
     let conflict = meeting
@@ -686,10 +687,7 @@ fn review_samples(
             return clips;
         }
     }
-    clips.map_or_else(
-        || ops::sample_clips(meeting, speaker),
-        |c| c.sample_clips(speaker),
-    )
+    clips.sample_clips(speaker)
 }
 
 fn sample_source(meeting: &Meeting) -> Option<ClipSource> {
@@ -1088,6 +1086,8 @@ pub struct ReviewView {
     stale_naming_popover: Option<(FocusHandle, crate::ui::naming_popover::NamingPopover)>,
     /// The focused "Identify voices" mode, while it is open.
     focus: Option<focus::FocusMode>,
+    /// Identify sessions can change while the Review dismissal offer stays valid.
+    focus_generation: u64,
     waveform: focus::Waveform,
     staged_name: Option<focus::StagedName>,
     /// Meetings whose live naming decisions wait for a review.
@@ -1257,6 +1257,7 @@ impl ReviewView {
             check_naming: None,
             stale_naming_popover: None,
             focus: None,
+            focus_generation: 0,
             waveform: focus::Waveform::default(),
             staged_name: None,
             live: Vec::new(),
@@ -1893,13 +1894,9 @@ impl ReviewView {
             cx.notify();
             return;
         }
-        let Some(source) = source else {
-            self.message_kind = StatusKind::Info;
-            self.message = Some(Key::ReviewMissingSample.into());
-            cx.notify();
-            return;
-        };
-        let Some(ix) = self.cursor.select(&key, &samples) else {
+        let Some((source, ix)) =
+            source.and_then(|source| self.cursor.select(&key, &samples).map(|ix| (source, ix)))
+        else {
             self.message_kind = StatusKind::Info;
             self.message = Some(Key::ReviewMissingSample.into());
             cx.notify();
@@ -2224,9 +2221,9 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.naming_is(generation) {
+        let Some(naming) = self.naming.as_ref().filter(|n| n.generation == generation) else {
             return;
-        }
+        };
         if !self.state.read(cx).route().is_review() {
             self.end_naming(cx);
             return;
@@ -2235,9 +2232,6 @@ impl ReviewView {
             self.wait_for_write(cx);
             return;
         }
-        let Some(naming) = self.naming.as_ref() else {
-            return;
-        };
         let key = naming.key.clone();
         let fence = Arc::clone(&naming.fence);
         let revision = naming.revision.clone();
@@ -2405,6 +2399,7 @@ impl ReviewView {
         };
         self.saving = Some((key.clone(), action_decision));
         let route_generation = self.route_generation;
+        let focus_generation = self.focus_generation;
         self.message = None;
         self.undo = None;
         cx.notify();
@@ -2555,6 +2550,7 @@ impl ReviewView {
                         if view.shown && view.route_generation == route_generation =>
                     {
                         view.focus_intend(
+                            focus_generation,
                             &(outcome.meeting_id.clone(), outcome.speaker_id),
                             focus::Outcome::CantTell,
                         );
@@ -2588,9 +2584,7 @@ impl ReviewView {
                     // the recheck it requested, and follow the recheck.
                     Ok(Done::Named(naming, edit)) => {
                         let key = (focus_id.clone(), speaker_id);
-                        view.focus_intend(&key, focus::Outcome::Named(naming.person_name.clone()));
-                        view.focus_named(&key, [focus_id.clone()]);
-                        view.identity.remember(
+                        let generation = view.identity.remember(
                             Key::ReviewIdentification,
                             ReviewText::new(|locale| {
                                 i18n::fmt_in(
@@ -2610,6 +2604,13 @@ impl ReviewView {
                                 )
                             }),
                             edit.map(|edit| *edit),
+                        );
+                        view.focus_named(
+                            focus_generation,
+                            generation,
+                            &key,
+                            focus::Outcome::Named(naming.person_name.clone()),
+                            vec![focus_id.clone()],
                         );
                         view.recheck_focus = Some((focus_id, meeting_title));
                         view.recheck_hidden = None;
@@ -2857,8 +2858,7 @@ impl ReviewView {
             item.on_click(move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.close_row_menu(window, cx);
-                    if this.tab == ReviewTab::Duplicates
-                        || dismissed != (this.tab == ReviewTab::Dismissed)
+                    if dismissed != (this.tab == ReviewTab::Dismissed)
                         || !this.select_in_tab(&key, cx)
                     {
                         if matches!(command, RowCommand::Name | RowCommand::Decide(_)) {
@@ -4035,10 +4035,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir.path(),
-                    ))
-                    .unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     library,
                     dir.path().join("no-such-cli"),
@@ -4168,7 +4165,7 @@ mod tests {
         }
         assert!((1..=3).all(|n| dismissed_at(&lib, &s, n)));
         assert_eq!(badge(&app, cx), Some(0));
-        let restored = window
+        window
             .update(cx, |view, win, cx| {
                 assert!(view.rows().is_empty());
                 assert_eq!(view.summary(), "No speakers to review · 3 dismissed");
@@ -4179,12 +4176,10 @@ mod tests {
                     view.dismissed().iter().map(|d| d.row.speaker_id).collect();
                 assert_eq!(listed, [sid(1), sid(2), sid(3)]);
                 let key = view.dismissed()[1].key();
-                view.restore(key.clone(), cx);
-                key
+                view.restore(key, cx);
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(restored.1, sid(2));
         assert!(!dismissed_at(&lib, &s, 2));
         window
             .update(cx, |view, _, _| {
@@ -4400,12 +4395,7 @@ mod tests {
         let before = fixtures::people_count(&lib);
         window
             .update(cx, |view, _, _| {
-                let speakers: Vec<SpeakerId> = view
-                    .rows()
-                    .iter()
-                    .map(|r| r.entry.item.speaker_id)
-                    .collect();
-                assert_eq!(speakers, [sid(1), sid(2), sid(3)]);
+                assert_eq!(keys(view), [sid(1), sid(2), sid(3)]);
             })
             .unwrap();
         let picker = start(&window, cx, 0);
@@ -4582,12 +4572,7 @@ mod tests {
                 );
                 // Reloaded after the refusal: the member has no row, and the
                 // rows carry the meeting's speakers as read now.
-                let speakers: Vec<SpeakerId> = view
-                    .rows()
-                    .iter()
-                    .map(|r| r.entry.item.speaker_id)
-                    .collect();
-                assert_eq!(speakers, [sid(1), sid(2)]);
+                assert_eq!(keys(view), [sid(1), sid(2)]);
                 assert_eq!(view.rows()[0].fence.as_deref(), Some(&SpeakerFence::of(&m)));
             })
             .unwrap();
@@ -4771,8 +4756,6 @@ mod tests {
         use broscribe_core::learning::REIDENTIFY_KIND;
         use broscribe_core::queue::Queue;
         use broscribe_core::schema::{ProcessingStatus, Source, Speaker};
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
         use crate::views::person_picker::fixtures::{set_voice, voice, voice_model};
 
@@ -4828,7 +4811,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config.clone(),
                     library,
                     dir.path().join("broscribe"),

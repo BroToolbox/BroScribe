@@ -282,8 +282,7 @@ pub enum Call {
     DictationWarmup,
     #[serde(rename = "dictation.unload")]
     DictationUnload,
-    /// Liveness check; result `{"pid","version","protocol","build"}`
-    /// (`build`: [`AgentBuild`] or null when unknown).
+    /// Liveness check returning [`crate::AgentPing`].
     #[serde(rename = "ping")]
     Ping,
     /// Result: [`DaemonState`].
@@ -804,9 +803,7 @@ impl Request {
             return Err(IpcError::protocol("request did not serialise to an object"));
         }
         line.pop();
-        if line.len() > 1 {
-            line.push(',');
-        }
+        line.push(',');
         use std::fmt::Write as _;
         // `RequestId` is validated to `[A-Za-z0-9._:-]`, requiring no JSON escaping.
         let _ = write!(
@@ -1780,9 +1777,7 @@ impl Event {
             return Err(IpcError::protocol("event did not serialise to an object"));
         }
         line.pop();
-        if line.len() > 1 {
-            line.push(',');
-        }
+        line.push(',');
         use std::fmt::Write as _;
         let _ = write!(line, r#""v":{PROTOCOL_VERSION}}}"#);
         Ok(line)

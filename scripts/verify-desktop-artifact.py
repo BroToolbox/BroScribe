@@ -197,7 +197,6 @@ def check_pe(data: bytes) -> bool:
             if cert_offset == 0 or cert_offset % 8 != 0 or cert_size < 8 or cert_offset + cert_size > len(data):
                 raise ValueError("malformed PE security directory")
             pos = 0
-            entries = 0
             while pos < cert_size:
                 if pos + 8 > cert_size:
                     raise ValueError("malformed PE security directory")
@@ -207,10 +206,7 @@ def check_pe(data: bytes) -> bool:
                 padded = (dw_len + 7) & ~7
                 if pos + padded > cert_size:
                     raise ValueError("malformed PE security directory")
-                entries += 1
                 pos += padded
-            if entries == 0 or pos != cert_size:
-                raise ValueError("malformed PE security directory")
             return True
     return False
 

@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use broscribe_core::config::{CONFIG_STALE, Config, UpdateSettings};
+use broscribe_core::lock::{DaemonStartupLock, LockGuard};
 use broscribe_core::{Error, Result, fsutil};
 use broscribe_ipc::install_admission::Persisted;
 use broscribe_ipc::{AgentBuild, Call, DaemonState, InstallHold, IpcError, PROTOCOL_VERSION};
@@ -380,13 +381,16 @@ pub(super) fn admitted_agent_pid(data_dir: &Path, fence: u64) -> Result<Option<u
     Ok(Some(state.pid))
 }
 
-fn verify_durable_fence(state: &DaemonState, fence: u64) -> Result<()> {
-    if state.install
-        != Some(InstallHold {
+fn holds_durable_fence(state: &DaemonState, fence: u64) -> bool {
+    state.install
+        == Some(InstallHold {
             fence,
             durable: true,
         })
-    {
+}
+
+fn verify_durable_fence(state: &DaemonState, fence: u64) -> Result<()> {
+    if !holds_durable_fence(state, fence) {
         return Err(Error::Service {
             code: codes::ADMISSION_LOST,
             message: format!("BroScribe Agent does not hold durable install admission {fence}"),
@@ -889,9 +893,21 @@ fn check(ctx: &mut Ctx<'_>, expected_scope: Option<&str>) -> Result<()> {
         });
     }
     updater.track_seen_profiles(discover_update_profiles(ctx)?.0);
-    let value = match with_inventory_warnings(ctx, &mut updater, |updater| {
+    let outcome = with_inventory_warnings(ctx, &mut updater, |updater| {
         updater.check(Utc::now(), &Cancel::new())
-    })? {
+    })?;
+    emit(
+        ctx,
+        check_value(outcome, &config.updates, deps.updates.platform.as_ref()),
+    )
+}
+
+fn check_value(
+    outcome: CheckOutcome,
+    settings: &UpdateSettings,
+    platform: &dyn UpdatePlatform,
+) -> Value {
+    match outcome {
         CheckOutcome::UpToDate {
             installed,
             latest_version,
@@ -904,12 +920,8 @@ fn check(ctx: &mut Ctx<'_>, expected_scope: Option<&str>) -> Result<()> {
         CheckOutcome::NoVerifiedUpdate { installed } => {
             json!({ "state": "no_verified_update", "installed": installed })
         }
-        CheckOutcome::Available(offer) => offer_value(
-            &offer,
-            signer_pin(&config.updates, deps.updates.platform.as_ref()),
-        ),
-    };
-    emit(ctx, value)
+        CheckOutcome::Available(offer) => offer_value(&offer, signer_pin(settings, platform)),
+    }
 }
 
 /// Download progress on stderr: `{"progress":{"step":"download","bytes","total"}}`
@@ -975,15 +987,29 @@ fn protected_paths(
             }
         }
     }
-    // Retain both the spelling (rechecked at replacement) and the location
-    // it names now, in the event a symlink is retargeted in between.
+    append_stable_paths(&mut paths);
+    Ok(paths)
+}
+
+// Retain both the spelling (rechecked at replacement) and the location
+// it names now, in the event a symlink is retargeted in between.
+fn append_stable_paths(paths: &mut Vec<PathBuf>) {
     paths.extend(
         paths
             .iter()
             .map(|path| broscribe_platform::stable_path(path))
             .collect::<Vec<_>>(),
     );
-    Ok(paths)
+}
+
+fn protect_agent_paths(ctx: &Ctx<'_>, config: &Config, updater: &mut Updater<'_>) -> Result<()> {
+    let agent = agent_state(ctx.data_dir())?;
+    if agent.is_none()
+        && super::daemon::agent_instance_held(ctx.data_dir(), ctx.deps.agent_instance.as_ref())?
+    {
+        return Err(agent_required());
+    }
+    updater.protect_paths(protected_paths(ctx, config, agent.as_ref())?)
 }
 
 struct ProfileProtection {
@@ -1011,11 +1037,7 @@ fn discover_update_profiles(ctx: &Ctx<'_>) -> Result<(Vec<PathBuf>, PathBuf, Vec
         .into_iter()
         .map(|path| config_base.join(path))
         .collect::<Vec<_>>();
-    dirs.extend(
-        dirs.iter()
-            .map(|path| broscribe_platform::stable_path(path))
-            .collect::<Vec<_>>(),
-    );
+    append_stable_paths(&mut dirs);
     dirs.sort_unstable();
     dirs.dedup();
     let mut libraries: Vec<_> = registered
@@ -1023,12 +1045,7 @@ fn discover_update_profiles(ctx: &Ctx<'_>) -> Result<(Vec<PathBuf>, PathBuf, Vec
         .filter_map(|profile| profile.library)
         .collect();
     libraries.extend(pending.libraries);
-    libraries.extend(
-        libraries
-            .iter()
-            .map(|path| broscribe_platform::stable_path(path))
-            .collect::<Vec<_>>(),
-    );
+    append_stable_paths(&mut libraries);
     Ok((dirs, config_base, libraries))
 }
 
@@ -1073,32 +1090,14 @@ fn download(ctx: &mut Ctx<'_>) -> Result<()> {
         updater.check(Utc::now(), &cancel)
     })? {
         CheckOutcome::Available(offer) => *offer,
-        CheckOutcome::NoVerifiedUpdate { installed } => {
+        other => {
             return emit(
                 ctx,
-                json!({ "state": "no_verified_update", "installed": installed }),
+                check_value(other, &config.updates, deps.updates.platform.as_ref()),
             );
         }
-        CheckOutcome::UpToDate {
-            installed,
-            latest_version,
-            latest_build,
-        } => {
-            let value = json!({
-                "state": "up_to_date",
-                "installed": installed,
-                "latest": { "version": latest_version, "build": latest_build },
-            });
-            return emit(ctx, value);
-        }
     };
-    let agent = agent_state(&data_dir)?;
-    if agent.is_none()
-        && super::daemon::agent_instance_held(&data_dir, deps.agent_instance.as_ref())?
-    {
-        return Err(agent_required());
-    }
-    updater.protect_paths(protected_paths(ctx, &config, agent.as_ref())?)?;
+    protect_agent_paths(ctx, &config, &mut updater)?;
     protect_profiles(ctx, &mut updater)?;
     updater.protect_from_containing(home_paths(ctx)?)?;
     let staged = {
@@ -1142,13 +1141,7 @@ fn discard(ctx: &mut Ctx<'_>) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
     let deps = ctx.deps;
     let mut updater = open(&deps.updates, &data_dir, &config.updates, &Offline)?;
-    let agent = agent_state(&data_dir)?;
-    if agent.is_none()
-        && super::daemon::agent_instance_held(&data_dir, deps.agent_instance.as_ref())?
-    {
-        return Err(agent_required());
-    }
-    updater.protect_paths(protected_paths(ctx, &config, agent.as_ref())?)?;
+    protect_agent_paths(ctx, &config, &mut updater)?;
     protect_profiles(ctx, &mut updater)?;
     updater.protect_from_containing(home_paths(ctx)?)?;
     if let Some(kept) = with_inventory_warnings(ctx, &mut updater, Updater::discard)? {
@@ -1619,6 +1612,12 @@ enum Pause {
     Locked,
     /// [`settings_set`]: checked against the update state, not yet saved.
     SettingsChecked,
+    /// The agent reported no hold, before stale owner cleanup.
+    ManualIdle,
+    /// The manual owner is on disk, before confirmation.
+    ManualRecorded,
+    /// The agent dropped the hold, before removing its owner.
+    ManualReleased,
 }
 
 #[cfg(test)]
@@ -2000,13 +1999,7 @@ fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
             }
         };
     }
-    let agent = agent_state(&data_dir)?;
-    if agent.is_none()
-        && super::daemon::agent_instance_held(&data_dir, deps.agent_instance.as_ref())?
-    {
-        return Err(agent_required());
-    }
-    updater.protect_paths(protected_paths(ctx, &config, agent.as_ref())?)?;
+    protect_agent_paths(ctx, &config, &mut updater)?;
     let value = match with_inventory_warnings(ctx, &mut updater, |updater| {
         updater.recover(&NoAdmission)
     })? {
@@ -2120,6 +2113,17 @@ fn end_stale_admission(ctx: &mut Ctx<'_>) -> Result<Value> {
 
 // ---- admission for a replacement made outside the updater ----
 
+/// Serialize each agent observation and change with its owner record, even
+/// with signed updates off. The manual upgrade script takes this profile
+/// reservation only between the two commands, never while calling either.
+fn lock_manual_admission(data_dir: &Path) -> Result<LockGuard> {
+    DaemonStartupLock::try_acquire(data_dir)?.ok_or_else(|| Error::Service {
+        code: IpcError::BUSY,
+        message: "BroScribe Agent is starting, stopping or changing install admission. Try again."
+            .into(),
+    })
+}
+
 /// Refuses while the signed updater has a replacement under way or
 /// awaiting confirmation: that step holds (and ends) its own admission.
 fn refuse_pending_replacement(ctx: &Ctx<'_>) -> Result<()> {
@@ -2223,6 +2227,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         });
     }
     refuse_pending_replacement(ctx)?;
+    let reservation = lock_manual_admission(&data_dir)?;
     let installed = ctx.deps.updates.platform.installation()?.identity;
     let mut client = connect(&data_dir)?.ok_or_else(agent_required)?;
     let before = daemon_state(&mut client)?;
@@ -2242,6 +2247,8 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         });
     }
     // The agent holds nothing: a record left by an earlier acquire is stale.
+    #[cfg(test)]
+    pause(Pause::ManualIdle);
     AdmissionRecord::remove(&data_dir)?;
     // An agent that cannot say which build it runs could never prove the
     // replacement, so the admission would never end.
@@ -2262,6 +2269,8 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         installed: installed.clone(),
     }
     .save(&data_dir)?;
+    #[cfg(test)]
+    pause(Pause::ManualRecorded);
     if let Err(error) = lease.confirm() {
         // Refused: nothing is held. Answer lost: it may be held; end this
         // fence if the agent answers, otherwise the record keeps it owned.
@@ -2270,6 +2279,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
         }
         return Err(error);
     }
+    drop(reservation);
     let value = json!({
         "state": "held",
         "fence": lease.fence,
@@ -2287,6 +2297,7 @@ fn admission_acquire(ctx: &mut Ctx<'_>) -> Result<()> {
 /// was acquired. Otherwise the admission and its record stay.
 fn admission_release(ctx: &mut Ctx<'_>, fence: u64) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
+    let reservation = lock_manual_admission(&data_dir)?;
     let record = AdmissionRecord::load(&data_dir)?
         .filter(|record| record.fence == fence)
         .ok_or_else(|| Error::Service {
@@ -2297,12 +2308,7 @@ fn admission_release(ctx: &mut Ctx<'_>, fence: u64) -> Result<()> {
     let state = agent_state(&data_dir)?.ok_or_else(agent_required)?;
     let build = if installed == record.installed {
         let build = runs_build(&state, &installed)?;
-        if state.install
-            != Some(InstallHold {
-                fence,
-                durable: true,
-            })
-        {
+        if !holds_durable_fence(&state, fence) {
             return Err(Error::Service {
                 code: codes::ADMISSION_LOST,
                 message: format!("BroScribe Agent no longer holds install admission {fence}"),
@@ -2314,7 +2320,10 @@ fn admission_release(ctx: &mut Ctx<'_>, fence: u64) -> Result<()> {
     };
     let agent = agent_identity(&state, build);
     release(&data_dir, fence)?;
+    #[cfg(test)]
+    pause(Pause::ManualReleased);
     AdmissionRecord::remove(&data_dir)?;
+    drop(reservation);
     emit(
         ctx,
         json!({ "state": "released", "fence": fence, "agent": agent }),
@@ -2491,28 +2500,23 @@ fn skip(ctx: &mut Ctx<'_>, build: Option<u64>, clear: bool) -> Result<()> {
         return Err(Error::InvalidInput("build must be positive".into()));
     }
     let data_dir = ctx.data_dir().to_path_buf();
-    let (scope, skipped_build, revision) = if let Some(target) = build {
-        let (config, scope) = Config::update(&data_dir, |config| {
+    let (config, scope) = if build.is_some() || clear {
+        Config::update(&data_dir, |config| {
             let scope = active_feed_scope(&config.updates)?;
-            config.update_skips.insert(scope.clone(), target);
+            if let Some(target) = build {
+                config.update_skips.insert(scope.clone(), target);
+            } else {
+                config.update_skips.remove(&scope);
+            }
             Ok(scope)
-        })?;
-        let skipped = config.update_skips.get(&scope).copied();
-        (scope, skipped, config.revision())
-    } else if clear {
-        let (config, scope) = Config::update(&data_dir, |config| {
-            let scope = active_feed_scope(&config.updates)?;
-            config.update_skips.remove(&scope);
-            Ok(scope)
-        })?;
-        let skipped = config.update_skips.get(&scope).copied();
-        (scope, skipped, config.revision())
+        })?
     } else {
         let config = ctx.config()?;
         let scope = active_feed_scope(&config.updates)?;
-        let skipped = config.update_skips.get(&scope).copied();
-        (scope, skipped, config.revision())
+        (config, scope)
     };
+    let skipped_build = config.update_skips.get(&scope).copied();
+    let revision = config.revision();
     emit(
         ctx,
         json!({

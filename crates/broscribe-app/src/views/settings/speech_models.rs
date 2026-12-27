@@ -46,15 +46,9 @@ pub(super) enum SpeechCardFocusKind {
     SearchOff,
 }
 
-fn runtime_tooltip(text: String) -> gpui::component::tooltip::Tooltip {
-    gpui::component::tooltip::Tooltip::new(text)
-        .max_w(gpui::rems(22.5))
-        .whitespace_normal()
-}
-
-/// Format a floating-point score (`0.0..=5.0`) with the active locale's decimal separator.
-pub(super) fn format_score_in(locale: i18n::Locale, score: f32) -> String {
-    let raw = format!("{score:.1}");
+/// Format a score or duration with one localized decimal place.
+pub(super) fn one_decimal_in(locale: i18n::Locale, value: f64) -> String {
+    let raw = format!("{value:.1}");
     match locale {
         i18n::Locale::EnUs => raw,
         i18n::Locale::PtBr | i18n::Locale::FrFr => raw.replace('.', ","),
@@ -63,12 +57,7 @@ pub(super) fn format_score_in(locale: i18n::Locale, score: f32) -> String {
 
 /// Format elapsed milliseconds as seconds (`N.N`) with the active locale's decimal separator.
 pub(super) fn format_seconds_in(locale: i18n::Locale, ms: u64) -> String {
-    let secs = ms as f64 / 1000.0;
-    let raw = format!("{secs:.1}");
-    match locale {
-        i18n::Locale::EnUs => raw,
-        i18n::Locale::PtBr | i18n::Locale::FrFr => raw.replace('.', ","),
-    }
+    one_decimal_in(locale, ms as f64 / 1000.0)
 }
 
 /// Concise localized language-coverage label for a model row.
@@ -92,50 +81,25 @@ pub(super) fn model_language_summary(row: &ModelRow, cx: &App) -> Option<String>
 }
 
 /// Five-segment horizontal bar for accuracy or speed (`1..=5`).
-pub(super) fn five_bar_meter(label: String, value: u8, cx: &App) -> Div {
+pub(super) fn five_bar_meter(label: &str, value: u8, compact: bool, cx: &App) -> Div {
+    let (width, height, radius) = if compact {
+        (0.625, 0.25, 2.)
+    } else {
+        (0.75, 0.3125, 2.5)
+    };
     let filled = usize::from(value.clamp(0, 5));
     let active_color = cx.theme().foreground;
     let track_color = cx.theme().border;
     div()
         .flex()
         .items_center()
-        .gap_1p5()
-        .flex_none()
-        .child(
-            div()
-                .text_role(TextRole::Caption)
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .children((0..5).map(move |index| {
-                    div()
-                        .w(gpui::rems(0.75))
-                        .h(gpui::rems(0.3125))
-                        .rounded(px(2.5))
-                        .bg(if index < filled {
-                            active_color
-                        } else {
-                            track_color
-                        })
-                })),
-        )
-}
-
-/// Compact inline visual meter (without its own named a11y node) for use inside
-/// Setup's radio options, where the spoken label is composed onto the radio.
-pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
-    let filled = usize::from(value.clamp(0, 5));
-    let active_color = cx.theme().foreground;
-    let track_color = cx.theme().border;
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
+        .map(|meter| {
+            if compact {
+                meter.gap_1()
+            } else {
+                meter.gap_1p5()
+            }
+        })
         .flex_none()
         .child(
             div()
@@ -150,9 +114,9 @@ pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
                 .gap_0p5()
                 .children((0..5).map(move |index| {
                     div()
-                        .w(gpui::rems(0.625))
-                        .h(gpui::rems(0.25))
-                        .rounded(px(2.))
+                        .w(gpui::rems(width))
+                        .h(gpui::rems(height))
+                        .rounded(px(radius))
                         .bg(if index < filled {
                             active_color
                         } else {
@@ -160,6 +124,12 @@ pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
                         })
                 })),
         )
+}
+
+/// Compact inline visual meter (without its own named a11y node) for use inside
+/// Setup's radio options, where the spoken label is composed onto the radio.
+pub(super) fn compact_five_bar_visual(label: &str, value: u8, cx: &App) -> Div {
+    five_bar_meter(label, value, true, cx)
 }
 
 /// Localized "For your language" / "For your languages" heading label.
@@ -178,7 +148,7 @@ pub(super) fn fit_score_display(
     locale: i18n::Locale,
     cx: &App,
 ) -> (String, gpui::Hsla) {
-    let formatted = format_score_in(locale, score);
+    let formatted = one_decimal_in(locale, f64::from(score));
     let text = i18n::fmt(Key::SpeechModelsScoreOfFive, &[("score", &formatted)], cx);
     let color = if score >= 4.0 {
         cx.theme().success
@@ -315,7 +285,6 @@ impl SettingsView {
             cx,
         );
 
-        // Filter bar + Your languages summary
         let filter_bar = self.render_speech_filter_bar(&langs, filter, cx);
 
         // Neutral FLEURS footnote (only when visible cards carry language scores or proxy notes)
@@ -331,9 +300,7 @@ impl SettingsView {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let text = if row.is_built_in
-                        && proxy == i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy)
-                    {
+                    let text = if proxy == i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy) {
                         i18n::t_in(locale, Key::SpeechModelsFleursProxy)
                     } else {
                         proxy
@@ -350,7 +317,6 @@ impl SettingsView {
         let hidden_feedback =
             self.hidden_speech_feedback(&list, &visible_ids, &pulls, removal.as_ref(), cx);
 
-        // Cards
         let mut cards = kit::stack().w_full().min_w_0().gap_2();
         if visible_rows.is_empty() && loaded && !error {
             let empty_key = match filter {
@@ -639,62 +605,41 @@ impl SettingsView {
             cx,
         );
 
-        let all_focus = self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterAll, cx);
-        let all_btn = Button::new("settings-speech-filter-all")
-            .small()
-            .label(i18n::t(Key::SpeechModelsFilterAll, cx))
-            .toggled(active_filter == SpeechModelFilter::All)
-            .track_focus(&all_focus)
-            .map(|b| {
-                if active_filter == SpeechModelFilter::All {
-                    b.outline()
-                } else {
-                    b.ghost()
-                }
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.models.filter != SpeechModelFilter::All {
-                    this.models.filter = SpeechModelFilter::All;
-                    cx.notify();
-                }
-            }));
-        let downloaded_btn = Button::new("settings-speech-filter-downloaded")
-            .small()
-            .label(i18n::t(Key::SpeechModelsFilterDownloaded, cx))
-            .toggled(active_filter == SpeechModelFilter::Downloaded)
-            .map(|b| {
-                if active_filter == SpeechModelFilter::Downloaded {
-                    b.outline()
-                } else {
-                    b.ghost()
-                }
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.models.filter != SpeechModelFilter::Downloaded {
-                    this.models.filter = SpeechModelFilter::Downloaded;
-                    cx.notify();
-                }
-            }));
-        let rec_focus =
-            self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterRecommended, cx);
-        let recommended_btn = Button::new("settings-speech-filter-recommended")
-            .small()
-            .label(i18n::t(Key::SpeechModelsFilterRecommended, cx))
-            .toggled(active_filter == SpeechModelFilter::Recommended)
-            .track_focus(&rec_focus)
-            .map(|b| {
-                if active_filter == SpeechModelFilter::Recommended {
-                    b.outline()
-                } else {
-                    b.ghost()
-                }
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.models.filter != SpeechModelFilter::Recommended {
-                    this.models.filter = SpeechModelFilter::Recommended;
-                    cx.notify();
-                }
-            }));
+        let filter_button = |filter, id: &'static str, label| {
+            let selected = active_filter == filter;
+            Button::new(id)
+                .small()
+                .label(i18n::t(label, cx))
+                .toggled(selected)
+                .map(|b| if selected { b.outline() } else { b.ghost() })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.models.filter != filter {
+                        this.models.filter = filter;
+                        cx.notify();
+                    }
+                }))
+        };
+        let all_btn = filter_button(
+            SpeechModelFilter::All,
+            "settings-speech-filter-all",
+            Key::SpeechModelsFilterAll,
+        )
+        .track_focus(&self.speech_card_focus(ROLE_ASR, SpeechCardFocusKind::FilterAll, cx));
+        let downloaded_btn = filter_button(
+            SpeechModelFilter::Downloaded,
+            "settings-speech-filter-downloaded",
+            Key::SpeechModelsFilterDownloaded,
+        );
+        let recommended_btn = filter_button(
+            SpeechModelFilter::Recommended,
+            "settings-speech-filter-recommended",
+            Key::SpeechModelsFilterRecommended,
+        )
+        .track_focus(&self.speech_card_focus(
+            ROLE_ASR,
+            SpeechCardFocusKind::FilterRecommended,
+            cx,
+        ));
 
         div()
             .w_full()
@@ -852,7 +797,6 @@ impl SettingsView {
         let dimmed = row.dimmed(avg_fit);
         let key = row.id.as_str();
 
-        // Badges
         let mut badges = div().flex().items_center().flex_wrap().gap_1p5();
         if in_use {
             badges = badges.child(kit::state_badge(
@@ -861,40 +805,12 @@ impl SettingsView {
                 i18n::t(Key::SpeechModelsInUse, cx),
                 cx,
             ));
-            if corrupt {
-                badges = badges.child(kit::state_badge(
-                    format!("speech-card-{key}-badge-damaged"),
-                    kit::BadgeTone::Failed,
-                    i18n::t(Key::SpeechModelsDamaged, cx),
-                    cx,
-                ));
-            } else if incomplete {
-                badges = badges.child(kit::state_badge(
-                    format!("speech-card-{key}-badge-incomplete"),
-                    kit::BadgeTone::Attention,
-                    i18n::t(Key::SpeechModelsIncompleteDownload, cx),
-                    cx,
-                ));
-            } else if !row.installed() {
-                badges = badges.child(kit::state_badge(
-                    format!("speech-card-{key}-badge-missing"),
-                    kit::BadgeTone::Attention,
-                    i18n::t(Key::SpeechModelsNotDownloaded, cx),
-                    cx,
-                ));
-            }
-        } else if corrupt {
+        }
+        if corrupt {
             badges = badges.child(kit::state_badge(
                 format!("speech-card-{key}-badge-damaged"),
                 kit::BadgeTone::Failed,
                 i18n::t(Key::SpeechModelsDamaged, cx),
-                cx,
-            ));
-        } else if row.installed() {
-            badges = badges.child(kit::state_badge(
-                format!("speech-card-{key}-badge-downloaded"),
-                kit::BadgeTone::Neutral,
-                i18n::t(Key::SpeechModelsDownloaded, cx),
                 cx,
             ));
         } else if incomplete {
@@ -902,6 +818,20 @@ impl SettingsView {
                 format!("speech-card-{key}-badge-incomplete"),
                 kit::BadgeTone::Attention,
                 i18n::t(Key::SpeechModelsIncompleteDownload, cx),
+                cx,
+            ));
+        } else if in_use && !row.installed() {
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-missing"),
+                kit::BadgeTone::Attention,
+                i18n::t(Key::SpeechModelsNotDownloaded, cx),
+                cx,
+            ));
+        } else if !in_use && row.installed() {
+            badges = badges.child(kit::state_badge(
+                format!("speech-card-{key}-badge-downloaded"),
+                kit::BadgeTone::Neutral,
+                i18n::t(Key::SpeechModelsDownloaded, cx),
                 cx,
             ));
         }
@@ -922,7 +852,6 @@ impl SettingsView {
             ));
         }
 
-        // Actions
         let mut actions = div().flex().items_center().flex_wrap().gap_1p5();
         let mut pull_progress_bar = None;
         if let Some(PullState::Running(pct)) = pull {
@@ -1120,37 +1049,30 @@ impl SettingsView {
             .items_center()
             .flex_wrap()
             .gap_3();
+        let metric = |suffix: &str, label, aria, value: u8| {
+            div()
+                .id(format!("speech-card-{key}-{suffix}"))
+                .spoken(
+                    Role::Label,
+                    i18n::fmt(aria, &[("score", &value.to_string())], cx),
+                )
+                .child(five_bar_meter(i18n::t(label, cx), value, false, cx))
+        };
         if let Some(acc) = row.accuracy {
-            let score_s = acc.to_string();
-            metrics = metrics.child(
-                div()
-                    .id(format!("speech-card-{key}-accuracy"))
-                    .spoken(
-                        Role::Label,
-                        i18n::fmt(Key::SpeechModelsAccuracyAria, &[("score", &score_s)], cx),
-                    )
-                    .child(five_bar_meter(
-                        i18n::t(Key::SpeechModelsAccuracy, cx).to_owned(),
-                        acc,
-                        cx,
-                    )),
-            );
+            metrics = metrics.child(metric(
+                "accuracy",
+                Key::SpeechModelsAccuracy,
+                Key::SpeechModelsAccuracyAria,
+                acc,
+            ));
         }
         if let Some(spd) = row.speed {
-            let score_s = spd.to_string();
-            metrics = metrics.child(
-                div()
-                    .id(format!("speech-card-{key}-speed"))
-                    .spoken(
-                        Role::Label,
-                        i18n::fmt(Key::SpeechModelsSpeedAria, &[("score", &score_s)], cx),
-                    )
-                    .child(five_bar_meter(
-                        i18n::t(Key::SpeechModelsSpeed, cx).to_owned(),
-                        spd,
-                        cx,
-                    )),
-            );
+            metrics = metrics.child(metric(
+                "speed",
+                Key::SpeechModelsSpeed,
+                Key::SpeechModelsSpeedAria,
+                spd,
+            ));
         }
         if row.bytes > 0 {
             metrics = metrics.child(muted(
@@ -1171,7 +1093,9 @@ impl SettingsView {
                     .text_role(TextRole::Caption)
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_color(cx.theme().muted_foreground)
-                    .tooltip(move |window, cx| runtime_tooltip(tip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| {
+                        super::speech_and_voices::wrapped_tooltip(tip.clone()).build(window, cx)
+                    })
                     .child(runtime.to_owned()),
             );
         }
@@ -1306,29 +1230,6 @@ impl SettingsView {
             .children(remove_feedback)
     }
 
-    /// Checks whether `active_text_embedding` names a valid configured remote HTTP
-    /// search provider (matching `render_search_model`'s exact eligibility check,
-    /// including local-ID collision exclusion).
-    pub(super) fn has_valid_remote_search_provider(
-        &self,
-        local_rows: &[&ModelRow],
-        active: &str,
-        cx: &App,
-    ) -> bool {
-        let config = self.state.read(cx).config();
-        let providers = self.search_providers.read(cx);
-        providers.rows().filter(|row| row.http).any(|row| {
-            row.id == active
-                && !local_rows.iter().any(|local| local.id == row.id)
-                && !broscribe_core::config::is_retired_model(ROLE_TEXT_EMBEDDING, &row.id)
-                && super::providers::http_configured(config.provider(&row.id))
-                && broscribe_core::config::SearchDestination::remote(&row.name, config, &row.id)
-                    .and_then(|dest| dest.preview().ok())
-                    .and_then(|preview| preview.label)
-                    .is_some()
-        })
-    }
-
     /// Synthetic "Off" row and remote/unavailable search notes for the
     /// `text_embedding` helper category.
     pub(super) fn render_helper_search_header(
@@ -1337,20 +1238,22 @@ impl SettingsView {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active = self.state.read(cx).config().profile.text_embedding.clone();
-        let is_off = is_text_embedding_off(&active);
+        let config = self.state.read(cx).config();
+        let active = config.profile.text_embedding.as_str();
+        let is_off = is_text_embedding_off(active);
         let is_local = local_rows.iter().any(|r| r.id == active);
-        let (providers_loaded, providers_failed) = {
-            let providers = self.search_providers.read(cx);
-            (providers.is_loaded(), providers.has_error())
-        };
+        let providers = self.search_providers.read(cx);
+        let providers_loaded = providers.is_loaded();
+        let providers_failed = providers.has_error();
         let is_checking_remote = !is_off && !is_local && !providers_loaded;
         let is_lookup_failed = !is_off && !is_local && providers_loaded && providers_failed;
         let is_valid_remote = !is_off
             && !is_local
             && providers_loaded
             && !providers_failed
-            && self.has_valid_remote_search_provider(local_rows, &active, cx);
+            && providers.rows().any(|row| {
+                row.id == active && Self::remote_search_preview(config, local_rows, row).is_some()
+            });
         let is_unresolved =
             !is_off && !is_local && providers_loaded && !providers_failed && !is_valid_remote;
         let busy_reason = i18n::t(Key::SpeechModelsBusyWait, cx);
@@ -1956,6 +1859,30 @@ mod tests {
         });
     }
 
+    fn show_speech_models(
+        vcx: &mut gpui::VisualTestContext,
+        view: &Entity<SettingsView>,
+        listing: &Value,
+        advanced: bool,
+    ) {
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_page(SettingsPage::SpeechModels, window, cx);
+                if advanced {
+                    this.models.advanced = true;
+                }
+                let list = parse_models_list(listing);
+                this.state
+                    .read(cx)
+                    .model_catalog()
+                    .clone()
+                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
+            });
+        });
+        vcx.run_until_parked();
+        draw_twice(vcx);
+    }
+
     #[gpui::test]
     fn p5_4_speech_cards_filters_unmeasured_badges_and_hidden_feedback(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1984,6 +1911,7 @@ mod tests {
                     "roles": ["asr"],
                     "runtime": "whisper",
                     "runtime_label": "whisper.cpp · GGML",
+                    "score_proxy_note": i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy),
                     "accuracy": 4,
                     "speed": 3,
                     "language_scores": {"pt": 5},
@@ -1996,6 +1924,7 @@ mod tests {
                 {
                     "id": "custom-unmeasured",
                     "display_name": "Custom Unmeasured",
+                    "score_proxy_note": "Synthetic score note.",
                     "roles": ["asr"],
                     "runtime": "onnx",
                     "bytes": 100_000_000,
@@ -2018,19 +1947,7 @@ mod tests {
         cfg.profile.asr = "fast-eu".into();
         cfg.default_language = Some("pt-BR".into());
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                let list = parse_models_list(&listing);
-                this.state
-                    .read(cx)
-                    .model_catalog()
-                    .clone()
-                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
-            });
-        });
-        vcx.run_until_parked();
-        draw_twice(vcx);
+        show_speech_models(vcx, &view, &listing, false);
 
         // On All: custom-unmeasured omits accuracy/speed meters and shows PT unmeasured badge.
         vcx.update(|window, cx| {
@@ -2044,6 +1961,14 @@ mod tests {
             assert!(tree.nodes.iter().any(|n| n.name == "PT unmeasured"));
             let (_, summary) = tree.read(tree.find("settings-speech-languages-summary"));
             assert!(summary.contains("Portuguese"), "{summary}");
+            for locale in [Locale::FrFr, Locale::PtBr] {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let (_, note) = tree.read(tree.find("settings-speech-fleurs-note"));
+                assert!(note.contains(i18n::t_in(locale, Key::SpeechModelsFleursProxy)));
+                assert!(note.contains("Synthetic score note."));
+            }
+            i18n::apply_locale(Locale::EnUs, cx);
         });
 
         // Recommended filter shows both qualifying models (fast-eu + balanced), hides custom-unmeasured.
@@ -2214,20 +2139,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.profile.text_embedding = "unresolved-search-id".into();
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                this.models.advanced = true;
-                let list = parse_models_list(&listing);
-                this.state
-                    .read(cx)
-                    .model_catalog()
-                    .clone()
-                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
-            });
-        });
-        vcx.run_until_parked();
-        draw_twice(vcx);
+        show_speech_models(vcx, &view, &listing, true);
 
         vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -2380,20 +2292,7 @@ mod tests {
         cfg.providers.insert("openai".into(), prov);
 
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                this.models.advanced = true;
-                let list = parse_models_list(&listing);
-                this.state
-                    .read(cx)
-                    .model_catalog()
-                    .clone()
-                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
-            });
-        });
-        vcx.run_until_parked();
-        draw_twice(vcx);
+        show_speech_models(vcx, &view, &listing, true);
 
         // First lookup failed: surface localized failure feedback instead of staying silent.
         vcx.update(|window, cx| {
@@ -2508,19 +2407,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.profile.asr = "active-asr".into();
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), cfg, cli);
-        vcx.update(|window, cx| {
-            view.update(cx, |this, cx| {
-                this.set_page(SettingsPage::SpeechModels, window, cx);
-                let list = parse_models_list(&listing);
-                this.state
-                    .read(cx)
-                    .model_catalog()
-                    .clone()
-                    .update(cx, |c, cx| c.set_list_for_tests(list, cx));
-            });
-        });
-        vcx.run_until_parked();
-        draw_twice(vcx);
+        show_speech_models(vcx, &view, &listing, false);
 
         // Delete button shown ONLY for inactive model with files on disk (not active-asr, not missing pulling-asr).
         vcx.update(|window, cx| {
@@ -2673,7 +2560,7 @@ mod tests {
             languages: vec!["pt-BR".into(), "pt-PT".into(), "ja".into()],
             picked: None,
         });
-        vcx.update(|window, cx| {
+        let low_bounds = vcx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             let parakeet = &tree.nodes[tree.find("speech-model-parakeet")];
             assert!(parakeet.name.contains("Best for you"), "{}", parakeet.name);
@@ -2685,7 +2572,6 @@ mod tests {
                 "{}",
                 parakeet.name
             );
-            assert!(parakeet.name.contains("PT 5/5"), "{}", parakeet.name);
             assert!(parakeet.name.contains("JA 4/5"), "{}", parakeet.name);
             assert_eq!(
                 parakeet.name.matches("PT 5/5").count(),
@@ -2725,17 +2611,7 @@ mod tests {
                 Some(true),
                 "dimmed < 2.0 option must stay selectable"
             );
-        });
-        let low_bounds = vcx.update(|window, _| {
-            gpui::base::test_support::snapshots(window)
-                .into_iter()
-                .find(|n| {
-                    n.path()
-                        .last()
-                        .is_some_and(|p| p.to_string() == "speech-model-low-fit")
-                })
-                .unwrap()
-                .bounds()
+            low_snap.bounds()
         });
         vcx.simulate_click(low_bounds.center(), Default::default());
         vcx.run_until_parked();

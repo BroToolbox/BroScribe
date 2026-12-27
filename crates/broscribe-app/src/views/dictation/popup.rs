@@ -505,7 +505,7 @@ impl DictationPopup {
         if !self.list_open || event.keystroke.modifiers.modified() {
             return;
         }
-        let rows = self.rows(cx);
+        let (rows, _) = self.rows(cx);
         let pickable = pickable(&rows);
         if pickable.is_empty() {
             return;
@@ -528,20 +528,22 @@ impl DictationPopup {
         cx.notify();
     }
 
-    fn rows(&self, cx: &App) -> Vec<LanguageRow> {
+    fn rows(&self, cx: &App) -> (Vec<LanguageRow>, Vec<String>) {
         let config = self.controller.read(cx).app_config(cx);
         let query = if self.picker_focused {
             self.search.read(cx).value().to_string()
         } else {
             String::new()
         };
-        language_rows(
-            &config.effective_preferred_languages(),
+        let preferred = config.effective_preferred_languages();
+        let rows = language_rows(
+            &preferred,
             &config.dictation.recent_translate_languages,
             &query,
             i18n::locale(cx),
             usize::MAX,
-        )
+        );
+        (rows, preferred)
     }
 
     fn language_list(
@@ -551,12 +553,7 @@ impl DictationPopup {
         cx: &App,
     ) -> gpui::AnyElement {
         let locale = i18n::locale(cx);
-        let rows = self.rows(cx);
-        let preferred = self
-            .controller
-            .read(cx)
-            .app_config(cx)
-            .effective_preferred_languages();
+        let (rows, preferred) = self.rows(cx);
         let keyboard_row = self
             .picker_focused
             .then(|| pickable(&rows))
@@ -565,9 +562,7 @@ impl DictationPopup {
                     .get(self.selected.min(pickable.len().saturating_sub(1)))
                     .map(|(index, _)| *index)
             });
-        let empty = !rows
-            .iter()
-            .any(|row| !matches!(row, LanguageRow::Heading(_)));
+        let empty = rows.is_empty();
         let in_yours = i18n::t_in(locale, Key::SelectLanguageInYourLanguages);
         let list = rows.into_iter().enumerate().map(|(index, row)| match row {
             LanguageRow::Heading(key) => div()
@@ -826,8 +821,6 @@ pub(crate) fn preview_text(text: &str) -> (String, std::ops::Range<usize>) {
                     .is_none_or(char::is_whitespace)
         })
         .map(|(index, _)| index)
-        .collect::<Vec<_>>()
-        .into_iter()
         .rev()
         .nth(TENTATIVE - 1)
         .unwrap_or(0);
@@ -871,6 +864,18 @@ impl Render for DictationPopup {
         let active = session.can_cancel();
         let text = (mode == DictationPopupMode::WithText && Self::has_text(session))
             .then(|| session.partial.clone());
+        let terminal = |key| {
+            let words = i18n::t_in(locale, key);
+            (
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_role(TextRole::Label)
+                    .child(words)
+                    .into_any_element(),
+                SharedString::from(words),
+            )
+        };
         let (signal, label): (gpui::AnyElement, SharedString) = match phase {
             Phase::Arming => (
                 level_bars(0, palette).into_any_element(),
@@ -890,30 +895,8 @@ impl Render for DictationPopup {
                     words.into(),
                 )
             }
-            Phase::Done(done) => {
-                let words = i18n::t_in(locale, done_key(done));
-                (
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_role(TextRole::Label)
-                        .child(words)
-                        .into_any_element(),
-                    words.into(),
-                )
-            }
-            Phase::Failed(failure) => {
-                let words = i18n::t_in(locale, failure_key(failure));
-                (
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_role(TextRole::Label)
-                        .child(words)
-                        .into_any_element(),
-                    words.into(),
-                )
-            }
+            Phase::Done(done) => terminal(done_key(done)),
+            Phase::Failed(failure) => terminal(failure_key(failure)),
         };
         let chip = (active && !session.literal && phase != Phase::Writing).then(|| {
             let words: SharedString = match &session.translate {

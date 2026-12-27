@@ -164,11 +164,7 @@ pub(super) fn activate(
                 view.mark_copied(CopiedTarget::Row(job_id.to_owned()), cx);
             }
         }
-        Operation::Dismiss(attempt)
-            if !row.daemon_managed_non_dismissible()
-                && row.dismissible()
-                && *attempt == row.failure_attempt() =>
-        {
+        Operation::Dismiss(attempt) if row.dismissible() && *attempt == row.failure_attempt() => {
             view.state.update(cx, |state, cx| {
                 state.dismiss_job_failure(job_id.to_owned(), attempt.clone(), cx)
             });
@@ -221,13 +217,6 @@ fn activate_item(
             open_meeting(view, &meeting.id, cx);
         }
     } else if action.verb == ActivityVerb::Dismiss {
-        if item
-            .copy_meta
-            .as_ref()
-            .is_some_and(|meta| meta.daemon_managed_non_dismissible)
-        {
-            return;
-        }
         if let Ok(parsed_id) = JobId::parse(&item.id) {
             let attempt = action
                 .command
@@ -724,7 +713,6 @@ fn dismiss_queue_job(
     cx.spawn_in(window, async move |view, cx| {
         let result = write.await;
         let dismissed = matches!(&result, Ok(_) | Err(broscribe_core::Error::NotFound(_)));
-        let kept_recording_notice = result.is_ok() && keeps_unsaved_recording;
         // Record dismissal BEFORE finishing the command receipt to avoid a
         // 1-cycle flicker, fenced on the same open library root.
         let same_library = state.read_with(cx, |state, _| {
@@ -742,7 +730,7 @@ fn dismiss_queue_job(
             }
             match result {
                 Ok(_) => {
-                    if kept_recording_notice {
+                    if keeps_unsaved_recording {
                         view.feedback = Some(ActionFeedback::Label(
                             kit::StatusKind::Done,
                             Key::ActivityFeedbackDismissedKept,
@@ -1589,18 +1577,16 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::state::AppState;
-        use broscribe_core::activity::{ActivityProgress, ActivityState};
+        use broscribe_core::activity::ActivityState;
         use broscribe_core::config::Config;
         use broscribe_core::library::Library;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
         use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         use gpui::AppContext as _;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
 
@@ -1660,31 +1646,18 @@ mod tests {
 
         let controller = cx.new(|cx| ActivityController::new(state.clone(), cx));
         let visual = cx.add_empty_window();
-        let ocr_item = ActivityItem {
-            id: format!("setup-linux-ocr-download:{LINUX_OCR_MODEL_ID}"),
-            kind: ActivityKind::ModelDownload,
-            label: "Downloading Linux OCR".into(),
-            meeting: None,
-            target: None,
-            state: ActivityState::Failed,
-            confirmation: None,
-            progress: ActivityProgress {
-                fraction: None,
-                words: "Download failed.".into(),
-            },
-            started_at: broscribe_core::schema::now(),
-            failure_attempt: None,
-            needs_model: false,
-            holds_only_copy: false,
-            actions: vec![ActivityAction::app(ActivityVerb::Retry)],
-            expires_at: None,
-            related_meetings: Vec::new(),
-            import_path: None,
-            session_id: None,
-            missing_model_id: None,
-            copy_meta: None,
-        };
         let retry = ActivityAction::app(ActivityVerb::Retry);
+        let ocr_item = ActivityItem {
+            actions: vec![retry.clone()],
+            ..ActivityItem::new(
+                format!("setup-linux-ocr-download:{LINUX_OCR_MODEL_ID}"),
+                ActivityKind::ModelDownload,
+                "Downloading Linux OCR",
+                ActivityState::Failed,
+                "Download failed.",
+                broscribe_core::schema::now(),
+            )
+        };
 
         // First retry while OCR is still missing and downloads are idle restarts directly.
         visual.update(|window, cx| {

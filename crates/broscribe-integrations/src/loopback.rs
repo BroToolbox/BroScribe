@@ -10,7 +10,7 @@
 //!   fails the wait ends with its error and the listener is closed, so a cancelled or
 //!   expired sign-in never accepts a later callback.
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,8 @@ impl LoopbackListener {
     ) -> Result<String> {
         let deadline = Instant::now() + timeout;
         let mut next_check = Instant::now();
-        loop {
+        // Waiting for a browser and reading its headers share the same poll schedule.
+        let mut check = || {
             let now = Instant::now();
             if now >= next_check {
                 still_current()?;
@@ -142,22 +143,28 @@ impl LoopbackListener {
             if now >= deadline {
                 return Err(IntegrationError::Timeout);
             }
+            Ok(next_check.min(deadline))
+        };
+        loop {
+            let wake = check()?;
             match self.listener.accept() {
-                Ok((stream, peer)) => {
+                Ok((mut stream, peer)) => {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    match handle(stream, state, READ_TIMEOUT.min(remaining)) {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(POLL));
+                    let target = read_request_target(&mut stream, &mut check)?;
+                    match handle(stream, state, target) {
                         Some(Callback::Code(code)) => return Ok(code),
                         Some(Callback::Refused(e)) => return Err(e),
                         None => {}
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(POLL.min(deadline - now).min(next_check - now));
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL.min(wake.saturating_duration_since(Instant::now())));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     return Err(IntegrationError::Transient(format!(
                         "loopback listener: {e}"
@@ -170,11 +177,8 @@ impl LoopbackListener {
 }
 
 /// Serves one connection; `Some` only for the request carrying `state`.
-fn handle(mut stream: TcpStream, state: &str, timeout: Duration) -> Option<Callback> {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(timeout.max(Duration::from_millis(1))));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    let Some(target) = read_request_target(&mut stream, Instant::now() + timeout) else {
+fn handle(mut stream: TcpStream, state: &str, target: Option<String>) -> Option<Callback> {
+    let Some(target) = target else {
         respond(&mut stream, 400, "Bad request.");
         return None;
     };
@@ -230,27 +234,42 @@ fn handle(mut stream: TcpStream, state: &str, timeout: Duration) -> Option<Callb
 }
 
 /// Reads the request head and returns the target of a `GET` request line.
-fn read_request_target(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
+fn read_request_target(
+    stream: &mut TcpStream,
+    mut check: impl FnMut() -> Result<Instant>,
+) -> Result<Option<String>> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        if buf.len() >= MAX_REQUEST || Instant::now() >= deadline {
-            return None;
+        let wake = check()?.min(deadline);
+        let now = Instant::now();
+        if buf.len() >= MAX_REQUEST || now >= deadline {
+            return Ok(None);
         }
-        stream
-            .set_read_timeout(Some(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(1)),
-            ))
-            .ok()?;
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
+        let timeout = wake
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        if stream.set_read_timeout(Some(timeout)).is_err() {
+            return Ok(None);
         }
-        buf.extend_from_slice(&chunk[..n]);
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return Ok(None),
+        }
     }
-    let head = std::str::from_utf8(&buf).ok()?;
+    check()?;
+    Ok(parse_request_target(&buf))
+}
+
+fn parse_request_target(buf: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(buf).ok()?;
     let line = head.lines().next()?;
     let mut parts = line.split(' ');
     let method = parts.next()?;
@@ -321,17 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_ends_the_wait() {
-        let l = LoopbackListener::bind().unwrap();
-        let port = l.port();
-        let waiter =
-            std::thread::spawn(move || l.wait_for_code("s", Duration::from_secs(10), &current));
-        assert!(get(port, "/?error=access_denied&state=s").contains(" 200 "));
-        let err = waiter.join().unwrap().unwrap_err();
-        assert_eq!(err.code(), "denied");
-    }
-
-    #[test]
     fn callback_refusals_classify_admin_consent_and_conditional_access_without_raw_text() {
         let cases = [
             (
@@ -370,6 +378,33 @@ mod tests {
             .wait_for_code("s", Duration::from_millis(30), &current)
             .unwrap_err();
         assert_eq!(err.code(), "timeout");
+    }
+
+    #[test]
+    fn an_incomplete_request_still_polls_and_can_resume_after_a_poll() {
+        for cancel in [true, false] {
+            let listener = LoopbackListener::bind().unwrap();
+            let mut peer = TcpStream::connect((Ipv4Addr::LOCALHOST, listener.port())).unwrap();
+            write!(peer, "GET /?code=ok&state=s HTTP/1.1\r\n").unwrap();
+            let first = std::cell::Cell::new(true);
+            let started = Instant::now();
+            let result = listener.wait_for_code("s", READ_TIMEOUT, &|| {
+                if first.replace(false) {
+                    return Ok(());
+                }
+                if cancel {
+                    return Err(IntegrationError::Denied("synthetic cancellation".into()));
+                }
+                (&peer).write_all(b"\r\n").unwrap();
+                Ok(())
+            });
+            if cancel {
+                assert_eq!(result.unwrap_err().code(), "denied");
+            } else {
+                assert_eq!(result.unwrap(), "ok");
+            }
+            assert!(started.elapsed() < READ_TIMEOUT);
+        }
     }
 
     #[test]

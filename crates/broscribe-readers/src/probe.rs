@@ -54,7 +54,7 @@ pub struct ProbeTransition {
 }
 
 /// Aggregate result of [`run_probe_cancellable`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub rule_id: String,
     pub pid: u32,
@@ -78,10 +78,16 @@ struct SwitchGuard<'a> {
 }
 
 impl<'a> SwitchGuard<'a> {
-    fn acquire(reader: &'a dyn AppUiReader, pid: u32, rule: &ReaderRule) -> Self {
+    fn acquire(
+        reader: &'a dyn AppUiReader,
+        pid: u32,
+        rule: &ReaderRule,
+        cancelled: impl Fn() -> bool,
+    ) -> Self {
         let mut restore_manual = false;
         if rule.manual_accessibility
             && matches!(reader.manual_accessibility(pid), Ok(Some(false)))
+            && !cancelled()
             && reader.set_manual_accessibility(pid, true).is_ok()
             && matches!(reader.manual_accessibility(pid), Ok(Some(true)))
         {
@@ -89,7 +95,9 @@ impl<'a> SwitchGuard<'a> {
         }
         let mut restore_enhanced = false;
         if rule.enhanced_user_interface
+            && !cancelled()
             && matches!(reader.enhanced_user_interface(pid), Ok(Some(false)))
+            && !cancelled()
             && reader.set_enhanced_user_interface(pid, true).is_ok()
             && matches!(reader.enhanced_user_interface(pid), Ok(Some(true)))
         {
@@ -134,18 +142,25 @@ pub fn run_probe_cancellable(
     cancel: Option<&AtomicBool>,
     mut on_transition: impl FnMut(&ProbeTransition),
 ) -> Result<ProbeReport> {
-    if !reader.is_trusted() {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if !cancelled() && !reader.is_trusted() {
         return Err(Error::Unsupported(
             "Accessibility permission is not granted; grant it in the app's setup assistant or the system's accessibility settings".into(),
         ));
     }
-    let _switches = options
-        .enable_ax_switches
-        .then(|| SwitchGuard::acquire(reader, options.pid, &rule));
+    let _switches = (options.enable_ax_switches && !cancelled())
+        .then(|| SwitchGuard::acquire(reader, options.pid, &rule, cancelled));
+    if cancelled() {
+        return Ok(ProbeReport {
+            rule_id: rule.id,
+            pid: options.pid,
+            ..Default::default()
+        });
+    }
     let scope = reader.scope(options.pid, rule.scope_policy());
     let rule_id = rule.id.clone();
     let allow_visual = options.visual && rule.visual_fallback;
-    let visual_permitted = visual.screen_capture_permitted();
+    let visual_permitted = !cancelled() && visual.screen_capture_permitted();
     let mut engine = RuleEngine::new(rule);
 
     let start = Instant::now();
@@ -155,11 +170,10 @@ pub fn run_probe_cancellable(
     let mut visual_samples = 0usize;
     let mut total_ms = 0.0f64;
     let mut slowest_ms = 0.0f64;
-    let mut last_summary: Option<String> = None;
-    let mut transitions = Vec::new();
+    let mut transitions: Vec<ProbeTransition> = Vec::new();
     let mut latest_roster_count = 0usize;
 
-    loop {
+    while !cancelled() {
         let tick_start = Instant::now();
         let elapsed_s = tick_start.duration_since(start).as_secs_f64();
         samples += 1;
@@ -174,7 +188,7 @@ pub fn run_probe_cancellable(
                 let mut visual_active = false;
                 if allow_visual && visual_permitted {
                     let queries = extracted.visual_queries();
-                    if !queries.is_empty() {
+                    if !queries.is_empty() && !cancelled() {
                         let outcome = visual
                             .inspect_tiles(options.pid, &queries)
                             .unwrap_or_default();
@@ -192,24 +206,29 @@ pub fn run_probe_cancellable(
                     }
                 }
                 let (speaking, active) = engine.current_speaking_and_active();
-                let mut parts = Vec::new();
-                for name in &speaking {
-                    parts.push(format!("{name} [speaking]"));
-                }
-                for name in &active {
-                    if !speaking.contains(name) {
-                        parts.push(format!("{name} [active]"));
+                if transitions.last().is_none_or(|last| {
+                    last.speaking != speaking
+                        || last.active != active
+                        || last.roster_count != latest_roster_count
+                        || last.visual_active != visual_active
+                }) {
+                    let mut parts = Vec::new();
+                    for name in &speaking {
+                        parts.push(format!("{name} [speaking]"));
                     }
-                }
-                let summary = if parts.is_empty() {
-                    format!("(quiet; roster={latest_roster_count})")
-                } else {
-                    parts.join(" | ")
-                };
-                if last_summary.as_deref() != Some(summary.as_str()) {
+                    for name in &active {
+                        if !speaking.contains(name) {
+                            parts.push(format!("{name} [active]"));
+                        }
+                    }
+                    let summary = if parts.is_empty() {
+                        format!("(quiet; roster={latest_roster_count})")
+                    } else {
+                        parts.join(" | ")
+                    };
                     let transition = ProbeTransition {
                         elapsed_s,
-                        summary: summary.clone(),
+                        summary,
                         speaking,
                         active,
                         roster_count: latest_roster_count,
@@ -217,7 +236,6 @@ pub fn run_probe_cancellable(
                     };
                     on_transition(&transition);
                     transitions.push(transition);
-                    last_summary = Some(summary);
                 }
             }
             Err(_) => {
@@ -230,8 +248,7 @@ pub fn run_probe_cancellable(
         total_ms += sample_ms;
         slowest_ms = slowest_ms.max(sample_ms);
 
-        if start.elapsed() >= options.duration || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-        {
+        if start.elapsed() >= options.duration || cancelled() {
             break;
         }
         let remaining = options.duration.saturating_sub(start.elapsed());
@@ -239,16 +256,10 @@ pub fn run_probe_cancellable(
             .interval
             .saturating_sub(tick_start.elapsed())
             .min(remaining);
-        while !sleep_for.is_zero() {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                break;
-            }
+        while !sleep_for.is_zero() && !cancelled() {
             let step = sleep_for.min(Duration::from_millis(50));
             std::thread::sleep(step);
             sleep_for = sleep_for.saturating_sub(step);
-        }
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
         }
     }
 
@@ -286,7 +297,6 @@ mod tests {
         reader.manual.lock().unwrap().insert(42, false);
         reader.enhanced.lock().unwrap().insert(42, false);
         let tile = AxNode {
-            role: "AXGroup".into(),
             classes: vec!["participant-tile".into()],
             identifier: Some("tile-1".into()),
             frame: Some(AxRect {
@@ -296,7 +306,6 @@ mod tests {
                 height: 180.0,
             }),
             children: vec![AxNode {
-                role: "AXStaticText".into(),
                 value: Some("Ana Silva".into()),
                 ..AxNode::new("AXStaticText")
             }],
@@ -355,17 +364,43 @@ attribute = "value"
 
         let opts = ProbeOptions {
             pid: 42,
-            duration: Duration::from_millis(5),
-            interval: Duration::from_millis(5),
+            duration: Duration::from_secs(2),
+            interval: Duration::from_millis(1),
             visual: true,
             enable_ax_switches: true,
         };
+        let cancel = AtomicBool::new(true);
+        let skipped =
+            run_probe_cancellable(&reader, &visual, rule.clone(), &opts, Some(&cancel), |_| {
+                panic!("already cancelled")
+            })
+            .unwrap();
+        assert_eq!(skipped.samples, 0);
+        assert!(reader.manual_calls.lock().unwrap().is_empty());
+        assert!(reader.enhanced_calls.lock().unwrap().is_empty());
+        assert!(visual.calls.lock().unwrap().is_empty());
+
+        cancel.store(false, Ordering::Relaxed);
         let mut seen = Vec::new();
-        let report = run_probe_cancellable(&reader, &visual, rule, &opts, None, |t| {
-            seen.push(t.clone())
+        let report = run_probe_cancellable(&reader, &visual, rule, &opts, Some(&cancel), |t| {
+            seen.push(t.clone());
+            if seen.len() == 1 {
+                // Change only the roster while the same speaker continues.
+                let mut trees = reader.trees.lock().unwrap();
+                let children = &mut trees.get_mut(&42).unwrap().root.children;
+                let mut second = children[0].clone();
+                second.identifier = Some("tile-2".into());
+                second.children[0].value = Some("Sam Example".into());
+                children.push(second);
+            } else {
+                cancel.store(true, Ordering::Relaxed);
+            }
         })
         .unwrap();
-        assert!(report.samples >= 1);
+        assert_eq!(seen, report.transitions);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].summary, seen[1].summary);
+        assert_eq!((seen[0].roster_count, seen[1].roster_count), (1, 2));
         assert!(report.visual_permitted);
         assert!(report.visual_samples >= 1);
         assert!(

@@ -36,7 +36,7 @@ use broscribe_core::config::{Config, validate_instructions};
 use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{attribution_revision, forget_line_people};
 use broscribe_core::publication::TranscriptRevision;
-use broscribe_core::queue::{JobId, LeaseHandle, Queue, template_job_key};
+use broscribe_core::queue::{Job, JobId, LeaseHandle, Queue, template_job_key};
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{self, ReviewSource, Source, TemplateResult, sha256_hex};
 use broscribe_core::templates::{self, Template};
@@ -53,12 +53,12 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, admit_auto_job, auto_enrich_applies,
-    bind_generation_input, bind_publication, changed_since, check_cancelled,
-    check_llm_confirmation, check_request, chunk_lines, claim_and_run, claim_refusal, date_line,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, admit_auto_job, append_transcript_and_notes,
+    auto_enrich_applies, bind_generation_input, bind_publication, changed_since, check_cancelled,
+    check_llm_confirmation, check_request, chunk_lines, claim_refusal, date_line,
     generate_in_parts, job_confirmation, language_line, meeting_duration, meeting_speakers,
     neutralise_tags, open_llm_providers_at, publish, remap_to_current, require_job_confirmation,
-    transcript_lines,
+    reserve_generation, run_reserved, transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -160,7 +160,6 @@ fn request_input(
     interactive: bool,
     provider_confirmation: Option<&str>,
 ) -> Result<TemplateJobInput> {
-    templates::validate_id(template_id)?;
     let template = templates::get(data_dir, template_id)?;
     let input = TemplateJobInput {
         meeting_id: meeting_id.clone(),
@@ -240,13 +239,9 @@ pub fn run_template_interactive(
         true,
         provider_confirmation,
     )?;
-    let key = template_job_key(meeting_id, template_id);
-    let job = env.lib.write(|tx| {
-        let value = bind_generation_input(tx, meeting_id, input.to_value()?)?;
-        Queue::open(tx.root())?.restart_finished(tx, TEMPLATE_KIND, &key, value)
-    })?;
+    let job = reserve_interactive(env.lib, &input)?;
     let what = format!("template {template_id} of {meeting_id}");
-    let ran = claim_and_run(env, &job, None, TEMPLATE_KIND, &what, cancelled, |lease| {
+    let ran = run_reserved(env, &job, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
         let registry = ProviderRegistry::load_with_config(data_dir, &config)?;
         let template = templates::get(data_dir, &input.template_id)?;
@@ -265,7 +260,15 @@ pub fn run_template_interactive(
     })?;
     Ok(match ran {
         Some(out) => InteractiveTemplate::Ran(out),
-        None => InteractiveTemplate::Queued(job),
+        None => InteractiveTemplate::Queued(job.id),
+    })
+}
+
+fn reserve_interactive(lib: &Library, input: &TemplateJobInput) -> Result<Job> {
+    let key = template_job_key(&input.meeting_id, &input.template_id);
+    lib.write(|tx| {
+        let value = bind_generation_input(tx, &input.meeting_id, input.to_value()?)?;
+        reserve_generation(tx, TEMPLATE_KIND, &key, value)
     })
 }
 
@@ -628,14 +631,7 @@ impl Frame<'_> {
                 format_hms(part.to_s)
             ));
         }
-        p.push_str("\n<transcript>\n");
-        p.push_str(&neutralise_tags(transcript));
-        p.push_str("\n</transcript>\n");
-        if !notes.is_empty() {
-            p.push_str("\n## Notes\n<notes>\n");
-            p.push_str(&neutralise_tags(notes));
-            p.push_str("\n</notes>\n");
-        }
+        append_transcript_and_notes(&mut p, transcript, notes);
         p
     }
 

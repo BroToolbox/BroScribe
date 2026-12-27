@@ -285,7 +285,6 @@ impl Asr for TranscribeAsr {
         }
         let code = language_for(&self.entry, language);
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        let mut retried = false;
         loop {
             if slot.is_none() {
                 *slot = Some(self.launch.start(true)?);
@@ -307,11 +306,10 @@ impl Asr for TranscribeAsr {
                         code.map_or(AsrLanguage::Unreported, AsrLanguage::Accepted),
                     ));
                 }
-                Err(_) if accelerated && !retried => {
+                Err(_) if accelerated => {
                     tracing::warn!("transcribe.cpp failed on GPU, retrying this region on CPU");
                     // Drop reaps the failed GPU child and joins its watchdog;
                     // the single retry starts a CPU worker (`start(true)`).
-                    retried = true;
                     *slot = None;
                 }
                 Err(e) => {

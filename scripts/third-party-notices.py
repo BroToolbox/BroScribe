@@ -250,7 +250,7 @@ def is_primary(text_file: TextFile) -> bool:
 
 def coverage(alternative: tuple[str, ...], files: list[TextFile], policy: Policy) -> tuple[bool, bool]:
     """(covered, needs the standard Apache-2.0 text) for one alternative."""
-    primary = [f for f in files if is_primary(f)]
+    primary = [f for f in files if is_primary(f) and f.text.strip()]
     needing = [x for x in alternative if x not in policy.no_notice]
     unmatched_ids = [x for x in needing if not any(matches_signature(x, f.text) for f in primary)]
     attribution_names = ("notice", "copyright", "authors")
@@ -264,6 +264,17 @@ def coverage(alternative: tuple[str, ...], files: list[TextFile], policy: Policy
     if unmatched_ids == ["Apache-2.0"]:
         unmatched_ids, standard = [], True
     return not unmatched_ids, standard
+
+
+def verified_text(root: Path, entry: dict, label: str) -> TextFile | None:
+    path = root / entry["file"]
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    digest = sha256_bytes(data)
+    if digest != entry["sha256"]:
+        return None
+    return TextFile(f"({label}) {entry['file']}", data.decode("utf-8", errors="replace"), digest)
 
 
 def evaluate(package: dict, policy: Policy) -> Result:
@@ -287,13 +298,11 @@ def evaluate(package: dict, policy: Policy) -> Result:
         return result
 
     for entry in policy.texts.get((name, version), []):
-        path = policy.root / entry["file"]
-        if not path.is_file() or sha256_bytes(path.read_bytes()) != entry["sha256"]:
+        reviewed = verified_text(policy.root, entry, "reviewed")
+        if reviewed is None:
             result.status, result.detail = "error", f"reviewed text {entry['file']} is missing or changed"
             return result
-        data = path.read_bytes()
-        files.append(TextFile(f"(reviewed) {entry['file']}", data.decode("utf-8", errors="replace"),
-                              sha256_bytes(data)))
+        files.append(reviewed)
         result.text_evidence.append(entry.get("evidence", ""))
 
     result.files = files
@@ -412,13 +421,11 @@ def native_components(libraries: list[str], manifest: Path, lib_dir: Path | None
         texts = []
         problem = None
         for text in component.get("texts", []):
-            path = manifest.parent / text["file"]
-            if not path.is_file() or sha256_bytes(path.read_bytes()) != text["sha256"]:
+            reviewed = verified_text(manifest.parent, text, "native")
+            if reviewed is None:
                 problem = f"reviewed text {text['file']} is missing or changed"
                 break
-            data = path.read_bytes()
-            texts.append(TextFile(f"(native) {text['file']}", data.decode("utf-8", errors="replace"),
-                                  sha256_bytes(data)))
+            texts.append(reviewed)
         if problem:
             record.update(status="error", detail=problem)
         elif not component.get("license") or not texts:
@@ -462,13 +469,11 @@ def embedded_assets(manifest: Path, policy: Policy) -> list[dict]:
             problem = f"embedded file {name or '(unnamed)'} is missing or changed"
         texts = []
         for text in asset.get("texts", []) if problem is None else []:
-            text_path = manifest.parent / text["file"]
-            if not text_path.is_file() or sha256_bytes(text_path.read_bytes()) != text["sha256"]:
+            reviewed = verified_text(manifest.parent, text, "embedded")
+            if reviewed is None:
                 problem = f"reviewed text {text['file']} is missing or changed"
                 break
-            raw = text_path.read_bytes()
-            texts.append(TextFile(f"(embedded) {text['file']}", raw.decode("utf-8", errors="replace"),
-                                  sha256_bytes(raw)))
+            texts.append(reviewed)
         if problem is None and (not asset.get("license") or not texts):
             problem = "embedded file needs a reviewed licence and its text"
         if problem is None:

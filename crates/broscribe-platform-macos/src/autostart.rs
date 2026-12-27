@@ -176,7 +176,7 @@ impl MacAutostart {
     fn change_service(&self, enabled: bool) -> Result<()> {
         autoreleasepool(|_| {
             let service = self.service();
-            let mut error: *mut NSError = std::ptr::null_mut();
+            let mut error: Option<Retained<NSError>> = None;
             // SAFETY: documented BOOL registerAndReturnError:/unregisterAndReturnError:
             // selectors with a valid autoreleasing NSError out-pointer.
             let ok: bool = unsafe {
@@ -189,11 +189,10 @@ impl MacAutostart {
             if ok {
                 return Ok(());
             }
-            let detail = if error.is_null() {
-                "service registration failed".into()
-            } else {
-                unsafe { &*error }.localizedDescription().to_string()
-            };
+            let detail = error.map_or_else(
+                || "service registration failed".into(),
+                |error| error.localizedDescription().to_string(),
+            );
             Err(Error::Unsupported(detail))
         })
     }
@@ -855,10 +854,7 @@ fn helper_executable(executable: &Path) -> Option<PathBuf> {
             return Some(executable.to_owned());
         }
     }
-    let helper = executable.parent()?.join(
-        "BroScribe.app/Contents/Library/LoginItems/BroScribe Agent.app/Contents/MacOS/broscribed",
-    );
-    helper.is_file().then_some(helper)
+    None
 }
 
 /// Whether `executable` lies inside an app bundle carrying the agent plist.
@@ -1276,19 +1272,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn symlinked_callers_resolve_to_their_bundle_and_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("Applications/BroScribe.app");
+    fn symlinked_bundle(dir: &Path) -> (PathBuf, PathBuf) {
+        let app = dir.join("Applications/BroScribe.app");
         let binary = app.join("Contents/MacOS/broscribe");
         let plist = app.join("Contents/Library/LaunchAgents").join(AGENT_PLIST);
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
         std::fs::write(&binary, b"synthetic").unwrap();
         std::fs::write(&plist, b"synthetic").unwrap();
-        let link = dir.path().join("bin/broscribe");
+        let link = dir.join("bin/broscribe");
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&binary, &link).unwrap();
+        (binary, link)
+    }
+
+    #[test]
+    fn symlinked_callers_resolve_to_their_bundle_and_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, link) = symlinked_bundle(dir.path());
         // The link's own ancestors hold no bundle; its target's do.
         assert!(!bundled_at(&link));
         assert!(MacAutostart::new(link.clone()).bundled());
@@ -1354,16 +1355,7 @@ mod tests {
         // pass before registering anything, for a bundled caller reached
         // through a symlink in the canonical temporary folder.
         let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("Applications/BroScribe.app");
-        let binary = app.join("Contents/MacOS/broscribe");
-        let plist = app.join("Contents/Library/LaunchAgents").join(AGENT_PLIST);
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
-        std::fs::write(&binary, b"synthetic").unwrap();
-        std::fs::write(&plist, b"synthetic").unwrap();
-        let link = dir.path().join("bin/broscribe");
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        let (_, link) = symlinked_bundle(dir.path());
         let autostart = MacAutostart::new(link);
         assert!(autostart.bundled());
         let canonical = autostart.canonical_executable().unwrap();

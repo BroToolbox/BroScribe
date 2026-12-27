@@ -493,11 +493,7 @@ function Plan-Owned($folder, $shape, $prefix, $skip, $tasks) {
     if ((Has-Type $child $false) -and $fileMatch -and !($shape -eq $shapes.run -and $name.EndsWith('.sock', [StringComparison]::OrdinalIgnoreCase))) {
       $tasks.Add(@{ path = $child; kind = 'file' })
     } elseif ((Has-Type $child $true) -and (Matches-CleanupRule $relative $shape 'models')) {
-      $model = Read-ModelShape $child
-      if ($model) {
-        Plan-Owned $child $model '' @() $tasks
-      } elseif ($dirMatch) { Plan-Owned $child $shape ($relative + '/') $skip $tasks }
-      else { $kept.Add($child) }
+      Plan-Owned $child (Read-ModelShape $child) '' @() $tasks
     } elseif ((Has-Type $child $true) -and (Matches-CleanupRule $relative $shape 'trees')) {
       Assert-NoNestedLibrary $child
       Assert-BackupLayout $child
@@ -648,6 +644,9 @@ function Get-DataCleanupNotes {
   $notes = foreach ($folder in ($dataTargets | Sort-Object -Unique)) {
     if ($null -eq (Attributes $folder)) { continue }
     "partial: data folder remains: " + $folder
+    if ($profileGuards.ContainsKey($folder)) {
+      "kept: profile admission lock: " + [IO.Path]::Combine($folder, 'maintenance.lock')
+    }
     if ($null -ne (Attributes ([IO.Path]::Combine($folder, 'updates')))) {
       foreach ($name in @('config.toml', 'libraries.json', '.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'updates')) {
         $path = [IO.Path]::Combine($folder, $name)
@@ -863,7 +862,7 @@ $receipt = $env:BROSCRIBE_UNINSTALL_RECEIPT
 $kept = [Collections.Generic.List[string]]::new()
 $keptParents = [Collections.Generic.List[string]]::new()
 $dataTargets = [Collections.Generic.List[string]]::new()
-$dataSeparate = @('run', 'cache', 'updates', 'update-runner', 'app-backups')
+$dataSeparate = @('run', 'cache', 'updates', 'update-runner', 'app-backups', 'maintenance.lock')
 $dataWithState = $dataSeparate + @('.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'config.toml', 'libraries.json')
 $updateGuard = $null
 $profileGuards = @{}
@@ -956,18 +955,19 @@ public static class BroScribeUninstallProfile {
     Lock-ProfileAdmission (Full-Path $path) $identity $marker
   }
   $removed = @()
+  # Data cleanup can delete the marker required to verify the runner's profile.
+  if ($runner) {
+    Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
+    Assert-ProfileTarget $runner
+    Remove-Owned $runner 'update-runner'
+    if ($null -eq (Attributes $runner)) { $removed += $runner }
+  }
   if ($target) {
     Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
     Assert-ProfileTarget $target
     if ($target -eq $data) { Remove-ProfileData $target }
     else { Remove-Owned $target 'run' }
     if ($null -eq (Attributes $target)) { $removed += $target }
-  }
-  if ($runner) {
-    Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
-    Assert-ProfileTarget $runner
-    Remove-Owned $runner 'update-runner'
-    if ($null -eq (Attributes $runner)) { $removed += $runner }
   }
   $removed += @(Clear-DefaultProfile $deadline | Where-Object { $null -eq (Attributes $_) })
   if ($root -and [IO.Directory]::Exists($root)) {

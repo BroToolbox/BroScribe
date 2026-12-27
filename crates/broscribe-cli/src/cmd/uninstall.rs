@@ -2716,7 +2716,6 @@ fn apply(
             Err(error) => report.outcome("Inspect update state", Some(&updates), Err(error)),
             Ok(true)
                 if staging_removed
-                    && !args.keep_app
                     && !report.blocked()
                     && !report.update_state_unusable(&updates) =>
             {
@@ -2855,20 +2854,7 @@ fn apply(
                     );
                 }
                 if let Some(root) = installation {
-                    report.add(
-                        "Remove BroScribe app after exit",
-                        Some(root),
-                        "pending",
-                        Some(receipt_detail(&receipt)),
-                    );
-                    for cleanup in &update_cleanup {
-                        report.add(
-                            "Remove update state after exit",
-                            Some(&cleanup.data_dir.join("updates")),
-                            "pending",
-                            Some(receipt_detail(&receipt)),
-                        );
-                    }
+                    report_pending_installation(report, root, &update_cleanup, &receipt);
                 }
                 report_helper_reference(report, &reference, &receipt);
                 if installation.is_some() {
@@ -2880,20 +2866,7 @@ fn apply(
     } else if let Some(root) = installation {
         match platform.remove_installation(&ctx.deps.agents.cli, root, &check) {
             Ok(Some(receipt)) => {
-                report.add(
-                    "Remove BroScribe app after exit",
-                    Some(root),
-                    "pending",
-                    Some(receipt_detail(&receipt)),
-                );
-                for cleanup in &update_cleanup {
-                    report.add(
-                        "Remove update state after exit",
-                        Some(&cleanup.data_dir.join("updates")),
-                        "pending",
-                        Some(receipt_detail(&receipt)),
-                    );
-                }
+                report_pending_installation(report, root, &update_cleanup, &receipt);
                 report_helper_reference(report, &reference, &receipt);
             }
 
@@ -3031,11 +3004,7 @@ fn cleanup_helper_run(temp: &Path, receipt: &Path) -> Result<profile_cleanup::Cl
             )
         ) && regular_file(&path)
         {
-            match std::fs::remove_file(&path) {
-                Ok(()) => cleanup.changed = true,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io_at(&path, e)),
-            }
+            cleanup.changed |= remove_file(&path)?;
         } else if present(&path)? {
             cleanup.kept.push(path);
         }
@@ -3054,6 +3023,28 @@ fn receipt_detail(receipt: &Path) -> String {
         receipt.display(),
         receipt_details_path(receipt).display(),
     )
+}
+
+fn report_pending_installation(
+    report: &mut Report,
+    root: &Path,
+    updates: &[DeferredUpdateCleanup],
+    receipt: &Path,
+) {
+    report.add(
+        "Remove BroScribe app after exit",
+        Some(root),
+        "pending",
+        Some(receipt_detail(receipt)),
+    );
+    for cleanup in updates {
+        report.add(
+            "Remove update state after exit",
+            Some(&cleanup.data_dir.join("updates")),
+            "pending",
+            Some(receipt_detail(receipt)),
+        );
+    }
 }
 
 fn report_helper_reference(report: &mut Report, reference: &Path, receipt: &Path) {
@@ -3483,14 +3474,15 @@ fn finish_report(
     report: &Report,
     manual_steps: &[UninstallManualStep],
 ) -> Result<()> {
-    if report.blocked() {
+    let ready = !report.blocked();
+    if !ready {
         ctx.exit_code = Some(if dry_run { 2 } else { 1 });
     }
     let manual_step_text: Vec<&str> = manual_steps.iter().map(|step| step.english()).collect();
     let value = json!({
         "uninstall_report": true,
         "dry_run": dry_run,
-        "ready": !report.blocked(),
+        "ready": ready,
         "steps": report.0,
         "manual_steps": manual_step_text,
         "manual_step_ids": manual_steps,
@@ -3515,7 +3507,7 @@ fn finish_report(
         for line in &manual_step_text {
             writeln!(out, "{line}")?;
         }
-        if dry_run {
+        if dry_run && ready {
             writeln!(
                 out,
                 "Run broscribe uninstall --yes with the same options to apply this plan."
@@ -3545,6 +3537,29 @@ fn check_app(data_dir: &Path) -> StepResult<()> {
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+
+    #[test]
+    fn blocked_preview_does_not_offer_to_apply_the_same_options() {
+        let root = tempfile::tempdir().unwrap();
+        let argv = [
+            "broscribe",
+            "uninstall",
+            "--dry-run",
+            "--data-dir",
+            "relative",
+        ];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run_isolated(
+            argv.into_iter().map(Into::into).collect(),
+            &crate::Deps::fake(root.path()),
+            &mut out,
+            &mut err,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains("preview again with --dry-run"), "{text}");
+        assert!(!text.contains("--yes"), "{text}");
+    }
 
     #[test]
     fn oversized_receipt_details_cannot_block_retry_or_completion() {

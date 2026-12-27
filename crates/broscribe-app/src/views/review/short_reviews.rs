@@ -389,7 +389,7 @@ mod tests {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.read(tree.find("review-short-list")).0, "ListBox");
             assert_eq!(view.read(cx).visible_waiting_len(), 51);
-            assert_eq!(tree.read(tree.find("review-short-more")).1, "Show 50 more");
+            assert_eq!(tree.read(tree.find("review-short-more")).1, "Show more");
         });
         // The two lists share a selection. Shortcuts belong to the list
         // reached by Tab, even before the first arrow key.
@@ -519,7 +519,7 @@ mod tests {
                         .then(|| {
                             gpui::base::test_support::snapshots(window)
                                 .into_iter()
-                                .find(|node| node.label() == Some("Show 50 more"))
+                                .find(|node| node.label() == Some("Show more"))
                                 .unwrap()
                                 .bounds()
                         })
@@ -528,7 +528,7 @@ mod tests {
                     break;
                 }
             }
-            let target = target.expect("Tab reaches Show 50 more");
+            let target = target.expect("Tab reaches Show more");
             let viewport = visual.debug_bounds("review-scroll").unwrap();
             assert!(
                 target.top() >= viewport.top() && target.bottom() <= viewport.bottom(),

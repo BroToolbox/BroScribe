@@ -3,7 +3,6 @@ use broscribe_platform::{
 };
 use std::{
     cell::{Cell, RefCell},
-    marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
 };
@@ -453,7 +452,7 @@ unsafe fn track(hwnd: HWND, items: &[MenuItemSpec]) -> Option<usize> {
 
 /// The icon's data and the icon handle it points to, which must outlive
 /// the `Shell_NotifyIconW` call.
-fn icon_data(hwnd: HWND, tray: &Tray) -> Result<(NOTIFYICONDATAW, Icon)> {
+fn icon_data(hwnd: HWND, tray: &Tray) -> (NOTIFYICONDATAW, Icon) {
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -467,11 +466,11 @@ fn icon_data(hwnd: HWND, tray: &Tray) -> Result<(NOTIFYICONDATAW, Icon)> {
     let tip = crate::wide(tray.title.borrow().as_str());
     let len = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..len].copy_from_slice(&tip[..len]);
-    Ok((data, icon))
+    (data, icon)
 }
 
 fn notify(hwnd: HWND, tray: &Tray, operation: NOTIFY_ICON_MESSAGE) -> Result<()> {
-    let (data, _icon) = icon_data(hwnd, tray)?;
+    let (data, _icon) = icon_data(hwnd, tray);
     if unsafe { Shell_NotifyIconW(operation, &data) }.as_bool() {
         Ok(())
     } else {
@@ -485,7 +484,7 @@ fn notify(hwnd: HWND, tray: &Tray, operation: NOTIFY_ICON_MESSAGE) -> Result<()>
 /// Adds the icon with version-4 callbacks (also after Explorer restarts).
 fn add_icon(hwnd: HWND, tray: &Tray) -> Result<()> {
     notify(hwnd, tray, NIM_ADD)?;
-    let (mut data, _icon) = icon_data(hwnd, tray)?;
+    let (mut data, _icon) = icon_data(hwnd, tray);
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool() {
         Ok(())
@@ -504,7 +503,6 @@ fn add_icon(hwnd: HWND, tray: &Tray) -> Result<()> {
 pub struct WinStatusItem {
     hwnd: HWND,
     tray: Rc<Tray>,
-    _main_thread: PhantomData<Rc<()>>,
 }
 fn create_tray_window(tray: &Rc<Tray>) -> Result<HWND> {
     let class = crate::wide("BroScribe.Platform.Tray");
@@ -558,11 +556,7 @@ impl WinStatusItem {
             let _ =
                 unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None) };
         }
-        let item = Self {
-            hwnd,
-            tray,
-            _main_thread: PhantomData,
-        };
+        let item = Self { hwnd, tray };
         add_icon(item.hwnd, &item.tray)?;
         Ok(item)
     }
@@ -597,10 +591,9 @@ impl StatusItem for WinStatusItem {
 }
 impl Drop for WinStatusItem {
     fn drop(&mut self) {
-        if let Ok((data, _icon)) = icon_data(self.hwnd, &self.tray) {
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            }
+        unsafe {
+            let (data, _icon) = icon_data(self.hwnd, &self.tray);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         }
         // WM_NCDESTROY releases the window's reference; active dispatches
         // retain their own reference until they return.

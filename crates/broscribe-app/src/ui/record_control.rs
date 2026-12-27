@@ -71,7 +71,6 @@ impl SavingStatus {
 
     fn text(self, locale: Locale) -> String {
         match self {
-            Self::Queued => i18n::t_in(locale, Key::RecordSavingQueued).to_owned(),
             Self::Transcribing(Some(percent)) => {
                 let percent = format::percent_in(locale, percent);
                 i18n::fmt_in(
@@ -80,11 +79,7 @@ impl SavingStatus {
                     &[("percent", &percent)],
                 )
             }
-            Self::Transcribing(None) => {
-                i18n::t_in(locale, Key::RecordSavingTranscribing).to_owned()
-            }
-            Self::Retrying => i18n::t_in(locale, Key::RecordSavingRetrying).to_owned(),
-            Self::Failed => i18n::t_in(locale, Key::RecordSavingFailed).to_owned(),
+            _ => self.phase_text(locale),
         }
     }
 }
@@ -111,7 +106,7 @@ enum RecordControlFailure {
     StartRefusal(crate::daemon::StartRefusal),
     Command {
         kind: RecordCommandKind,
-        cause: String,
+        error: broscribe_ipc::IpcError,
     },
 }
 
@@ -137,15 +132,6 @@ pub(crate) enum SidebarSlotStyle {
 }
 
 impl RecordControlFailure {
-    fn text(&self, locale: Locale) -> String {
-        match self {
-            Self::StartRefusal(refusal) => refusal.words_in(locale),
-            Self::Command { kind, cause } => {
-                failure_text(i18n::t_in(locale, kind.key()), cause, "")
-            }
-        }
-    }
-
     fn start_refusal(&self) -> Option<&crate::daemon::StartRefusal> {
         match self {
             Self::StartRefusal(refusal) => Some(refusal),
@@ -664,21 +650,24 @@ impl RecordControl {
         Option<&crate::daemon::StartRefusal>,
         String,
     )> {
-        let failure = self.failure.as_ref()?;
-        let full = failure.text(locale);
-        match failure {
+        match self.failure.as_ref()? {
             RecordControlFailure::StartRefusal(refusal) => Some((
                 i18n::t_in(locale, Key::RecordErrorStartHeading).to_owned(),
                 Some(refusal.cause_in(locale)),
                 Some(refusal),
-                full,
+                refusal.words_in(locale),
             )),
-            RecordControlFailure::Command { kind, cause } => Some((
-                i18n::t_in(locale, kind.key()).to_owned(),
-                (!cause.is_empty()).then(|| cause.clone()),
-                None,
-                full,
-            )),
+            RecordControlFailure::Command { kind, error } => {
+                let heading = i18n::t_in(locale, kind.key());
+                let cause = agent_error_text_in(locale, error);
+                let full = failure_text(heading, &cause, "");
+                Some((
+                    heading.to_owned(),
+                    (!cause.is_empty()).then_some(cause),
+                    None,
+                    full,
+                ))
+            }
         }
     }
 
@@ -875,7 +864,7 @@ impl RecordControl {
                     } else {
                         this.failure = Some(RecordControlFailure::Command {
                             kind: command_kind,
-                            cause: agent_error_text_in(crate::i18n::locale(cx), &error),
+                            error,
                         });
                     }
                 }
@@ -898,7 +887,6 @@ fn wire_capture_pause_resume_button(
     session: String,
     paused: bool,
     pending: bool,
-    compact: bool,
     locale: Locale,
 ) -> Button {
     let (toggle, toggle_tooltip) = if paused {
@@ -913,7 +901,7 @@ fn wire_capture_pause_resume_button(
         )
     };
     let control = control.clone();
-    let button = button
+    button
         .icon(if paused { icons::PLAY } else { icons::PAUSE })
         .label(toggle)
         .tooltip_with_action(toggle_tooltip, &PauseOrResumeRecording, None)
@@ -932,8 +920,8 @@ fn wire_capture_pause_resume_button(
             control.update(cx, |control, cx| {
                 control.request(call, Some(&expected), cx);
             });
-        });
-    if compact { button.small() } else { button }
+        })
+        .small()
 }
 
 fn wire_capture_stop_button(
@@ -941,13 +929,12 @@ fn wire_capture_stop_button(
     button: Button,
     session: String,
     pending: bool,
-    compact: bool,
     locale: Locale,
 ) -> Button {
     let stop_tooltip = i18n::t_in(locale, Key::RecordTooltipStopAndSave);
     let control = control.clone();
     // Never bind a global shortcut to Stop and save (K19).
-    let button = button
+    button
         .icon(icons::STOP)
         .label(i18n::t_in(locale, Key::RecordActionStopAndSave))
         .accessibility_label(stop_tooltip)
@@ -961,8 +948,25 @@ fn wire_capture_stop_button(
             control.update(cx, |control, cx| {
                 control.request(call, Some(&expected), cx);
             });
-        });
-    if compact { button.small() } else { button }
+        })
+        .small()
+}
+
+fn active_labels(paused: bool, elapsed: &str, locale: Locale) -> (&'static str, String) {
+    let status_label = i18n::t_in(
+        locale,
+        if paused {
+            Key::RecordStatusPaused
+        } else {
+            Key::RecordStatusRecording
+        },
+    );
+    let a11y_label = i18n::fmt_in(
+        locale,
+        Key::RecordToolbarActiveA11y,
+        &[("status", status_label), ("elapsed", elapsed)],
+    );
+    (status_label, a11y_label)
 }
 
 fn active_mark(paused: bool, cx: &App) -> gpui::AnyElement {
@@ -1015,19 +1019,7 @@ impl Render for SidebarRecordSlot {
         let active = clock.time.active.as_ref().cloned();
         let trigger = if let Some((session, status)) = active {
             let paused = status == RecordingStatus::Paused;
-            let status_label = i18n::t_in(
-                locale,
-                if paused {
-                    Key::RecordStatusPaused
-                } else {
-                    Key::RecordStatusRecording
-                },
-            );
-            let a11y_label = i18n::fmt_in(
-                locale,
-                Key::RecordToolbarActiveA11y,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
+            let (status_label, a11y_label) = active_labels(paused, &elapsed, locale);
             let (active_fill, active_border) = {
                 let colours = brand::brand(cx);
                 if paused {
@@ -1213,11 +1205,7 @@ impl Render for SidebarRecordSlot {
                 ));
             slot = slot.child(open_controls(saving_button));
         } else if style == SidebarSlotStyle::Rail
-            && let Some(seconds) = control
-                .snapshot
-                .connected
-                .then_some(control.snapshot.automatic_save)
-                .flatten()
+            && let Some(seconds) = control.snapshot.automatic_save
             && let Some(saving) = control.saving_display(locale)
         {
             let short = format::seconds_in(locale, seconds);
@@ -1243,9 +1231,7 @@ impl Render for SidebarRecordSlot {
                 ));
             slot = slot.child(open_controls(saving_button));
         }
-        if style != SidebarSlotStyle::Rail
-            && control.effective_card_placement() == CardPlacement::SidebarInline
-        {
+        if control.effective_card_placement() == CardPlacement::SidebarInline {
             if !control.snapshot.connected {
                 slot = slot.children(control.agent_unavailable_sidebar_card(locale, cx));
             } else if control.failure.is_some() {
@@ -1302,19 +1288,7 @@ impl Render for IdentifyRecordControls {
             && let Some((session, status)) = &control.snapshot.active
         {
             let paused = *status == RecordingStatus::Paused;
-            let status_label = i18n::t_in(
-                locale,
-                if paused {
-                    Key::RecordStatusPaused
-                } else {
-                    Key::RecordStatusRecording
-                },
-            );
-            let a11y_label = i18n::fmt_in(
-                locale,
-                Key::RecordToolbarActiveA11y,
-                &[("status", status_label), ("elapsed", &elapsed)],
-            );
+            let (status_label, a11y_label) = active_labels(paused, &elapsed, locale);
             layout = layout.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1351,7 +1325,6 @@ impl Render for IdentifyRecordControls {
                         session.clone(),
                         paused,
                         control.pending,
-                        true,
                         locale,
                     ))
                     .child(wire_capture_stop_button(
@@ -1360,7 +1333,6 @@ impl Render for IdentifyRecordControls {
                             .debug_selector(|| "identify-record-stop".into()),
                         session.clone(),
                         control.pending,
-                        true,
                         locale,
                     )),
             );
@@ -1564,13 +1536,40 @@ mod tests {
 
     use broscribe_core::{Library, config::Config};
     use broscribe_ipc::{IpcError, RecordingState, StoppedRecording};
-    use broscribe_platform::fakes::FakePaths;
     use gpui::{TestAppContext, VisualTestContext, px};
     use serde_json::json;
 
     #[test]
     fn elapsed_time_uses_fixed_width_digits() {
         crate::ui::type_scale::tests::assert_tabular(&mut elapsed_label("11:18"));
+    }
+
+    fn test_state(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<AppState> {
+        cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    crate::test_support::test_paths(dir),
+                    Config::default(),
+                    Library::open(dir.join("library")).unwrap(),
+                    |_, _| Ok(json!({"installed": false})),
+                ),
+                cx,
+            )
+        })
+    }
+
+    fn attach_agent(
+        cx: &mut TestAppContext,
+        state: &Entity<AppState>,
+        daemon: &Entity<DaemonClient>,
+    ) -> Entity<AgentStarter> {
+        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
+        state.update(cx, |state, cx| {
+            state.attach_daemon(daemon.clone(), cx);
+            state.attach_agent_starter(&agent);
+        });
+        cx.update(gpui::init);
+        agent
     }
 
     fn busy_start_transport() -> Arc<crate::test_support::FakeTransport> {
@@ -1604,25 +1603,10 @@ mod tests {
     #[gpui::test]
     fn toolbar_recording_is_single_flight_session_bound_and_event_driven(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("library")).unwrap(),
-                    |_, _| Ok(json!({"installed": false})),
-                ),
-                cx,
-            )
-        });
+        let state = test_state(cx, dir.path());
         let transport = busy_start_transport();
         let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
-        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        state.update(cx, |state, cx| {
-            state.attach_daemon(daemon.clone(), cx);
-            state.attach_agent_starter(&agent);
-        });
-        cx.update(gpui::init);
+        let agent = attach_agent(cx, &state, &daemon);
         struct TestSurface {
             control: Entity<RecordControl>,
             announcements: Entity<RecordAnnouncements>,
@@ -1725,12 +1709,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(transport.calls().len(), 1);
         assert!(control.read_with(cx, |control, _| {
-            control
-                .failure
-                .as_ref()
-                .unwrap()
-                .text(Locale::EnUs)
-                .starts_with("Couldn't start recording.")
+            let (_, _, _, text) = control.failure_parts(Locale::EnUs).unwrap();
+            text.starts_with("Couldn't start recording.")
         }));
 
         let observed = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -1966,22 +1946,15 @@ mod tests {
     #[gpui::test]
     fn record_control_and_banners_relabel_live_on_locale_change(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("library")).unwrap(),
-                    |_, _| Ok(json!({"installed": false})),
-                ),
-                cx,
-            )
-        });
+        let state = test_state(cx, dir.path());
         let daemon = cx.update(|cx| {
             DaemonClient::detached(
                 crate::test_support::FakeTransport::with_handler(|call| {
                     if matches!(call, Call::RecordPause { .. }) {
-                        Err(IpcError::new("failed", ""))
+                        Err(IpcError::new(
+                            crate::daemon::AGENT_UNCERTAIN,
+                            "synthetic diagnostic",
+                        ))
                     } else {
                         Ok(json!({}))
                     }
@@ -1989,12 +1962,7 @@ mod tests {
                 cx,
             )
         });
-        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        state.update(cx, |state, cx| {
-            state.attach_daemon(daemon.clone(), cx);
-            state.attach_agent_starter(&agent);
-        });
-        cx.update(gpui::init);
+        let _agent = attach_agent(cx, &state, &daemon);
         struct TestSurface {
             control: Entity<RecordControl>,
             announcements: Entity<RecordAnnouncements>,
@@ -2057,19 +2025,23 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        inspect(
-            cx,
-            "banners-record-failure",
-            "Impossible de mettre l’enregistrement en pause.",
-        );
+        let french = "Impossible de mettre l’enregistrement en pause. BroScribe Agent n’a pas \
+                      confirmé si l’action a eu lieu. Vérifiez avant de réessayer.";
+        let english = "Couldn't pause recording. BroScribe Agent didn't confirm whether it \
+                       happened. Check before trying again.";
+        inspect(cx, "banners-record-failure", french);
         cx.update(|cx| i18n::apply_locale(Locale::EnUs, cx));
-        inspect(cx, "banners-record-failure", "Couldn't pause recording.");
+        inspect(cx, "banners-record-failure", english);
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::SidebarInline, cx)
+        });
+        inspect(cx, "sidebar-start-failure", english);
         cx.update(|cx| i18n::apply_locale(Locale::FrFr, cx));
-        inspect(
-            cx,
-            "banners-record-failure",
-            "Impossible de mettre l’enregistrement en pause.",
-        );
+        inspect(cx, "sidebar-start-failure", french);
+        control.update(cx, |control, cx| {
+            control.set_card_placement(CardPlacement::AppBanners, cx)
+        });
+        inspect(cx, "banners-record-failure", french);
 
         daemon.update(cx, |daemon, cx| {
             daemon.panel.recording = None;
@@ -2102,17 +2074,7 @@ mod tests {
     #[gpui::test]
     fn record_control_start_refusal_localizes_and_relabels_live(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("library")).unwrap(),
-                    |_, _| Ok(json!({"installed": false})),
-                ),
-                cx,
-            )
-        });
+        let state = test_state(cx, dir.path());
         let daemon = cx.update(|cx| {
             let daemon = DaemonClient::detached(mic_privacy_start_transport(), cx);
             daemon.update(cx, |daemon, cx| {
@@ -2121,12 +2083,7 @@ mod tests {
             });
             daemon
         });
-        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        state.update(cx, |state, cx| {
-            state.attach_daemon(daemon.clone(), cx);
-            state.attach_agent_starter(&agent);
-        });
-        cx.update(gpui::init);
+        let _agent = attach_agent(cx, &state, &daemon);
         struct BannerHost {
             control: Entity<RecordControl>,
             banners: Entity<RecordBanners>,
@@ -2200,24 +2157,9 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("library")).unwrap(),
-                    |_, _| Ok(json!({"installed": false})),
-                ),
-                cx,
-            )
-        });
+        let state = test_state(cx, dir.path());
         let daemon = cx.update(|cx| DaemonClient::detached(mic_privacy_start_transport(), cx));
-        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        state.update(cx, |state, cx| {
-            state.attach_daemon(daemon.clone(), cx);
-            state.attach_agent_starter(&agent);
-        });
-        cx.update(gpui::init);
+        let _agent = attach_agent(cx, &state, &daemon);
         let window = cx.add_window(|_, cx| {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             control.update(cx, |control, cx| {
@@ -2363,25 +2305,10 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("library")).unwrap(),
-                    |_, _| Ok(json!({"installed": false})),
-                ),
-                cx,
-            )
-        });
+        let state = test_state(cx, dir.path());
         let transport = busy_start_transport();
         let daemon = cx.update(|cx| DaemonClient::detached(transport.clone(), cx));
-        let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
-        state.update(cx, |state, cx| {
-            state.attach_daemon(daemon.clone(), cx);
-            state.attach_agent_starter(&agent);
-        });
-        cx.update(gpui::init);
+        let _agent = attach_agent(cx, &state, &daemon);
         let window = cx.add_window(|_, cx| {
             let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
             Surfaces {
@@ -2471,11 +2398,8 @@ mod tests {
             visual.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::none());
             daemon.update(&mut visual, |daemon, cx| {
                 let current = daemon.panel.recording.as_mut().unwrap();
-                current.session_id = if current.session_id == "synthetic-b" {
-                    "synthetic-c".into()
-                } else {
-                    "synthetic-d".into()
-                };
+                assert_eq!(current.session_id, "synthetic-b");
+                current.session_id = "synthetic-c".into();
                 cx.notify();
             });
             visual.update(|window, cx| {
@@ -2492,11 +2416,8 @@ mod tests {
             visual.simulate_mouse_down(after, gpui::MouseButton::Left, gpui::Modifiers::none());
             daemon.update(&mut visual, |daemon, cx| {
                 let rec = daemon.panel.recording.as_mut().unwrap();
-                rec.status = if rec.status == RecordingStatus::Paused {
-                    RecordingStatus::Recording
-                } else {
-                    RecordingStatus::Paused
-                };
+                assert_eq!(rec.status, RecordingStatus::Recording);
+                rec.status = RecordingStatus::Paused;
                 cx.notify();
             });
             visual.update(|window, cx| {

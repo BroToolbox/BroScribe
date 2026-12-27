@@ -759,7 +759,6 @@ impl DictationView {
                     },
                 ))
         });
-        let id = entry.id.clone();
         let copy = Button::new(("dictation-recent-copy", index))
             .ghost()
             .small()
@@ -778,7 +777,7 @@ impl DictationView {
             ))
             .tooltip(i18n::t_in(locale, Key::DictationCopy))
             .on_click(cx.listener({
-                let id = id.clone();
+                let id = entry.id.clone();
                 move |this, _, _, cx| {
                     if let Some(entry) = this.entry(&id, cx) {
                         this.copy(&entry, false, cx);
@@ -792,7 +791,7 @@ impl DictationView {
             .accessibility_label(i18n::t_in(locale, Key::DictationRemove))
             .tooltip(i18n::t_in(locale, Key::DictationRemove))
             .on_click(cx.listener({
-                let id = id.clone();
+                let id = entry.id.clone();
                 move |this, _, _, cx| {
                     if let Some(controller) = this.controller(cx) {
                         controller.update(cx, |ctl, cx| ctl.remove_recent(id.clone(), cx));
@@ -803,7 +802,7 @@ impl DictationView {
             .controller(cx)
             .is_some_and(|ctl| ctl.read(cx).playing() == Some(&entry.id));
         let play = entry.audio_file.is_some().then(|| {
-            let id = id.clone();
+            let id = entry.id.clone();
             let (icon, key) = if playing {
                 (crate::ui::icons::STOP, Key::DictationStop)
             } else {

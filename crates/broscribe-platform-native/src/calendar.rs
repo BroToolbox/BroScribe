@@ -96,7 +96,6 @@ impl CalendarAuthority for HelperCalendarAuthority {
             return Err(invalid());
         }
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Answer {
             authority: Option<broscribe_core::calendar::AccountAuthority>,
         }
@@ -129,16 +128,16 @@ fn google_stamp(value: Value) -> Result<Option<broscribe_core::calendar::GoogleC
         selection_generation: u64,
     }
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Answer {
         authority: Option<Stamp>,
     }
     let invalid =
         || Error::Internal("BroScribe Agent sent an invalid Google calendar authority".into());
-    if !value
-        .as_object()
-        .is_some_and(|map| map.len() == 1 && map.contains_key("authority"))
-    {
+    // Serde also accepts positional arrays for structs. Only named
+    // generations establish which selection the agent authorized.
+    if !value.as_object().is_some_and(|map| {
+        map.len() == 1 && matches!(map.get("authority"), Some(Value::Object(_) | Value::Null))
+    }) {
         return Err(invalid());
     }
     let answer: Answer = serde_json::from_value(value).map_err(|_| invalid())?;
@@ -274,6 +273,7 @@ mod tests {
             json!({"authority": {"generation": 3}}),
             json!({"authority": {"selection_generation": 9}}),
             json!({"authority": 3}),
+            json!({"authority": [3, 9]}),
             json!({"authority": {"generation": 3, "selection_generation": 9, "account": "a"}}),
             json!({"authority": {"generation": 3, "selection_generation": 9}, "generation": 3}),
             json!({"authority": {"generation": -1, "selection_generation": 9}}),

@@ -938,31 +938,6 @@ pub(crate) fn verify_encoded_tracks(
     Ok(())
 }
 
-/// Common-length track stream with source offset applied without PCM copies.
-#[cfg(test)]
-struct OffsetSource<'a> {
-    samples: &'a [f32],
-    offset: i64,
-    frames: usize,
-    pos: usize,
-}
-#[cfg(test)]
-impl broscribe_platform::PcmSource for OffsetSource<'_> {
-    fn read(&mut self, out: &mut [f32]) -> Result<usize> {
-        let n = out.len().min(self.frames - self.pos);
-        out[..n].fill(0.0);
-        let first = (self.pos as i64 - self.offset).max(0) as usize;
-        let end = ((self.pos + n) as i64 - self.offset).max(0) as usize;
-        let end = end.min(self.samples.len());
-        if first < end {
-            let target = (first as i64 + self.offset - self.pos as i64) as usize;
-            out[target..target + end - first].copy_from_slice(&self.samples[first..end]);
-        }
-        self.pos += n;
-        Ok(n)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,35 +1628,27 @@ mod routing_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let samples: Vec<f32> = (0..10_000).map(|i| ((i as f32) * 0.013).sin()).collect();
-        for offset_s in [-0.25, 0.0, 0.15] {
+        // Fixture offsets in 16 kHz frames, independent of the reader's interval math.
+        for (offset_s, skip, start) in [(-0.25, 4_000, 0), (0.0, 0, 0), (0.15, 0, 2_400)] {
             let offset = offset_frames(offset_s).unwrap();
-            let (skip, start) = placement(offset, samples.len());
-            let frames = start + (samples.len() - skip) + 500;
+            assert_eq!(placement(offset, samples.len()), (skip, start));
+            let mut expected = vec![0.0; start];
+            expected.extend_from_slice(&samples[skip..]);
+            expected.resize(expected.len() + 500, 0.0);
             let mut staged = StagedTrackPcm::write(dir.path(), offset_s, &samples).unwrap();
             for chunk_size in [17, 1024, 4096] {
-                let mut mem = OffsetSource {
-                    samples: &samples,
-                    offset,
-                    frames,
-                    pos: 0,
-                };
-                let mut disk = FileOffsetSource::new(&mut staged, offset, frames).unwrap();
-                let mut mem_out = Vec::new();
-                let mut disk_out = Vec::new();
-                let mut buf_m = vec![0.0f32; chunk_size];
-                let mut buf_d = vec![0.0f32; chunk_size];
-                loop {
-                    let nm = mem.read(&mut buf_m).unwrap();
-                    let nd = disk.read(&mut buf_d).unwrap();
-                    assert_eq!(nm, nd);
-                    if nm == 0 {
-                        break;
-                    }
-                    mem_out.extend_from_slice(&buf_m[..nm]);
-                    disk_out.extend_from_slice(&buf_d[..nd]);
+                let mut disk = FileOffsetSource::new(&mut staged, offset, expected.len()).unwrap();
+                let mut buf = vec![0.0; chunk_size];
+                for chunk in expected.chunks(chunk_size) {
+                    let n = disk.read(&mut buf).unwrap();
+                    assert_eq!(n, chunk.len());
+                    assert_eq!(
+                        &buf[..n],
+                        chunk,
+                        "offset {offset_s}, chunk size {chunk_size}"
+                    );
                 }
-                assert_eq!(mem_out.len(), frames);
-                assert_eq!(disk_out, mem_out);
+                assert_eq!(disk.read(&mut buf).unwrap(), 0);
             }
         }
     }

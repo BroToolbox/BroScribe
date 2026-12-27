@@ -761,12 +761,13 @@ mod tests {
             .join(".BroScribe.app.update/previous/BroScribe.app");
         let executable = synthetic_bundle(&staged);
         assert!(is_staged_bundle(&executable));
-        assert_eq!(
-            MacUpdatePlatform::for_executable(executable)
-                .installation()
-                .unwrap_err()
-                .code(),
-            "update_location_unsupported"
+        let error = MacUpdatePlatform::for_executable(executable)
+            .installation()
+            .unwrap_err();
+        assert_eq!(error.code(), "update_location_unsupported");
+        assert!(
+            error.to_string().contains("Open the installed copy"),
+            "{error}"
         );
         let renamed = dir.path().join(".Custom.app.update/incoming/BroScribe.app");
         assert!(is_staged_bundle(&synthetic_bundle(&renamed)));
@@ -868,12 +869,10 @@ mod tests {
             "update_location_unsupported"
         );
         // The sealed system volume is mounted read-only.
-        assert_eq!(
-            check_location_in(Path::new("/System/Library/CoreServices/Finder.app"), &[])
-                .unwrap_err()
-                .code(),
-            "update_location_unsupported"
-        );
+        let error = check_location_in(Path::new("/System/Library/CoreServices/Finder.app"), &[])
+            .unwrap_err();
+        assert_eq!(error.code(), "update_location_unsupported");
+        assert!(error.to_string().contains("read-only volume"), "{error}");
     }
 
     #[test]

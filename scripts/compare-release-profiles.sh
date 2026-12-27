@@ -47,6 +47,13 @@ for path in "$out_root" "$out_root"/{results.tsv,packaged,release,release-thin-l
 done
 
 require_cargo_1_100
+host="$(rustc -vV | awk '$1 == "host:" { sub(/\r$/, "", $2); print $2 }')"
+if [[ -z "$host" ]]; then echo "could not determine the Rust host target" >&2; exit 1; fi
+build=(cargo build --target "$host")
+if [[ "$host" == x86_64-pc-windows-msvc ]]; then
+    # Apply the same static CRT policy as Windows packaging.
+    build=("$repo/scripts/build-target.sh" "$host" build)
+fi
 mkdir -p "$out_root"
 results="$out_root/results.tsv"
 printf 'profile\tmetric\trun\tvalue\n' >"$results"
@@ -68,10 +75,10 @@ for profile in "${names[@]}"; do
     target_dir="$out_root/$profile"
     rm -rf "$target_dir"
     start="$(now)"
-    CARGO_TARGET_DIR="$target_dir" cargo build --locked --profile "$profile" \
+    CARGO_TARGET_DIR="$target_dir" "${build[@]}" --locked --profile "$profile" \
         -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-transcribe -p broscribe-update-runner
     printf '%s\tclean_build_seconds\t1\t%s\n' "$profile" "$(elapsed "$start" "$(now)")" >>"$results"
-    bin_dir="$target_dir/$profile"
+    bin_dir="$target_dir/$host/$profile"
     for binary in "${binaries[@]}"; do
         packaged_copy "$bin_dir/$binary"
         printf '%s\tbytes:%s\t1\t%s\n' "$profile" "$binary" "$(wc -c <"$out_root/packaged" | tr -d ' ')" >>"$results"

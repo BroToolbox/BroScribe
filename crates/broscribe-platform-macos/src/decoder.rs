@@ -290,7 +290,7 @@ fn decode_track(path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<Med
             asset.tracks.len()
         )));
     }
-    let mut info = asset.media_info(index);
+    let info = asset.media_info(index);
     // SAFETY: a readable asset that is not mutated while it is read.
     let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(&asset.asset) }
         .map_err(|e| Error::Decode(format!("{}: AVAssetReader: {e}", path.display())))?;
@@ -330,7 +330,6 @@ fn decode_track(path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<Med
         mono: Vec::new(),
         path,
     };
-    let mut buffers = 0u64;
     loop {
         let more = autoreleasepool(|_| -> Result<bool> {
             // SAFETY: the reader is reading and owns this output.
@@ -343,35 +342,13 @@ fn decode_track(path: &Path, index: usize, sink: &mut dyn PcmSink) -> Result<Med
         if !more {
             break;
         }
-        buffers += 1;
     }
     // SAFETY: a status read after the last buffer.
     if unsafe { reader.status() } != AVAssetReaderStatus::Completed {
         return Err(reader_error(&reader, path));
     }
     drop(reading);
-    let rate = match emitter.rate {
-        Some(rate) => rate,
-        None => {
-            // A track that declares audio but yields none is not decoded:
-            // fail before touching the sink so the chain can fall back.
-            if (buffers == 0 && info.duration_s.is_some_and(|d| d > 0.0)) || info.sample_rate == 0 {
-                return Err(Error::Decode(format!(
-                    "{}: AVFoundation returned no audio for track {index}",
-                    path.display()
-                )));
-            }
-            emitter.sink.format(info.sample_rate)?;
-            info.sample_rate
-        }
-    };
-    info.sample_rate = rate;
-    // Keep the container's own duration: callers compare it with the
-    // emitted length to catch streams decoded at the wrong rate.
-    if info.duration_s.is_none() {
-        info.duration_s = Some(emitter.frames as f64 / f64::from(rate));
-    }
-    Ok(info)
+    emitter.finish(info, index)
 }
 
 /// Cancels an unfinished read, e.g. when the sink stops the decode.
@@ -418,6 +395,27 @@ struct Emitter<'a, 's> {
 impl Emitter<'_, '_> {
     fn fail(&self, what: impl std::fmt::Display) -> Error {
         Error::Decode(format!("{}: {what}", self.path.display()))
+    }
+
+    fn finish(self, mut info: MediaInfo, index: usize) -> Result<MediaInfo> {
+        if let Some(rate) = self.rate {
+            info.sample_rate = rate;
+        } else {
+            // Zero-frame buffers also leave the rate unset. Fail before
+            // touching the sink so another decoder can try the track.
+            if info.duration_s.is_some_and(|d| d > 0.0) || info.sample_rate == 0 {
+                return Err(self.fail(format_args!(
+                    "AVFoundation returned no audio for track {index}"
+                )));
+            }
+            self.sink.format(info.sample_rate)?;
+        }
+        // Keep the container's own duration: callers compare it with the
+        // emitted length to catch streams decoded at the wrong rate.
+        if info.duration_s.is_none() {
+            info.duration_s = Some(self.frames as f64 / f64::from(info.sample_rate));
+        }
+        Ok(info)
     }
 
     fn push(&mut self, buffer: &CMSampleBuffer) -> Result<()> {
@@ -796,6 +794,7 @@ fn is_mp4_box(kind: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_audio::{energy, write_wav};
     use broscribe_platform::encoder::SliceSource;
     use broscribe_platform::fakes::{CollectSink, FakeDecoder};
     use broscribe_platform::{AudioEncoder, DecoderChain, EncodeSettings, EncoderTrack};
@@ -823,42 +822,33 @@ mod tests {
         }
     }
 
-    /// 16-bit PCM WAV with `channels` interleaved channels.
-    fn write_wav(path: &Path, rate: u32, channels: u16, interleaved: &[i16]) {
-        let data = (interleaved.len() * 2) as u32;
-        let mut bytes = Vec::with_capacity(44 + data as usize);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&channels.to_le_bytes());
-        bytes.extend_from_slice(&rate.to_le_bytes());
-        bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
-        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data.to_le_bytes());
-        for sample in interleaved {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    fn energy(samples: &[f32], frequency: f64, rate: f64) -> f64 {
-        let (mut real, mut imaginary) = (0.0, 0.0);
-        for (index, sample) in samples.iter().enumerate() {
-            let phase = std::f64::consts::TAU * frequency * index as f64 / rate;
-            real += f64::from(*sample) * phase.cos();
-            imaginary += f64::from(*sample) * phase.sin();
-        }
-        real * real + imaginary * imaginary
-    }
-
     fn tone(frequency: f32, rate: u32, frames: usize) -> Vec<f32> {
         (0..frames)
             .map(|n| 0.3 * (std::f32::consts::TAU * frequency * n as f32 / rate as f32).sin())
             .collect()
+    }
+
+    #[test]
+    fn a_positive_duration_without_frames_leaves_the_sink_for_fallback() {
+        let mut sink = CollectSink::default();
+        let info = MediaInfo {
+            sample_rate: 48_000,
+            duration_s: Some(1.0),
+            ..Default::default()
+        };
+        let emitter = Emitter {
+            sink: &mut sink,
+            rate: None,
+            timeline: Timeline::default(),
+            range_end_s: None,
+            duration_s: info.duration_s,
+            frames: 0,
+            pcm: Vec::new(),
+            mono: Vec::new(),
+            path: Path::new("synthetic.wav"),
+        };
+        assert!(matches!(emitter.finish(info, 0), Err(Error::Decode(_))));
+        assert_eq!(sink.format_calls, 0);
     }
 
     #[test]

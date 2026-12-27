@@ -185,11 +185,9 @@ fn remote_integration(id: IntegrationId) -> Result<RemoteIntegration> {
 }
 
 fn has_scope(scopes: &[String], scope: &str) -> bool {
-    scopes.iter().any(|s| {
-        s.rsplit('/')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case(scope))
-    })
+    scopes
+        .iter()
+        .any(|s| scope_name(s).eq_ignore_ascii_case(scope))
 }
 
 fn has_base_grants(scopes: &[String]) -> bool {
@@ -217,15 +215,6 @@ fn calendar_target_authorized(stored: &StoredAccount, target: &CalendarTarget) -
         && has_scope(&stored.authorized_scopes, required)
 }
 
-fn actual_scopes(tokens: &Tokens) -> Vec<String> {
-    tokens
-        .scope
-        .as_deref()
-        .unwrap_or("")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
 fn configured_tenant(settings: &IntegrationSettings) -> String {
     settings
         .tenant
@@ -410,16 +399,7 @@ impl Integrations {
         remote_integration(id)?;
         let dir = account_dir(&self.data_dir, id);
         check_profile_directories(&self.data_dir, &dir)?;
-        let mut registry: Registry =
-            read_json_opt(&dir.join(persistence::REGISTRY_FILE))?.unwrap_or_default();
-        if registry.version > 1 {
-            return Err(service_error(
-                "account_registry_version",
-                "account registry version is unsupported",
-            ));
-        }
-        registry.version = 1;
-        Ok(registry)
+        persistence::load(&dir)
     }
 
     fn registry_read<T>(
@@ -447,15 +427,7 @@ impl Integrations {
         let coordinator = coordinator(&dir.join("accounts"));
         let _mutex = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = FileLock::acquire(&dir.join("accounts.lock"), LOCK_WAIT)?;
-        let mut registry: Registry =
-            read_json_opt(&dir.join(persistence::REGISTRY_FILE))?.unwrap_or_default();
-        if registry.version > 1 {
-            return Err(service_error(
-                "account_registry_version",
-                "account registry version is unsupported",
-            ));
-        }
-        registry.version = 1;
+        let mut registry = persistence::load(&dir)?;
         persistence::recover(&dir, &mut registry, self.secrets.as_ref())?;
         if !write {
             return f(&dir, &mut registry);
@@ -704,7 +676,6 @@ impl Integrations {
         target: Option<(&AccountRef, u64)>,
         permission: Option<AccountPermission>,
     ) -> Result<(Option<StoredAccount>, OAuthClient)> {
-        remote_integration(id)?;
         if target.is_none()
             && self
                 .config
@@ -774,7 +745,7 @@ impl Integrations {
     ) -> Result<(Tokens, VerifiedMicrosoftIdentity, Vec<String>)> {
         let tokens = self.perform_oauth(oauth, attempt)?;
         let current = self.require_microsoft_config(id, &oauth.client_id)?;
-        let grants = actual_scopes(&tokens);
+        let grants = tokens.actual_scopes();
         if !has_base_grants(&grants) {
             return Err(service_error(
                 "insufficient_grant",

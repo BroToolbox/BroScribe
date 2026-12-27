@@ -634,10 +634,11 @@ impl SettingsView {
         use kit::ActionVariant::Outline;
 
         let locale = i18n::locale(cx);
-        let library_idle = (!self.maintenance.library_busy(cx))
-            .then_some(())
-            .ok_or(t_in(locale, Key::MaintenanceLibraryBusy));
-        let repair_disabled = library_idle.err().or_else(|| {
+        let library_busy = self
+            .maintenance
+            .library_busy(cx)
+            .then_some(t_in(locale, Key::MaintenanceLibraryBusy));
+        let repair_disabled = library_busy.or_else(|| {
             self.maintenance
                 .repair_scopes
                 .is_empty()
@@ -667,7 +668,7 @@ impl SettingsView {
                             Checkbox::new(format!("settings-repair-scope-{}", scope.key()))
                                 .label(scope.label_in(locale))
                                 .checked(self.maintenance.repair_scopes.contains(&scope))
-                                .disabled(library_idle.is_err())
+                                .disabled(library_busy.is_some())
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if *checked {
                                         this.maintenance.repair_scopes.insert(scope);
@@ -754,13 +755,10 @@ impl SettingsView {
             .when_some(
                 self.maintenance.cleanup_feedback_details.clone(),
                 |repair, details| {
-                    repair.child(kit::text_action(
+                    repair.child(crate::views::removal_result::copy_details(
                         "settings-cleanup-result-copy",
-                        t_in(locale, Key::CommonCopyDetails),
+                        details,
                         cx,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
-                        },
                     ))
                 },
             );
@@ -804,7 +802,7 @@ impl SettingsView {
                                 LibraryCheck,
                                 t_in(locale, Key::MaintenanceCheckButton),
                                 Outline,
-                                library_idle.err(),
+                                library_busy,
                                 cx,
                                 |this, _, cx| this.run_maintenance(Request::LibraryCheck, cx),
                             ),
@@ -819,7 +817,7 @@ impl SettingsView {
                                 Rebuild,
                                 t_in(locale, Key::LibraryIndexRebuild),
                                 Outline,
-                                library_idle.err(),
+                                library_busy,
                                 cx,
                                 |this, window, cx| {
                                     this.request_maintenance(Request::Rebuild, window, cx)

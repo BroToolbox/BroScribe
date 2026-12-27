@@ -5,8 +5,9 @@ use broscribe_core::dictation::{DictationDeliveryRecord, DictationId};
 use broscribe_core::dictation_config::DictationAfterAction;
 use broscribe_ipc::IpcError;
 use broscribe_ipc::dictation::{DictationEvent, DictationMode};
-use broscribe_platform::fakes::HotkeyCall;
-use broscribe_platform::{HotkeyAction, HotkeyBindings, parse_hotkey};
+use broscribe_platform::fakes::{FakeAudioPlayer, HotkeyCall};
+use broscribe_platform::player::{AudioPlayer, PlaybackPreparation, PreparedPlayback};
+use broscribe_platform::{HotkeyAction, HotkeyBindings, PlayerState, parse_hotkey};
 use gpui::TestAppContext;
 
 use super::link::{LinkCommand, LinkEvent};
@@ -1012,7 +1013,15 @@ fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContex
             .is_empty(),
         "MRU waits for startup to succeed"
     );
+    // The link is open but has not acknowledged the startup target yet.
+    fakes
+        .controller
+        .update(cx, |ctl, cx| ctl.set_translate(Some("fr".into()), cx));
     started(&fakes, cx);
+    send(&fakes, LinkEvent::TranslateRejected(Some("fr".into())), cx);
+    fakes.controller.read_with(cx, |ctl, _| {
+        assert_eq!(ctl.session().unwrap().translate.as_deref(), Some("de"));
+    });
     assert_eq!(
         Config::load(&data_dir)
             .unwrap()
@@ -1020,6 +1029,29 @@ fn a_language_picked_during_the_chime_goes_with_the_start(cx: &mut TestAppContex
             .recent_translate_languages,
         ["de"]
     );
+}
+
+#[gpui::test]
+fn accepted_targets_are_saved_in_acknowledgement_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, fakes) = setup(cx, dir.path(), quiet);
+    fakes.monitor.emit(HotkeyAction::Toggle);
+    cx.run_until_parked();
+    started(&fakes, cx);
+    let (events, _) = fakes.link.session();
+    for tag in ["fr", "de"] {
+        fakes
+            .controller
+            .update(cx, |ctl, cx| ctl.set_translate(Some(tag.into()), cx));
+        events
+            .unbounded_send(LinkEvent::TranslateAccepted(Some(tag.into())))
+            .unwrap();
+    }
+    cx.run_until_parked();
+    let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
+    let saved = Config::load(&data_dir).unwrap().dictation;
+    assert_eq!(saved.last_translate_language.as_deref(), Some("de"));
+    assert_eq!(saved.recent_translate_languages, ["de", "fr"]);
 }
 
 #[gpui::test]
@@ -1209,7 +1241,7 @@ fn entry_with_audio(
     data_dir: &std::path::Path,
     text: &str,
 ) -> broscribe_core::dictation::DictationEntry {
-    use broscribe_core::dictation::{DictationEntry, DictationStore};
+    use broscribe_core::dictation::DictationStore;
     use broscribe_core::dictation_config::DictationAudioRetention;
 
     Config::update(data_dir, |config| {
@@ -1218,20 +1250,7 @@ fn entry_with_audio(
     })
     .unwrap();
     let store = DictationStore::new(data_dir);
-    let entry = DictationEntry {
-        schema_version: DictationEntry::SCHEMA_VERSION,
-        id: DictationId::generate(),
-        created_at: chrono::Local::now().fixed_offset(),
-        target_app: Some("Example Notes".into()),
-        text: text.into(),
-        original_text: None,
-        source_language: None,
-        target_language: None,
-        ai_rewritten: false,
-        audio_file: None,
-        audio_expires_at: None,
-        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-    };
+    let entry = crate::test_support::recent_entry(text, Some("Example Notes"), None);
     let saved = store
         .append(
             entry,
@@ -1243,82 +1262,83 @@ fn entry_with_audio(
     saved
 }
 
+#[derive(Debug, PartialEq)]
+enum PlaybackEvent {
+    Prepare,
+    Rate(f32),
+    Play(f64),
+}
+
+struct PlaybackSpy {
+    inner: FakeAudioPlayer,
+    events: std::sync::Arc<std::sync::Mutex<Vec<PlaybackEvent>>>,
+}
+impl AudioPlayer for PlaybackSpy {
+    fn can_play_natively(&self, path: &std::path::Path) -> bool {
+        self.inner.can_play_natively(path)
+    }
+    fn prepare(
+        &mut self,
+        path: &std::path::Path,
+    ) -> broscribe_platform::Result<PlaybackPreparation> {
+        self.events.lock().unwrap().push(PlaybackEvent::Prepare);
+        self.inner.prepare(path)
+    }
+    fn play_prepared(
+        &mut self,
+        prepared: PreparedPlayback,
+        start_s: f64,
+        end_s: Option<f64>,
+    ) -> broscribe_platform::Result<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(PlaybackEvent::Play(start_s));
+        self.inner.play_prepared(prepared, start_s, end_s)
+    }
+    fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
+        self.events.lock().unwrap().push(PlaybackEvent::Rate(rate));
+        self.inner.set_rate(rate)
+    }
+    fn pause(&mut self) {
+        self.inner.pause()
+    }
+    fn resume(&mut self) -> broscribe_platform::Result<()> {
+        self.inner.resume()
+    }
+    fn stop(&mut self) {
+        self.inner.stop()
+    }
+    fn position_s(&self) -> Option<f64> {
+        self.inner.position_s()
+    }
+    fn ends_clips(&self) -> bool {
+        self.inner.ends_clips()
+    }
+    fn is_playing(&self) -> bool {
+        self.inner.is_playing()
+    }
+    fn poll(&mut self) -> PlayerState {
+        self.inner.poll()
+    }
+}
+
 #[gpui::test]
 fn play_recent_resets_player_rate_to_normal_without_changing_meeting_preference(
     cx: &mut TestAppContext,
 ) {
-    use broscribe_platform::PlayerState;
-    use broscribe_platform::fakes::FakeAudioPlayer;
-    use broscribe_platform::player::{AudioPlayer, PlaybackPreparation, PreparedPlayback};
-
-    #[derive(Debug, PartialEq)]
-    enum Event {
-        Rate(f32),
-        Play(f64),
-    }
-
-    struct RateSpyPlayer {
-        inner: FakeAudioPlayer,
-        events: std::sync::Arc<std::sync::Mutex<Vec<Event>>>,
-    }
-    impl AudioPlayer for RateSpyPlayer {
-        fn can_play_natively(&self, path: &std::path::Path) -> bool {
-            self.inner.can_play_natively(path)
-        }
-        fn prepare(
-            &mut self,
-            path: &std::path::Path,
-        ) -> broscribe_platform::Result<PlaybackPreparation> {
-            self.inner.prepare(path)
-        }
-        fn play_prepared(
-            &mut self,
-            prepared: PreparedPlayback,
-            start_s: f64,
-            end_s: Option<f64>,
-        ) -> broscribe_platform::Result<()> {
-            self.events.lock().unwrap().push(Event::Play(start_s));
-            self.inner.play_prepared(prepared, start_s, end_s)
-        }
-        fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
-            self.events.lock().unwrap().push(Event::Rate(rate));
-            self.inner.set_rate(rate)
-        }
-        fn pause(&mut self) {
-            self.inner.pause()
-        }
-        fn resume(&mut self) -> broscribe_platform::Result<()> {
-            self.inner.resume()
-        }
-        fn stop(&mut self) {
-            self.inner.stop()
-        }
-        fn position_s(&self) -> Option<f64> {
-            self.inner.position_s()
-        }
-        fn ends_clips(&self) -> bool {
-            self.inner.ends_clips()
-        }
-        fn is_playing(&self) -> bool {
-            self.inner.is_playing()
-        }
-        fn poll(&mut self) -> PlayerState {
-            self.inner.poll()
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let (state, fakes) = setup(cx, dir.path(), quiet);
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
     let saved = entry_with_audio(&data_dir, "Synthetic spoken dictation.");
-    let events: std::sync::Arc<std::sync::Mutex<Vec<Event>>> = Default::default();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
     // Simulate MeetingView leaving the shared player at 2.0x speed.
     state.update(cx, |s, _| {
         let mut inner = FakeAudioPlayer::new(30.0);
         inner.set_rate(2.0).unwrap();
         s.playback_rate = 2.0;
-        s.set_player(Box::new(RateSpyPlayer {
+        s.set_player(Box::new(PlaybackSpy {
             inner,
             events: events.clone(),
         }));
@@ -1336,7 +1356,11 @@ fn play_recent_resets_player_rate_to_normal_without_changing_meeting_preference(
     );
     assert_eq!(
         *events.lock().unwrap(),
-        vec![Event::Rate(1.0), Event::Play(0.0)]
+        vec![
+            PlaybackEvent::Prepare,
+            PlaybackEvent::Rate(1.0),
+            PlaybackEvent::Play(0.0)
+        ]
     );
     state.update(cx, |s, _| {
         assert_eq!(
@@ -1356,73 +1380,15 @@ fn refresh_recents_stops_playing_or_preparing_clip_when_row_or_audio_disappears(
 ) {
     use broscribe_core::dictation::DictationStore;
     use broscribe_core::dictation_config::DictationAudioRetention;
-    use broscribe_platform::PlayerState;
-    use broscribe_platform::fakes::FakeAudioPlayer;
-    use broscribe_platform::player::{AudioPlayer, PlaybackPreparation, PreparedPlayback};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct OpenSpyPlayer {
-        inner: FakeAudioPlayer,
-        prepared: Arc<AtomicUsize>,
-        opened: Arc<AtomicUsize>,
-    }
-    impl AudioPlayer for OpenSpyPlayer {
-        fn can_play_natively(&self, path: &std::path::Path) -> bool {
-            self.inner.can_play_natively(path)
-        }
-        fn prepare(
-            &mut self,
-            path: &std::path::Path,
-        ) -> broscribe_platform::Result<PlaybackPreparation> {
-            self.prepared.fetch_add(1, Ordering::SeqCst);
-            self.inner.prepare(path)
-        }
-        fn play_prepared(
-            &mut self,
-            prepared: PreparedPlayback,
-            start_s: f64,
-            end_s: Option<f64>,
-        ) -> broscribe_platform::Result<()> {
-            self.opened.fetch_add(1, Ordering::SeqCst);
-            self.inner.play_prepared(prepared, start_s, end_s)
-        }
-        fn set_rate(&mut self, rate: f32) -> broscribe_platform::Result<()> {
-            self.inner.set_rate(rate)
-        }
-        fn pause(&mut self) {
-            self.inner.pause()
-        }
-        fn resume(&mut self) -> broscribe_platform::Result<()> {
-            self.inner.resume()
-        }
-        fn stop(&mut self) {
-            self.inner.stop()
-        }
-        fn position_s(&self) -> Option<f64> {
-            self.inner.position_s()
-        }
-        fn ends_clips(&self) -> bool {
-            self.inner.ends_clips()
-        }
-        fn is_playing(&self) -> bool {
-            self.inner.is_playing()
-        }
-        fn poll(&mut self) -> PlayerState {
-            self.inner.poll()
-        }
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let (state, fakes) = setup(cx, dir.path(), quiet);
     let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
-    let prepared = Arc::new(AtomicUsize::new(0));
-    let opened = Arc::new(AtomicUsize::new(0));
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     state.update(cx, |s, _| {
-        s.set_player(Box::new(OpenSpyPlayer {
+        s.set_player(Box::new(PlaybackSpy {
             inner: FakeAudioPlayer::new(30.0),
-            prepared: prepared.clone(),
-            opened: opened.clone(),
+            events: events.clone(),
         }));
     });
 
@@ -1493,8 +1459,7 @@ fn refresh_recents_stops_playing_or_preparing_clip_when_row_or_audio_disappears(
     DictationStore::new(&data_dir).clear().unwrap();
     std::fs::create_dir_all(clip3_audio.parent().unwrap()).unwrap();
     std::fs::write(&clip3_audio, &clip3_bytes).unwrap();
-    prepared.store(0, Ordering::SeqCst);
-    opened.store(0, Ordering::SeqCst);
+    events.lock().unwrap().clear();
     // Complete refresh_recents' background read first so its foreground handler
     // is queued strictly ahead of play_recent's completion on this session.
     fakes
@@ -1505,12 +1470,11 @@ fn refresh_recents_stops_playing_or_preparing_clip_when_row_or_audio_disappears(
         ctl.play_recent(&clip3, cx);
         assert_eq!(ctl.playing(), Some(&clip3.id));
     });
-    assert_eq!(prepared.load(Ordering::SeqCst), 1);
-    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    assert_eq!(*events.lock().unwrap(), [PlaybackEvent::Prepare]);
     cx.run_until_parked();
     assert_eq!(
-        opened.load(Ordering::SeqCst),
-        0,
+        *events.lock().unwrap(),
+        [PlaybackEvent::Prepare],
         "revoked preparation must never reach play_prepared"
     );
     assert_eq!(

@@ -263,7 +263,7 @@ impl Fixture {
         self.root.join("data")
     }
 
-    fn cli(&self, args: &[&str]) -> (i32, Value) {
+    fn cli_raw(&self, args: &[&str], input: Option<&str>) -> (i32, String, Vec<u8>) {
         let mut argv: Vec<OsString> = vec![
             "broscribe".into(),
             "--json".into(),
@@ -273,8 +273,18 @@ impl Fixture {
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_isolated(argv, &self.deps, &mut out, &mut err);
-        let text = String::from_utf8(out).unwrap();
+        let code = run_with_input(
+            argv,
+            &self.deps,
+            input.map(str::to_owned),
+            &mut out,
+            &mut err,
+        );
+        (code, String::from_utf8(out).unwrap(), err)
+    }
+
+    fn cli(&self, args: &[&str]) -> (i32, Value) {
+        let (code, text, _) = self.cli_raw(args, None);
         (code, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
@@ -285,17 +295,7 @@ impl Fixture {
     }
 
     fn cli_stdin(&self, args: &[&str], input: &str) -> (i32, Value) {
-        let mut argv: Vec<OsString> = vec![
-            "broscribe".into(),
-            "--json".into(),
-            "--library".into(),
-            self.lib().into(),
-        ];
-        argv.extend(args.iter().map(OsString::from));
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
-        let text = String::from_utf8(out).unwrap();
+        let (code, text, _) = self.cli_raw(args, Some(input));
         (code, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
@@ -306,17 +306,7 @@ impl Fixture {
     }
 
     fn cli_stdin_lines(&self, args: &[&str], input: &str) -> Vec<Value> {
-        let mut argv: Vec<OsString> = vec![
-            "broscribe".into(),
-            "--json".into(),
-            "--library".into(),
-            self.lib().into(),
-        ];
-        argv.extend(args.iter().map(OsString::from));
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
-        let text = String::from_utf8(out).unwrap();
+        let (code, text, err) = self.cli_raw(args, Some(input));
         assert_eq!(
             code,
             0,
@@ -331,18 +321,9 @@ impl Fixture {
 
     /// The error code of one stdin-fed CLI command that must fail.
     fn cli_stdin_error(&self, args: &[&str], input: &str) -> String {
-        let mut argv: Vec<OsString> = vec![
-            "broscribe".into(),
-            "--json".into(),
-            "--library".into(),
-            self.lib().into(),
-        ];
-        argv.extend(args.iter().map(OsString::from));
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
+        let (code, text, _) = self.cli_raw(args, Some(input));
         assert_eq!(code, 1, "{args:?}");
-        let v: Value = serde_json::from_slice(&out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
         v["error"]["code"].as_str().unwrap().to_owned()
     }
 
@@ -503,8 +484,11 @@ fn rows<'a>(v: &'a Value, key: &str) -> &'a Vec<Value> {
 }
 
 fn meeting_rows(v: &Value, key: &str) -> Vec<String> {
-    rows(v, key)
-        .iter()
+    meeting_ids(rows(v, key))
+}
+
+fn meeting_ids(rows: &[Value]) -> Vec<String> {
+    rows.iter()
         .map(|r| r["meeting_id"].as_str().unwrap().to_owned())
         .collect()
 }
@@ -1455,11 +1439,6 @@ fn cli_and_mcp_page_the_same_rows() {
         f.mcp(vec![(tool, args)]).remove(0)
     };
     let cli_page = |base: &[&str], cursor: Option<&str>| f.cli_ok(&with_cursor(base, cursor));
-    let ids = |rows: &[Value]| -> Vec<String> {
-        rows.iter()
-            .map(|r| r["meeting_id"].as_str().unwrap().to_owned())
-            .collect()
-    };
 
     // Meetings: 23 rows in pages of 5.
     let unpaged = meeting_rows(&f.cli_ok(&["meetings", "--limit", "50"]), "meetings");
@@ -1470,8 +1449,8 @@ fn cli_and_mcp_page_the_same_rows() {
     let mcp = pages("results", 5, |c| {
         mcp_page("search_meetings", json!({ "page_size": 5 }), c)
     });
-    assert_eq!(ids(&cli), unpaged);
-    assert_eq!(ids(&mcp), unpaged);
+    assert_eq!(meeting_ids(&cli), unpaged);
+    assert_eq!(meeting_ids(&mcp), unpaged);
     assert!(mcp.iter().all(|r| r["transcript_uri"].is_string()));
     let first = mcp_page("search_meetings", json!({ "page_size": 5 }), None);
     let cursor = first["next_cursor"].as_str().unwrap().to_owned();
@@ -1640,11 +1619,6 @@ fn relative_dates_page_at_the_first_pages_instant() {
     assert_eq!(meetings_at(t), window);
     assert_eq!(meetings_at(later(2)), window[..12], "the window moves");
 
-    let ids = |rows: &[Value]| -> Vec<String> {
-        rows.iter()
-            .map(|r| r["meeting_id"].as_str().unwrap().to_owned())
-            .collect()
-    };
     let meetings_cli: &[&str] = &["meetings", "--since", "30d", "--page-size", "4"];
     let meetings_mcp = json!({ "since": "30d", "page_size": 4 });
     let search_cli: &[&str] = &[
@@ -1677,7 +1651,7 @@ fn relative_dates_page_at_the_first_pages_instant() {
             (meetings_cli, "meetings"),
             ("search_meetings", &meetings_mcp, "results"),
         );
-        assert_eq!(ids(&meetings), window, "cli first: {cli_first}");
+        assert_eq!(meeting_ids(&meetings), window, "cli first: {cli_first}");
         let said = moving_pages(
             &f,
             t,
@@ -1697,7 +1671,7 @@ fn relative_dates_page_at_the_first_pages_instant() {
             (actions_cli, "actions"),
             ("list_action_items", &actions_mcp, "actions"),
         );
-        assert_eq!(ids(&actions), window, "cli first: {cli_first}");
+        assert_eq!(meeting_ids(&actions), window, "cli first: {cli_first}");
     }
 
     // Decisions are not paged: each read resolves at its own time, the
@@ -2949,10 +2923,26 @@ fn people_not_same_resolves_names_aliases_and_email() {
     }
 }
 
+fn owned_recording(payload: &[u8]) -> broscribe_core::schema::Recording {
+    use broscribe_core::schema::{Handling, Recording, RecordingState, sha256_hex};
+    Recording {
+        state: RecordingState::Available,
+        handling: Handling::Copy,
+        path: "audio.wav".into(),
+        original_path: None,
+        sha256: sha256_hex(payload),
+        source_sha256: None,
+        sources: Vec::new(),
+        bytes: payload.len() as u64,
+        retention_override: None,
+        delete_after: None,
+    }
+}
+
 #[test]
 fn mcp_speaker_rejection_runs_retention_after_the_decision() {
     use broscribe_core::config::Retention;
-    use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
+    use broscribe_core::schema::Person;
     let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
@@ -2963,18 +2953,7 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
     lib.write(|tx| {
         tx.save_person(&Person::new(person.clone(), "Robin Synthetic"))?;
         let mut meeting = tx.load_meeting(id)?;
-        meeting.recording = Some(Recording {
-            state: RecordingState::Available,
-            handling: Handling::Copy,
-            path: "audio.wav".into(),
-            original_path: None,
-            sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
-            source_sha256: None,
-            sources: Vec::new(),
-            bytes: 9,
-            retention_override: None,
-            delete_after: None,
-        });
+        meeting.recording = Some(owned_recording(b"synthetic"));
         tx.save_meeting(&meeting)
     })
     .unwrap();
@@ -3012,7 +2991,7 @@ fn mcp_on_a_copied_profile_uses_only_that_profiles_playback_cache() {
     use broscribe_core::config::Retention;
     use broscribe_core::ledger::{Kind, Owner, Store};
     use broscribe_core::maintenance::{ModeLease, PROFILE_MARKER, profile_storage};
-    use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
+    use broscribe_core::schema::Person;
     let f = Fixture::new_small();
     let original = f.root.join("original");
     drop(
@@ -3045,18 +3024,7 @@ fn mcp_on_a_copied_profile_uses_only_that_profiles_playback_cache() {
         std::fs::write(&audio, id.as_str()).unwrap();
         lib.write(|tx| {
             let mut meeting = tx.load_meeting(id)?;
-            meeting.recording = Some(Recording {
-                state: RecordingState::Available,
-                handling: Handling::Copy,
-                path: "audio.wav".into(),
-                original_path: None,
-                sha256: broscribe_core::schema::sha256_hex(id.as_str().as_bytes()),
-                source_sha256: None,
-                sources: Vec::new(),
-                bytes: 8,
-                retention_override: None,
-                delete_after: None,
-            });
+            meeting.recording = Some(owned_recording(id.as_str().as_bytes()));
             tx.save_meeting(&meeting)
         })
         .unwrap();
@@ -3622,7 +3590,6 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     assert_eq!(fixture.cli_ok(&["transcript", id1, "--words"]), t1);
 
     // MCP session: merge, undo, redo; the reverse direction keeps the later speaker.
-    let t1 = fixture.cli_ok(&["transcript", id1, "--words"]);
     let (fp0, fp1) = (
         segment_fingerprint_of(&t1, 0),
         segment_fingerprint_of(&t1, 1),
@@ -3688,14 +3655,18 @@ fn transcript_merge_cli_mcp_and_session_parity() {
     let unchanged = fixture.cli_ok(&["transcript", id3, "--words"]);
     assert_eq!(unchanged["segments"][1]["speaker"], "S2");
     // Stale `speaker_revisions` after naming a speaker is refused in both MCP paths.
-    let meeting_before = fixture.cli_ok(&["show", id3]);
-    let mut speaker_revisions = serde_json::Map::new();
-    for sp in meeting_before["speakers"].as_array().unwrap() {
-        speaker_revisions.insert(
-            sp["id"].as_str().unwrap().to_owned(),
-            sp["revision"].as_str().unwrap().into(),
-        );
-    }
+    let read_revisions = || {
+        let meeting = fixture.cli_ok(&["show", id3]);
+        let mut revisions = serde_json::Map::new();
+        for sp in meeting["speakers"].as_array().unwrap() {
+            revisions.insert(
+                sp["id"].as_str().unwrap().to_owned(),
+                sp["revision"].as_str().unwrap().into(),
+            );
+        }
+        revisions
+    };
+    let speaker_revisions = read_revisions();
     let rename = fixture.cli_ok(&["speakers", "name", id3, "S1", "Taylor Parity"]);
     assert_eq!(rename["person_name"], "Taylor Parity");
     assert_eq!(
@@ -3723,14 +3694,7 @@ fn transcript_merge_cli_mcp_and_session_parity() {
         ),
         "speaker_changed"
     );
-    let current_meeting = fixture.cli_ok(&["show", id3]);
-    let mut current_revisions = serde_json::Map::new();
-    for sp in current_meeting["speakers"].as_array().unwrap() {
-        current_revisions.insert(
-            sp["id"].as_str().unwrap().to_owned(),
-            sp["revision"].as_str().unwrap().into(),
-        );
-    }
+    let current_revisions = read_revisions();
     let mcp_merge = fixture.mcp(vec![(
         "merge_transcript_lines",
         json!({
@@ -3753,7 +3717,7 @@ fn meeting_with_busy_search(
     use broscribe_core::ledger::{Kind, Owner, Store};
     use broscribe_core::maintenance::ModeLease;
     use broscribe_core::queue;
-    use broscribe_core::schema::{Assignment, Handling, Person, Recording, RecordingState};
+    use broscribe_core::schema::{Assignment, Person};
 
     let foreign_data = fixture.root.join("foreign-data");
     let admission = ModeLease::acquire(&foreign_data, ModeLease::DEFAULT_WAIT).unwrap();
@@ -3770,18 +3734,7 @@ fn meeting_with_busy_search(
         meeting.template_results.clear();
         meeting.speakers[0].assignment = Assignment::Auto;
         meeting.speakers[0].person_id = Some(person.id.clone());
-        meeting.recording = Some(Recording {
-            state: RecordingState::Available,
-            handling: Handling::Copy,
-            path: "audio.wav".into(),
-            original_path: None,
-            sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
-            source_sha256: None,
-            sources: Vec::new(),
-            bytes: 9,
-            retention_override: None,
-            delete_after: None,
-        });
+        meeting.recording = Some(owned_recording(b"synthetic"));
         std::fs::write(&audio, b"synthetic").unwrap();
         Store::library(tx.root()).record(&Owner::Meeting(id.clone()), &audio, Kind::Recording)?;
         tx.save_meeting(&meeting)?;
@@ -4019,18 +3972,8 @@ fn transcript_edit_restore_split_and_session_undo_parity() {
     assert_eq!(after_edit["segments"][0]["original_text"], orig_text);
 
     // Mixed edit + restore in a single MCP `edit_transcript_text` call succeeds atomically.
-    let fp0_after = json!({
-        "track": after_edit["segments"][0]["track"],
-        "start": after_edit["segments"][0]["start"],
-        "end": after_edit["segments"][0]["end"],
-        "text_sha256": after_edit["segments"][0]["text_sha256"],
-    });
-    let fp1_orig = json!({
-        "track": after_edit["segments"][1]["track"],
-        "start": after_edit["segments"][1]["start"],
-        "end": after_edit["segments"][1]["end"],
-        "text_sha256": after_edit["segments"][1]["text_sha256"],
-    });
+    let fp0_after = segment_fingerprint_of(&after_edit, 0);
+    let fp1_orig = segment_fingerprint_of(&after_edit, 1);
     let mcp_mixed = fixture.mcp(vec![(
         "edit_transcript_text",
         json!({
@@ -4053,12 +3996,7 @@ fn transcript_edit_restore_split_and_session_undo_parity() {
     assert!(after_restore["segments"][0].get("original_text").is_none());
 
     // MCP edit_transcript_text (edit then omit text to restore).
-    let fp0 = json!({
-        "track": after_restore["segments"][0]["track"],
-        "start": after_restore["segments"][0]["start"],
-        "end": after_restore["segments"][0]["end"],
-        "text_sha256": after_restore["segments"][0]["text_sha256"],
-    });
+    let fp0 = segment_fingerprint_of(&after_restore, 0);
     let mcp_edit = fixture.mcp(vec![(
         "edit_transcript_text",
         json!({
@@ -4122,12 +4060,7 @@ fn transcript_edit_restore_split_and_session_undo_parity() {
     // and CLI `identity edit-session` accepts the documented flat top-level `split_transcript_line` shape.
     let id2 = fixture.ids[1].as_str();
     let t2 = fixture.cli_ok(&["transcript", id2, "--words"]);
-    let fp2 = json!({
-        "track": t2["segments"][0]["track"],
-        "start": t2["segments"][0]["start"],
-        "end": t2["segments"][0]["end"],
-        "text_sha256": t2["segments"][0]["text_sha256"],
-    });
+    let fp2 = segment_fingerprint_of(&t2, 0);
     let session_replies = fixture.mcp(vec![
         (
             "edit_meeting_session",
@@ -4153,12 +4086,7 @@ fn transcript_edit_restore_split_and_session_undo_parity() {
     assert_eq!(session_replies[2]["result"], "redone");
 
     let t2_after = fixture.cli_ok(&["transcript", id2, "--words"]);
-    let fp2_after = json!({
-        "track": t2_after["segments"][0]["track"],
-        "start": t2_after["segments"][0]["start"],
-        "end": t2_after["segments"][0]["end"],
-        "text_sha256": t2_after["segments"][0]["text_sha256"],
-    });
+    let fp2_after = segment_fingerprint_of(&t2_after, 0);
     // Documented flat CLI `identity edit-session` split + undo round-trip.
     let cli_session_in = format!(
         "{}\n{}\n",
@@ -4213,7 +4141,6 @@ fn srt_export_reads_the_same_on_cli_and_mcp_and_in_files() {
     assert_eq!(mcp[1]["content"], cli["content"]);
     let srt = cli["content"].as_str().unwrap();
     assert!(srt.starts_with("1\n00:00:00,000 --> "), "{srt}");
-    assert!(srt.contains(" --> "), "{srt}");
     assert!(
         srt.replace('\n', " ")
             .contains("We should ship the pricing memo number 0"),
@@ -4623,7 +4550,6 @@ fn default_exports_and_transcript_resource_omit_saved_notes() {
             )]);
             let mcp_text = mcp_default[0]["content"].as_str().unwrap();
             assert_eq!(mcp_text, cli_text, "{tag} {fmt}");
-            assert!(!mcp_text.contains(PRIVATE_SAVED_NOTE_SENTINEL));
 
             let out_path = export_dir.join(format!("{tag}_default.{fmt}"));
             f.mcp(vec![(
@@ -4632,7 +4558,6 @@ fn default_exports_and_transcript_resource_omit_saved_notes() {
             )]);
             let file_text = std::fs::read_to_string(&out_path).unwrap();
             assert_eq!(file_text, cli_text, "{tag} file {fmt}");
-            assert!(!file_text.contains(PRIVATE_SAVED_NOTE_SENTINEL));
         }
 
         // MCP transcript resource omits Saved Notes as well.

@@ -139,6 +139,12 @@ pub struct Excerpt {
     pub created_at: Option<DateTime<FixedOffset>>,
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceKey {
+    Meeting(MeetingId),
+    File(PathBuf),
+}
+
 impl Excerpt {
     fn check(&self) -> Result<()> {
         let invalid = |why: &str| {
@@ -159,11 +165,10 @@ impl Excerpt {
     }
 
     /// Groups excerpts of one recording (fixes are counted per meeting).
-    fn source_key(&self) -> String {
-        match (&self.meeting_id, &self.audio_path) {
-            (Some(m), _) => m.to_string(),
-            (None, Some(p)) => p.display().to_string(),
-            (None, None) => self.id.clone(),
+    fn source_key(&self) -> SourceKey {
+        match &self.meeting_id {
+            Some(id) => SourceKey::Meeting(id.clone()),
+            None => SourceKey::File(self.audio_path.clone().expect("checked excerpt")),
         }
     }
 }
@@ -271,7 +276,8 @@ pub fn add_excerpt(
         .filter_map(|e| e.id.strip_prefix('e')?.parse::<u32>().ok())
         .max()
         .unwrap_or(0)
-        + 1;
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidInput("bench excerpt IDs exhausted".into()))?;
     let excerpt = Excerpt {
         id: format!("e{next}"),
         meeting_id: Some(meeting_id.clone()),
@@ -876,13 +882,12 @@ fn score(
     let (mut clusters_sum, mut clusters_n) = (0usize, 0usize);
     let (mut naming_ref_s, mut naming_correct_s) = (0.0, 0.0);
     let mut fixes = 0usize;
-    let mut fix_meetings: BTreeSet<String> = BTreeSet::new();
+    let mut fix_meetings = BTreeSet::new();
     let (mut processing_s, mut audio_s, mut ok) = (0.0, 0.0, 0usize);
     let mut failed = 0usize;
     let mut scores = Vec::new();
-    let missing_refs = References::default();
     for e in &set.excerpts {
-        let r = refs.get(&e.id).unwrap_or(&missing_refs);
+        let r = &refs[&e.id];
         let unavailable_all = |why: &str| ExcerptScore {
             id: e.id.clone(),
             audio_s: 0.0,

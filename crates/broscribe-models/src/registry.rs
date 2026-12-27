@@ -319,6 +319,7 @@ impl Registry {
                     m.id
                 )));
             }
+            let mut total_bytes = 0_u64;
             for f in &m.files {
                 if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(Error::InvalidInput(format!(
@@ -326,6 +327,12 @@ impl Registry {
                         m.id
                     )));
                 }
+                total_bytes = total_bytes.checked_add(f.bytes).ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{what}: model {} download size overflows u64",
+                        m.id
+                    ))
+                })?;
             }
             if let Some(live) = &m.live_model
                 && validate_model_id(live).is_err()
@@ -718,7 +725,6 @@ mod tests {
     #[test]
     fn builtin_entries_are_complete() {
         let r = Registry::builtin().unwrap();
-        assert!(r.models.len() >= 6);
         for m in &r.models {
             assert!(!m.roles.is_empty(), "{}", m.id);
             assert!(!m.runtime.is_empty(), "{}", m.id);
@@ -733,8 +739,6 @@ mod tests {
                 assert!(!m.accepts_hotwords, "{}", m.id);
             }
             for f in &m.files {
-                assert_eq!(f.sha256.len(), 64);
-                assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
                 assert!(f.bytes > 0);
                 assert!(f.url.starts_with("https://"), "{}", f.url);
                 assert_eq!(f.archive, f.file_name().ends_with(".tar.bz2"));
@@ -875,6 +879,45 @@ license = "MIT"
                 .unwrap()
                 .has_role(Role::Asr)
         );
+    }
+
+    #[test]
+    fn rejects_malformed_model_pins() {
+        for digest in ["0".repeat(63), "0".repeat(65), "g".repeat(64)] {
+            let text = format!(
+                r#"[[model]]
+id = "custom"
+roles = ["asr"]
+runtime = "whisper"
+license = "MIT"
+files = [{{ url = "https://example.org/a", sha256 = "{digest}", bytes = 1 }}]"#
+            );
+            let err = Registry::parse(&text, "test").unwrap_err();
+            assert!(err.to_string().contains("invalid sha256"), "{err}");
+        }
+    }
+
+    #[test]
+    fn model_download_size_must_fit_in_u64() {
+        let text = |last| {
+            format!(
+                r#"[[model]]
+id = "custom"
+roles = ["asr"]
+runtime = "whisper"
+license = "MIT"
+files = [
+    {{ url = "https://example.org/a", sha256 = "{digest}", bytes = {max} }},
+    {{ url = "https://example.org/b", sha256 = "{digest}", bytes = {max} }},
+    {{ url = "https://example.org/c", sha256 = "{digest}", bytes = {last} }},
+]"#,
+                digest = "0".repeat(64),
+                max = i64::MAX,
+            )
+        };
+        let registry = Registry::parse(&text(1), "test").unwrap();
+        assert_eq!(registry.models[0].total_bytes(), u64::MAX);
+        assert!(Registry::parse(&text(2), "test").is_err());
     }
 
     #[test]

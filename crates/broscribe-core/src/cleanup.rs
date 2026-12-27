@@ -27,6 +27,7 @@ use std::fmt::{self, Display};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
 
@@ -315,32 +316,37 @@ pub fn unproven(path: &Path, detail: impl Display) -> Error {
 }
 
 thread_local! {
-    /// How deeply this thread holds the cleanup fence ([`fenced`]): a
-    /// cleanup's own nested steps (and a claim it makes itself) do not wait
-    /// for the fence they already hold.
-    static FENCE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Only nested steps for the same library can share a fence.
+    static HELD_FENCE: std::cell::RefCell<Weak<HeldFence>> =
+        const { std::cell::RefCell::new(Weak::new()) };
+}
+
+struct HeldFence {
+    root: PathBuf,
+    _lock: crate::lock::LockGuard,
 }
 
 /// The cleanup fence held by this thread ([`fenced`], [`claim_fence`]).
 pub struct FenceGuard {
-    _lock: Option<crate::lock::LockGuard>,
-}
-
-impl Drop for FenceGuard {
-    fn drop(&mut self) {
-        FENCE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
+    _held: Rc<HeldFence>,
 }
 
 fn hold_fence(root: &Path, wait: std::time::Duration) -> Result<FenceGuard> {
-    let held = FENCE_DEPTH.with(std::cell::Cell::get) > 0;
-    let lock = if held {
-        None
-    } else {
-        Some(crate::lock::CleanupFence::acquire(root, wait)?)
-    };
-    FENCE_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    Ok(FenceGuard { _lock: lock })
+    if let Some(held) = HELD_FENCE.with_borrow(Weak::upgrade) {
+        if held.root != path_identity(root) {
+            return Err(Error::Internal(
+                "cannot nest cleanup fences for different libraries".into(),
+            ));
+        }
+        return Ok(FenceGuard { _held: held });
+    }
+    let lock = crate::lock::CleanupFence::acquire(root, wait)?;
+    let held = Rc::new(HeldFence {
+        root: path_identity(root),
+        _lock: lock,
+    });
+    HELD_FENCE.set(Rc::downgrade(&held));
+    Ok(FenceGuard { _held: held })
 }
 
 /// Runs a cleanup's plan and commit (`f`) under the cleanup fence of the
@@ -363,7 +369,7 @@ pub(crate) fn claim_fence(root: &Path) -> Result<FenceGuard> {
 
 /// Whether this thread holds the cleanup fence.
 pub fn fence_held() -> bool {
-    FENCE_DEPTH.with(std::cell::Cell::get) > 0
+    HELD_FENCE.with_borrow(|held| held.strong_count() > 0)
 }
 
 /// Whether `path` is a recording that can be played: a regular file, or a
@@ -791,13 +797,9 @@ impl<'a> Named<'a> {
                 n.hashes.extend(parts.next());
             }
             queue::MANIFEST_KIND => {
-                // Keyed by the entry's source ID, or by its hash without
-                // one: only the input says which.
-                if field("source_id") == Some(key) {
-                    n.source_ids.push(key);
-                } else if field("sha256") == Some(key) {
-                    n.hashes.push(key);
-                } else if !key.is_empty() && field("source_id").is_none() {
+                // Explicit source IDs and hashes are collected below. Only a
+                // legacy key with no matching field needs both interpretations.
+                if !key.is_empty() && field("source_id").is_none() && field("sha256") != Some(key) {
                     n.manifest_key = Some(key);
                 }
             }
@@ -1093,7 +1095,7 @@ pub(crate) fn release_owned_lease(lease: &mut Option<Lease>, token: &str) -> boo
 /// string value is complete, and values of other types are skipped.
 pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
     let ws = |mut i: usize| {
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             i += 1;
         }
         i
@@ -1144,7 +1146,7 @@ pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
         serde_json::from_slice::<ValidatedJsonStr>(bytes.get(i..=j)?).ok()?;
         Some(j + 1)
     };
-    // The index after a complete value of another type starting at `i`.
+    // Locate the end of a skipped value, validating strings along the way.
     let other = |i: usize| -> Option<usize> {
         let mut depth = 0usize;
         let mut j = i;
@@ -1189,6 +1191,11 @@ pub fn top_level_strings(bytes: &[u8]) -> Vec<(String, String)> {
             let Some(next) = other(i) else {
                 break;
             };
+            // Validate delimiters and literals without materializing a transcript.
+            // IgnoredAny alone does not validate the Unicode in skipped strings.
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&bytes[i..next]).is_err() {
+                break;
+            }
             i = next;
         }
         i = ws(i);
@@ -1511,6 +1518,10 @@ mod tests {
             assert!(fence_held());
             // Nested steps reuse the fence this thread holds.
             fenced(dir.path(), || decide(|| Ok(())).map(|_| ()))?;
+            let second = tempfile::tempdir().unwrap();
+            assert!(fenced(second.path(), || Ok(())).is_err());
+            assert!(claim_fence(second.path()).is_err());
+            assert!(fence_held());
             // Another thread waits for it.
             let other = dir.path().to_owned();
             let waited = std::thread::spawn(move || {
@@ -1778,6 +1789,8 @@ mod tests {
                 "fn playback_job_with_publication(",
             ),
             ("broscribe-platform/src/ffmpeg_encoder.rs", "fn encode("),
+            // Only the cancelled start's manifest, rechecked by file version at rename.
+            ("broscribed/src/daemon.rs", "fn mark_failed_start("),
             (
                 "broscribed/src/integrations.rs",
                 "fn write_session_calendar(",
@@ -1788,19 +1801,9 @@ mod tests {
             let lines: Vec<&str> = source.lines().collect();
             let prod = production_lines(source);
             let mut skip = vec![false; lines.len()];
-            for (f, region) in ALLOWED.iter().filter(|(f, _)| *f == file) {
-                let _ = f;
-                if let Some(start) =
-                    (0..lines.len()).position(|n| prod[n] && lines[n].contains(region))
-                {
-                    let indent =
-                        &lines[start][..lines[start].len() - lines[start].trim_start().len()];
-                    let close = format!("{indent}}}");
-                    let stop = lines[start..]
-                        .iter()
-                        .position(|l| *l == close)
-                        .map_or(lines.len(), |n| start + n + 1);
-                    skip[start..stop].fill(true);
+            for (_, name) in ALLOWED.iter().filter(|(f, _)| *f == file) {
+                if let Some(range) = source_checks::region(&lines, &prod, name) {
+                    skip[range].fill(true);
                 }
             }
             let mut bad = Vec::new();
@@ -1880,6 +1883,30 @@ mod tests {
         assert!(is_file(&dir.join("audio.wav")).unwrap());
         assert!(!is_file(&tmp.path().join("missing")).unwrap());
         assert!(is_dir(&dir).unwrap() && !is_file(&dir).unwrap());
+    }
+
+    #[test]
+    fn damaged_meeting_owner_fields_stop_at_malformed_skipped_values() {
+        for value in [
+            "oops",
+            "01",
+            "",
+            "[1}",
+            r#"{"x":true]"#,
+            "[1,]",
+            "false\u{000c}",
+        ] {
+            let bytes = format!(r#"{{"x":{value},"source":"import"}}"#);
+            assert_eq!(
+                damaged_meeting_owner_fields(bytes.as_bytes()),
+                DamagedMeetingOwner::Unknown,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            damaged_meeting_owner_fields(br#"{"x":[1,{"y":true},null],"source":"import""#),
+            DamagedMeetingOwner::Other
+        );
     }
 
     #[test]

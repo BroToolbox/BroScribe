@@ -349,8 +349,7 @@ mod tests {
 
     use broscribe_core::Library;
     use broscribe_core::config::{Config, ProviderConfig};
-    use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-    use broscribe_platform::resolve_paths;
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
     use super::super::SettingsView;
@@ -474,23 +473,54 @@ mod tests {
         visual.update(|_, cx| i18n::apply_locale(Locale::EnUs, cx));
     }
 
-    #[gpui::test]
-    fn no_provider_warning_waits_for_loaded_providers_and_clears_when_consented(
-        cx: &mut TestAppContext,
+    fn cold_general_window<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &std::path::Path,
+        provider: &str,
+        cli: TestCli,
+    ) -> (
+        Entity<AppState>,
+        Entity<SettingsView>,
+        &'a mut gpui::VisualTestContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.providers.insert(
-            "claude-cli".into(),
+            provider.into(),
             ProviderConfig {
                 enabled: true,
                 consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
                 ..Default::default()
             },
         );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         config.save(&paths.data_dir).unwrap();
+        let library = Library::open(dir.join("lib")).unwrap();
+        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(crate::ui::theme::init);
+        let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
+        let slot = view_slot.clone();
+        let view_state = state.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                SettingsView::open_for_test(view_state, deps, SettingsPage::General, window, cx)
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow().clone().unwrap();
+        (state, view, visual)
+    }
+
+    #[gpui::test]
+    fn no_provider_warning_waits_for_loaded_providers_and_clears_when_consented(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
         // The command line reads the settings file; this one follows the test.
         let excluded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let nobody = excluded.clone();
@@ -526,24 +556,7 @@ mod tests {
             }
             crate::test_support::cli_result_json(serde_json::json!({}))
         });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
-        cx.update(crate::ui::theme::init);
-        let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
-        let slot = view_slot.clone();
-        let view_state = state.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| {
-                SettingsView::open_for_test(view_state, deps, SettingsPage::General, window, cx)
-            });
-            *slot.borrow_mut() = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = view_slot.borrow().clone().unwrap();
+        let (state, view, visual) = cold_general_window(cx, dir.path(), "claude-cli", cli);
 
         // Draw BEFORE `run_until_parked()` finishes `providers list`: no false warning flash.
         visual.update(|window, cx| {
@@ -593,18 +606,6 @@ mod tests {
     #[gpui::test]
     fn cold_general_page_skips_model_discovery_until_summaries_opened(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.providers.insert(
-            "cli-a".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at: Some("2026-11-14T00:00:00+00:00".parse().unwrap()),
-                ..Default::default()
-            },
-        );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        std::fs::create_dir_all(&paths.data_dir).unwrap();
-        config.save(&paths.data_dir).unwrap();
         let log = dir.path().join("args.log");
         let cli = TestCli::fake({
             let log = log.clone();
@@ -634,23 +635,7 @@ mod tests {
                 crate::test_support::cli_result_json(serde_json::json!({}))
             }
         });
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
-        cx.update(crate::ui::theme::init);
-        let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::default();
-        let slot = view_slot.clone();
-        let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| {
-                SettingsView::open_for_test(state, deps, SettingsPage::General, window, cx)
-            });
-            *slot.borrow_mut() = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = view_slot.borrow().clone().unwrap();
+        let (_, view, visual) = cold_general_window(cx, dir.path(), "cli-a", cli);
 
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {

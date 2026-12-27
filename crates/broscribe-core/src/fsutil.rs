@@ -188,14 +188,7 @@ pub(crate) fn write_atomic_tracked_with_mode(
     mode: Option<u32>,
     published: &mut bool,
 ) -> Result<()> {
-    let mut published_id = None;
-    let res = replace(path, bytes, mode, true, Some(&mut published_id), || {
-        Ok(true)
-    });
-    if published_id.is_some() {
-        *published = true;
-    }
-    res
+    replace_tracked(path, bytes, mode, published, || Ok(true))
 }
 
 /// Checks the destination at publication time. A missing destination is
@@ -217,18 +210,26 @@ pub(crate) fn write_atomic_checked_tracked(
     published: &mut bool,
     replace_existing: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
+    replace_tracked(path, bytes, None, published, replace_existing)
+}
+
+fn replace_tracked(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    published: &mut bool,
+    replace_existing: impl FnMut() -> Result<bool>,
+) -> Result<()> {
     let mut published_id = None;
     let res = replace(
         path,
         bytes,
-        None,
+        mode,
         true,
         Some(&mut published_id),
         replace_existing,
     );
-    if published_id.is_some() {
-        *published = true;
-    }
+    *published |= published_id.is_some();
     res
 }
 
@@ -1073,7 +1074,9 @@ pub fn find_sample_wav(model_dir: &Path) -> Option<PathBuf> {
                 .ok()?
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+                .filter(|p| {
+                    p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                })
                 .collect();
             wavs.sort();
             if let Some(first) = wavs.into_iter().next() {
@@ -1106,6 +1109,16 @@ pub fn find_sample_wav(model_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sample_wav_ignores_directories_with_wav_extensions() {
+        let model = tempfile::tempdir().unwrap();
+        let samples = model.path().join("test_wavs");
+        std::fs::create_dir_all(samples.join("a.wav")).unwrap();
+        let clip = samples.join("b.WAV");
+        std::fs::write(&clip, b"sample").unwrap();
+        assert_eq!(super::find_sample_wav(model.path()), Some(clip));
+    }
+
     #[test]
     fn unsupported_hard_link_copies_exclusively() {
         use super::*;

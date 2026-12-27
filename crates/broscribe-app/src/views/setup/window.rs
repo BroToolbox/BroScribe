@@ -226,13 +226,13 @@ mod tests {
             let options = window_options(cx);
             assert_eq!(
                 options.window_min_size,
-                Some(windows::px_size(MINIMUM_SIZE))
+                Some(windows::px_size((640., 480.)))
             );
             assert_eq!(
                 options.window_bounds,
                 Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    windows::px_size(DEFAULT_SIZE),
+                    windows::px_size((832., 640.)),
                     cx,
                 )))
             );

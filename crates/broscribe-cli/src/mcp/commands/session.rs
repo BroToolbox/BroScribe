@@ -243,103 +243,31 @@ impl Server {
                     "Preview first, then confirm with its `revision`.".into(),
                 )));
             }
-            SessionEdit::ReplaceText {
-                meeting,
-                find,
-                replace,
-                whole_words,
-                revision,
-                confirm: true,
-            } => json!({
-                "action": "replace_text",
-                "meeting": meeting,
-                "find": find,
-                "replace": replace,
-                "whole_words": whole_words,
-                "revision": revision,
-            }),
-            SessionEdit::Unconfirm {
-                meeting,
-                speaker,
-                person,
-                fence,
-                revision,
-                confirm: true,
-            } => json!({
-                "action": "unconfirm",
-                "meeting": meeting,
-                "speaker": speaker,
-                "person": person,
-                "fence": fence,
-                "revision": revision,
-            }),
-            SessionEdit::RemoveSample {
-                person,
-                sample_id,
-                confirm: true,
-            } => json!({
-                "action": "remove_sample",
-                "person": person,
-                "sample_id": sample_id,
-            }),
+            confirmed @ (SessionEdit::ReplaceText { confirm: true, .. }
+            | SessionEdit::Unconfirm { confirm: true, .. }
+            | SessionEdit::RemoveSample { confirm: true, .. }) => {
+                // Confirmation belongs to the MCP input, not the CLI session command.
+                let mut payload = json!(confirmed);
+                payload
+                    .as_object_mut()
+                    .expect("tagged session edit")
+                    .remove("confirm");
+                payload
+            }
             SessionEdit::EditTranscriptText {
                 meeting,
                 edits,
                 fence,
             } => {
-                let mut text_edits = Vec::new();
-                let mut restore = Vec::new();
-                for entry in edits {
-                    match entry.text {
-                        Some(text) => {
-                            text_edits
-                                .push(json!({ "fingerprint": entry.fingerprint, "text": text }));
-                        }
-                        None => restore.push(entry.fingerprint),
-                    }
-                }
+                let (edits, restore) = partition_text_edits(edits);
                 json!({
                     "action": "edit_transcript_text",
                     "meeting": meeting,
-                    "edits": text_edits,
+                    "edits": edits,
                     "restore": restore,
                     "fence": fence,
                 })
             }
-            SessionEdit::SplitTranscriptLine {
-                meeting,
-                fingerprints,
-                word_index,
-                split_at_s,
-                speaker_id,
-                fence,
-            } => json!({
-                "action": "split_transcript_line",
-                "meeting": meeting,
-                "fingerprints": fingerprints,
-                "word_index": word_index,
-                "split_at_s": split_at_s,
-                "speaker_id": speaker_id,
-                "fence": fence,
-            }),
-            SessionEdit::MergeTranscriptLines {
-                meeting,
-                into,
-                from,
-                into_person,
-                from_person,
-                speaker_revisions,
-                fence,
-            } => json!({
-                "action": "merge_transcript_lines",
-                "meeting": meeting,
-                "into": into,
-                "from": from,
-                "into_person": into_person,
-                "from_person": from_person,
-                "speaker_revisions": speaker_revisions,
-                "fence": fence,
-            }),
             other => json!(other),
         };
         self.command_write_stdin(

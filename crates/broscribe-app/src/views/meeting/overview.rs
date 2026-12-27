@@ -937,6 +937,7 @@ impl MeetingView {
                 })
             },
             move |view, result, window, cx| {
+                let committed_due = result.as_ref().ok().map(|action| action.due);
                 let notice = Notice::action_result(result, Key::ActionsUpdated);
                 if notice.kind() != StatusKind::Failed
                     && view
@@ -944,9 +945,15 @@ impl MeetingView {
                         .action_editor
                         .as_ref()
                         .is_some_and(|editor| Some(&editor.save_focus) == saving_focus.as_ref())
-                    && due_editor(view, cx) == saving_date
                 {
-                    view.close_action_editor(window, cx);
+                    if due_editor(view, cx) == saving_date {
+                        view.close_action_editor(window, cx);
+                    } else if let Some(due) = committed_due
+                        && let Some(editor) = view.overview.action_editor.as_mut()
+                    {
+                        // The same editor already contains the next draft.
+                        editor.shown_due = due;
+                    }
                 }
                 notice
             },
@@ -1641,6 +1648,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn successive_due_edits_use_the_last_committed_deadline(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        let initial = result().actions[0].due.unwrap();
+        let first = initial.succ_opt().unwrap();
+        let second = first.succ_opt().unwrap();
+        let edit = |date| ops::ActionEdit {
+            due: Some(date),
+            ..Default::default()
+        };
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), false, Some(initial), window, cx);
+                let ActionEditorKind::Due(field) =
+                    &view.overview.action_editor.as_ref().unwrap().kind
+                else {
+                    panic!("due")
+                };
+                let field = field.clone();
+                field.update(cx, |f, cx| {
+                    f.set_date(DateSelection::Single(Some(first)), window, cx)
+                });
+                view.save_action_edit("a1".into(), edit(first), window, cx);
+                field.update(cx, |f, cx| {
+                    f.set_date(DateSelection::Single(Some(second)), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, window, cx| {
+                let editor = view.overview.action_editor.as_ref().unwrap();
+                assert_eq!(editor.shown_due, Some(first));
+                let ActionEditorKind::Due(field) = &editor.kind else {
+                    panic!("due")
+                };
+                assert_eq!(field.read(cx).date(cx).start(), Some(second));
+                view.save_action_edit("a1".into(), edit(second), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.enrichment.unwrap().actions[0].due, Some(second));
+    }
+
+    #[gpui::test]
     fn meeting_due_editor_keeps_its_date_after_a_refusal(cx: &mut TestAppContext) {
         let (handle, _, lib, fixture, _dir) =
             super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
@@ -2036,6 +2090,29 @@ mod tests {
         closed_on_opener(&mut visual);
     }
 
+    fn assert_action_menu(visual: &mut VisualTestContext, how: &str) {
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.assert_menu("Options for Draft the plan"),
+            [
+                "Mark as done",
+                "Change owner…",
+                "Change due date…",
+                "Show in transcript at 0:10",
+                "Drop"
+            ],
+            "{how}"
+        );
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|node| node.role == "Splitter")
+                .count(),
+            1,
+            "{how}: {tree:?}"
+        );
+    }
+
     /// Round 16 (focus part 6): an action's options are one named menu
     /// from its options button or a right click on the action, counted
     /// from 0 with a separator between its groups.
@@ -2054,30 +2131,8 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         draw(&mut visual);
-        let assert_open = |visual: &mut VisualTestContext, how: &str| {
-            let tree = visual.update(draw_and_read);
-            assert_eq!(
-                tree.assert_menu("Options for Draft the plan"),
-                [
-                    "Mark as done",
-                    "Change owner…",
-                    "Change due date…",
-                    "Show in transcript at 0:10",
-                    "Drop"
-                ],
-                "{how}"
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|node| node.role == "Splitter")
-                    .count(),
-                1,
-                "{how}: {tree:?}"
-            );
-        };
         click(&mut visual, "action-menu-a1", Role::Button);
-        assert_open(&mut visual, "its options button");
+        assert_action_menu(&mut visual, "its options button");
         visual.simulate_keystrokes("escape");
         draw(&mut visual);
         let text = visual
@@ -2097,7 +2152,7 @@ mod tests {
             click_count: 1,
         });
         visual.run_until_parked();
-        assert_open(&mut visual, "a right click");
+        assert_action_menu(&mut visual, "a right click");
     }
 
     #[gpui::test]
@@ -2120,35 +2175,13 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         draw(&mut visual);
-        let assert_open = |visual: &mut VisualTestContext, how: &str| {
-            let tree = visual.update(draw_and_read);
-            assert_eq!(
-                tree.assert_menu("Options for Draft the plan"),
-                [
-                    "Mark as done",
-                    "Change owner…",
-                    "Change due date…",
-                    "Show in transcript at 0:10",
-                    "Drop"
-                ],
-                "{how}"
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|node| node.role == "Splitter")
-                    .count(),
-                1,
-                "{how}: {tree:?}"
-            );
-        };
         click(&mut visual, "action-menu-a1", Role::Button);
-        assert_open(&mut visual, "its options button");
+        assert_action_menu(&mut visual, "its options button");
         visual.simulate_keystrokes("escape");
         draw(&mut visual);
         for key in ["shift-f10", "menu"] {
             visual.simulate_keystrokes(key);
-            assert_open(&mut visual, key);
+            assert_action_menu(&mut visual, key);
             visual.simulate_keystrokes("escape");
             draw(&mut visual);
         }
@@ -2262,13 +2295,7 @@ mod tests {
             checkbox(&mut visual, "action-done-a1").focused(),
             Some(true)
         );
-        let space = gpui::Keystroke::parse("space").unwrap();
-        visual.simulate_event(gpui::KeyDownEvent {
-            keystroke: space.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke: space });
+        super::super::tests::press_key(&mut visual, "space");
         visual.run_until_parked();
         draw(&mut visual);
         assert_eq!(checked(&mut visual, "action-done-a1"), Some(true));

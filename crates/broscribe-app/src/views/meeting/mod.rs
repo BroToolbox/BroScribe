@@ -1,22 +1,15 @@
 //! The meeting view (design §4, plan §4.2; §8 items 4, 12, 14, 15, 18):
-//! header (title with Rename, date, duration, participant chips, editable
-//! tags, Export… and Delete meeting), a
-//! Transcript tab (`[hh:mm:ss] Name: text`; clicking a line plays from there;
-//! the current line is highlighted while audio plays; each line's "Name…"
-//! opens the shared [`PersonPicker`] for every line of its speaker or only
-//! that line, an attribution overlay that never changes speakers), a
-//! Speakers tab (voice samples through the shared [`SampleControls`](super::speaker_review::SampleControls), accept
-//! / reject a suggestion, name or rename through the picker, "Can't tell"
-//! to dismiss a speaker from review with Undo / Restore, and the result of
-//! the speaker recheck a naming here started), an Overview with the
-//! [`GeneratePanel`], summary, decisions and actions, and a Templates tab
-//! ([`TemplatesTab`]). The header holds a playback bar and opens the Export
-//! dialog ([`ExportForm`]). Rename
-//! runs `title <id> --stdin` and Delete meeting the shared
-//! [`DeleteMeetingPrompt`] (`delete <id> --dry-run`, then `--yes`), both as
-//! CLI children. A
-//! picker's choice names what it was opened for; leaving the tab or the
-//! meeting, or its target disappearing, cancels it.
+//! The header opens the Export dialog ([`ExportForm`]). Transcript holds
+//! playback, highlights the playing line and opens the shared [`PersonPicker`]
+//! for a speaker or a single line. A line attribution never changes speakers.
+//! Summary holds the [`GeneratePanel`], decisions, actions and [`TemplatesTab`].
+//! Notes is a separate tab. Who spoke moves from the side column to a tab
+//! in a narrow layout. It offers [`SampleControls`](super::speaker_review::SampleControls),
+//! naming, suggestion review, dismissal, Undo, Restore and recheck results.
+//! Rename runs `title <id> --stdin`. Delete meeting uses the
+//! [`DeleteMeetingPrompt`] to run `delete <id> --dry-run`,
+//! then `--yes`. Both use CLI children. Leaving the tab or meeting
+//! cancels a picker, as does losing its target.
 //!
 //! Execution paths (plan §8 item 14):
 //! - reads and library writes (`ops::tag`, `ops::name_speaker` with the
@@ -57,7 +50,7 @@ pub(crate) use header::RemoveMeetingTag;
 gpui::actions!(meeting_tabs, [NextMeetingTab, PreviousMeetingTab]);
 pub(crate) use saved_transcript::{
     BookmarkTranscriptLine, EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine,
-    SplitTranscriptLine,
+    SplitTranscriptLine, transcript_find_buttons,
 };
 
 pub(crate) fn render(view: Option<&Entity<MeetingView>>) -> gpui::AnyElement {
@@ -91,7 +84,7 @@ use broscribe_core::ops::{self, SampleClip, SegmentFingerprint, SpeakerFence, Sp
 use broscribe_core::queue::CONFIRM_KIND;
 #[cfg(test)]
 use broscribe_core::queue::PLAYBACK_KIND;
-use broscribe_core::queue::{JobId, JobState, Queue};
+use broscribe_core::queue::{JobId, JobState, Queue, QueueSnapshot};
 use broscribe_core::render::{
     NameStyle, PeopleLookup, is_line_label, is_unnamed_microphone, map_placeholders,
 };
@@ -127,8 +120,6 @@ use crate::generation::GenerationTarget;
 use crate::jobs::{ChildKind, CliError, core_user_text_in, failure_text, meeting_user_text_in};
 use crate::state::{AppState, Route};
 use crate::ui::format::spoken_position_in;
-#[cfg(test)]
-use crate::ui::format::{local_date_time_in, spoken_date_time_in};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
 use crate::ui::{Spoken as _, format_clock, text_line};
 use crate::views::delete_meeting::{DeleteEvent, DeleteMeetingPrompt};
@@ -136,7 +127,11 @@ use crate::views::export::{ExportEvent, ExportForm};
 use crate::views::generate::{GenerateEvent, GeneratePanel, enrich_job_id};
 use crate::views::people::{Clip, ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
-use crate::views::speaker_review::{SampleCursor, clip_of, set_review_dismissed};
+#[cfg(test)]
+use crate::views::speaker_review::set_review_dismissed;
+use crate::views::speaker_review::{
+    ReviewDismissal, SampleCursor, apply_review_dismissal, clip_of,
+};
 use templates::TemplatesTab;
 
 /// Playback position updates while audio plays (4 Hz).
@@ -187,7 +182,19 @@ pub fn attribute_stdin(
     person_ref: Option<&str>,
     fence: &SpeakerFence,
 ) -> Vec<u8> {
+    attribute_input(fingerprints, person_ref, fence, false)
+}
+
+fn attribute_input(
+    fingerprints: &[SegmentFingerprint],
+    person_ref: Option<&str>,
+    fence: &SpeakerFence,
+    history: bool,
+) -> Vec<u8> {
     let mut input = json!({ "fingerprints": fingerprints, "fence": fence });
+    if history {
+        input["history"] = true.into();
+    }
     if let Some(person) = person_ref {
         input["person"] = person.into();
     }
@@ -210,13 +217,34 @@ pub fn attribute_line(
     person_ref: Option<&str>,
     fence: &SpeakerFence,
 ) -> std::result::Result<Option<PersonLabel>, CliError> {
-    let out = cli.run_blocking_stdin(
-        &attribute_args(meeting_id, person_ref.is_none()),
-        crate::jobs::ChildKind::Command,
+    run_attribution(
+        lib,
+        cli,
+        meeting_id,
+        person_ref.is_none(),
         attribute_stdin(fingerprints, person_ref, fence),
+    )
+    .map(|(name, _)| name)
+}
+
+fn run_attribution(
+    lib: &Library,
+    cli: &crate::jobs::CliRunner,
+    meeting_id: &MeetingId,
+    clear: bool,
+    input: Vec<u8>,
+) -> std::result::Result<(Option<PersonLabel>, serde_json::Value), CliError> {
+    let mut out = cli.run_blocking_stdin(
+        &attribute_args(meeting_id, clear),
+        crate::jobs::ChildKind::Command,
+        input,
     )?;
+    let history = out
+        .get_mut("history")
+        .map(serde_json::Value::take)
+        .unwrap_or_default();
     let Some(person) = out["person_id"].as_str() else {
-        return Ok(None);
+        return Ok((None, history));
     };
     let person = PersonId::parse(person).map_err(|_| {
         CliError::new(
@@ -227,7 +255,7 @@ pub fn attribute_line(
     let people = lib
         .people_lookup_for_ids([&person])
         .map_err(|e| CliError::from_core(&e))?;
-    Ok(Some(PersonLabel::receipt(&people, &person)))
+    Ok((Some(PersonLabel::receipt(&people, &person)), history))
 }
 
 /// Keep a specific line-naming refusal beside the original line.
@@ -392,11 +420,6 @@ impl SpeakerRow {
             |name| name.text_in(locale).to_owned(),
         )
     }
-}
-
-#[cfg(test)]
-pub(super) fn live_name_source(lines: usize) -> String {
-    i18n::plural_in(Locale::EnUs, i18n::PluralKey::ReviewNamedLive, lines as u64)
 }
 
 fn speaker_label_in(
@@ -837,17 +860,13 @@ fn action_rows_in(locale: Locale, meeting: &Meeting, people: &PeopleLookup) -> V
         .collect()
 }
 
-/// The line above a summary: visible text and accessible name. The model
-/// is the one the provider reported; without a report it is the one
-/// requested (marked so), or none at all (the provider's default). A run
-/// with custom instructions says so; the accessible name reads them.
 #[cfg(test)]
 pub fn enrichment_credit(
     enrichment: &Enrichment,
     provider: &str,
     dates: (&str, &str),
 ) -> (String, String) {
-    let (mut text, mut aria) = credit_text(
+    credit_text(
         Locale::EnUs,
         Key::ResultSummary,
         provider,
@@ -855,17 +874,7 @@ pub fn enrichment_credit(
         enrichment.requested_model.as_deref(),
         enrichment.model_reported,
         dates,
-    );
-    if let Some(instructions) = enrichment
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|i| !i.is_empty())
-    {
-        text.push_str(" · custom instructions");
-        aria.push_str(&format!(" Custom instructions: {instructions}"));
-    }
-    (text, aria)
+    )
 }
 
 /// The AI credit and its accessible name,
@@ -1486,6 +1495,39 @@ pub(crate) fn meeting_json_version_if_regular(
     broscribe_core::cleanup::FileVersion::from_file(&file).ok()
 }
 
+fn playback_cache_ahead(
+    lib: &Library,
+    id: &MeetingId,
+    audio: &AudioSource,
+    snapshot: Option<&QueueSnapshot>,
+) -> Option<usize> {
+    let AudioSource::Available { sha256, .. } = audio else {
+        return None;
+    };
+    let queue = snapshot?;
+    let job = ops::playback_cache_job_id(lib, id, sha256);
+    queue
+        .jobs
+        .iter()
+        .filter(|entry| lib.can_run_job(entry) && queue.is_waiting(entry))
+        .position(|entry| entry.id == job)
+}
+
+fn meeting_index_metadata(lib: &Library, id: &MeetingId) -> ([Option<MeetingId>; 2], Vec<String>) {
+    let index = Index::open_readonly(lib.root()).ok();
+    let neighbours = index
+        .as_ref()
+        .and_then(|index| index.meeting_neighbours(id).ok())
+        .unwrap_or_default();
+    let library_tags = index
+        .and_then(|index| index.meeting_tags().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(tag, _)| tag)
+        .collect();
+    (neighbours, library_tags)
+}
+
 fn load_meeting_data_inner(
     lib: &Library,
     id: &MeetingId,
@@ -1553,28 +1595,8 @@ fn load_meeting_data_inner(
     let processing_job = snapshot
         .as_ref()
         .and_then(|queue| header::meeting_job(queue, &meeting));
-    let cache_ahead = snapshot.as_ref().and_then(|queue| {
-        let AudioSource::Available { sha256, .. } = &audio else {
-            return None;
-        };
-        let job = ops::playback_cache_job_id(lib, id, sha256);
-        queue
-            .jobs
-            .iter()
-            .filter(|entry| lib.can_run_job(entry) && queue.is_waiting(entry))
-            .position(|entry| entry.id == job)
-    });
-    let index = Index::open_readonly(lib.root()).ok();
-    let neighbours = index
-        .as_ref()
-        .and_then(|index| index.meeting_neighbours(id).ok())
-        .unwrap_or_default();
-    let library_tags = index
-        .and_then(|index| index.meeting_tags().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(tag, _)| tag)
-        .collect();
+    let cache_ahead = playback_cache_ahead(lib, id, &audio, snapshot.as_ref());
+    let (neighbours, library_tags) = meeting_index_metadata(lib, id);
     let finished = meeting.processing.status == ProcessingStatus::Done;
     let playable = matches!(audio, AudioSource::Available { .. });
     let (speakers_without_evidence, speakers): (Vec<_>, Vec<_>) = speaker_rows(&meeting, &people)
@@ -1803,17 +1825,7 @@ fn probe_unchanged_meeting(
     if processing_job != prior.processing_job {
         return None;
     }
-    let cache_ahead = snapshot.as_ref().and_then(|q| {
-        let AudioSource::Available { sha256, .. } = &audio else {
-            return None;
-        };
-        let job = ops::playback_cache_job_id(lib, id, sha256);
-        q.jobs
-            .iter()
-            .filter(|entry| lib.can_run_job(entry) && q.is_waiting(entry))
-            .position(|entry| entry.id == job)
-    });
-    if cache_ahead != prior.cache_ahead {
+    if playback_cache_ahead(lib, id, &audio, snapshot.as_ref()) != prior.cache_ahead {
         return None;
     }
     // Cross-meeting recurring voice promotion/demotion can change this
@@ -1826,18 +1838,7 @@ fn probe_unchanged_meeting(
     if meeting_json_version_if_regular(&dir) != Some(prior.meeting_json_version) {
         return None;
     }
-    let index = Index::open_readonly(lib.root()).ok();
-    let neighbours = index
-        .as_ref()
-        .and_then(|index| index.meeting_neighbours(id).ok())
-        .unwrap_or_default();
-    let library_tags = index
-        .and_then(|index| index.meeting_tags().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(tag, _)| tag)
-        .collect();
-    Some((neighbours, library_tags))
+    Some(meeting_index_metadata(lib, id))
 }
 
 fn short_voice_settings(config: &Config) -> (f64, String, Option<Thresholds>) {
@@ -2271,7 +2272,7 @@ fn edit_tags(
     remove: &[String],
 ) -> Result<(Vec<String>, Option<history::FieldEdit>)> {
     ops::with_index(lib, |tx, index| {
-        history::Scope::Tags.record(lib, meeting_id, || {
+        history::Scope::Tags.record(tx, meeting_id, |tx| {
             ops::tag(tx, index, meeting_id, add, remove)
         })
     })
@@ -2285,7 +2286,7 @@ fn edit_start(
     start: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(ops::StartOutcome, Option<history::FieldEdit>)> {
     ops::with_index(lib, |tx, index| {
-        history::Scope::Start.record(lib, id, || {
+        history::Scope::Start.record(tx, id, |tx| {
             ops::set_meeting_start(tx, index, data_dir, id, &start.into())
         })
     })
@@ -2318,16 +2319,35 @@ pub fn rename_meeting(
     meeting_id: &MeetingId,
     title: &str,
 ) -> std::result::Result<Key, CliError> {
-    let out = cli.run_blocking_stdin(
-        &title_args(meeting_id),
+    run_rename(cli, meeting_id, title, false).map(|(key, _)| key)
+}
+
+fn run_rename(
+    cli: &crate::jobs::CliRunner,
+    meeting_id: &MeetingId,
+    title: &str,
+    history: bool,
+) -> std::result::Result<(Key, serde_json::Value), CliError> {
+    let mut args = title_args(meeting_id);
+    if history {
+        args.push("--history".into());
+    }
+    let mut out = cli.run_blocking_stdin(
+        &args,
         crate::jobs::ChildKind::Command,
         title.as_bytes().to_vec(),
     )?;
-    Ok(if out["session_id"].is_string() {
+    let key = if out["session_id"].is_string() {
         Key::MeetingEditTitleRecording
     } else {
         Key::MeetingEditTitleSaved
-    })
+    };
+    Ok((
+        key,
+        out.get_mut("history")
+            .map(serde_json::Value::take)
+            .unwrap_or_default(),
+    ))
 }
 
 pub use broscribe_core::ops::enqueue_playback_cache;
@@ -3287,7 +3307,6 @@ pub struct MeetingView {
     /// Bumped by every naming start and end; a picker's choice only counts
     /// while its session is current.
     naming_generation: u64,
-    /// The speaker row whose "Merge into…" list is open.
     selected_speaker: Option<SpeakerId>,
     show_speakers_without_evidence: bool,
     speaker_rows_bounds: ScrollHandle,
@@ -4443,6 +4462,15 @@ impl MeetingView {
                 };
                 let now = line(&data);
                 !playable || now.is_none() || self.data.as_ref().and_then(line) != now
+            } else if let Some(decision) = key
+                .strip_prefix("live-review-")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                let now = data
+                    .live_review
+                    .iter()
+                    .find(|item| item.decision == decision);
+                !playable || now.is_none() || self.live_review_item(decision) != now
             } else {
                 !playable
             };
@@ -4693,6 +4721,13 @@ impl MeetingView {
                 // Regrouped speakers don't change the words being edited. Save
                 // checks the speakers now shown.
                 edit.fence = current_fence.clone();
+            } else if let Some(split) = self
+                .line_edit
+                .as_mut()
+                .and_then(saved_transcript::LineEdit::split_mut)
+            {
+                split.next_speaker =
+                    ops::max_referenced_speaker_number(&data.meeting).checked_add(1);
             }
         } else {
             self.keep_line_draft(cx);
@@ -4774,6 +4809,7 @@ impl MeetingView {
             self.select_transcript_row(ix, window, cx);
         }
         if let Some(focus) = self.pending_library_match.take() {
+            self.set_tab(MeetingTab::Transcript, cx);
             self.reveal_library_match(focus, window, cx);
         }
         if let Some(command) = self.pending_library_command.take() {
@@ -5446,8 +5482,7 @@ impl MeetingView {
         self.playback.preparing_paused = false;
         self.playback.finished = false;
         self.player_owner = None;
-        self.tick = None;
-        self.ticking = false;
+        self.stop_tick();
     }
 
     /// Stops the speaker sample, if one is active.
@@ -5577,13 +5612,11 @@ impl MeetingView {
                 data.speakers
                     .iter()
                     .find(|row| {
-                        (!row.review_dismissed
+                        !row.review_dismissed
                             && row
                                 .proposal
                                 .as_ref()
-                                .is_some_and(|p| &p.person_id == person))
-                            || visible_conflict(&data.meeting, row.id)
-                                .is_some_and(|conflict| conflict.people().any(|id| id == person))
+                                .is_some_and(|p| &p.person_id == person)
                     })
                     .map(|row| ReferenceVoiceOrigin::Speaker(row.id))
             })
@@ -6666,8 +6699,24 @@ impl MeetingView {
             window,
             cx,
             move |lib, scope| {
-                scope.record(lib, &id, || {
-                    set_review_dismissed(lib, &id, speaker, &fence, revision.as_deref(), dismissed)
+                ops::with_index(lib, |tx, index| {
+                    scope.record(tx, &id, |tx| {
+                        let op = if dismissed {
+                            ReviewDismissal::Dismiss
+                        } else {
+                            ReviewDismissal::Restore
+                        };
+                        apply_review_dismissal(
+                            tx,
+                            index,
+                            &id,
+                            speaker,
+                            &fence,
+                            revision.as_deref(),
+                            op,
+                        )
+                        .map(|(_, outcome)| outcome)
+                    })
                 })
             },
             move |view, result, _, cx| match result {
@@ -6919,7 +6968,7 @@ impl MeetingView {
                     lib,
                     || shown.check(lib, &id, &action),
                     |tx, index| {
-                        scope.record(lib, &id, || {
+                        scope.record(tx, &id, |tx| {
                             ops::set_action_status(tx, index, &id, &action, status)
                         })
                     },
@@ -6978,12 +7027,16 @@ impl MeetingView {
             .collect()
     }
 
-    fn choose_tag(&mut self, suggestion: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.tag_input.read(cx).value();
-        let draft = value.rsplit_once(',').map_or_else(
+    fn complete_tag(value: &str, suggestion: &str) -> String {
+        value.rsplit_once(',').map_or_else(
             || suggestion.to_owned(),
             |(prefix, _)| format!("{prefix}, {suggestion}"),
-        );
+        )
+    }
+
+    fn choose_tag(&mut self, suggestion: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = Self::complete_tag(&self.tag_input.read(cx).value(), suggestion);
+        self.tag_choice = None;
         self.tag_input
             .update(cx, |input, cx| input.set_value(draft, window, cx));
         self.tag_input
@@ -6996,17 +7049,12 @@ impl MeetingView {
             return;
         }
         let value = self.tag_input.read(cx).value().to_string();
-        let mut tags = typed_tags(&value);
-        if let Some(suggestion) = self
+        let completed = self
             .tag_choice
             .take()
             .and_then(|index| self.tag_suggestions(cx).get(index).copied())
-        {
-            if !value.trim_end().ends_with(',') {
-                tags.pop();
-            }
-            tags.push(suggestion.to_owned());
-        }
+            .map(|suggestion| Self::complete_tag(&value, suggestion));
+        let mut tags = typed_tags(completed.as_deref().unwrap_or(&value));
         if let Some(data) = &self.data {
             use broscribe_core::schema::fold_tag;
             for tag in &mut tags {
@@ -7150,7 +7198,7 @@ impl MeetingView {
             Key::MeetingWaitTitle,
             window,
             cx,
-            move |lib, scope| scope.record(lib, &id, || Ok(rename_meeting(&cli, &id, &title))),
+            move |_, scope| Ok(scope.record_cli(run_rename(&cli, &id, &title, true))),
             move |view, result, window, cx| match result {
                 Ok(Ok(key)) => {
                     if view.rename.as_ref().is_some_and(|(current, _)| {
@@ -7641,7 +7689,7 @@ impl MeetingView {
     /// covers; the playback bar pauses meanwhile (one player owner).
     pub fn toggle_live_review_audio(&mut self, decision: u64, cx: &mut Context<Self>) {
         let key = live_review_key(decision);
-        if self.samples.is_playing(&key) {
+        if self.samples.is_playing(&key) || self.samples.is_pending(&key) {
             self.samples.stop(&self.state, cx);
             cx.notify();
             return;
@@ -7811,16 +7859,14 @@ impl MeetingView {
             window,
             cx,
             move |lib, scope| {
-                scope.record(lib, &id, || {
-                    Ok(attribute_line(
-                        lib,
-                        &cli,
-                        &id,
-                        &fingerprints,
-                        choice.as_ref().map(PersonChoice::person_ref),
-                        &fence,
-                    ))
-                })
+                let person = choice.as_ref().map(PersonChoice::person_ref);
+                Ok(scope.record_cli(run_attribution(
+                    lib,
+                    &cli,
+                    &id,
+                    person.is_none(),
+                    attribute_input(&fingerprints, person, &fence, true),
+                )))
             },
             move |view, result, window, cx| match result {
                 Ok(Ok(name)) => {
@@ -7862,20 +7908,6 @@ impl MeetingView {
             self.naming_generation += 1;
             cx.notify();
         }
-    }
-
-    #[cfg(test)]
-    pub fn credit_line(&self, cx: &App) -> Option<(String, String)> {
-        let result = self.data.as_ref()?.meeting.enrichment.as_ref()?;
-        let provider = self.state.read(cx).provider_name(&result.provider)?;
-        Some(enrichment_credit(
-            result,
-            provider,
-            (
-                &local_date_time_in(i18n::locale(cx), &result.created_at),
-                &spoken_date_time_in(i18n::locale(cx), &result.created_at),
-            ),
-        ))
     }
 
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8756,6 +8788,21 @@ mod tests {
         );
     }
 
+    fn open_meeting_window(
+        cx: &mut TestAppContext,
+        app: &Entity<AppState>,
+        s: &Synthetic,
+    ) -> WindowHandle<MeetingView> {
+        let id = s.meeting.clone();
+        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
+        let window = cx.add_window({
+            let app = app.clone();
+            move |window, cx| MeetingView::new(app, id, window, cx)
+        });
+        cx.run_until_parked();
+        window
+    }
+
     fn open_meeting(
         cx: &mut TestAppContext,
     ) -> (
@@ -8767,13 +8814,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) = fixtures::state(cx, dir.path());
-        let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
-        let window = cx.add_window({
-            let app = app.clone();
-            move |window, cx| MeetingView::new(app, id, window, cx)
-        });
-        cx.run_until_parked();
+        let window = open_meeting_window(cx, &app, &s);
         window
             .update(cx, |view, _, cx| view.set_tab(MeetingTab::Speakers, cx))
             .unwrap();
@@ -9220,7 +9261,8 @@ mod tests {
             lib.root().display(),
             m.id
         );
-        let mut stdin = json!({ "fingerprints": fingerprints, "fence": SpeakerFence::of(m) });
+        let mut stdin =
+            json!({ "fingerprints": fingerprints, "fence": SpeakerFence::of(m), "history": true });
         match person {
             Some(p) => stdin["person"] = p.into(),
             None => argv.push_str(" --clear"),
@@ -9600,13 +9642,9 @@ mod tests {
         }
     }
 
-    /// Round 14: stacked, the About card is the last item of the
-    /// transcript's virtual list, which draws only what is in view. Under a
-    /// long transcript Tab went from the selected row back to the top and
-    /// never reached the card; Shift+Tab from the top never reached it
-    /// either.
+    /// The stacked page header and tabs stay reachable above a long virtual transcript.
     #[gpui::test]
-    fn r14_stacked_meeting_tab_reaches_the_about_card_under_a_long_transcript(
+    fn r14_stacked_meeting_header_and_tabs_stay_reachable_with_a_long_transcript(
         cx: &mut TestAppContext,
     ) {
         use broscribe_core::config::ReadingSize;
@@ -9972,7 +10010,7 @@ mod tests {
     fn inline_line_name_undo_survives_language_changes(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::click as click_ui;
 
-        let (handle, _, lib, fixture, _dir) = open_edited(cx, merged);
+        let (handle, _, lib, fixture, dir) = open_edited(cx, merged);
         // A whole-speaker identification on this same row remains one step below the correction.
         let picker = start_line(&handle, cx, 0);
         click(&handle, cx, &picker, "me", &fixture.me);
@@ -9987,37 +10025,18 @@ mod tests {
             .unwrap();
         let id = fixture.meeting.clone();
         let meeting = lib.load_meeting(&id).unwrap();
-        let scope = history::Scope::Line {
-            fingerprints: line_fingerprints(&meeting, &[1, 4]).unwrap(),
-            fence: SpeakerFence::of(&meeting),
-        };
-        // Apply the fake CLI write inside the history snapshot.
-        handle
-            .update(cx, |view, window, cx| {
-                view.run_reversible_write(
-                    EditTarget::Line(vec![1, 4]),
-                    scope,
-                    MeetingEditKind::LineName,
-                    Key::MeetingWaitName,
-                    window,
-                    cx,
-                    move |lib, scope| {
-                        scope.record(lib, &fixture.meeting, || {
-                            apply_overlay(lib, &fixture, &[1, 4], Some(&fixture.ana));
-                            Ok(())
-                        })
-                    },
-                    |_, result, _, _| {
-                        result.unwrap();
-                        Notice::LineNamed {
-                            name: PersonLabel::Name("Ana Silva".into()),
-                            step: None,
-                        }
-                    },
-                );
-            })
-            .unwrap();
-        cx.run_until_parked();
+        let picker = start_line(&handle, cx, 0);
+        this_line(&handle, cx);
+        apply_overlay(&lib, &fixture, &[1, 4], Some(&fixture.ana));
+        let saved = lib.load_meeting(&id).unwrap();
+        reply(
+            dir.path(),
+            json!({
+                "person_id": fixture.ana,
+                "history": [meeting.utterance_people, saved.utterance_people]
+            }),
+        );
+        click(&handle, cx, &picker, "ana@example", &fixture.ana);
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
         for locale in [Locale::PtBr, Locale::FrFr] {
             visual.update(|_, cx| i18n::apply_locale(locale, cx));
@@ -10581,16 +10600,12 @@ mod tests {
             .unwrap();
     }
 
-    #[gpui::test]
-    fn speaker_sample_plays_its_range_and_hands_off_with_the_bar(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state(cx, dir.path());
-        lib.write(|tx| {
-            let mut m = tx.library().load_meeting(&s.meeting)?;
-            with_recording(&mut m, &s);
-            tx.save_meeting(&m)
-        })
-        .unwrap();
+    fn open_sample_meeting(
+        cx: &mut TestAppContext,
+        app: &Entity<AppState>,
+        lib: &Library,
+        s: &Synthetic,
+    ) -> WindowHandle<MeetingView> {
         std::fs::write(
             lib.meeting_dir(&s.meeting).unwrap().join("audio.m4a"),
             b"synthetic",
@@ -10601,13 +10616,20 @@ mod tests {
                 60.0,
             )))
         });
-        let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
-        let window = cx.add_window({
-            let app = app.clone();
-            move |window, cx| MeetingView::new(app, id, window, cx)
-        });
-        cx.run_until_parked();
+        open_meeting_window(cx, app, s)
+    }
+
+    #[gpui::test]
+    fn speaker_sample_plays_its_range_and_hands_off_with_the_bar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, s) = fixtures::state(cx, dir.path());
+        lib.write(|tx| {
+            let mut m = tx.library().load_meeting(&s.meeting)?;
+            with_recording(&mut m, &s);
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        let window = open_sample_meeting(cx, &app, &lib, &s);
         window
             .update(cx, |view, window, cx| {
                 view.set_tab(MeetingTab::Speakers, cx);
@@ -10712,23 +10734,7 @@ mod tests {
             with_recording(m, &s);
             m.segments.push(seg(10, 1, 20.0, "a second line"));
         });
-        std::fs::write(
-            lib.meeting_dir(&s.meeting).unwrap().join("audio.m4a"),
-            b"synthetic",
-        )
-        .unwrap();
-        app.update(cx, |st, _| {
-            st.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
-                60.0,
-            )))
-        });
-        let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
-        let window = cx.add_window({
-            let app = app.clone();
-            move |window, cx| MeetingView::new(app, id, window, cx)
-        });
-        cx.run_until_parked();
+        let window = open_sample_meeting(cx, &app, &lib, &s);
         let reload = |cx: &mut TestAppContext| {
             window
                 .update(cx, |view, window, cx| view.reload(window, cx))
@@ -10806,13 +10812,7 @@ mod tests {
         let mut player = broscribe_platform::fakes::FakeAudioPlayer::new(60.0);
         player.needs_cache = vec![original];
         app.update(cx, |st, _| st.set_player(Box::new(player)));
-        let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
-        let window = cx.add_window({
-            let app = app.clone();
-            move |window, cx| MeetingView::new(app, id, window, cx)
-        });
-        cx.run_until_parked();
+        let window = open_meeting_window(cx, &app, &s);
         (dir, app, lib, s, window)
     }
 
@@ -11167,13 +11167,7 @@ mod tests {
                 fail_probe: fail_probe.clone(),
             }))
         });
-        let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
-        let window = cx.add_window({
-            let app = app.clone();
-            move |window, cx| MeetingView::new(app, id, window, cx)
-        });
-        cx.run_until_parked();
+        let window = open_meeting_window(cx, &app, &s);
 
         // 1) Play at 10s, seek to 40s, then Cancel while still preparing:
         //    the old stream stops immediately and completing the probe starts nothing.
@@ -11420,15 +11414,7 @@ mod tests {
             tx.save_meeting(&m)
         })
         .unwrap();
-        app.update(cx, |st, cx| {
-            st.library_changed(
-                &crate::watch::Changes {
-                    index: true,
-                    ..Default::default()
-                },
-                cx,
-            )
-        });
+        changed(&app, cx, false);
         cx.run_until_parked();
         assert_eq!(closest_voices(&picker, cx), [s.jose.clone(), s.ana.clone()]);
         // Speakers tab "Name"; a speaker without a voice lists none.
@@ -12220,6 +12206,18 @@ mod tests {
             .collect();
         meeting.duration_s = 600.;
         lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        app.update(cx, |state, _| {
+            state.remember_meeting_place(
+                meeting.id.clone(),
+                crate::state::MeetingPlace {
+                    tab: MeetingTab::Notes,
+                    notes_draft: None,
+                    playback_s: 0.,
+                    transcript: Default::default(),
+                    overview: Default::default(),
+                },
+            );
+        });
         cx.update(crate::ui::theme::init);
         let window = cx.add_window(|window, cx| MeetingView::new(app, fixture.meeting, window, cx));
         window
@@ -12522,8 +12520,10 @@ mod tests {
         let argv = log(dir.path(), "args.log");
         let library_arg = format!("--library {} ", lib.root().display());
         let command = argv.trim().strip_prefix(&library_arg).unwrap();
-        assert_eq!(command, format!("--json title {} --stdin", s.meeting));
-        assert!(!command.contains("private"), "the title never reaches argv");
+        assert_eq!(
+            command,
+            format!("--json title {} --stdin --history", s.meeting)
+        );
         assert_eq!(
             log(dir.path(), "stdin.log").trim(),
             "Synthetic private title"
@@ -12729,7 +12729,7 @@ mod tests {
     ) {
         use crate::views::retention_fixtures::due_recording;
         use broscribe_core::live_identity::{LiveAction, LiveAttribution, LiveRange};
-        let (window, _app, lib, s, dir) = open_edited(cx, |m, s| {
+        let (window, app, lib, s, dir) = open_edited(cx, |m, s| {
             let seg = m.segments.iter().find(|seg| seg.id == 1).unwrap().clone();
             let mid = (seg.start + seg.end) / 2.0;
             m.live_attributions.push(LiveAttribution {
@@ -12760,6 +12760,31 @@ mod tests {
         let unrelated = MeetingId::random();
         let audio = [&s.meeting, &unrelated].map(|id| due_recording(&lib, id));
         let m = lib.load_meeting(&s.meeting).unwrap();
+        app.update(cx, |state, _| {
+            state.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.0,
+            )))
+        });
+        window
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                let key = live_review_key(7);
+                view.toggle_live_review_audio(7, cx);
+                assert!(view.samples.is_pending(&key));
+                view.toggle_live_review_audio(7, cx);
+                assert!(view.samples.active().is_none());
+                view.toggle_live_review_audio(7, cx);
+                let original = view.data().unwrap().clone();
+                let mut changed = original.clone();
+                changed.live_review[0].to_s += 1.;
+                view.apply_load(view.load_generation, Ok(changed), window, cx);
+                assert!(view.samples.active().is_none());
+                view.apply_load(view.load_generation, Ok(original), window, cx);
+            })
+            .unwrap();
         window
             .update(cx, |view, _, _| {
                 let data = view.data().unwrap();
@@ -12836,10 +12861,9 @@ mod tests {
             .update(cx, |view, window, cx| view.apply_live_review(7, window, cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(
-            calls(dir.path()),
-            [attribute_call(&lib, &m, Some(s.ana.as_str()), &[1])]
-        );
+        let (args, mut input) = attribute_call(&lib, &m, Some(s.ana.as_str()), &[1]);
+        input.as_object_mut().unwrap().remove("history");
+        assert_eq!(calls(dir.path()), [(args, input)]);
         window
             .update(cx, |view, _, cx| {
                 let notice = view.last_notice().unwrap();
@@ -12853,6 +12877,8 @@ mod tests {
         window
             .update(cx, |view, window, cx| {
                 assert_eq!(view.data().unwrap().live_review.len(), 1);
+                view.toggle_live_review_audio(7, cx);
+                assert!(view.samples.is_pending(&live_review_key(7)));
                 view.leave_live_review(7, window, cx)
             })
             .unwrap();
@@ -12860,6 +12886,7 @@ mod tests {
         window
             .update(cx, |view, _, _| {
                 assert!(view.data().unwrap().live_review.is_empty(), "settled");
+                assert!(view.samples.active().is_none());
                 assert_eq!(
                     view.last_notice(),
                     Some(&Notice::Done(Key::MeetingLiveLeft))
@@ -13604,20 +13631,7 @@ mod tests {
     #[gpui::test]
     fn voice_review_line_stops_when_dismissed_while_pending_or_playing(cx: &mut TestAppContext) {
         for pending in [true, false] {
-            let (view, visual, app, lib, fixture, dir) =
-                open_edited_rooted(cx, |meeting, fixture| {
-                    identity_conflict_meeting(meeting, fixture);
-                    meeting.speaker_groups.clear();
-                    meeting.speakers.truncate(1);
-                });
-            crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
-            app.update(visual, |app, _| {
-                app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
-                    60.,
-                )));
-            });
-            view.update_in(visual, |view, window, cx| view.reload(window, cx));
-            visual.run_until_parked();
+            let (view, visual, app, lib, fixture, dir) = open_voice_review_card(cx, |_, _| {});
 
             if pending {
                 let fence = SpeakerFence::of(&lib.load_meeting(&fixture.meeting).unwrap());
@@ -15351,15 +15365,6 @@ mod tests {
             })
             .unwrap();
         visual.simulate_keystrokes("shift-f10");
-        let commands = |visual: &mut gpui::VisualTestContext| {
-            visual
-                .update(crate::ui::a11y_tree::draw_and_read)
-                .nodes
-                .into_iter()
-                .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
-                .map(|node| node.name)
-                .collect::<Vec<_>>()
-        };
         let expected = [
             "Name speaker…",
             "Name this line only…",
@@ -15372,7 +15377,7 @@ mod tests {
             "Show only lines by Ana Silva",
             "Copy line",
         ];
-        assert_eq!(commands(&mut visual), expected);
+        assert_eq!(menu_commands(&mut visual), expected);
         visual.update(|window, cx| {
             use gpui::AsKeystroke as _;
             let keys = window.highest_precedence_binding_for_action(&Copy).unwrap();
@@ -15387,7 +15392,7 @@ mod tests {
         visual.simulate_keystrokes("escape");
         let row = meeting_control_bounds(&mut visual, "line-item-1").center();
         visual.simulate_mouse_down(row, gpui::MouseButton::Right, Default::default());
-        assert_eq!(commands(&mut visual), expected);
+        assert_eq!(menu_commands(&mut visual), expected);
         visual.simulate_keystrokes("escape");
         handle
             .update(&mut visual, |view, window, cx| {
@@ -15457,7 +15462,7 @@ mod tests {
             .unwrap();
     }
 
-    fn reference_audio(path: &Path, meeting: &mut Meeting, fixture: &Synthetic) {
+    pub(super) fn reference_audio(path: &Path, meeting: &mut Meeting, fixture: &Synthetic) {
         with_recording(meeting, fixture);
         let rec = meeting.recording.as_mut().unwrap();
         rec.handling = Handling::Reference;
@@ -15498,6 +15503,16 @@ mod tests {
             let input = view.text_edit_textarea();
             input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
         });
+    }
+
+    pub(super) fn menu_commands(visual: &mut gpui::VisualTestContext) -> Vec<String> {
+        visual
+            .update(crate::ui::a11y_tree::draw_and_read)
+            .nodes
+            .into_iter()
+            .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
+            .map(|node| node.name)
+            .collect()
     }
 
     pub(super) fn menu_item(
@@ -15971,21 +15986,12 @@ mod tests {
         });
         visual.simulate_keystrokes("escape");
         click_meeting_control(&mut visual, "meeting-more");
-        let menu = |visual: &mut gpui::VisualTestContext| {
-            visual
-                .update(crate::ui::a11y_tree::draw_and_read)
-                .nodes
-                .into_iter()
-                .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
-                .map(|node| node.name)
-                .collect::<Vec<_>>()
-        };
         let reveal = crate::i18n::reveal_recording_in(
             crate::i18n::Locale::EnUs,
             NativePlatform::host_platform(),
         );
         assert_eq!(
-            menu(&mut visual),
+            menu_commands(&mut visual),
             [
                 "Rename",
                 "Change date…",
@@ -16040,7 +16046,7 @@ mod tests {
         visual.run_until_parked();
         click_meeting_control(&mut visual, "meeting-more");
         assert_eq!(
-            menu(&mut visual).first().map(String::as_str),
+            menu_commands(&mut visual).first().map(String::as_str),
             Some("Export…")
         );
         visual.simulate_keystrokes("end enter");
@@ -16076,13 +16082,6 @@ mod tests {
         );
     }
 
-    /// Round 16 (focus part 6): the toolkit's menus were read as "menu"
-    /// with no name, their separator as a command with no name, and no
-    /// command said where it stood. The meeting's More menu is named for
-    /// its trigger, counts its commands from 0 and separates its groups
-    /// with a separator. The keys move as the design's menus do: End
-    /// reaches the last command; Escape, and Tab, close the menu and
-    /// return to the trigger.
     #[gpui::test]
     fn r18_meeting_more_explains_active_processing_with_playable_audio(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
@@ -16100,11 +16099,16 @@ mod tests {
                 let data = meeting.data.as_mut().unwrap();
                 assert!(matches!(data.audio, AudioSource::Available { .. }));
                 data.processing_job = Some(header::HeaderJob::Running);
+                meeting.edit_status.insert(
+                    EditTarget::Processing,
+                    Notice::Done(Key::MeetingReprocessQueued),
+                );
                 cx.notify();
             });
         });
         click_meeting_control(&mut visual, "meeting-more");
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(tree.all("meeting-transcription-write").len(), 1);
         let item = tree
             .nodes
             .iter()
@@ -16113,6 +16117,8 @@ mod tests {
         assert_eq!(item.description, "This meeting is being processed");
     }
 
+    /// Separators used to appear as unnamed commands. Count only commands and
+    /// check that closing the menu with the keyboard returns focus to More.
     #[gpui::test]
     fn r16_meeting_more_menu_is_named_counted_and_separated(cx: &mut TestAppContext) {
         let audio = tempfile::tempdir().unwrap();
@@ -16984,20 +16990,11 @@ mod tests {
         visual.run_until_parked();
 
         // Row menu exposes "Save audio clip…" when audio is available.
-        let menu_items = |visual: &mut gpui::VisualTestContext| {
-            visual
-                .update(crate::ui::a11y_tree::draw_and_read)
-                .nodes
-                .into_iter()
-                .filter(|node| node.role == "MenuItem" && !node.name.is_empty())
-                .map(|node| node.name)
-                .collect::<Vec<_>>()
-        };
         handle.update_in(visual, |view, window, cx| {
             view.set_tab(MeetingTab::Transcript, cx);
-            view.open_transcript_menu(1, true, window, cx);
+            view.open_transcript_menu(1, window, cx);
         });
-        assert!(menu_items(visual).contains(&"Save audio clip…".to_owned()));
+        assert!(menu_commands(visual).contains(&"Save audio clip…".to_owned()));
         visual.simulate_keystrokes("escape");
 
         // Open clip confirmation from line 1 (exact range 0:10–0:13, all-voices notice, named group).
@@ -17188,9 +17185,9 @@ mod tests {
         handle.update_in(visual, |view, window, cx| {
             let data = view.data.as_mut().unwrap();
             data.lines[0].start = -0.5;
-            view.open_transcript_menu(0, true, window, cx);
+            view.open_transcript_menu(0, window, cx);
         });
-        assert!(!menu_items(visual).contains(&"Save audio clip…".to_owned()));
+        assert!(!menu_commands(visual).contains(&"Save audio clip…".to_owned()));
         visual.simulate_keystrokes("escape");
         handle.update_in(visual, |view, window, cx| {
             view.set_line_clip(None, cx);
@@ -17252,9 +17249,9 @@ mod tests {
         // Row menu omits "Save audio clip…" when the recording is deleted.
         handle.update_in(visual, |view, window, cx| {
             view.data.as_mut().unwrap().audio = AudioSource::Deleted;
-            view.open_transcript_menu(1, true, window, cx);
+            view.open_transcript_menu(1, window, cx);
         });
-        assert!(!menu_items(visual).contains(&"Save audio clip…".to_owned()));
+        assert!(!menu_commands(visual).contains(&"Save audio clip…".to_owned()));
         visual.simulate_keystrokes("escape");
 
         // Dismiss closes the clip panel cleanly.
@@ -17267,9 +17264,6 @@ mod tests {
     fn save_audio_clip_cooperative_cancel_late_publish_and_single_inflight(
         cx: &mut TestAppContext,
     ) {
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
-
         let dir = tempfile::tempdir().unwrap();
         let audio_dir = tempfile::tempdir().unwrap();
         let source_audio = audio_dir.path().join("synthetic.m4a");
@@ -17355,7 +17349,7 @@ mod tests {
             m.segments[1].start = 10.0;
             m.segments[1].end = 13.5;
         });
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let app = cx.new(|cx| {
             let mut st = AppState::new(
                 crate::test_support::app_init(paths, Config::default(), lib.clone(), cli_path),
@@ -17370,19 +17364,28 @@ mod tests {
             cx.add_window_view(|window, cx| MeetingView::new(app.clone(), id.clone(), window, cx));
         visual.run_until_parked();
 
-        // 1. Pre-publication cooperative cancel + single in-flight save guard.
-        let cancel_dir = export_dir.path().join("cancel-only");
-        std::fs::create_dir_all(&cancel_dir).unwrap();
-        let cancel_target = cancel_dir.join("cancel-case.wav");
-        handle.update_in(visual, |view, window, cx| {
-            view.set_tab(MeetingTab::Transcript, cx);
+        fn start_clip(
+            view: &mut MeetingView,
+            path: PathBuf,
+            window: &mut Window,
+            cx: &mut Context<MeetingView>,
+        ) {
             view.open_line_clip(1, window, cx);
             let Some(saved_transcript::LineClipState::Confirm { target, .. }) =
                 view.line_clip.take()
             else {
                 panic!("expected Confirm");
             };
-            view.start_line_clip_save(target, cancel_target.clone(), cx);
+            view.start_line_clip_save(target, path, cx);
+        }
+
+        // 1. Pre-publication cooperative cancel + single in-flight save guard.
+        let cancel_dir = export_dir.path().join("cancel-only");
+        std::fs::create_dir_all(&cancel_dir).unwrap();
+        let cancel_target = cancel_dir.join("cancel-case.wav");
+        handle.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Transcript, cx);
+            start_clip(view, cancel_target.clone(), window, cx);
             // Trying to start a second clip while Saving is a no-op (single in-flight save).
             view.open_line_clip(0, window, cx);
             assert!(matches!(
@@ -17390,7 +17393,7 @@ mod tests {
                 Some(saved_transcript::LineClipState::Saving { .. })
             ));
             // Menu disables "Save audio clip…" while Saving.
-            view.open_transcript_menu(0, true, window, cx);
+            view.open_transcript_menu(0, window, cx);
         });
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         let save_item = tree
@@ -17444,6 +17447,7 @@ mod tests {
         ]
         .map(std::ffi::OsString::from)
         .to_vec();
+        let late_args = live_args.clone();
         let worker = std::thread::spawn(move || {
             live_cli.run_blocking_cooperative_stdin(&live_args, live_spec.as_bytes(), |pipe| {
                 live_attach.attach(pipe);
@@ -17472,18 +17476,6 @@ mod tests {
         let late_attach = late_cancel.clone();
         let late_live_target = export_dir.path().join("late-publish-live.wav");
         let late_spec = format!("{}\n", json!({"out": late_live_target.to_str().unwrap()}));
-        let late_args: Vec<std::ffi::OsString> = [
-            "meeting",
-            "clip",
-            id.as_str(),
-            "--from",
-            "10",
-            "--to",
-            "13.5",
-            "--spec-stdin",
-        ]
-        .map(std::ffi::OsString::from)
-        .to_vec();
         let late_worker = std::thread::spawn(move || {
             late_cli.run_blocking_cooperative_stdin(&late_args, late_spec.as_bytes(), |pipe| {
                 late_attach.attach(pipe);
@@ -17511,13 +17503,7 @@ mod tests {
         let _ = std::fs::remove_file(&published_file);
         let late_target = export_dir.path().join("late-publish.wav");
         handle.update_in(visual, |view, window, cx| {
-            view.open_line_clip(1, window, cx);
-            let Some(saved_transcript::LineClipState::Confirm { target, .. }) =
-                view.line_clip.take()
-            else {
-                panic!("expected Confirm");
-            };
-            view.start_line_clip_save(target, late_target, cx);
+            start_clip(view, late_target, window, cx);
         });
         while !published_file.is_file() {
             assert!(
@@ -17556,13 +17542,7 @@ mod tests {
         // 3. Collision after speaker filter hides target line reports error without restoring Confirm.
         let exists_target = export_dir.path().join("exists-case.wav");
         handle.update_in(visual, |view, window, cx| {
-            view.open_line_clip(1, window, cx);
-            let Some(saved_transcript::LineClipState::Confirm { target, .. }) =
-                view.line_clip.take()
-            else {
-                panic!("expected Confirm");
-            };
-            view.start_line_clip_save(target, exists_target, cx);
+            start_clip(view, exists_target, window, cx);
             let other = view
                 .data
                 .as_ref()
@@ -17593,13 +17573,7 @@ mod tests {
         // 4. Non-destination invalid_input (out-of-range) does NOT show MeetingClipOutside.
         let oor_target = export_dir.path().join("oor-case.wav");
         handle.update_in(visual, |view, window, cx| {
-            view.open_line_clip(1, window, cx);
-            let Some(saved_transcript::LineClipState::Confirm { target, .. }) =
-                view.line_clip.take()
-            else {
-                panic!("expected Confirm");
-            };
-            view.start_line_clip_save(target, oor_target, cx);
+            start_clip(view, oor_target, window, cx);
         });
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
@@ -17748,13 +17722,7 @@ mod tests {
             .unwrap();
         visual.update(crate::ui::a11y_tree::draw_and_read);
         focus_meeting_control(&mut visual, "sample-play-speaker-S1");
-        let keystroke = gpui::Keystroke::parse("space").unwrap();
-        visual.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        press_key(&mut visual, "space");
         visual.run_until_parked();
         assert_eq!(
             player_state(&app, &mut visual),
@@ -18183,6 +18151,27 @@ mod lane_tests {
     }
 
     #[gpui::test]
+    fn completing_a_repeated_tag_prefix_preserves_the_middle_tag(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) = fixture::open_edited(cx, |m, _| m.tags.clear());
+        handle
+            .update(cx, |view, window, cx| {
+                view.data.as_mut().unwrap().library_tags = vec!["alphabet".into()];
+                view.open_tag(window, cx);
+                view.tag_input.update(cx, |input, cx| {
+                    input.set_value("alpha, beta, alpha", window, cx)
+                });
+                view.tag_choice = Some(0);
+                view.submit_tag(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let tags = lib.load_meeting(&fixture.meeting).unwrap().tags;
+        for expected in ["alpha", "beta", "alphabet"] {
+            assert!(tags.iter().any(|tag| tag == expected), "{tags:?}");
+        }
+    }
+
+    #[gpui::test]
     fn tag_draft_and_per_control_feedback_survive_competing_and_refused_writes(
         cx: &mut TestAppContext,
     ) {
@@ -18286,16 +18275,12 @@ mod lane_tests {
             .unwrap();
 
         // The removed chip's successor receives keyboard focus.
-        let first = lib
+        let tags = lib
             .load_meeting(&synthetic.meeting)
             .unwrap()
-            .effective_tags()[0]
-            .clone();
-        let next = lib
-            .load_meeting(&synthetic.meeting)
-            .unwrap()
-            .effective_tags()[1]
-            .clone();
+            .effective_tags();
+        let first = tags[0].clone();
+        let next = tags[1].clone();
         window
             .update(&mut visual, |view, window, cx| {
                 view.tag_focus[&first].focus(window, cx);
@@ -18913,7 +18898,6 @@ mod lane_tests {
             m.started_at = base.started_at - chrono::TimeDelta::days(days_ago);
             m
         };
-        let a = base.clone();
         let b = make("Meeting B", 1);
         let c = make("Meeting C", 2);
         let d = make("Meeting D", 3);
@@ -19004,7 +18988,7 @@ mod lane_tests {
                 library.read(cx).selected_meeting(),
                 Some(&d.id),
                 "deleting C from [A, B, C, D] before Meetings loads must select neighbour D, not Now or A ({})",
-                a.id
+                base.id
             );
         });
     }
@@ -19308,6 +19292,47 @@ mod lane_tests {
     }
 
     #[gpui::test]
+    fn marker_focus_follows_the_same_duplicate_after_an_earlier_insertion(cx: &mut TestAppContext) {
+        use broscribe_core::schema::Bookmark;
+        use saved_transcript::Entry;
+        let mark = |at_s| Bookmark {
+            at_s,
+            label: Some("Note".into()),
+        };
+        let (handle, _, lib, f, _dir) = fixture::open_edited(cx, |meeting, _| {
+            meeting.bookmarks = vec![mark(30.), mark(30.)];
+        });
+        handle
+            .update(cx, |view, window, cx| {
+                let row = view
+                    .transcript_entries
+                    .iter()
+                    .position(|e| *e == Entry::Marker(1))
+                    .unwrap();
+                view.transcript_cursor = Some(row);
+                view.transcript_rows[row].focus(window, cx);
+            })
+            .unwrap();
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&f.meeting)?;
+            m.bookmarks.push(mark(10.));
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| view.reload(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, window, _| {
+                let row = view.transcript_cursor.unwrap();
+                assert_eq!(view.transcript_entries[row], Entry::Marker(2));
+                assert!(view.transcript_rows[row].is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn meeting_sections_markers_and_idle_position_restore_for_the_session(cx: &mut TestAppContext) {
         use broscribe_core::schema::{Bookmark, Note};
         let dir = tempfile::tempdir().unwrap();
@@ -19472,11 +19497,7 @@ mod lane_tests {
         let audio = audio_dir.path().join("audio.m4a");
         std::fs::write(&audio, b"synthetic").unwrap();
         let (_, app, _, _, _dir) = fixture::open_edited(cx, |meeting, synthetic| {
-            fixture::with_recording(meeting, synthetic);
-            let recording = meeting.recording.as_mut().unwrap();
-            recording.handling = broscribe_core::schema::Handling::Reference;
-            recording.path = audio;
-            recording.sha256 = broscribe_core::schema::sha256_hex(b"synthetic");
+            fixture::reference_audio(&audio, meeting, synthetic);
         });
         let (main, window) =
             fixture::meeting_test_shell(cx, app.clone(), gpui::size(px(1400.), px(800.)));
@@ -19816,6 +19837,13 @@ mod lane_tests {
         use broscribe_core::schema::Word;
         let (meeting, visual, _app, lib, synthetic, _dir) =
             fixture::open_edited_rooted(cx, |meeting, _| {
+                meeting.enrichment = Some(
+                    serde_json::from_value(json!({
+                        "provider": "synthetic", "created_at": "2026-11-15T00:00:00Z",
+                        "summary": "Follow up with {{S99}}."
+                    }))
+                    .unwrap(),
+                );
                 let words = ["Alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
                 let seg = &mut meeting.segments[0];
                 seg.start = 5.0;
@@ -19859,9 +19887,30 @@ mod lane_tests {
         visual.simulate_keystrokes("s");
         visual.run_until_parked();
         draw(visual);
-        assert!(meeting.read_with(visual, |view, _| {
-            view.line_edit.as_ref().is_some_and(|e| e.split().is_some())
-        }));
+        meeting.update_in(visual, |view, window, cx| {
+            let split = view.line_edit.as_mut().unwrap().split_mut().unwrap();
+            assert_eq!(split.next_speaker, Some(100));
+            let original = view.data().unwrap().clone();
+            let mut exhausted = original.clone();
+            std::sync::Arc::make_mut(&mut exhausted.meeting)
+                .enrichment
+                .as_mut()
+                .unwrap()
+                .summary = "{{S4294967295}}".into();
+            view.apply_load(view.load_generation, Ok(exhausted), window, cx);
+            assert_eq!(
+                view.line_edit
+                    .as_ref()
+                    .unwrap()
+                    .split()
+                    .unwrap()
+                    .next_speaker,
+                None
+            );
+            view.submit_transcript_split_edit(window, cx);
+            assert!(view.busy.is_none());
+            view.apply_load(view.load_generation, Ok(original), window, cx);
+        });
 
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
@@ -19883,39 +19932,21 @@ mod lane_tests {
         visual.simulate_keystrokes("s");
         visual.run_until_parked();
         draw(visual);
-        let default_ix = meeting.read_with(visual, |view, _| {
-            view.line_edit
-                .as_ref()
-                .unwrap()
-                .split()
-                .unwrap()
-                .split_index
-        });
-        assert_eq!(default_ix, 3);
+        let split_index = |visual: &VisualTestContext| {
+            meeting.read_with(visual, |view, _| {
+                view.line_edit
+                    .as_ref()
+                    .unwrap()
+                    .split()
+                    .unwrap()
+                    .split_index
+            })
+        };
+        assert_eq!(split_index(visual), 3);
         visual.simulate_keystrokes("right");
-        assert_eq!(
-            meeting.read_with(visual, |view, _| {
-                view.line_edit
-                    .as_ref()
-                    .unwrap()
-                    .split()
-                    .unwrap()
-                    .split_index
-            }),
-            4
-        );
+        assert_eq!(split_index(visual), 4);
         visual.simulate_keystrokes("left");
-        assert_eq!(
-            meeting.read_with(visual, |view, _| {
-                view.line_edit
-                    .as_ref()
-                    .unwrap()
-                    .split()
-                    .unwrap()
-                    .split_index
-            }),
-            3
-        );
+        assert_eq!(split_index(visual), 3);
 
         meeting.update_in(visual, |view, window, cx| {
             view.submit_transcript_split_edit(window, cx);
@@ -19931,6 +19962,7 @@ mod lane_tests {
             assert_eq!(lines[0].text, "Alpha bravo charlie");
             assert_eq!(lines[1].text, "delta echo foxtrot");
             assert_ne!(lines[0].speaker, lines[1].speaker);
+            assert_eq!(lines[1].speaker.unwrap().number(), 100);
             assert_eq!(view.focused_transcript_row(window), Some(1));
         });
         assert_eq!(
@@ -20236,7 +20268,6 @@ mod lane_tests {
         let embed_model = broscribe_core::config::Config::default()
             .profile
             .speaker_embedding;
-        let embed_model_setup = embed_model.clone();
         let (meeting, visual, app, lib, _synthetic, _dir) =
             fixture::open_edited_rooted(cx, |m, _| {
                 // Add an unnamed short speaker (2.0 s < default 10 s minimum)
@@ -20244,7 +20275,7 @@ mod lane_tests {
                 let mut sp = Speaker::new(sid(9), "system");
                 sp.talk_s = 2.0;
                 sp.assignment = Assignment::None;
-                sp.centroid = Some(Centroid::new(&embed_model_setup, &[0.0, 1.0, 0.0, 0.0], 1));
+                sp.centroid = Some(Centroid::new(&embed_model, &[0.0, 1.0, 0.0, 0.0], 1));
                 m.speakers.push(sp);
                 m.segments.push(Segment::new(
                     99,
@@ -20858,24 +20889,14 @@ mod lane_tests {
             assert_eq!(data.line_segment_indices(&[7]), Some(vec![0]));
         });
 
-        // Attempt to edit and save the second displayed line ("Bravo tail" -> "Charlie tail").
-        let mut opened_for_edit = false;
         meeting.update_in(visual, |view, window, cx| {
             view.open_transcript_text_edit(1, window, cx);
-            opened_for_edit = view.line_edit.is_some();
-            if opened_for_edit {
-                let textarea = view.text_edit_textarea();
-                textarea.update(cx, |state, cx| {
-                    state.set_value("Charlie tail", window, cx);
-                });
-                view.submit_transcript_text_edit(window, cx);
-            }
+            assert!(
+                view.line_edit.is_none(),
+                "duplicate-ID line must be refused when preparing a text edit"
+            );
         });
         visual.run_until_parked();
-        assert!(
-            !opened_for_edit,
-            "duplicate-ID line must be refused when preparing a text edit"
-        );
         let after_save = lib.load_meeting(&s.meeting).unwrap();
         assert_eq!(after_save.segments[0].text, "Alpha");
         assert_eq!(
@@ -20895,17 +20916,7 @@ mod lane_tests {
         });
         visual.run_until_parked();
         let after_restore = lib.load_meeting(&s.meeting).unwrap();
-        assert_eq!(after_restore.segments[0].text, "Alpha");
-        assert_eq!(
-            after_restore.segments[0].original_text.as_deref(),
-            Some("Original Alpha")
-        );
-        assert_eq!(after_restore.segments[1].text, "Bravo");
-        assert_eq!(
-            after_restore.segments[1].original_text.as_deref(),
-            Some("Original Bravo")
-        );
-        assert_eq!(after_restore.segments[2].text, "tail");
+        assert_eq!(after_restore.segments, after_save.segments);
 
         // Split and merge preparation also refuse the duplicate-ID line.
         meeting.update_in(visual, |view, window, cx| {
@@ -20930,13 +20941,7 @@ mod lane_tests {
             });
 
         // Open line 0 ("Alpha") while IDs are unique and type a draft.
-        meeting.update_in(visual, |view, window, cx| {
-            view.open_transcript_text_edit(0, window, cx);
-            let textarea = view.text_edit_textarea();
-            textarea.update(cx, |state, cx| {
-                state.set_value("Edited Alpha draft", window, cx);
-            });
-        });
+        fixture::type_in_line(&meeting, visual, 0, "Edited Alpha draft");
 
         // Introduce a duplicate segment ID 7 on disk before saving.
         lib.write(|tx| {
@@ -20993,13 +20998,7 @@ mod lane_tests {
         });
 
         // Open S1 ID 7 ("No") and type "Yes" (matching S2's text).
-        meeting.update_in(visual, |view, window, cx| {
-            view.open_transcript_text_edit(0, window, cx);
-            let textarea = view.text_edit_textarea();
-            textarea.update(cx, |state, cx| {
-                state.set_value("Yes", window, cx);
-            });
-        });
+        fixture::type_in_line(&meeting, visual, 0, "Yes");
 
         // Mutate S2's "Yes" segment to duplicate ID 7 on disk before saving.
         lib.write(|tx| {

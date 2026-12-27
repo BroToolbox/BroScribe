@@ -2,10 +2,8 @@
 //! query text and names arrive on stdin (the app's and the agent skill's
 //! path, so they never appear in argv).
 
-use std::ffi::OsString;
 use std::path::Path;
 
-use broscribe_cli::run_with_input;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
     Action, ActionStatus, Decision, Enrichment, Meeting, ProcessingStatus, Segment, Source,
@@ -13,6 +11,33 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Library, SpeakerId};
 use serde_json::Value;
+
+pub(super) fn memo_decision() -> Decision {
+    Decision {
+        id: enrichment_item_id("Ship the memo", 5.0),
+        text: "{{S2}} agreed to ship the memo".into(),
+        at_s: 5.0,
+        by_speaker: Some(SpeakerId::new(2).unwrap()),
+        by_name: None,
+    }
+}
+
+pub(super) fn memo_action() -> Action {
+    Action {
+        id: enrichment_item_id("Write the memo", 0.0),
+        text: "{{S1}} writes the memo".into(),
+        owner_speaker: Some(SpeakerId::new(1).unwrap()),
+        owner_name: None,
+        due: None,
+        at_s: 0.0,
+        status: ActionStatus::Open,
+        status_source: StatusSource::Llm,
+        status_updated_at: None,
+        original_owner: None,
+        due_user_set: false,
+        stale: false,
+    }
+}
 
 /// One `done`, indexed, enriched meeting with two synthetic lines, one
 /// action item and one decision.
@@ -68,27 +93,8 @@ fn seed(lib_dir: &Path) {
         topics: vec!["pricing".into()],
         keywords: Vec::new(),
         tags: Vec::new(),
-        decisions: vec![Decision {
-            id: enrichment_item_id("Ship the memo", 5.0),
-            text: "{{S2}} agreed to ship the memo".into(),
-            at_s: 5.0,
-            by_speaker: Some(SpeakerId::new(2).unwrap()),
-            by_name: None,
-        }],
-        actions: vec![Action {
-            id: enrichment_item_id("Write the memo", 0.0),
-            text: "{{S1}} writes the memo".into(),
-            owner_speaker: Some(SpeakerId::new(1).unwrap()),
-            owner_name: None,
-            due: None,
-            at_s: 0.0,
-            status: ActionStatus::Open,
-            status_source: StatusSource::Llm,
-            status_updated_at: None,
-            original_owner: None,
-            due_user_set: false,
-            stale: false,
-        }],
+        decisions: vec![memo_decision()],
+        actions: vec![memo_action()],
     });
     m.processing.status = ProcessingStatus::Done;
     lib.write(|tx| {
@@ -104,25 +110,9 @@ fn search(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
 }
 
 fn command(tmp: &Path, name: &str, args: &[&str], stdin: &str) -> (bool, Value) {
-    let mut argv: Vec<OsString> = vec![
-        "broscribe".into(),
-        "--json".into(),
-        "--library".into(),
-        tmp.join("lib").into_os_string(),
-        name.into(),
-    ];
-    argv.extend(args.iter().map(OsString::from));
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run_with_input(
-        argv,
-        &broscribe_cli::Deps::fake(tmp),
-        Some(stdin.to_owned()),
-        &mut out,
-        &mut err,
-    );
-    let text = String::from_utf8(out).unwrap();
-    let value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    (code == 0, value)
+    let mut command = vec![name];
+    command.extend_from_slice(args);
+    super::templates_stdin::run(tmp, &command, stdin)
 }
 
 #[test]
@@ -154,6 +144,29 @@ fn search_reads_query_and_person_from_stdin() {
     assert!(!ok);
     let (ok, _) = search(tmp.path(), &["--query-stdin", "--person", "x"], "{}");
     assert!(!ok);
+}
+
+#[test]
+fn query_filters_can_come_from_either_source_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed(&tmp.path().join("lib"));
+    for name in ["search", "meetings"] {
+        for (flag, stdin) in [
+            ("--tag", r#"{"tag":"other"}"#),
+            ("--topic", r#"{"topic":"other"}"#),
+        ] {
+            let (ok, v) = command(tmp.path(), name, &["--query-stdin", flag, "pricing"], stdin);
+            assert!(!ok, "{name} {flag}");
+            assert_eq!(v["error"]["code"], "invalid_input", "{v}");
+        }
+        let (ok, v) = command(
+            tmp.path(),
+            name,
+            &["--query-stdin", "--tag", "test"],
+            r#"{"topic":"pricing"}"#,
+        );
+        assert!(ok, "{v}");
+    }
 }
 
 #[test]

@@ -96,13 +96,8 @@ pub fn finite_vector(v: &[f32]) -> bool {
     !v.is_empty() && v.iter().all(|x| x.is_finite())
 }
 
-/// A stored vector (`vector_b64` holding `dim` values, as
-/// [`crate::schema::decode_vector`] reads it) for identity use: `Some` when
-/// it decodes to a usable vector ([`finite_vector`]); `None` when its data
-/// is well-formed but unusable (empty, or a NaN or infinity, which the
-/// decoder refuses), so it is skipped like an absent vector and can never
-/// rank, merge or enroll; an error when the data itself is malformed
-/// (invalid base64 or another size), as before.
+/// Decode a stored embedding for identity use. Empty or non-finite vectors
+/// return `Ok(None)`. Invalid base64 or a size mismatch returns an error.
 pub fn usable_vector(vector_b64: &str, dim: usize) -> crate::Result<Option<Vec<f32>>> {
     match crate::schema::decode_vector(vector_b64, dim) {
         Ok(v) => Ok(Some(v).filter(|v| finite_vector(v))),

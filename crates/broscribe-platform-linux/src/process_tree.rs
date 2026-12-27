@@ -118,12 +118,11 @@ pub(crate) fn is_own_process(
     self_pid: u32,
     info: impl Fn(u32) -> Option<ProcessInfo>,
 ) -> bool {
-    let own = |pid: u32, process: &ProcessInfo| {
-        pid == self_pid
-            || process
-                .binary
-                .as_deref()
-                .is_some_and(|b| OWN_BINARIES.contains(&b))
+    let own_binary = |process: &ProcessInfo| {
+        process
+            .binary
+            .as_deref()
+            .is_some_and(|b| OWN_BINARIES.contains(&b))
     };
     if pid == self_pid {
         return true;
@@ -131,13 +130,13 @@ pub(crate) fn is_own_process(
     let Some(process) = info(pid) else {
         return false;
     };
-    own(pid, &process)
+    own_binary(&process)
         || (process
             .binary
             .as_deref()
             .is_some_and(|b| PLAYERS.contains(&b))
             && (process.parent == self_pid
-                || info(process.parent).is_some_and(|parent| own(process.parent, &parent))))
+                || info(process.parent).as_ref().is_some_and(own_binary)))
 }
 
 #[cfg(test)]

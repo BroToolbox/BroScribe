@@ -898,7 +898,7 @@ fn finish_callback(url: &str) {
         query["redirect_uri"],
         build_query(&[("state", &query["state"]), ("code", "synthetic-code")])
     );
-    Http::new().get(&callback, None, &[], &[], None).unwrap();
+    Http::new().get(&callback, None, &[], None).unwrap();
 }
 
 #[test]
@@ -1109,24 +1109,28 @@ impl SecretStore for FailingSetStore {
     }
 }
 
-#[test]
-fn secret_store_failure_after_write_recovers_without_overwriting_a_working_secret() {
-    let h = Accounts::new();
-    let a = h.add("a");
-    let before = h.secrets.secrets.lock().unwrap().clone();
+fn failing_set_facade(h: &Accounts) -> Integrations {
     let store = Arc::new(FailingSetStore {
         inner: h.secrets.clone(),
         fail_after_write: AtomicBool::new(true),
         registry: account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json"),
     });
-    let service = facade(
+    facade(
         h.tmp.path(),
         IntegrationId::MicrosoftGraph,
         &h.server,
         store,
         Arc::new(CallbackBrowser::default()),
         Arc::new(|_| {}),
-    );
+    )
+}
+
+#[test]
+fn secret_store_failure_after_write_recovers_without_overwriting_a_working_secret() {
+    let h = Accounts::new();
+    let a = h.add("a");
+    let before = h.secrets.secrets.lock().unwrap().clone();
+    let service = failing_set_facade(&h);
     assert!(
         service
             .reconnect_account(&a.account, a.generation, &LoginAttemptId::generate())
@@ -1338,19 +1342,7 @@ fn http_redirects_cannot_forward_account_bearer_to_another_origin() {
 #[test]
 fn first_account_secret_failure_recovers_without_an_orphan_account_or_secret() {
     let h = Accounts::new();
-    let store = Arc::new(FailingSetStore {
-        inner: h.secrets.clone(),
-        fail_after_write: AtomicBool::new(true),
-        registry: account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json"),
-    });
-    let service = facade(
-        h.tmp.path(),
-        IntegrationId::MicrosoftGraph,
-        &h.server,
-        store,
-        Arc::new(CallbackBrowser::default()),
-        Arc::new(|_| {}),
-    );
+    let service = failing_set_facade(&h);
     assert!(
         service
             .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
@@ -1832,9 +1824,7 @@ fn deleted_microsoft_calendar_404_drops_stale_events_keeps_selection_and_heals()
             &LoginAttemptId::generate(),
         )
         .unwrap();
-    let shared = CalendarTarget::RecipientShared {
-        calendar_id: "shared-copy".into(),
-    };
+    let shared = shared();
     let a = h.select(&a, &[own(), shared.clone()]);
     let initial = h.sync(&a.account);
     assert_eq!(initial.outcome, AccountSyncOutcome::Available);

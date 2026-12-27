@@ -81,6 +81,13 @@ def write_zip_entry(archive, entry, data, mode=None):
     archive.writestr(entry, data)
 
 
+def write_app_files(archive: zipfile.ZipFile, app: Path) -> None:
+    for path in sorted(app.rglob("*")):
+        if path.is_file():
+            write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
+                            path.read_bytes())
+
+
 def quiet(function, *args, **kwargs):
     with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
         code = function(*args, **kwargs)
@@ -190,10 +197,7 @@ class ProvenanceTests(unittest.TestCase):
     def artifact(self, app: Path) -> Path:
         artifact = self.dist / "BroScribe-0.2.0-12-macos-arm64.zip"
         with zipfile.ZipFile(artifact, "w") as archive:
-            for path in sorted(app.rglob("*")):
-                if path.is_file():
-                    write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
-                                    path.read_bytes())
+            write_app_files(archive, app)
         return artifact
 
     def provenance(self, app, artifact, status="Accepted"):
@@ -215,6 +219,16 @@ class ProvenanceTests(unittest.TestCase):
                                         str(self.dist / "BroScribe-0.2.0-12-macos-arm64.provenance.json"),
                                         "--require-complete-licences"])
         self.assertEqual(code, 0, err)
+
+    def test_zip_provenance_requires_objects(self):
+        artifact = self.artifact(make_bundle(self.root))
+        provenance = artifact.with_suffix(".provenance.json")
+        for record in ([], {"artifact": None}, {"artifact": []}):
+            with self.subTest(record=record):
+                provenance.write_text(json.dumps(record))
+                code, err = quiet(verify.main, [str(artifact), "--provenance", str(provenance)])
+                self.assertEqual(code, 2)
+                self.assertIn("not a JSON object", err)
 
     def test_refuses_rejected_dirty_incomplete_or_non_increasing_builds(self):
         app = make_bundle(self.root)
@@ -359,10 +373,7 @@ class VerifierTests(unittest.TestCase):
         app = make_bundle(self.root)
         artifact = self.root / "BroScribe.zip"
         with zipfile.ZipFile(artifact, "w") as archive:
-            for path in sorted(app.rglob("*")):
-                if path.is_file():
-                    write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
-                                    path.read_bytes())
+            write_app_files(archive, app)
         code, err = quiet(verify.main, [str(artifact)])
         self.assertEqual(code, 1)
         self.assertIn("no BroScribe.zip.sha256", err)
@@ -418,10 +429,7 @@ class VerifierTests(unittest.TestCase):
         artifact = self.root / "layout.zip"
         with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
             write_zip_entry(archive, "BroScribe.app/", b"")
-            for path in sorted(app.rglob("*")):
-                if path.is_file():
-                    write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
-                                    path.read_bytes())
+            write_app_files(archive, app)
             for info, data in extra:
                 write_zip_entry(archive, info, data)
         with zipfile.ZipFile(artifact) as archive:
@@ -549,10 +557,7 @@ class VerifierTests(unittest.TestCase):
         artifact = self.root / "BroScribe-strict.zip"
         with zipfile.ZipFile(artifact, "w") as archive:
             write_zip_entry(archive, "BroScribe.app/", b"")
-            for path in sorted(app.rglob("*")):
-                if path.is_file():
-                    write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
-                                    path.read_bytes())
+            write_app_files(archive, app)
             write_zip_entry(archive, "BroScribe.app/Contents/Resources/stray.txt", b"stray")
         digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
         artifact.with_name(artifact.name + ".sha256").write_text(f"{digest}  {artifact.name}\n")

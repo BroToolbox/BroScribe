@@ -114,7 +114,11 @@ impl SwitchPhaseGate {
     }
 
     fn check_pre_commit(&self) -> std::result::Result<(), SwitchError> {
-        match self.0.load(Ordering::Acquire) {
+        Self::check_phase(self.0.load(Ordering::Acquire))
+    }
+
+    fn check_phase(phase: u8) -> std::result::Result<(), SwitchError> {
+        match phase {
             PHASE_CANCELLED => Err(SwitchError::cancelled(Error::Service {
                 code: "cancelled",
                 message: "library switch cancelled".into(),
@@ -134,14 +138,8 @@ impl SwitchPhaseGate {
             Ordering::Acquire,
         ) {
             Ok(_) => Ok(()),
-            Err(PHASE_CANCELLED) => Err(SwitchError::cancelled(Error::Service {
-                code: "cancelled",
-                message: "library switch cancelled".into(),
-            })),
-            Err(PHASE_WITHDRAWN) => Err(SwitchError::withdrawn(Error::LibraryBusy(
-                "library switch paused while local work finishes".into(),
-            ))),
-            Err(_) => Ok(()),
+            // Settings may have claimed COMMITTING in its readiness callback.
+            Err(phase) => Self::check_phase(phase),
         }
     }
 }
@@ -403,18 +401,8 @@ pub fn switch_library(
                     std::thread::sleep(POLL.min(remaining()));
                     continue;
                 }
-                Err(CallError::NotSent(e))
-                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-                {
+                Err(err) if is_retryable_call_timeout(&err) => {
                     // Dropping the connection releases any connection-bound lease.
-                    drop(held);
-                    if remaining().is_zero() {
-                        return Err(SwitchError::retryable_busy(wait_error()));
-                    }
-                    std::thread::sleep(POLL.min(remaining()));
-                    continue;
-                }
-                Err(CallError::Uncertain { .. }) => {
                     drop(held);
                     if remaining().is_zero() {
                         return Err(SwitchError::retryable_busy(wait_error()));
@@ -671,7 +659,7 @@ fn is_retryable_call_timeout(err: &CallError) -> bool {
         err,
         CallError::NotSent(io)
             if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
-    ) || matches!(err, CallError::Uncertain { .. })
+    )
 }
 
 fn connect_daemon(data_dir: &Path, timeout: Duration) -> Result<Option<Client>> {
@@ -680,9 +668,6 @@ fn connect_daemon(data_dir: &Path, timeout: Duration) -> Result<Option<Client>> 
 }
 
 fn optional_status(data_dir: &Path, timeout: Duration) -> Result<Option<Value>> {
-    if timeout.is_zero() {
-        return Ok(None);
-    }
     let Some(mut client) = connect_daemon(data_dir, timeout)? else {
         return Ok(None);
     };
@@ -1022,8 +1007,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn running_agent_acquires_restarts_and_verifies_new_root() {
+    fn switch_fixture() -> (tempfile::TempDir, PathBuf, Library, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1035,6 +1019,41 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        (dir, data, old, new_dir)
+    }
+
+    fn switch_to(
+        data_dir: &Path,
+        old_library: &Path,
+        target: &Path,
+        autostart: &dyn Autostart,
+        agent_instance: &dyn AgentInstanceProbe,
+        process: &dyn ProcessProbe,
+    ) -> std::result::Result<SwitchOutcome, SwitchError> {
+        switch_library(
+            SwitchRequest {
+                data_dir,
+                old_library,
+                expected_saved_library: Some(old_library),
+                target,
+                timeout: Duration::from_secs(15),
+                coordinate_app: None,
+                phase_gate: None,
+                confirm_ready_before_commit: None,
+            },
+            SwitchDeps {
+                autostart,
+                agent_instance,
+                process,
+            },
+            &mut || Ok(()),
+            &mut |p| Library::open(p),
+        )
+    }
+
+    #[test]
+    fn running_agent_acquires_restarts_and_verifies_new_root() {
+        let (_dir, data, old, new_dir) = switch_fixture();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_old = Arc::new(AtomicBool::new(true));
@@ -1078,26 +1097,8 @@ mod tests {
             alive: Arc::clone(&alive_old),
         };
 
-        let outcome = switch_library(
-            SwitchRequest {
-                data_dir: &data,
-                old_library: old.root(),
-                expected_saved_library: Some(old.root()),
-                target: &new_dir,
-                timeout: Duration::from_secs(15),
-                coordinate_app: None,
-                phase_gate: None,
-                confirm_ready_before_commit: None,
-            },
-            SwitchDeps {
-                autostart: &autostart,
-                agent_instance: &instance,
-                process: &process,
-            },
-            &mut || Ok(()),
-            &mut |p| Library::open(p),
-        )
-        .unwrap();
+        let outcome =
+            switch_to(&data, old.root(), &new_dir, &autostart, &instance, &process).unwrap();
 
         let expected_saved = plain_verbatim(&new_dir.canonicalize().unwrap());
         assert!(outcome.agent_switched);
@@ -1119,17 +1120,7 @@ mod tests {
 
     #[test]
     fn partial_failure_reports_config_saved_when_agent_does_not_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let old = Library::open(dir.path().join("lib-a")).unwrap();
-        let new_dir = dir.path().join("lib-b");
-        std::fs::create_dir_all(&new_dir).unwrap();
-        Config::update(&data, |c| {
-            c.library = Some(old.root().to_path_buf());
-            Ok(())
-        })
-        .unwrap();
+        let (_dir, data, old, new_dir) = switch_fixture();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let alive_old = Arc::new(AtomicBool::new(true));
@@ -1151,26 +1142,8 @@ mod tests {
             alive: Arc::clone(&alive_old),
         };
 
-        let err = switch_library(
-            SwitchRequest {
-                data_dir: &data,
-                old_library: old.root(),
-                expected_saved_library: Some(old.root()),
-                target: &new_dir,
-                timeout: Duration::from_secs(15),
-                coordinate_app: None,
-                phase_gate: None,
-                confirm_ready_before_commit: None,
-            },
-            SwitchDeps {
-                autostart: &autostart,
-                agent_instance: &instance,
-                process: &process,
-            },
-            &mut || Ok(()),
-            &mut |p| Library::open(p),
-        )
-        .unwrap_err();
+        let err =
+            switch_to(&data, old.root(), &new_dir, &autostart, &instance, &process).unwrap_err();
 
         assert!(err.config_saved);
         assert_eq!(err.kind, SwitchErrorKind::PartialAfterCommit);
@@ -1186,17 +1159,7 @@ mod tests {
         use super::test_support::spawn_fake_switch_agent_with_busy;
         use std::sync::atomic::AtomicUsize;
 
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let old = Library::open(dir.path().join("lib-a")).unwrap();
-        let new_dir = dir.path().join("lib-b");
-        std::fs::create_dir_all(&new_dir).unwrap();
-        Config::update(&data, |c| {
-            c.library = Some(old.root().to_path_buf());
-            Ok(())
-        })
-        .unwrap();
+        let (_dir, data, old, new_dir) = switch_fixture();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -1280,42 +1243,14 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn dir_sync_error_after_config_rename_reports_partial_after_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let old = Library::open(dir.path().join("lib-a")).unwrap();
-        let new_dir = dir.path().join("lib-b");
-        std::fs::create_dir_all(&new_dir).unwrap();
-        Config::update(&data, |c| {
-            c.library = Some(old.root().to_path_buf());
-            Ok(())
-        })
-        .unwrap();
+        let (_dir, data, old, new_dir) = switch_fixture();
 
         let autostart = FakeAutostart::default();
         let instance = FakeAgentInstanceProbe::default();
         let process = FakeProcessProbe::new(1);
         broscribe_core::fsutil::fail_next_dir_sync_for(Some(broscribe_core::config::CONFIG_FILE));
-        let err = switch_library(
-            SwitchRequest {
-                data_dir: &data,
-                old_library: old.root(),
-                expected_saved_library: Some(old.root()),
-                target: &new_dir,
-                timeout: Duration::from_secs(15),
-                coordinate_app: None,
-                phase_gate: None,
-                confirm_ready_before_commit: None,
-            },
-            SwitchDeps {
-                autostart: &autostart,
-                agent_instance: &instance,
-                process: &process,
-            },
-            &mut || Ok(()),
-            &mut |p| Library::open(p),
-        )
-        .unwrap_err();
+        let err =
+            switch_to(&data, old.root(), &new_dir, &autostart, &instance, &process).unwrap_err();
 
         assert!(err.config_saved);
         assert_eq!(err.kind, SwitchErrorKind::PartialAfterCommit);
@@ -1330,17 +1265,7 @@ mod tests {
         use super::test_support::spawn_fake_switch_agent_with_busy;
         use std::sync::atomic::AtomicUsize;
 
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let old = Library::open(dir.path().join("lib-a")).unwrap();
-        let new_dir = dir.path().join("lib-b");
-        std::fs::create_dir_all(&new_dir).unwrap();
-        Config::update(&data, |c| {
-            c.library = Some(old.root().to_path_buf());
-            Ok(())
-        })
-        .unwrap();
+        let (dir, data, old, new_dir) = switch_fixture();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -1451,17 +1376,7 @@ mod tests {
     fn budget_expiry_while_waiting_for_config_lock_aborts_before_commit() {
         use broscribe_core::config::CONFIG_LOCK_FILE;
 
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let old = Library::open(dir.path().join("lib-a")).unwrap();
-        let new_dir = dir.path().join("lib-b");
-        std::fs::create_dir_all(&new_dir).unwrap();
-        Config::update(&data, |c| {
-            c.library = Some(old.root().to_path_buf());
-            Ok(())
-        })
-        .unwrap();
+        let (_dir, data, old, new_dir) = switch_fixture();
 
         let config_lock = std::fs::OpenOptions::new()
             .write(true)

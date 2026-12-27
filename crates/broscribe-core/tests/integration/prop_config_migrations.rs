@@ -24,9 +24,9 @@ use broscribe_core::{
         AppConfig, AppLanguage, AppearanceConfig, AudioCheckChoice, AudioConfig,
         AudioSetupOverride, AutoEnrich, CONFIG_STALE, Config, DetectConfig, EnrichmentConfig,
         ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, McpToolsConfig,
-        McpToolsPreset, Profile, ProviderConfig, ReadingSize, Retention, SetupProgress,
-        SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
-        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings, valid_preferred_language_tag,
+        McpToolsPreset, ProviderConfig, ReadingSize, Retention, SetupProgress, SpeakerGrouping,
+        SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset, TemplatesConfig, ThemeChoice,
+        Thresholds, valid_preferred_language_tag,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -204,7 +204,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             cfg.consent_reminder = consent_reminder;
             cfg.import_handling = import_handling;
             cfg.hotwords = hotwords;
-            cfg.profile = Profile::default();
             cfg.identity = BTreeMap::from([("custom-embedder-v1".into(), custom_thresholds)]);
             cfg.identity_checks = IdentityCheckConfig { similarity_floor };
             cfg.setup = SetupProgress {
@@ -248,7 +247,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
                 output_uid: "out-1".into(),
                 setup: "headset".into(),
             }];
-            cfg.integration = toml::Table::new();
             cfg.audio_checks = vec![AudioCheckChoice {
                 input_uid: "mic-1".into(),
                 output_uid: "out-1".into(),
@@ -280,7 +278,6 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             cfg.export = ExportConfig {
                 last_dir: Some(PathBuf::from("/synthetic/export")),
             };
-            cfg.updates = UpdateSettings::default();
             cfg.set_review_min_speech_s(review_min_speech_s).unwrap();
             let model = "nemo-titanet-large";
             let grouping = match grouping_preset {
@@ -507,60 +504,53 @@ proptest! {
 
 #[test]
 fn prop_profile_move_and_copy_migration_invariants() {
-    for copy_after_move in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let claims = tmp.path().join("claims");
-        let dir_a = tmp.path().join("profile-a");
-        let dir_b = tmp.path().join("profile-b");
-        let dir_c = tmp.path().join("profile-c");
-        let base_storage = tmp.path().join("storage");
+    let tmp = tempfile::tempdir().unwrap();
+    let claims = tmp.path().join("claims");
+    let dir_a = tmp.path().join("profile-a");
+    let dir_b = tmp.path().join("profile-b");
+    let dir_c = tmp.path().join("profile-c");
+    let base_storage = tmp.path().join("storage");
 
-        // Fresh profile gets a 32-hex ID.
-        let id_a = {
-            let lease =
-                ModeLease::acquire_with_claims(&dir_a, ModeLease::DEFAULT_WAIT, Some(&claims))
-                    .unwrap();
-            let id = profile_id(lease.data_dir())
-                .unwrap()
-                .expect("fresh profile id");
-            assert_eq!(id.len(), 32);
-            assert_eq!(
-                profile_storage(lease.data_dir(), &base_storage),
-                base_storage.clone()
-            );
-            id
-        };
+    // Fresh profile gets a 32-hex ID.
+    let id_a = {
+        let lease =
+            ModeLease::acquire_with_claims(&dir_a, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
+        let id = profile_id(lease.data_dir())
+            .unwrap()
+            .expect("fresh profile id");
+        assert_eq!(id.len(), 32);
+        assert_eq!(
+            profile_storage(lease.data_dir(), &base_storage),
+            base_storage.clone()
+        );
+        id
+    };
 
-        // Move profile-a to profile-b (original gone): keeps the same ID and storage namespace!
-        std::fs::rename(&dir_a, &dir_b).unwrap();
-        let id_b = {
-            let lease =
-                ModeLease::acquire_with_claims(&dir_b, ModeLease::DEFAULT_WAIT, Some(&claims))
-                    .unwrap();
-            profile_id(lease.data_dir())
-                .unwrap()
-                .expect("moved profile id")
-        };
-        assert_eq!(&id_b, &id_a, "moved profile must preserve its ID");
+    // Move profile-a to profile-b (original gone): keeps the same ID and storage namespace!
+    std::fs::rename(&dir_a, &dir_b).unwrap();
+    let id_b = {
+        let lease =
+            ModeLease::acquire_with_claims(&dir_b, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
+        profile_id(lease.data_dir())
+            .unwrap()
+            .expect("moved profile id")
+    };
+    assert_eq!(&id_b, &id_a, "moved profile must preserve its ID");
 
-        if copy_after_move {
-            // Copy profile-b to profile-c while profile-b still exists: copy gets a fresh isolated ID.
-            std::fs::create_dir_all(&dir_c).unwrap();
-            std::fs::copy(dir_b.join(PROFILE_MARKER), dir_c.join(PROFILE_MARKER)).unwrap();
-            let lease_c =
-                ModeLease::acquire_with_claims(&dir_c, ModeLease::DEFAULT_WAIT, Some(&claims))
-                    .unwrap();
-            let id_c = profile_id(lease_c.data_dir())
-                .unwrap()
-                .expect("copied profile id");
-            assert_ne!(&id_c, &id_b, "copied profile must receive a new ID");
-            let isolated_storage = profile_storage(lease_c.data_dir(), &base_storage);
-            assert_ne!(
-                isolated_storage, base_storage,
-                "copied profile must use an isolated storage namespace"
-            );
-            // Original stays intact with its ID.
-            assert_eq!(profile_id(&dir_b).unwrap(), Some(id_b));
-        }
-    }
+    // Copy profile-b to profile-c while profile-b still exists: copy gets a fresh isolated ID.
+    std::fs::create_dir_all(&dir_c).unwrap();
+    std::fs::copy(dir_b.join(PROFILE_MARKER), dir_c.join(PROFILE_MARKER)).unwrap();
+    let lease_c =
+        ModeLease::acquire_with_claims(&dir_c, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
+    let id_c = profile_id(lease_c.data_dir())
+        .unwrap()
+        .expect("copied profile id");
+    assert_ne!(&id_c, &id_b, "copied profile must receive a new ID");
+    let isolated_storage = profile_storage(lease_c.data_dir(), &base_storage);
+    assert_ne!(
+        isolated_storage, base_storage,
+        "copied profile must use an isolated storage namespace"
+    );
+    // Original stays intact with its ID.
+    assert_eq!(profile_id(&dir_b).unwrap(), Some(id_b));
 }

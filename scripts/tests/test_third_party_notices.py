@@ -172,6 +172,15 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ships no licence text", messages[0])
 
+    def test_a_blank_licence_file_does_not_cover_a_linked_crate(self):
+        for text in ("", " \t\n"):
+            with self.subTest(text=text):
+                ws = Workspace(self)
+                ws.depend(ws.app, ws.crate("blank", "MIT", {"LICENSE": text}))
+                code, messages, _ = ws.generate()
+                self.assertEqual(code, 1)
+                self.assertIn("ships no licence text for MIT", messages[0])
+
     def test_reviewed_override_is_pinned_to_file_hash(self):
         ws = Workspace(self)
         ws.depend(ws.app, ws.crate("fileonly", None, {"LICENSE": MIT_TEXT}))
@@ -238,6 +247,9 @@ class GenerateTests(unittest.TestCase):
             "build.rs": 'const SHERPA_ONNX_STATIC_LIBS: &[&str] = &[\n    "alpha",\n    "beta",\n];\n',
         })
         ws.depend(ws.app, sys_crate)
+        # A stray fonts/ folder beside NATIVE_LICENSES.toml is unrelated to the native libraries.
+        (ws.root / "fonts").mkdir()
+        (ws.root / "fonts/stray.ttf").write_bytes(b"font")
         text = "Synthetic native licence\n"
         (ws.root / "licenses").mkdir()
         (ws.root / "licenses" / "alpha.txt").write_bytes(text.encode("utf-8"))
@@ -375,10 +387,6 @@ class GenerateTests(unittest.TestCase):
         ws = Workspace(self)
         alpha = ws.crate("alpha", "MIT/Apache-2.0", {"LICENSE": MIT_TEXT}, version="1.0.0")
         ws.depend(ws.app, alpha)
-        # Ensure a stray fonts/ folder beside NATIVE_LICENSES.toml does not crash native_components.
-        stray_fonts = ws.root / "fonts"
-        stray_fonts.mkdir()
-        (stray_fonts / "stray.ttf").write_bytes(b"font")
         with tempfile.TemporaryDirectory() as out_dir:
             out = Path(out_dir)
             sbom_path = out / "broscribe.spdx.json"

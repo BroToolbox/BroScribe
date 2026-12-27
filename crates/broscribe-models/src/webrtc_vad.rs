@@ -35,7 +35,10 @@ impl WebRtcVad {
             entry,
             "threshold",
             0.5,
-            |v| v > 0.0 && v < 1.0,
+            |v| {
+                let threshold = v as f32;
+                threshold > 0.0 && threshold < 1.0
+            },
             "strictly between 0 and 1",
         )?;
         let min_speech_s = validated_param(
@@ -192,6 +195,12 @@ mod tests {
         assert!(vad.segments(&[]).unwrap().is_empty());
         let silence = vec![0.0_f32; 3 * SAMPLE_RATE as usize];
         assert!(vad.segments(&silence).unwrap().is_empty());
+
+        // Non-finite samples count as silence even past the minimum speech duration.
+        let non_finite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        assert!(vad.segments(&non_finite).unwrap().is_empty());
+        let sustained = non_finite.repeat(SAMPLE_RATE as usize);
+        assert!(vad.segments(&sustained).unwrap().is_empty());
     }
 
     #[test]
@@ -298,22 +307,14 @@ mod tests {
             "expected control min_speech_duration=0.0 to detect the voiced 40 ms slice"
         );
         assert!(unsplit_vad.segments(&burst).unwrap().is_empty());
-
-        // Non-finite samples must never propagate NaN or panic.
-        let non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-        assert!(
-            unsplit_vad
-                .segments(&non_finite)
-                .unwrap()
-                .iter()
-                .all(|s| s.start_s.is_finite() && s.end_s.is_finite())
-        );
     }
 
     #[test]
     fn invalid_vad_parameters_are_rejected() {
         for (key, value) in [
             ("threshold", toml::Value::Float(0.0)),
+            ("threshold", toml::Value::Float(1e-50)),
+            ("threshold", toml::Value::Float(0.999_999_999)),
             ("threshold", toml::Value::Float(1.0)),
             ("min_speech_duration", toml::Value::Float(-0.1)),
             ("min_silence_duration", toml::Value::Float(-0.5)),

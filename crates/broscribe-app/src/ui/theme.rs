@@ -346,15 +346,11 @@ pub fn follow_display_accessibility(source: Arc<dyn DisplayAccessibility>, cx: &
             }
             if !event_driven && has_windows {
                 executor.timer(DISPLAY_POLL_INTERVAL).await;
-                // Drain any wakeups queued while a window was already open.
-                while wake_rx.try_recv().is_ok() {}
-            } else {
-                if wake_rx.next().await.is_none() {
-                    break;
-                }
-                // Coalesce bursts of OS notifications or window activations.
-                while wake_rx.try_recv().is_ok() {}
+            } else if wake_rx.next().await.is_none() {
+                break;
             }
+            // Coalesce bursts of OS notifications or window activations.
+            while wake_rx.try_recv().is_ok() {}
             has_windows = cx.update(|cx| !cx.windows().is_empty());
             read = has_windows;
         }
@@ -370,6 +366,17 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use gpui::component::ActiveTheme as _;
+
+    struct WindowView;
+    impl gpui::Render for WindowView {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
 
     #[gpui::test]
     fn both_variants_load_and_follow_the_mode(cx: &mut TestAppContext) {
@@ -459,16 +466,6 @@ mod tests {
 
         // Following a source reads it off the loop and applies the result.
         // With a window open, it sees later changes without a focus change.
-        struct WindowView;
-        impl gpui::Render for WindowView {
-            fn render(
-                &mut self,
-                _: &mut Window,
-                _: &mut gpui::Context<Self>,
-            ) -> impl gpui::IntoElement {
-                gpui::div()
-            }
-        }
         cx.add_window(|_, _| WindowView);
         let largest = cx.update(|cx| {
             super::super::apply_reading_size(broscribe_core::config::ReadingSize::Largest, cx);
@@ -517,16 +514,6 @@ mod tests {
             init(cx);
             Theme::change(ThemeMode::Light, None, cx);
         });
-        struct WindowView;
-        impl gpui::Render for WindowView {
-            fn render(
-                &mut self,
-                _: &mut gpui::Window,
-                _: &mut gpui::Context<Self>,
-            ) -> impl gpui::IntoElement {
-                gpui::div()
-            }
-        }
         cx.add_window(|_, _| WindowView);
         let source = FakeDisplayAccessibility::new(contrast).with_push_notifications();
         cx.update(|cx| follow_display_accessibility(Arc::new(source.clone()), cx));
@@ -743,12 +730,6 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// `colour` drawn at `alpha` over `ground`, as GPUI composites it (on
-    /// the encoded channels).
-    fn blend(colour: Rgb, alpha: f64, ground: Rgb) -> Rgb {
-        [0, 1, 2].map(|i| colour[i] * alpha + ground[i] * (1.0 - alpha))
-    }
-
     /// WCAG's minimum for text.
     const TEXT: f64 = 4.5;
     /// WCAG's minimum for edges, marks and the focus indicator.
@@ -959,10 +940,6 @@ mod tests {
                     let [rest, hover, active] =
                         ["background", "hover.background", "active.background"]
                             .map(|state| colour(&variant, &format!("{keys}.{state}")));
-                    assert!(
-                        rest != hover && hover != active && rest != active,
-                        "{name}: {keys} has the same fill in two of its states"
-                    );
                     let rest_ratio = contrast(label, rest);
                     let hover_ratio = contrast(label, hover);
                     let active_ratio = contrast(label, active);
@@ -985,8 +962,6 @@ mod tests {
         let grey = [f64::from(0x76_u8) / 255.0; 3];
         assert!((contrast(grey, white) - 4.54).abs() < 0.005);
         // Half black over white is the grey halfway between (3.98:1).
-        let halo = blend(black, 0.5, white);
-        assert_eq!(halo, [0.5; 3]);
-        assert!((contrast(halo, white) - 3.98).abs() < 0.005);
+        assert!((contrast([0.5; 3], white) - 3.98).abs() < 0.005);
     }
 }

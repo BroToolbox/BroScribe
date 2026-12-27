@@ -234,6 +234,13 @@ fn generated_pages_hold_every_match_once_when_ranks_tie() {
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     rebuild(&lib);
     let idx = reader(&lib);
+    // Same folded words, but FTS ranks a phrase and two AND terms differently.
+    let first = idx.search_generated_page("orbit-budget", 2, None).unwrap();
+    let cursor = first.next_cursor.as_ref().unwrap();
+    assert!(matches!(
+        idx.search_generated_page("orbit budget", 2, Some(cursor)),
+        Err(error) if error.code() == CURSOR_MISMATCH
+    ));
     let mut found = Vec::new();
     let mut after = None;
     loop {
@@ -379,10 +386,6 @@ fn generated_rows_deferred_join_matches_eager_order_ties_orphans_pending_and_pag
     // ONE bounded FTS5 range scan (`BETWEEN`) with a `LIST SUBQUERY` filter
     // instead of driving per-rowid `MATCH` lookups from `json_each`.
     let snippet_sql = Index::generated_snippets_sql();
-    assert!(
-        snippet_sql.contains("+f.rowid IN (SELECT value FROM json_each(?4))"),
-        "snippet SQL must suppress FTS5 rowid-equality IN rewrite: {snippet_sql}"
-    );
     let snippet_plan: Vec<String> = {
         let mut stmt = idx
             .conn

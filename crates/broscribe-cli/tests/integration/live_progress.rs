@@ -22,6 +22,15 @@ const MISSING: usize = 100;
 const TOTAL: usize = MISSING + 1;
 const WAIT: Duration = Duration::from_secs(60);
 
+fn wait_for_line(rx: &mpsc::Receiver<String>, lines: &mut Vec<String>, prefix: &str) {
+    while !lines.iter().any(|line| line.starts_with(prefix)) {
+        match rx.recv_timeout(WAIT) {
+            Ok(line) => lines.push(line),
+            Err(_) => panic!("no {prefix:?} line while blocked; so far: {lines:#?}"),
+        }
+    }
+}
+
 /// A manifest of `MISSING` entries whose audio does not exist, then one
 /// synthetic two-voice recording.
 fn manifest(root: &Path) -> PathBuf {
@@ -103,21 +112,17 @@ fn manifest_progress_is_written_while_recognition_is_still_blocked() {
 
     // Recognition of the last entry is blocked: every line before it,
     // beyond any queue bound, is already on the error stream, in order.
-    let last = format!("[{TOTAL}/{TOTAL}] ");
-    let mut lines: Vec<String> = Vec::new();
-    while !lines.iter().any(|l| l.starts_with(&last)) {
-        match line_rx.recv_timeout(WAIT) {
-            Ok(line) => lines.push(line),
-            Err(_) => panic!("no live progress; so far: {lines:#?}"),
-        }
-    }
-    let mut expected = 1;
-    for line in &lines {
-        if line.starts_with(&format!("[{expected}/{TOTAL}] ")) {
-            expected += 1;
-        }
-    }
-    assert_eq!(expected, TOTAL + 1, "{lines:#?}");
+    let mut lines = Vec::new();
+    wait_for_line(&line_rx, &mut lines, &format!("[{TOTAL}/{TOTAL}] "));
+    lines.extend(line_rx.try_iter());
+    let headers: Vec<_> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix('[')?.split_once("] "))
+        .map(|(header, _)| header)
+        .filter(|header| header.contains('/'))
+        .collect();
+    let expected: Vec<_> = (1..=TOTAL).map(|n| format!("{n}/{TOTAL}")).collect();
+    assert_eq!(headers, expected, "{lines:#?}");
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("  failed: ")).count(),
         MISSING,
@@ -158,30 +163,44 @@ fn a_closed_error_stream_neither_blocks_nor_fails_a_long_import() {
     assert_eq!(saved.len(), 1);
 }
 
+/// Run the exact test in an isolated child so no sibling can see its SIGINT.
+#[cfg(unix)]
+fn in_interrupt_child(marker: &str, test: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(marker, "1")
+        .args(["--exact", test])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test} interrupt child failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    false
+}
+
+#[cfg(unix)]
+fn signal_self() {
+    let signalled = std::process::Command::new("kill")
+        .args(["-INT", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+}
+
 /// The first Ctrl-C's notice reaches the injected error stream while the
 /// interrupted work is still blocked, not when the command returns.
-///
-/// Runs the SIGINT self-kill inside an isolated `current_exe()` child so no
-/// sibling test in this binary can see the signal.
 #[cfg(unix)]
 #[test]
 fn first_interrupt_notice_is_written_while_reprocessing_is_still_blocked() {
-    const CHILD: &str = "BROSCRIBE_TEST_INTERRUPT_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "live_progress::first_interrupt_notice_is_written_while_reprocessing_is_still_blocked",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "interrupt child failed:\nstdout: {stdout}\nstderr: {stderr}"
-        );
+    if !in_interrupt_child(
+        "BROSCRIBE_TEST_INTERRUPT_CHILD",
+        "live_progress::first_interrupt_notice_is_written_while_reprocessing_is_still_blocked",
+    ) {
         return;
     }
 
@@ -242,23 +261,18 @@ fn first_interrupt_notice_is_written_while_reprocessing_is_still_blocked() {
         .recv_timeout(WAIT)
         .expect("reprocessing reached speech recognition");
 
-    let mut lines: Vec<String> = Vec::new();
-    let mut wait_for = |prefix: &str| {
-        while !lines.iter().any(|l| l.starts_with(prefix)) {
-            match line_rx.recv_timeout(WAIT) {
-                Ok(line) => lines.push(line),
-                Err(_) => panic!("no {prefix:?} line while blocked; so far: {lines:#?}"),
-            }
-        }
-    };
-    wait_for(&format!("{id}: analyzing stored recording tracks"));
-
-    let signalled = std::process::Command::new("kill")
-        .args(["-INT", &std::process::id().to_string()])
-        .status()
-        .unwrap();
-    assert!(signalled.success());
-    wait_for("Stopping: the reprocessing saves nothing; press Ctrl-C again to quit now");
+    let mut lines = Vec::new();
+    wait_for_line(
+        &line_rx,
+        &mut lines,
+        &format!("{id}: analyzing stored recording tracks"),
+    );
+    signal_self();
+    wait_for_line(
+        &line_rx,
+        &mut lines,
+        "Stopping: the reprocessing saves nothing; press Ctrl-C again to quit now",
+    );
 
     release_tx.send(()).unwrap();
     let (code, out) = worker.join().unwrap();
@@ -286,22 +300,10 @@ fn index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    const CHILD: &str = "BROSCRIBE_TEST_REBUILD_INTERRUPT_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "live_progress::index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "rebuild interrupt child failed:\nstdout: {stdout}\nstderr: {stderr}"
-        );
+    if !in_interrupt_child(
+        "BROSCRIBE_TEST_REBUILD_INTERRUPT_CHILD",
+        "live_progress::index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors",
+    ) {
         return;
     }
 
@@ -436,22 +438,12 @@ fn index_rebuild_interrupt_stops_between_batches_and_keeps_completed_vectors() {
     entered_rx
         .recv_timeout(WAIT)
         .expect("index rebuild reached fourth embedding request");
-    let signalled = std::process::Command::new("kill")
-        .args(["-INT", &std::process::id().to_string()])
-        .status()
-        .unwrap();
-    assert!(signalled.success());
-
-    let mut lines = Vec::new();
-    while !lines
-        .iter()
-        .any(|l: &String| l.starts_with("Stopping search indexing before the next batch:"))
-    {
-        match line_rx.recv_timeout(WAIT) {
-            Ok(line) => lines.push(line),
-            Err(_) => panic!("missing rebuild interrupt notice; so far: {lines:#?}"),
-        }
-    }
+    signal_self();
+    wait_for_line(
+        &line_rx,
+        &mut Vec::new(),
+        "Stopping search indexing before the next batch:",
+    );
 
     release_tx.send(()).unwrap();
     let (code, out) = worker.join().unwrap();

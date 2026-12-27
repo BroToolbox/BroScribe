@@ -62,7 +62,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from desktop_artifacts import build_roots, builder_paths, forbidden_paths, upstream_paths
+from desktop_artifacts import build_roots, builder_paths, forbidden_paths, sha256_file, upstream_paths
 
 # One wrapper for every native tool (hdiutil, codesign, xcrun, spctl, ditto),
 # so the offline tests can replace them all. Bounded: a stuck tool fails the check.
@@ -120,14 +120,6 @@ class Bundle:
     def read(self, relative: str) -> bytes:
         source = self.files[relative]
         return self.zip.read(source) if self.zip else source.read_bytes()
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def check_bundle(bundle: Bundle, forbid: list[str], require_complete: bool, *,
@@ -386,6 +378,16 @@ def archive_layout(archive: zipfile.ZipFile) -> tuple[list[str], int, int]:
     return problems, len(infos), installed
 
 
+def read_provenance(path: Path) -> tuple[bytes, dict]:
+    raw = path.read_bytes()
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    if not isinstance(record.get("artifact", {}), dict):
+        raise ValueError(f"{path} artifact is not a JSON object")
+    return raw, record
+
+
 def check_checksum(artifact: Path, provenance: Path | None,
                    counts: tuple[int, int] | None = None) -> list[str]:
     problems = []
@@ -398,18 +400,18 @@ def check_checksum(artifact: Path, provenance: Path | None,
     elif provenance is None:
         problems.append(f"no {sidecar.name} or --provenance to check {artifact.name} against")
     if provenance is not None:
-        record = json.loads(provenance.read_text(encoding="utf-8"))
-        if record.get("artifact", {}).get("sha256") != actual:
+        _, record = read_provenance(provenance)
+        recorded = record.get("artifact", {})
+        if recorded.get("sha256") != actual:
             problems.append("provenance artifact SHA-256 does not match")
-        if record.get("artifact", {}).get("size") != artifact.stat().st_size:
+        if recorded.get("size") != artifact.stat().st_size:
             problems.append("provenance artifact size does not match")
         if counts is None:
             with zipfile.ZipFile(artifact) as archive:
                 _, entries, installed = archive_layout(archive)
         else:
             entries, installed = counts
-        if (record.get("artifact", {}).get("entries"), record.get("artifact", {}).get("installed_size")) \
-                != (entries, installed):
+        if (recorded.get("entries"), recorded.get("installed_size")) != (entries, installed):
             problems.append("provenance entry count or installed size does not match the archive")
     return problems
 
@@ -770,15 +772,12 @@ def dmg_checksum_problems(dmg: Path, compare_zip: Path, record: dict | None, raw
 
 def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forbid: list[str],
                      require_complete: bool, codesign: bool, stapled: bool, *,
-                     refreshing: bool = False) -> list[str]:
+                     strict_layout: bool = False, refreshing: bool = False) -> list[str]:
     if not dmg.is_file() or not zipfile.is_zipfile(compare_zip):
         raise ValueError("--dmg needs a disk image file and --compare-zip a ZIP")
     if dmg.name.removesuffix(".dmg") != compare_zip.name.removesuffix(".zip") or dmg.suffix != ".dmg":
         return [f"{dmg.name} is not the disk image of {compare_zip.name}"]
-    raw = provenance.read_bytes() if provenance is not None else None
-    record = json.loads(raw) if raw is not None else None
-    if provenance is not None and not isinstance(record, dict):
-        raise ValueError(f"{provenance} is not a JSON object")
+    raw, record = read_provenance(provenance) if provenance is not None else (None, None)
     # Everything about the file itself first: nothing is attached unless the
     # checksum, provenance, image format and (as asked) signature, ticket and
     # Gatekeeper verdict all pass.
@@ -808,7 +807,7 @@ def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forb
         mounted = tree_entries(app)
         problems += compare_trees(mounted, archived)
         bundle = TreeBundle(app, mounted)
-        problems += check_bundle(bundle, forbid, require_complete, refreshing=refreshing)
+        problems += check_bundle(bundle, forbid, require_complete, strict_layout=strict_layout, refreshing=refreshing)
         if record is not None and "Contents/Info.plist" in bundle.files:
             info = plistlib.loads(bundle.read("Contents/Info.plist"))
             if (record.get("version"), str(record.get("build"))) != (
@@ -862,7 +861,7 @@ def main(argv: list[str] | None = None, *, refreshing: bool = False) -> int:
         if args.dmg is not None:
             problems = check_disk_image(args.dmg, args.compare_zip, args.provenance, forbid,
                                         args.require_complete_licences, args.codesign, args.require_stapled,
-                                        refreshing=refreshing)
+                                        strict_layout=args.strict_layout, refreshing=refreshing)
         elif args.symbols:
             problems = check_symbols(args.artifact, forbid)
         else:
@@ -874,10 +873,9 @@ def main(argv: list[str] | None = None, *, refreshing: bool = False) -> int:
                 problems += layout_problems
                 problems += check_checksum(args.artifact, args.provenance, counts=(entries, installed))
                 if args.provenance is not None:
-                    raw = args.provenance.read_bytes()
+                    raw, record = read_provenance(args.provenance)
                     if forbidden_paths(forbid)(raw):
                         problems.append("provenance embeds a forbidden builder or home path")
-                    record = json.loads(raw)
                     info = plistlib.loads(bundle.read("Contents/Info.plist"))
                     build = json.loads(bundle.read("Contents/Resources/build-info.json"))
                     if (record.get("version"), str(record.get("build"))) != (

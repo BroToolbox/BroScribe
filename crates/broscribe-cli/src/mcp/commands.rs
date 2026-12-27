@@ -16,6 +16,20 @@ mod read;
 mod session;
 mod write;
 
+fn partition_text_edits(
+    entries: Vec<input::TranscriptTextEditEntry>,
+) -> (Vec<Value>, Vec<input::Fingerprint>) {
+    let mut edits = Vec::new();
+    let mut restore = Vec::new();
+    for entry in entries {
+        match entry.text {
+            Some(text) => edits.push(json!({ "fingerprint": entry.fingerprint, "text": text })),
+            None => restore.push(entry.fingerprint),
+        }
+    }
+    (edits, restore)
+}
+
 struct CancelCommand(Arc<AtomicBool>);
 
 impl Drop for CancelCommand {
@@ -460,6 +474,33 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback;
+
+    #[test]
+    fn microphone_enrollment_plans_match_the_capture_duration() {
+        for (request, expected) in [
+            (json!({"microphone": true}), 30.0),
+            (json!({"microphone": true, "seconds": 2.5}), 2.5),
+        ] {
+            let input: input::EnrollVoiceInput = serde_json::from_value(request).unwrap();
+            input.validate().unwrap();
+            assert_eq!(input.plan()["plan"]["source"]["seconds"], expected);
+            assert_eq!(input.into_voice().seconds, expected);
+        }
+    }
+
+    fn test_command(args: &[&str]) -> Command {
+        let crate::cli::Parsed::Run(cli) = crate::cli::parse(
+            ["broscribe"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect(),
+        ) else {
+            panic!("test command did not parse: {args:?}");
+        };
+        cli.command
+    }
 
     #[test]
     fn renamed_adapters_cannot_dispatch_excluded_commands_or_arguments() {
@@ -571,16 +612,7 @@ mod tests {
             ],
             &["providers", "remove", "openai-http-0123456789ab"],
         ] {
-            let crate::cli::Parsed::Run(cli) = crate::cli::parse(
-                ["broscribe"]
-                    .into_iter()
-                    .chain(args.iter().copied())
-                    .map(Into::into)
-                    .collect(),
-            ) else {
-                panic!("test command did not parse: {args:?}");
-            };
-            assert!(check_command(&cli.command).is_err(), "{args:?}");
+            assert!(check_command(&test_command(args)).is_err(), "{args:?}");
         }
     }
 
@@ -642,7 +674,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        install_active_models(&data);
+        let _server = install_active_models(&data);
 
         let setup = |args| Command::Setup { action: None, args };
         let step = |action| Command::Setup {
@@ -763,23 +795,19 @@ mod tests {
 
     /// Lists the active profile's models as installed, as tiny synthetic
     /// files that a loopback server offers for download.
-    fn install_active_models(data: &Path) {
+    fn install_active_models(data: &Path) -> loopback::Server {
         use std::io::{Read as _, Write as _};
         let body = b"synthetic model bytes";
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let _ = stream.read(&mut [0; 4096]);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(body);
-            }
+        let server = loopback::Server::start(move |mut stream, _| {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
         });
+        let port = server.addr.port();
         let sha256 = broscribe_core::schema::sha256_hex(body);
         let profile = Config::default().profile;
         let mut registry = String::new();
@@ -811,6 +839,7 @@ mod tests {
         }
         let registry_file = broscribe_models::registry::USER_REGISTRY_FILE;
         std::fs::write(data.join(registry_file), registry).unwrap();
+        server
     }
 
     #[test]
@@ -849,16 +878,7 @@ mod tests {
             &["mcp", "tools", "show"],
             &["agents", "status"],
         ] {
-            let crate::cli::Parsed::Run(cli) = crate::cli::parse(
-                ["broscribe"]
-                    .into_iter()
-                    .chain(args.iter().copied())
-                    .map(Into::into)
-                    .collect(),
-            ) else {
-                panic!("test command did not parse: {args:?}");
-            };
-            assert!(check_command(&cli.command).is_ok(), "{args:?}");
+            assert!(check_command(&test_command(args)).is_ok(), "{args:?}");
         }
     }
 }

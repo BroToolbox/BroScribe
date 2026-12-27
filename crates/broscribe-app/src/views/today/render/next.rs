@@ -23,7 +23,7 @@ use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{Spoken as _, format, text_line};
 use crate::views::actions::data::meeting_title;
 use crate::views::today::data::{Invitee, LibraryRows, attendee_hue};
-use crate::views::today::{Calendar, Feedback, TodayView};
+use crate::views::today::{AgendaButton, Calendar, Feedback, TodayView};
 
 impl Calendar {
     /// Today's events that have started, and the next one unless it hides behind them.
@@ -95,17 +95,33 @@ impl TodayView {
         let (earlier, next) = self.calendar.shown(now);
         let guests = next.map(|event| self.guests(event)).unwrap_or_default();
         let joins = earlier.into_iter().chain(next);
-        let joins = joins.filter(|event| event.end > now && event.join_link().is_some());
-        let buttons = joins.map(|event| join_id(&self.calendar, event));
-        let buttons = buttons.chain(guests.0.iter().map(guest_id));
+        let joins = joins.filter(|event| event.end > now);
+        let buttons = joins.filter_map(|event| {
+            let link = event.join_link()?;
+            Some((join_id(&self.calendar, event), Some(link)))
+        });
+        let buttons = buttons.chain(guests.0.iter().map(|person| (guest_id(person), None)));
         let focus: HashMap<_, _> = buttons
-            .map(|id| {
-                let focus = old.remove(&id).unwrap_or_else(|| cx.focus_handle());
-                (id, focus)
+            .map(|(id, link)| {
+                // Removing a calendar copy can renumber a different Join to
+                // the same ID. Leave its old handle behind for focus recovery.
+                let button = if old
+                    .get(&id)
+                    .is_some_and(|button| button.link.as_deref() == link)
+                {
+                    old.remove(&id).unwrap()
+                } else {
+                    AgendaButton {
+                        focus: cx.focus_handle(),
+                        link: link.map(str::to_owned),
+                    }
+                };
+                (id, button)
             })
             .collect();
         self.agenda_focus = focus;
-        if old.values().any(|focus| focus.is_focused(window)) {
+        self.join_failed.take_if(|id| old.contains_key(id));
+        if old.values().any(|button| button.focus.is_focused(window)) {
             self.next_focus.focus(window, cx);
         }
         // An answer about other guests goes at once, also one still to come. The same guests
@@ -201,7 +217,7 @@ impl TodayView {
             size: ActionSize::Small,
             ..ActionStyle::default()
         };
-        let focus = self.agenda_focus.get(&id)?;
+        let focus = &self.agenda_focus.get(&id)?.focus;
         let words = i18n::t(Key::TodayJoin, cx);
         let button = kit::design_button(id.clone(), words, style, cx, move |view, _, cx| {
             view.join(id.clone(), link.clone(), cx)
@@ -422,7 +438,7 @@ impl TodayView {
                     return label(identity);
                 };
                 let id = guest_id(&person);
-                let focus = self.agenda_focus.get(&id)?;
+                let focus = &self.agenda_focus.get(&id)?.focus;
                 let open = i18n::fmt(Key::MeetingHeaderOpenPerson, &[("name", name)], cx);
                 let chip =
                     kit::person_chip_button(id, identity, open, focus, cx, move |view, _, cx| {
@@ -686,8 +702,7 @@ fn choice_group(
         .children(series.then(|| note(5, Key::TodayPolicySeriesNote)))
 }
 
-/// The same button wherever the agenda lists the event, and never another's: calendar
-/// copies can share an ID with other starts, or have none.
+/// Unique within an agenda snapshot. Copies can share an ID and start or have no ID.
 fn join_id(calendar: &Calendar, event: &UpcomingEvent) -> String {
     fn name(event: &UpcomingEvent) -> &str {
         let id = event.event_id.as_deref();

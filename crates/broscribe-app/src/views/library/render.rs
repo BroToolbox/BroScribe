@@ -161,8 +161,6 @@ impl LibraryView {
         .item(delete)
     }
 
-    // ---- rendering ----
-
     fn import_split_button(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::i18n::{self, Key, MenuKey};
         let locale = i18n::locale(cx);
@@ -212,20 +210,13 @@ impl LibraryView {
         )
     }
 
-    fn toolbar_controls(
-        &self,
-        show_search: bool,
-        search_disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn toolbar_controls(&self, search_disabled: bool, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .when(show_search, |el| {
-                el.child(self.search_control(search_disabled, cx))
-            })
+            .child(self.search_control(search_disabled, cx))
             .child(self.import_split_button(false, cx))
     }
 
@@ -1306,9 +1297,9 @@ impl LibraryView {
                     })
                     .into_any_element()
             }
-            Some(LibraryRow::Meeting(i)) if *i < hits.len() => self
-                .render_meeting(row, &hits[*i], window, cx)
-                .into_any_element(),
+            Some(LibraryRow::Meeting(i)) if *i < hits.len() => {
+                self.render_meeting(row, &hits[*i], window, cx)
+            }
             Some(LibraryRow::Now) => self.render_now(row, window, cx).into_any_element(),
             _ => div().h(ROW_HEIGHT).into_any_element(),
         }
@@ -2097,7 +2088,9 @@ impl Render for LibraryView {
             (
                 search.error().cloned(),
                 search.transcript_error().cloned(),
-                count == 0 && matches!(search.loading(), None | Some(Load::Refresh)),
+                count == 0
+                    && !search.has_more()
+                    && matches!(search.loading(), None | Some(Load::Refresh)),
                 search.loading(),
                 search.has_more(),
                 search.page_failed(),
@@ -2110,7 +2103,7 @@ impl Render for LibraryView {
         let filtering =
             self.state.read(cx).search().query().text.is_some() || self.filters.is_filtering();
         let empty_library = self.empty_library(cx);
-        let toolbar = (!self.embedded).then(|| self.toolbar_controls(true, empty_library, cx));
+        let toolbar = (!self.embedded).then(|| self.toolbar_controls(empty_library, cx));
         let imports = self.import_rows(cx);
         let waiting_section = self.waiting_section(cx);
         let has_waiting = waiting_section.is_some();
@@ -2131,11 +2124,10 @@ impl Render for LibraryView {
                 )
             } else if self.show_loading && self.now.is_none() && !has_waiting {
                 Some(self.initial_placeholders(cx).into_any_element())
-            } else if !has_list_rows && has_waiting {
-                // Waiting-only body omits the empty focusable ListBox while
-                // keeping "Load more" reachable when another page exists.
-                more.then(|| {
-                    let locale = crate::i18n::locale(cx);
+            } else if !has_list_rows && (has_waiting || more) {
+                // Filtered transcript pages can leave a cursor without a
+                // single visible row to trigger virtual-list paging.
+                (more && error.is_none() && transcript_error.is_none()).then(|| {
                     div()
                         .flex()
                         .justify_center()
@@ -2143,8 +2135,8 @@ impl Render for LibraryView {
                         .child(
                             kit::button(
                                 "library-waiting-load-more",
-                                crate::i18n::t_in(locale, crate::i18n::Key::LibraryWaitingLoadMore),
-                                true,
+                                i18n::t_in(locale, Key::LibraryWaitingLoadMore),
+                                loading.is_none(),
                                 cx,
                                 |this: &mut Self, _, cx| this.load_more(cx),
                             )

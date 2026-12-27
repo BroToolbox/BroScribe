@@ -97,7 +97,7 @@ impl ReviewView {
                     .id("review-history-list")
                     .role(Role::List)
                     .aria_label(i18n::t(Key::ReviewHistory, cx))
-                    .children(undone.chain(done).take(20).enumerate().map(
+                    .children(undone.chain(done).take(HISTORY_LIMIT).enumerate().map(
                         |(ix, (entry, undone))| {
                             let outcome = entry.outcome.text_in(i18n::locale(cx));
                             let label = if undone {
@@ -368,19 +368,16 @@ impl ReviewView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let current = PersonMergePreview::from(duplicate);
-        let shown = self
+        let (shown, similarity) = self
             .identity
             .merge
             .as_ref()
             .filter(|selection| selection.preview.pair == duplicate.pair)
-            .map_or(&current, |selection| &selection.preview);
-        self.render_profile_pair(
-            ix,
-            shown,
-            Some((duplicate.score, duplicate.meeting_count)),
-            enabled,
-            cx,
-        )
+            .map_or(
+                (&current, Some((duplicate.score, duplicate.meeting_count))),
+                |selection| (&selection.preview, selection.similarity),
+            );
+        self.render_profile_pair(ix, shown, similarity, enabled, cx)
     }
 
     fn render_profile_pair(
@@ -507,6 +504,7 @@ impl ReviewView {
                                         this.identity.merge = Some(MergeSelection {
                                             preview: preview.clone(),
                                             keep: select.clone(),
+                                            similarity,
                                         });
                                         cx.notify();
                                     },
@@ -581,6 +579,7 @@ impl ReviewView {
                                 this.identity.merge = Some(MergeSelection {
                                     preview: comparison.clone(),
                                     keep: suggested.clone(),
+                                    similarity,
                                 });
                                 cx.notify();
                             },

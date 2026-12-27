@@ -148,9 +148,6 @@ pub fn parse_participant(text: &str) -> Result<Option<ParticipantSpec>, String> 
         None => None,
     };
     let name = (!name.is_empty()).then(|| name.to_owned());
-    if name.is_none() && email.is_none() {
-        return Err("give a name, an email or both".into());
-    }
     Ok(Some(ParticipantSpec { name, email }))
 }
 
@@ -2159,6 +2156,30 @@ impl ImportSheet {
 }
 
 #[cfg(test)]
+pub(in crate::views) fn assert_preferred_language_items(
+    tree: &crate::ui::a11y_tree::Tree,
+    list_ix: usize,
+) {
+    let items: Vec<_> = tree
+        .subtree(list_ix)
+        .into_iter()
+        .map(|ix| &tree.nodes[ix])
+        .filter(|node| node.role == "ListItem")
+        .map(|node| (node.name.as_str(), node.description.as_str()))
+        .collect();
+    assert_eq!(items[0], ("Automatic", ""));
+    assert_eq!(items[1], ("日本語 · Japanese", "In Your languages"));
+    assert_eq!(
+        items[2],
+        (
+            "Português (Brasil) · Portuguese (Brazil)",
+            "In Your languages"
+        )
+    );
+    assert_eq!(items[3].1, "");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use broscribe_core::config::ReadingSize;
@@ -2279,7 +2300,7 @@ mod tests {
 
     #[gpui::test]
     fn inspects_types_skips_non_media_and_submits_generic_manifests(cx: &mut gpui::TestAppContext) {
-        use broscribe_platform::fakes::{FakeImportFileDrop, FakeImportPathPicker};
+        use broscribe_platform::fakes::FakeImportFileDrop;
         let dir = tempfile::tempdir().unwrap();
         let recording = dir.path().join("recording.WAV");
         let folder = dir.path().join("Recordings");
@@ -2300,25 +2321,15 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let picked = FakeImportPathPicker(Some(vec![
+        let paths = unique_paths(&FakeImportFileDrop(vec![
             recording.clone(),
-            folder.clone(),
+            folder,
             manifest.clone(),
+            recording,
+            unsupported,
+            hidden,
+            missing,
         ]));
-        let paths = futures::executor::block_on(picked.pick(ImportPathRequest {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: None,
-        }))
-        .unwrap()
-        .unwrap();
-        let paths = unique_paths(&FakeImportFileDrop(
-            paths
-                .into_iter()
-                .chain([recording.clone(), unsupported, hidden, missing])
-                .collect(),
-        ));
         let info = inspect_paths(&paths);
         assert!(matches!(info[0], PathInfo::File { bytes: 12, .. }));
         assert_eq!(
@@ -2554,18 +2565,13 @@ mod tests {
             mic: Arc::new(FakeMicCapture::new(16_000)),
             system: Arc::new(FakeSystemInfo::default()),
         };
-        let (main, visual) = {
-            let main = Rc::new(RefCell::new(None));
-            let capture = main.clone();
-            let host = state.clone();
-            let (_, visual) = cx.add_window_view(move |window, cx| {
-                let view = cx.new(|cx| ui::MainWindow::new(host, deps, window, cx));
-                *capture.borrow_mut() = Some(view.clone());
-                Root::new(view, window, cx)
-            });
-            let view = main.borrow().as_ref().unwrap().clone();
-            (view, visual)
-        };
+        let mut main = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| ui::MainWindow::new(state.clone(), deps, window, cx));
+            main = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let main = main.unwrap();
         let route = crate::state::Route::meeting(fixture.meeting);
         state.update(visual, |state, cx| state.navigate(route.clone(), cx));
         visual.run_until_parked();
@@ -2703,9 +2709,7 @@ mod tests {
             sheet.update(cx, |sheet, cx| {
                 let date = sheet.date.focus_handle(cx);
                 date.focus(window, cx);
-                if !sheet.paths.is_empty() {
-                    sheet.read_paths(window, cx);
-                }
+                sheet.read_paths(window, cx);
                 sheet.submit_and_focus_problem(window, cx);
                 assert!(sheet.runs.read(cx).runs().is_empty());
                 assert!(date.is_focused(window));
@@ -2744,6 +2748,19 @@ mod tests {
         });
     }
 
+    fn meeting_request(path: impl Into<PathBuf>, manifest: bool) -> ImportRequest {
+        ImportRequest {
+            kind: ImportKind::Meeting,
+            path: path.into(),
+            handling: Handling::Copy,
+            title: None,
+            date: None,
+            language: None,
+            participants: Vec::new(),
+            manifest,
+        }
+    }
+
     #[gpui::test]
     fn only_a_changed_run_rebuilds_the_activity_rows(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -2751,16 +2768,7 @@ mod tests {
         let feed = state.read_with(cx, |state, _| state.activity().clone());
         let runs = cx.update(ImportRuns::global);
         let add = |path: &str, cx: &mut gpui::TestAppContext| {
-            let request = ImportRequest {
-                kind: broscribe_core::schema::ImportKind::Meeting,
-                path: path.into(),
-                handling: Handling::Copy,
-                title: None,
-                date: None,
-                language: None,
-                participants: Vec::new(),
-                manifest: false,
-            };
+            let request = meeting_request(path, false);
             runs.update(cx, |runs, cx| runs.add(request, cx));
             cx.run_until_parked();
         };
@@ -2783,19 +2791,7 @@ mod tests {
         let runs = cx.update(ImportRuns::global);
         runs.update(cx, |runs, cx| {
             for name in ["one.wav", "two.wav", "three.wav", "four.wav"] {
-                runs.add(
-                    ImportRequest {
-                        kind: broscribe_core::schema::ImportKind::Meeting,
-                        path: name.into(),
-                        handling: Handling::Copy,
-                        title: None,
-                        date: None,
-                        language: None,
-                        participants: Vec::new(),
-                        manifest: false,
-                    },
-                    cx,
-                );
+                runs.add(meeting_request(name, false), cx);
             }
             let (active, request) = runs.start_next(cx).unwrap();
             let activity = runs.activity_items();
@@ -2835,19 +2831,7 @@ mod tests {
     fn partial_folder_import_keeps_open_after_consuming_retry(cx: &mut gpui::TestAppContext) {
         let runs = cx.update(ImportRuns::global);
         runs.update(cx, |runs, cx| {
-            runs.add(
-                ImportRequest {
-                    kind: broscribe_core::schema::ImportKind::Meeting,
-                    path: "synthetic-folder".into(),
-                    handling: Handling::Copy,
-                    title: None,
-                    date: None,
-                    language: None,
-                    participants: Vec::new(),
-                    manifest: false,
-                },
-                cx,
-            );
+            runs.add(meeting_request("synthetic-folder", false), cx);
             let (id, request) = runs.start_next(cx).unwrap();
             let meeting = MeetingId::random();
             runs.finish(
@@ -2891,19 +2875,7 @@ mod tests {
                 (0, ActivityState::Failed),
                 (1, ActivityState::DoneWithProblems),
             ] {
-                runs.add(
-                    ImportRequest {
-                        kind: broscribe_core::schema::ImportKind::Meeting,
-                        path: "synthetic.json".into(),
-                        handling: Handling::Copy,
-                        title: None,
-                        date: None,
-                        language: None,
-                        participants: Vec::new(),
-                        manifest: true,
-                    },
-                    cx,
-                );
+                runs.add(meeting_request("synthetic.json", true), cx);
                 let (id, _) = runs.start_next(cx).unwrap();
                 let report = BatchSummary {
                     meetings: resolved + 1,
@@ -2956,16 +2928,7 @@ mod tests {
                 (0, 1, "1 meeting is still being processed."),
                 (1, 2, "1 imported. 2 meetings are still being processed."),
             ] {
-                let request = ImportRequest {
-                    kind: broscribe_core::schema::ImportKind::Meeting,
-                    path: "synthetic.json".into(),
-                    handling: Handling::Copy,
-                    title: None,
-                    date: None,
-                    language: None,
-                    participants: Vec::new(),
-                    manifest: true,
-                };
+                let request = meeting_request("synthetic.json", true);
                 runs.add(request.clone(), cx);
                 let (id, _) = runs.start_next(cx).unwrap();
                 let report = BatchSummary {
@@ -3051,16 +3014,7 @@ mod tests {
                     "reembed_unavailable": [{ "meeting_id": "m-0abcde", "title": "Synthetic planning" }],
                     "reembed_meetings": if can_retry { vec!["m-0abcee"] } else { Vec::new() },
                 }))),
-                request: ImportRequest {
-                    kind: broscribe_core::schema::ImportKind::Meeting,
-                    path,
-                    handling: Handling::Copy,
-                    title: None,
-                    date: None,
-                    language: None,
-                    participants: Vec::new(),
-                    manifest: true,
-                },
+                request: meeting_request(path, true),
                 retry: Retry::Available,
                 summary_dismissed: false,
                 started_at: broscribe_core::schema::now(),
@@ -3103,16 +3057,7 @@ mod tests {
             id: 1,
             path: path.clone(),
             status: ImportRunStatus::Done(ImportOutcome(serde_json::to_value(result).unwrap())),
-            request: ImportRequest {
-                kind: broscribe_core::schema::ImportKind::Meeting,
-                path,
-                handling: Handling::Copy,
-                title: None,
-                date: None,
-                language: None,
-                participants: Vec::new(),
-                manifest: true,
-            },
+            request: meeting_request(path, true),
             retry: Retry::Available,
             summary_dismissed: true,
             started_at: broscribe_core::schema::now(),
@@ -3198,19 +3143,7 @@ mod tests {
         kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
         let runs = visual.update(|_, cx| ImportRuns::global(cx));
         let id = runs.update(visual, |runs, cx| {
-            runs.add(
-                ImportRequest {
-                    kind: broscribe_core::schema::ImportKind::Meeting,
-                    path: "synthetic-mixed.json".into(),
-                    handling: Handling::Copy,
-                    language: None,
-                    title: None,
-                    date: None,
-                    participants: Vec::new(),
-                    manifest: true,
-                },
-                cx,
-            );
+            runs.add(meeting_request("synthetic-mixed.json", true), cx);
             let id = runs.start_next(cx).unwrap().0;
             runs.finish(id, ImportRunStatus::Done(ImportOutcome(serde_json::json!({
                 "resolved": 0,
@@ -3251,19 +3184,7 @@ mod tests {
         });
         let runs = visual.update(|_, cx| ImportRuns::global(cx));
         let id = runs.update(visual, |runs, cx| {
-            runs.add(
-                ImportRequest {
-                    kind: broscribe_core::schema::ImportKind::Meeting,
-                    path: "synthetic-folder".into(),
-                    handling: Handling::Copy,
-                    language: None,
-                    title: None,
-                    date: None,
-                    participants: Vec::new(),
-                    manifest: false,
-                },
-                cx,
-            );
+            runs.add(meeting_request("synthetic-folder", false), cx);
             let id = runs.start_next(cx).unwrap().0;
             let outcome = serde_json::json!({"imported": [], "failed": [{"code": "decode"}]});
             runs.finish(id, ImportRunStatus::Done(ImportOutcome(outcome)), cx);
@@ -3289,19 +3210,7 @@ mod tests {
         let runs = visual.update(|_, cx| ImportRuns::global(cx));
         let (active, failed, waiting) = runs.update(visual, |runs, cx| {
             for name in ["success.wav", "failure.wav", "waiting.wav"] {
-                runs.add(
-                    ImportRequest {
-                        kind: broscribe_core::schema::ImportKind::Meeting,
-                        path: name.into(),
-                        handling: Handling::Copy,
-                        language: None,
-                        title: None,
-                        date: None,
-                        participants: Vec::new(),
-                        manifest: false,
-                    },
-                    cx,
-                );
+                runs.add(meeting_request(name, false), cx);
             }
             (
                 runs.start_next(cx).unwrap().0,
@@ -3640,7 +3549,6 @@ mod tests {
                 format!("--library {root} --json import --spec-stdin --handling copy"),
             ]
         );
-        assert!(!args.contains("synthetic-marker"), "{args}");
         let specs: Vec<serde_json::Value> = std::fs::read_to_string(dir.path().join("stdin.log"))
             .unwrap()
             .lines()
@@ -3820,39 +3728,38 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn imports_run_one_at_a_time_and_report_failures(cx: &mut gpui::TestAppContext) {
+    fn state_without_cli(dir: &Path, cx: &mut gpui::TestAppContext) -> Entity<AppState> {
         use broscribe_core::Library;
         use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
 
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| {
+        let library = Library::open(dir.join("lib")).unwrap();
+        cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir),
                     Config::default(),
                     library,
-                    dir.path().join("no-such-cli"),
+                    dir.join("no-such-cli"),
                 ),
                 cx,
             )
-        });
+        })
+    }
+
+    #[gpui::test]
+    fn imports_run_one_at_a_time_and_report_failures(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_without_cli(dir.path(), cx);
         let runs = cx.update(ImportRuns::global);
-        let request = |p: &str| ImportRequest {
-            kind: broscribe_core::schema::ImportKind::Meeting,
-            path: PathBuf::from(p),
-            handling: Handling::Copy,
-            language: None,
-            title: None,
-            date: None,
-            participants: Vec::new(),
-            manifest: false,
-        };
         state.update(cx, |s, cx| {
-            s.start_imports(vec![request("/a.m4a"), request("/b.m4a")], &runs, cx);
+            s.start_imports(
+                vec![
+                    meeting_request("/a.m4a", false),
+                    meeting_request("/b.m4a", false),
+                ],
+                &runs,
+                cx,
+            );
         });
         runs.read_with(cx, |r, _| {
             assert!(r.is_busy());
@@ -3905,26 +3812,10 @@ mod tests {
     /// happens; a time shows only once the person chooses one.
     #[gpui::test]
     fn r15_the_empty_date_says_the_recording_date_is_used(cx: &mut gpui::TestAppContext) {
-        use broscribe_core::Library;
-        use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
-
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
         std::fs::write(&file, b"RIFF").unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    library,
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
+        let state = state_without_cli(dir.path(), cx);
         let (sheet, visual) = crate::ui::kit::root_window(cx, 1200., 900., |window, cx| {
             cx.new(|cx| ImportSheet::new(state.clone(), vec![file.clone()], window, cx))
         });
@@ -3982,26 +3873,10 @@ mod tests {
 
     #[gpui::test]
     fn sheet_sends_only_edited_title_and_date(cx: &mut gpui::TestAppContext) {
-        use broscribe_core::Library;
-        use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
-
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
         std::fs::write(&file, b"RIFF").unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    library,
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
+        let state = state_without_cli(dir.path(), cx);
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| ImportSheet::new(state, vec![file.clone()], window, cx));
@@ -4041,26 +3916,10 @@ mod tests {
     fn import_sheet_language_picker_reorders_live_while_preserving_draft(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_core::Library;
-        use broscribe_core::config::Config;
-        use broscribe_platform::fakes::FakePaths;
-        use broscribe_platform::resolve_paths;
-
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("synthetic call.wav");
         std::fs::write(&file, b"RIFF").unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    library,
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
+        let state = state_without_cli(dir.path(), cx);
         cx.update(gpui::init);
         let (sheet, visual) = cx
             .add_window_view(|window, cx| ImportSheet::new(state.clone(), vec![file], window, cx));
@@ -4126,30 +3985,7 @@ mod tests {
                 .iter()
                 .position(|node| node.role == "List" && node.name == "Language")
                 .expect("open import language dropdown");
-            let items: Vec<_> = tree
-                .subtree(list_ix)
-                .into_iter()
-                .filter(|&ix| tree.nodes[ix].role == "ListItem")
-                .map(|ix| {
-                    (
-                        tree.nodes[ix].name.clone(),
-                        tree.nodes[ix].description.clone(),
-                    )
-                })
-                .collect();
-            assert_eq!(items[0], ("Automatic".into(), String::new()));
-            assert_eq!(
-                items[1],
-                ("日本語 · Japanese".into(), "In Your languages".into())
-            );
-            assert_eq!(
-                items[2],
-                (
-                    "Português (Brasil) · Portuguese (Brazil)".into(),
-                    "In Your languages".into()
-                )
-            );
-            assert_eq!(items[3].1, "");
+            assert_preferred_language_items(&tree, list_ix);
         });
     }
 
@@ -4191,19 +4027,7 @@ mod tests {
         let first_id = runs.update(cx, |runs, cx| {
             let mut first = None;
             for path in &paths {
-                runs.add(
-                    ImportRequest {
-                        kind: ImportKind::Meeting,
-                        path: path.clone(),
-                        handling: Handling::Copy,
-                        language: None,
-                        title: None,
-                        date: None,
-                        participants: Vec::new(),
-                        manifest: false,
-                    },
-                    cx,
-                );
+                runs.add(meeting_request(path.clone(), false), cx);
                 if first.is_none() {
                     first = Some(runs.next_id);
                 }

@@ -290,8 +290,6 @@ html:not([data-palette="graphite"]) .lib-frame { border-radius: var(--radius-car
 html:not([data-palette="graphite"]) .bs-btn--primary { box-shadow: var(--shadow-primary); }
 html:not([data-palette="graphite"]) .bs-visor .bs-btn--primary { box-shadow: none; }
 
-/* People: a known person is a solid disc in their hue with their name in the same hue; Me a
-   slate disc; a suggestion on selected until it is confirmed; an unnamed voice a dashed ring. */
 html:not([data-palette="graphite"]) .b-av { font-weight: 650; color: var(--on-person); }
 html:not([data-palette="graphite"]) .b-av.b-av--me { background: var(--me); color: var(--on-person); }
 html:not([data-palette="graphite"]) .b-av.b-av--voice,
@@ -314,8 +312,6 @@ html:not([data-palette="graphite"]) .bs-badge--named { background: var(--success
 
 /* Sidebar: icons stay quiet and the current section's icon is violet (HIG sidebars.md: use colour
    sparingly). The brand glyph is violet; the Review count is amber, because it counts decisions. */
-/* ---- Components (documented here for reference; the app renders in GPUI) ---- */
-/* The selected sidebar icon takes --primary in light and --accent-ink in dark; the Review count is amber, because it counts decisions. */
 html:not([data-palette="graphite"]) .bs-brand svg,
 html:not([data-palette="graphite"]) .bs-brand .b-icon { color: var(--primary); }
 html:not([data-palette="graphite"]) .bs-sidebar .bs-nav .b-icon { color: var(--muted-foreground); }
@@ -333,7 +329,6 @@ html:not([data-palette="graphite"]) #tb-parent:hover { text-decoration: underlin
 html:not([data-palette="graphite"]) .bs-btn--primary[aria-disabled="true"],
 html:not([data-palette="graphite"]) .bs-btn--primary:disabled { background: var(--muted); color: var(--muted-foreground); box-shadow: none; opacity: 1; }
 
-/* Focus on the visor uses --visor-accent. */
 html:not([data-palette="graphite"]) .bs-visor :focus-visible { outline-color: var(--visor-accent); }
 
 /* A selected row is marked by more than its tint: a violet bar on its leading edge (4.7:1 or more). */

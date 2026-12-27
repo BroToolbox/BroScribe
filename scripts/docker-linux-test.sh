@@ -161,36 +161,24 @@ EOF
 
 volume_args=(-v "${root}:/src")
 
-if [[ -n "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR:-}" ]]; then
-  if [[ "$BROSCRIBE_LINUX_CARGO_REGISTRY_DIR" != /* ]]; then
-    echo "BROSCRIBE_LINUX_CARGO_REGISTRY_DIR must be an absolute path: ${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR}" >&2
-    exit 1
+add_cache_volume() {
+  local variable=$1 destination=$2 fallback=${3:-}
+  local directory=${!variable:-}
+  if [[ -n "$directory" ]]; then
+    if [[ "$directory" != /* ]]; then
+      echo "$variable must be an absolute path: $directory" >&2
+      exit 1
+    fi
+    mkdir -p "$directory"
+    volume_args+=(-v "$directory:$destination")
+  elif [[ -n "$fallback" ]]; then
+    volume_args+=(-v "$fallback:$destination")
   fi
-  mkdir -p "$BROSCRIBE_LINUX_CARGO_REGISTRY_DIR"
-  volume_args+=(-v "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR}:/usr/local/cargo/registry")
-else
-  volume_args+=(-v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry")
-fi
+}
 
-if [[ -n "${BROSCRIBE_LINUX_CARGO_GIT_DIR:-}" ]]; then
-  if [[ "$BROSCRIBE_LINUX_CARGO_GIT_DIR" != /* ]]; then
-    echo "BROSCRIBE_LINUX_CARGO_GIT_DIR must be an absolute path: ${BROSCRIBE_LINUX_CARGO_GIT_DIR}" >&2
-    exit 1
-  fi
-  mkdir -p "$BROSCRIBE_LINUX_CARGO_GIT_DIR"
-  volume_args+=(-v "${BROSCRIBE_LINUX_CARGO_GIT_DIR}:/usr/local/cargo/git")
-fi
-
-if [[ -n "${BROSCRIBE_LINUX_TARGET_DIR:-}" ]]; then
-  if [[ "$BROSCRIBE_LINUX_TARGET_DIR" != /* ]]; then
-    echo "BROSCRIBE_LINUX_TARGET_DIR must be an absolute path: ${BROSCRIBE_LINUX_TARGET_DIR}" >&2
-    exit 1
-  fi
-  mkdir -p "$BROSCRIBE_LINUX_TARGET_DIR"
-  volume_args+=(-v "${BROSCRIBE_LINUX_TARGET_DIR}:/target")
-else
-  volume_args+=(-v "${VOLUME_NAME}-target:/target")
-fi
+add_cache_volume BROSCRIBE_LINUX_CARGO_REGISTRY_DIR /usr/local/cargo/registry "${VOLUME_NAME}-cargo"
+add_cache_volume BROSCRIBE_LINUX_CARGO_GIT_DIR /usr/local/cargo/git
+add_cache_volume BROSCRIBE_LINUX_TARGET_DIR /target "${VOLUME_NAME}-target"
 
 exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \

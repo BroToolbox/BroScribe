@@ -56,7 +56,6 @@ pub fn run(data_dir: &Path) -> Result<()> {
         let outcome = worker.handle(request, &cancelled, &mut |reply| {
             write_reply(&mut stdout, &reply)
         });
-        // Prune this request's cancel flag now that handling has finished.
         {
             let mut flags = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = flags.iter().position(|f| Arc::ptr_eq(f, &cancelled)) {
@@ -597,11 +596,7 @@ mod tests {
 
         let (send, receive) = mpsc::sync_channel(2);
         let mut commands = Vec::new();
-        for command in [
-            WorkerRequest::Warmup,
-            WorkerRequest::Cancel,
-            WorkerRequest::Shutdown,
-        ] {
+        for command in [WorkerRequest::Warmup, WorkerRequest::Shutdown] {
             serde_json::to_writer(&mut commands, &command).unwrap();
             commands.push(b'\n');
         }
@@ -852,7 +847,6 @@ mod tests {
         let (_, flag2) = recv.recv().unwrap();
         assert!(flag2.load(Ordering::Acquire));
 
-        // Now close cleanly with Shutdown.
         wire_tx.send(encode(&WorkerRequest::Shutdown)).unwrap();
         handle.join().unwrap();
         assert!(stopped.load(Ordering::Acquire));

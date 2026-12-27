@@ -15,6 +15,7 @@ use crate::{
 
 use super::{
     person_merge::{self, MergePeople, PersonPair},
+    transcript_edits::{emptied_line_segments, text_position},
     *,
 };
 
@@ -402,6 +403,12 @@ fn note_contradicted(
     Ok(())
 }
 
+fn attachment_pairs(meeting: &Meeting) -> impl Iterator<Item = (u32, u32)> {
+    crate::transcript::emptied_edit_attachments(meeting)
+        .into_iter()
+        .flat_map(|(visible, cleared)| cleared.into_iter().map(move |id| (visible, id)))
+}
+
 fn line_maps(meeting: &Meeting) -> LineMaps {
     meeting
         .generated()
@@ -488,6 +495,8 @@ struct MeetingChange {
     separated: Option<Change<Vec<[SpeakerId; 2]>>>,
     participants: Option<Change<Vec<Participant>>>,
     segments: BTreeMap<u32, Change<Option<Segment>>>,
+    // (visible neighbour, cleared segment) before Restore split a named line.
+    restore_attachments: BTreeSet<(u32, u32)>,
     lines: Option<Change<Vec<UtterancePerson>>>,
     unchanged_lines: Vec<UtterancePerson>,
     group_rejections: BTreeMap<SpeakerId, Vec<PersonId>>,
@@ -622,6 +631,7 @@ impl MeetingChange {
             separated: Change::between(before.separated, after.separated),
             participants: Change::between(before.participants, after.participants),
             segments,
+            restore_attachments: BTreeSet::new(),
             lines: Change::between(before.lines, after.lines),
             unchanged_lines: Vec::new(),
             group_rejections: BTreeMap::new(),
@@ -647,15 +657,27 @@ impl MeetingChange {
 
     fn previous_spelling(
         &self,
+        redo: bool,
         line: &UtterancePerson,
         before: &[UtterancePerson],
     ) -> Option<SegmentFingerprint> {
         if self.segments.is_empty() {
             return None;
         }
-        line.matching_attribution(before)
-            .filter(|old| old.text_sha256 != line.text_sha256)
-            .map(SegmentFingerprint::from)
+        // Two lines at one span can share the same naming decision. Follow
+        // the segment ID even if another segment used to have this text.
+        let current = SegmentFingerprint::from(line);
+        self.segments.values().find_map(|delta| {
+            let (from, to) = delta.sides(redo);
+            let (from, to) = (from.as_ref()?, to.as_ref()?);
+            if delta.moves_speech() || from.text == to.text || !current.matches_segment(to) {
+                return None;
+            }
+            let old = segment_fingerprint(from);
+            let mut previous = line.clone();
+            previous.text_sha256.clone_from(&old.text_sha256);
+            before.contains(&previous).then_some(old)
+        })
     }
 
     // Capacity preflight runs before any profile writes. Check the same
@@ -674,7 +696,7 @@ impl MeetingChange {
         after.iter().any(|line| {
             &line.person_id == person
                 && line.live_decision.is_none()
-                && self.previous_spelling(line, before) == print.source.line
+                && self.previous_spelling(redo, line, before) == print.source.line
                 && super::attribution::line_sample_supported_at(
                     meeting,
                     print,
@@ -735,6 +757,25 @@ impl MeetingChange {
             || self.live.is_some()
     }
 
+    fn emptied_segments(&self, meeting: &Meeting, redo: bool, retry: bool) -> BTreeSet<u32> {
+        let spellings = self
+            .segments
+            .iter()
+            .filter_map(|(&id, change)| {
+                let (from, to) = change.sides(redo);
+                let (from, to) = (from.as_ref()?, to.as_ref()?);
+                if change.moves_speech()
+                    || from.text == to.text
+                    || (retry && meeting.segments.iter().find(|s| s.id == id) == Some(to))
+                {
+                    return None;
+                }
+                Some((id, to.text.as_str()))
+            })
+            .collect();
+        emptied_line_segments(meeting, &spellings)
+    }
+
     fn apply(
         &self,
         meeting: &mut Meeting,
@@ -771,10 +812,25 @@ impl MeetingChange {
                 change.replace(action, redo, retry)?;
             }
         }
+        let mut emptied = self.emptied_segments(meeting, redo, retry);
+        if !emptied.is_empty() && (redo || self.restore_attachments.is_empty()) {
+            return Err(changed());
+        }
+        let mut destinations = HashMap::new();
         for (seg_id, change) in &self.segments {
             let pos = meeting.segments.iter().position(|s| s.id == *seg_id);
             let mut current = pos.map(|i| meeting.segments[i].clone());
             change.replace(&mut current, redo, retry)?;
+            let (from, to) = change.sides(redo);
+            if let Some(to) = to {
+                let key = text_position(to, &to.text);
+                if from
+                    .as_ref()
+                    .is_none_or(|s| text_position(s, &s.text) != key)
+                {
+                    destinations.insert(key, *seg_id);
+                }
+            }
             // A split or spelling edit with no line decisions in its receipt
             // must not orphan a correction made later on either piece.
             if self.lines.is_none()
@@ -810,6 +866,27 @@ impl MeetingChange {
                 }
                 (None, None) => {}
             }
+        }
+        if !emptied.is_empty() {
+            for (visible, id) in attachment_pairs(meeting) {
+                if self.restore_attachments.contains(&(visible, id)) {
+                    emptied.remove(&id);
+                }
+            }
+            if !emptied.is_empty() {
+                return Err(changed());
+            }
+        }
+        // Another edit may have claimed a restored line's name and samples.
+        // Check the final batch so a swap at the same timestamps stays valid.
+        if !destinations.is_empty()
+            && meeting.segments.iter().any(|s| {
+                destinations
+                    .get(&text_position(s, &s.text))
+                    .is_some_and(|&id| id != s.id)
+            })
+        {
+            return Err(changed());
         }
         let allow_reidentify = speech_before.is_some() || !self.segments.is_empty();
         // A split or merge can move speech without changing the corrections.
@@ -1048,6 +1125,29 @@ struct ProfileChange {
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
+fn profile_changes<T: Clone + PartialEq>(
+    before: BTreeMap<String, T>,
+    mut after: BTreeMap<String, T>,
+) -> BTreeMap<String, Change<Option<T>>> {
+    let mut changes: BTreeMap<_, _> = before
+        .into_iter()
+        .filter_map(|(id, old)| {
+            let change = Change::between(Some(old), after.remove(&id))?;
+            Some((id, change))
+        })
+        .collect();
+    changes.extend(after.into_iter().map(|(id, value)| {
+        (
+            id,
+            Change {
+                before: None,
+                after: Some(value),
+            },
+        )
+    }));
+    changes
+}
+
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
         let old_keys = &before.prints.removed_confirmations;
@@ -1073,53 +1173,15 @@ impl ProfileChange {
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
-        let mut new: BTreeMap<_, _> = after
+        let new: BTreeMap<_, _> = after
             .prints
             .embeddings
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
         let known_prints = new.clone();
-        let prints = old
-            .into_iter()
-            .filter_map(|(id, print)| {
-                let change = Change::between(Some(print), new.remove(&id))?;
-                Some((id, change))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let prints = prints
-            .into_iter()
-            .chain(new.into_iter().map(|(id, print)| {
-                (
-                    id,
-                    Change {
-                        before: None,
-                        after: Some(print),
-                    },
-                )
-            }))
-            .collect();
-        let mut new_kept = after.kept_checks;
-        let kept_checks = before
-            .kept_checks
-            .into_iter()
-            .filter_map(|(k, rev)| {
-                let change = Change::between(Some(rev), new_kept.remove(&k))?;
-                Some((k, change))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let kept_checks = kept_checks
-            .into_iter()
-            .chain(new_kept.into_iter().map(|(k, rev)| {
-                (
-                    k,
-                    Change {
-                        before: None,
-                        after: Some(rev),
-                    },
-                )
-            }))
-            .collect();
+        let prints = profile_changes(old, new);
+        let kept_checks = profile_changes(before.kept_checks, after.kept_checks);
         Self {
             // An identification can create a profile. Keep the name in People,
             // where later independent decisions might already refer to it.
@@ -1971,6 +2033,16 @@ impl ReviewCapture {
             if let Some(mut change) =
                 MeetingChange::between(MeetingState::of(before), MeetingState::of(&after))
             {
+                // Restore can give a previously cleared sentence its own unnamed
+                // line. Only allow Undo to remove that line with its original support.
+                if before.import_kind.is_meeting() && !change.segments.is_empty() {
+                    let emptied = change.emptied_segments(&after, false, false);
+                    if !emptied.is_empty() {
+                        change.restore_attachments = attachment_pairs(before)
+                            .filter(|(_, id)| emptied.contains(id))
+                            .collect();
+                    }
+                }
                 for request in &self.manual_confirmations {
                     if request.revision.meeting() == id
                         && request.input["removal_stamps"].is_array()
@@ -2866,8 +2938,7 @@ impl ReviewEdit {
                             continue;
                         }
                         let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
-                        let vps = lib.load_voiceprints(person)?;
-                        super::validate_voiceprints_owner(person, &vps)?;
+                        let vps = lib.load_own_voiceprints(person)?;
                         for print in vps.embeddings {
                             if print.source.kind == VoiceprintKind::Auto
                                 && print.strength == Strength::Weak
@@ -2920,8 +2991,7 @@ impl ReviewEdit {
                     let person = &owner.person;
                     let mut profile = people.get_mut(person);
                     let auto_id = super::unique_weak_sample_id(meeting, speaker, person)?;
-                    let prints = lib.load_voiceprints(person)?;
-                    super::validate_voiceprints_owner(person, &prints)?;
+                    let prints = lib.load_own_voiceprints(person)?;
                     for print in prints.embeddings {
                         let confirmation = (self.line_merge || redo)
                             && profile.is_some()
@@ -3143,8 +3213,13 @@ impl ReviewEdit {
             change.replace(&mut current, redo, self.retrying)?;
             sidecars.push(current);
         }
-        let mut exclusions = load_exclusions(&lib)?;
-        replace(&self.exclusions, &mut exclusions, redo, self.retrying)?;
+        let exclusions = if let Some(change) = &self.exclusions {
+            let mut current = load_exclusions(&lib)?;
+            change.replace(&mut current, redo, self.retrying)?;
+            Some(current)
+        } else {
+            None
+        };
         // Redo removes a profile again. Refuse when a newer action linked
         // it to a meeting or live turn outside the original merge.
         if let Some(merge) = &self.merge
@@ -3284,15 +3359,14 @@ impl ReviewEdit {
                 };
                 let mut rekeyed = Vec::new();
                 let mut lines_to_confirm = Vec::new();
-                for line in meeting
-                    .utterance_people
-                    .iter()
-                    .filter(|line| !before.contains(line))
-                {
+                let already_applied = before == &meeting.utterance_people;
+                for line in &meeting.utterance_people {
                     let person = &line.person_id;
                     // Pending confirmations already follow the same attribution.
                     // Move any completed evidence in place without learning again.
-                    if let Some(previous) = change.previous_spelling(line, before) {
+                    if !already_applied
+                        && let Some(previous) = change.previous_spelling(redo, line, before)
+                    {
                         if line.live_decision.is_none() {
                             rekeyed.push((
                                 person.clone(),
@@ -3300,6 +3374,9 @@ impl ReviewEdit {
                                 SegmentFingerprint::from(line),
                             ));
                         }
+                        continue;
+                    }
+                    if already_applied || before.contains(line) {
                         continue;
                     }
                     let fence = live_identity::forget_fence(&lib, person.as_str())?;
@@ -3465,8 +3542,7 @@ impl ReviewEdit {
                                 && (!self.line_merge
                                     || !redo
                                     || authorized_reconfirm.contains(&sp_id))
-                                && (super::effective_speaker(&meeting, sp_id) == sp_id
-                                    || super::group_of(&meeting, sp_id).is_none())
+                                && super::effective_speaker(&meeting, sp_id) == sp_id
                             {
                                 reconfirm_speakers.insert(sp_id, (pid.clone(), fence));
                                 if let Some(promo) = &sp.live_promotion {
@@ -3531,7 +3607,7 @@ impl ReviewEdit {
             live_identity::write_sidecar(tx.root(), &sidecar)?;
         }
         super::person_edit::rerender_meetings(tx, index, &refresh)?;
-        if self.exclusions.is_some() {
+        if let Some(exclusions) = exclusions {
             fsutil::write_json_atomic(
                 &person_merge::file(&lib, person_merge::SEPARATE),
                 &exclusions,

@@ -241,6 +241,8 @@ pub struct DictationController {
     permission_bar: Option<PermissionBar>,
     capabilities: HotkeyCapabilities,
     session: Option<Session>,
+    /// Serialize accepted picks across sessions in the order the agent confirmed them.
+    translate_save: Option<Task<()>>,
     serial: u64,
     last_failure: Option<Failure>,
     /// Retain the notice independently of a later agent failure until next start.
@@ -303,6 +305,7 @@ impl DictationController {
             cancel_armed: false,
             recording_shortcut: false,
             session: None,
+            translate_save: None,
             serial: 0,
             last_failure: None,
             shortcut_interrupted: false,
@@ -861,17 +864,13 @@ impl DictationController {
     }
 
     fn open_link(&mut self, serial: u64, mut params: DictationStart, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut().filter(|s| s.serial == serial) else {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|s| s.serial == serial && s.is_active())
+        else {
             return;
         };
-        if !session.is_active() {
-            return;
-        }
-        if session.finish_requested {
-            // Let go before the microphone opened: nothing to write.
-            self.end(cx);
-            return;
-        }
         params.translate_to.clone_from(&session.translate);
         if !session.translate_clear_on_start {
             session.translate_agreed.clone_from(&session.translate);
@@ -1104,9 +1103,10 @@ impl DictationController {
         let asked = session.commands.is_some();
         if asked {
             session.translate_clear_on_start = false;
-            session.translate_remember_on_start = None;
+            // The start request already carries its own pick. A later one
+            // can still be refused after Started confirms the first.
             session.translate_pending += 1;
-            session.send(LinkCommand::Translate(target.clone()));
+            session.send(LinkCommand::Translate(target));
         } else {
             session.translate_clear_on_start = target.is_none() && configured_default;
             session.translate_remember_on_start = target;
@@ -1116,40 +1116,42 @@ impl DictationController {
     }
 
     /// Remembers a translation target as the latest one used.
-    fn remember_translate(&self, target: Option<String>, cx: &mut Context<Self>) {
+    fn remember_translate(&mut self, target: Option<String>, cx: &mut Context<Self>) {
         let (Some(tag), Some(state)) = (target, self.state.upgrade()) else {
             return;
         };
-        let save = crate::views::settings::update_config(
-            &state,
-            move |config| config.dictation.record_recent_translate(&tag),
-            cx,
-        );
-        cx.background_spawn(async move {
+        let previous = self.translate_save.take();
+        self.translate_save = Some(cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let save = cx.update(|cx| {
+                crate::views::settings::update_config(
+                    &state,
+                    move |config| config.dictation.record_recent_translate(&tag),
+                    cx,
+                )
+            });
             let _ = save.await;
-        })
-        .detach();
+        }));
     }
 
     /// The delivery commit point: from here Esc is disarmed and the result
     /// settles exactly once.
     fn complete(&mut self, serial: u64, entry: DictationEntry, cx: &mut Context<Self>) {
         let config = self.config(cx).clone();
-        if !self
+        let Some(session) = self
             .session
-            .as_ref()
-            .is_some_and(|s| s.serial == serial && s.is_active())
-        {
+            .as_mut()
+            .filter(|s| s.serial == serial && s.is_active())
+        else {
             return;
-        }
+        };
         self.fresh = Some(entry.id.clone());
         if self.shortcut_interrupted {
             self.interrupted(serial, entry.id, true, cx);
             return;
         }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
         session.delivering = true;
         session.phase = Phase::Writing;
         session.languages_open = false;

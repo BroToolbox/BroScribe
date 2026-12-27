@@ -225,11 +225,17 @@ const SELF_ROLE_WORDS: &[&str] = &[
     "me", "you", "self", "voce", "eu", "tu", "yo", "vous", "moi", "du", "ich",
 ];
 
-/// Returns true if `raw` carries an explicit trailing bracketed self marker
-/// such as `(You)`, `(Me)`, `(Você)`, `(Eu)` before role stripping removes it.
-pub fn has_self_tag(raw: &str) -> bool {
-    let mut text: String = raw
-        .nfkc()
+/// Teams can append this marker outside the bracketed roles.
+fn strip_unverified(text: &str) -> &str {
+    let text = text.trim_end();
+    match text.rsplit_once(char::is_whitespace) {
+        Some((name, "Unverified" | "unverified")) => name.trim_end(),
+        _ => text,
+    }
+}
+
+fn normalize_ui_name(raw: &str) -> String {
+    raw.nfkc()
         .map(|c| {
             if is_ui_invisible(c) || c == '\u{00A0}' {
                 ' '
@@ -237,21 +243,28 @@ pub fn has_self_tag(raw: &str) -> bool {
                 c
             }
         })
-        .collect();
+        .collect()
+}
+
+fn trailing_brackets(text: &str) -> Option<(&str, &str)> {
+    let text = strip_unverified(text);
+    let (prefix, inner) = if let Some(body) = text.strip_suffix(')') {
+        body.rsplit_once('(')?
+    } else {
+        text.strip_suffix(']')?.rsplit_once('[')?
+    };
+    Some((prefix.trim_end(), inner))
+}
+
+/// Returns true if `raw` carries an explicit trailing bracketed self marker
+/// such as `(You)`, `(Me)`, `(Você)`, `(Eu)` before role stripping removes it.
+pub fn has_self_tag(raw: &str) -> bool {
+    let normalized = normalize_ui_name(raw);
+    let mut text = normalized.as_str();
     for _ in 0..3 {
-        let trimmed = text.trim_end();
-        let pair = if trimmed.ends_with(')') {
-            Some('(')
-        } else if trimmed.ends_with(']') {
-            Some('[')
-        } else {
-            None
-        };
-        let Some(open) = pair else { break };
-        let Some(open_idx) = trimmed.rfind(open) else {
+        let Some((prefix, inner)) = trailing_brackets(text) else {
             break;
         };
-        let inner = &trimmed[open_idx + open.len_utf8()..trimmed.len() - 1];
         let folded = fold_search_text(inner);
         let tag = folded.trim();
         if SELF_ROLE_WORDS.contains(&tag) {
@@ -260,31 +273,21 @@ pub fn has_self_tag(raw: &str) -> bool {
         if !is_role_or_pronoun_tag(inner) {
             break;
         }
-        text = trimmed[..open_idx].trim_end().to_owned();
+        text = prefix;
     }
     false
 }
 
 /// Strips up to `max_strips` trailing `(...)` or `[...]` role/pronoun tags.
-fn strip_trailing_role_brackets(mut text: String, max_strips: usize) -> String {
+fn strip_trailing_role_brackets(mut text: &str, max_strips: usize) -> &str {
     for _ in 0..max_strips {
-        let trimmed = text.trim_end();
-        let pair = if trimmed.ends_with(')') {
-            Some(('(', ')'))
-        } else if trimmed.ends_with(']') {
-            Some(('[', ']'))
-        } else {
-            None
-        };
-        let Some((open, _close)) = pair else { break };
-        let Some(open_idx) = trimmed.rfind(open) else {
+        let Some((prefix, inner)) = trailing_brackets(text) else {
             break;
         };
-        let inner = &trimmed[open_idx + open.len_utf8()..trimmed.len() - 1];
         if !is_role_or_pronoun_tag(inner) {
             break;
         }
-        text = trimmed[..open_idx].trim_end().to_owned();
+        text = prefix;
     }
     text
 }
@@ -327,25 +330,12 @@ pub fn is_generic_speaker_name(name: &str) -> bool {
 /// and rejects empty, overlong (> [`UI_NAME_MAX_CHARS`]), letterless or
 /// generic placeholder names.
 pub fn clean_ui_speaker_name(raw: &str) -> Option<String> {
-    let nfkc: String = raw
-        .nfkc()
-        .map(|c| {
-            if is_ui_invisible(c) || c == '\u{00A0}' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let stripped = strip_trailing_role_brackets(nfkc, 3);
-    let mut name = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Strip trailing unbracketed "Unverified" marker (e.g. Teams web).
-    if let Some(prefix) = name
-        .strip_suffix(" Unverified")
-        .or_else(|| name.strip_suffix(" unverified"))
-    {
-        name = prefix.trim().to_owned();
-    }
+    let normalized = normalize_ui_name(raw);
+    let stripped = strip_trailing_role_brackets(&normalized, 3);
+    let name = strip_unverified(stripped)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if name.is_empty()
         || name.chars().count() > UI_NAME_MAX_CHARS
         || !name.chars().any(char::is_alphabetic)
@@ -596,6 +586,11 @@ mod tests {
             Some("Niko Lind (Design)".into())
         );
         assert!(has_self_tag("Ana Silva (You)"));
+        assert!(has_self_tag("Ana Silva (You) Unverified"));
+        assert_eq!(
+            clean_ui_speaker_name("Ana Silva (You) Unverified"),
+            Some("Ana Silva".into())
+        );
         assert!(has_self_tag("Ana Silva (Você) [Host]"));
         assert!(!has_self_tag("Ana Silva (Host)"));
         assert!(!has_self_tag("Ana Silva (Design)"));
@@ -607,6 +602,8 @@ mod tests {
             "iPhone 15",
             "Guest",
             "Guest 2",
+            "Guest (External) Unverified",
+            "Guest unverified [Host]",
             "Convidado",
             "User",
             "Conference Room",

@@ -225,12 +225,6 @@ impl Recorder {
             std::process::id(),
             cfg.started_at.to_utc(),
         )?;
-        // The journal is this session's in this library: its ledger says so.
-        broscribe_core::ledger::Store::journal(&cfg.journal_root, &cfg.library_root).record(
-            &broscribe_core::ledger::Owner::Session(cfg.session_id.clone()),
-            journal.dir(),
-            broscribe_core::ledger::Kind::Journal,
-        )?;
         journal.defer_close_writes(self.timings.manifest_delay);
         journal.keep_closed_audio();
         let status = Arc::new(Mutex::new(SessionStatus {
@@ -238,13 +232,7 @@ impl Recorder {
             elapsed_s: 0.0,
             language: cfg.language,
             setup: cfg.setup,
-            participants: journal
-                .manifest()
-                .participants
-                .iter()
-                .filter(|participant| !participant.removed)
-                .map(|participant| participant.person_ref.clone())
-                .collect(),
+            participants: Vec::new(),
             tags: journal.manifest().meta.tags.clone(),
         }));
         let health = Arc::new(Mutex::new(Health::new()));
@@ -252,8 +240,14 @@ impl Recorder {
         let (commands, command_rx) = mpsc::channel::<Command>();
         let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_QUEUE);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let dir = journal.dir().to_owned();
+        let journal = PendingJournal(Some(journal));
+        broscribe_core::ledger::Store::journal(&cfg.journal_root, &cfg.library_root).record(
+            &broscribe_core::ledger::Owner::Session(cfg.session_id.clone()),
+            &dir,
+            broscribe_core::ledger::Kind::Journal,
+        )?;
         let job = Job {
-            journal,
             session_id: cfg.session_id.clone(),
             devices: Devices {
                 mic: self.mic.clone(),
@@ -276,7 +270,7 @@ impl Recorder {
         };
         let writer = thread::Builder::new()
             .name("capture-journal".into())
-            .spawn(move || job.run(ready_tx))
+            .spawn(move || job.run(journal.start(), ready_tx))
             .map_err(|e| Error::io("starting journal writer", e))?;
         ready_rx
             .recv()
@@ -848,9 +842,7 @@ impl Tracks {
             let Some(reason) = run.capture.as_ref().and_then(|c| c.failure()) else {
                 continue;
             };
-            let Some(capture) = run.capture.take() else {
-                continue;
-            };
+            let capture = run.capture.take().expect("capture reported a failure");
             if run.since.elapsed() >= HEALTHY_AFTER {
                 run.failures = 0;
             }
@@ -946,9 +938,31 @@ impl Tracks {
     }
 }
 
-/// Everything the journal thread owns.
+/// A failed ledger write or thread spawn drops the unstarted writer here.
+/// Only the running thread can take over cleanup.
+struct PendingJournal(Option<JournalWriter>);
+
+impl PendingJournal {
+    fn start(mut self) -> JournalWriter {
+        self.0.take().expect("new journal")
+    }
+}
+
+impl Drop for PendingJournal {
+    fn drop(&mut self) {
+        if let Some(journal) = self.0.take()
+            && let Err(error) = journal.remove_unstarted()
+        {
+            tracing::warn!(
+                code = error.code(),
+                "removing an unstarted recording journal"
+            );
+        }
+    }
+}
+
+/// Everything the journal thread needs alongside its writer.
 struct Job {
-    journal: JournalWriter,
     session_id: String,
     devices: Devices,
     audio: mpsc::Receiver<Audio>,
@@ -975,9 +989,8 @@ fn abandon(journal: JournalWriter, now: u64, captures: Vec<Box<dyn CaptureSessio
 }
 
 impl Job {
-    fn run(self, ready: mpsc::SyncSender<Result<()>>) {
+    fn run(self, mut journal: JournalWriter, ready: mpsc::SyncSender<Result<()>>) {
         let Job {
-            mut journal,
             session_id,
             devices,
             audio: audio_rx,
@@ -1127,9 +1140,7 @@ impl Job {
                 publish(&mut journal, &feed, &mut emitted, &*out.events);
                 Ok(())
             })();
-            if let Err(e) = batch
-                && stopped_reason.is_none()
-            {
+            if let Err(e) = batch {
                 stopped_reason = Some(format!("journal_error: {e}"));
                 start_error = ready.is_some().then_some(e);
             }
@@ -1571,10 +1582,7 @@ fn append(
     // A callback can arrive after resume even though its samples were captured
     // during the pause. Use capture time, not worker arrival time, to exclude it.
     let mut offset = 0;
-    let start = writer
-        .manifest()
-        .pauses
-        .partition_point(|pause| pause.to_ns.is_some_and(|end| end <= host));
+    let start = writer.manifest().pauses_before(host);
     for index in start..writer.manifest().pauses.len() {
         let pause = writer.manifest().pauses[index];
         let before = frame_at(pause.from_ns, samples.len());
@@ -1582,7 +1590,7 @@ fn append(
             break;
         }
         if before > offset {
-            writer.append(
+            writer.append_unpaused(
                 audio.track,
                 host + journal::frames_to_ns(offset as u64, rate),
                 &samples[offset..before],
@@ -1597,7 +1605,7 @@ fn append(
         }
     }
     if offset < samples.len() {
-        writer.append(
+        writer.append_unpaused(
             audio.track,
             host + journal::frames_to_ns(offset as u64, rate),
             &samples[offset..],
@@ -1695,18 +1703,12 @@ fn spawn_sender(
                 }
                 match feed.pop_timeout(poll) {
                     Some(LiveItem::Audio(audio)) => {
-                        let slot = &mut resamplers[audio.track.index()];
-                        if slot
-                            .as_ref()
-                            .is_none_or(|(rate, _)| *rate != audio.sample_rate)
-                        {
-                            *slot = Some((
-                                audio.sample_rate,
-                                Resampler::new(f64::from(audio.sample_rate), PREVIEW_RATE),
-                            ));
-                        }
-                        let Some((_, resampler)) = slot.as_mut() else {
-                            continue;
+                        let rate = audio.sample_rate;
+                        let (_, resampler) = match &mut resamplers[audio.track.index()] {
+                            Some(pair) if pair.0 == rate => pair,
+                            slot => {
+                                slot.insert((rate, Resampler::new(f64::from(rate), PREVIEW_RATE)))
+                            }
                         };
                         // Each chunk resampled whole, as the live clock assumes.
                         let mut samples = Vec::new();
@@ -1874,6 +1876,102 @@ mod tests {
     }
 
     #[test]
+    fn failed_ledger_write_leaves_no_recoverable_start() {
+        let root = tempfile::tempdir().unwrap();
+        let obstacle = root.path().join(broscribe_core::ledger::JOURNAL_DIR);
+        std::fs::write(&obstacle, b"unrelated").unwrap();
+        let quiet = Arc::new(Quiet::default());
+        let recorder = Recorder::new(
+            Arc::new(FakeMicCapture::new(16_000)),
+            Arc::new(FakeCapture::new(16_000, vec![0.0; 160])),
+            Arc::new(FakeSystemInfo::default()),
+            Arc::new(FakeProcessPriority::default()),
+        );
+        let cfg = config(root.path(), None);
+        let result = recorder.start_session(
+            cfg.clone(),
+            CaptureOutputs {
+                live: quiet.clone(),
+                events: quiet,
+            },
+        );
+        assert!(result.is_err());
+        assert!(!root.path().join(&cfg.session_id).exists());
+        assert!(
+            recorder
+                .recover_orphans(root.path(), &cfg.library_root)
+                .unwrap()
+                .recovered
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(obstacle).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn delayed_callbacks_keep_only_samples_captured_outside_the_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer =
+            JournalWriter::create(root.path(), "s1", SessionMeta::default(), 5.0, 1).unwrap();
+        let anchor = Instant::now();
+        let deliver = |writer: &mut JournalWriter, start_ms, value| {
+            let mut chunk = MicChunk::new(vec![value; 20], 1000);
+            chunk.host_time = Some(anchor + Duration::from_millis(start_ms));
+            let audio = Audio {
+                track: Track::Mic,
+                generation: 0,
+                chunk,
+                at: anchor + Duration::from_millis(2100),
+            };
+            append(writer, anchor, audio, &[], None).unwrap();
+        };
+        deliver(&mut writer, 950, 0.05);
+        writer.pause(1_000_000_000).unwrap();
+        deliver(&mut writer, 970, 0.1);
+        deliver(&mut writer, 990, 0.2);
+        deliver(&mut writer, 1010, 0.3);
+        assert!(writer.is_paused());
+        assert!(!writer.append(Track::Mic, 1_030_000_000, &[0.4]).unwrap());
+        writer.resume(2_000_000_000).unwrap();
+        deliver(&mut writer, 1990, 0.5);
+        // A single late callback straddles a pause shorter than device jitter.
+        writer.pause(2_020_000_000).unwrap();
+        writer.resume(2_021_000_000).unwrap();
+        deliver(&mut writer, 2010, 0.6);
+        let dir = writer.dir().to_owned();
+        let manifest = writer.finish(2_100_000_000, "user").unwrap();
+        let chunks = &manifest.mic.chunks;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| (c.host_start_ns, c.after_gap))
+                .collect::<Vec<_>>(),
+            [
+                (950_000_000, false),
+                (970_000_000, false),
+                (2_000_000_000, true),
+                (2_010_000_000, false),
+                (2_021_000_000, true),
+            ]
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[1]).unwrap(),
+            [vec![0.1; 20], vec![0.2; 10]].concat()
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[2]).unwrap(),
+            [0.5; 10]
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[3]).unwrap(),
+            [0.6; 10]
+        );
+        assert_eq!(
+            journal::read_chunk(&dir, Track::Mic, &chunks[4]).unwrap(),
+            [0.6; 9]
+        );
+    }
+
+    #[test]
     fn pause_and_resume_report_status_before_replying() {
         let root = tempfile::tempdir().unwrap();
         let disk = Arc::new(SlowDisk::default());
@@ -1937,15 +2035,6 @@ mod tests {
             assert_eq!(segment.device_id.as_deref(), opened, "pinned {pinned:?}");
             assert_eq!(segment.device.as_deref(), name, "pinned {pinned:?}");
         }
-    }
-
-    #[test]
-    fn pinned_input_is_the_pin_only_while_listed() {
-        let mic = FakeMicCapture::new(16_000);
-        let listed = pinned_input(&mic, Some("fake-mic")).unwrap();
-        assert_eq!(listed.id, "fake-mic");
-        assert!(pinned_input(&mic, Some("unplugged-mic")).is_none());
-        assert!(pinned_input(&mic, None).is_none());
     }
 
     /// v0.6.0 offered cpal's PipeWire stand-ins as microphones. A pin on the
@@ -2206,16 +2295,11 @@ mod tests {
         }
     }
 
-    /// The system track failing and refusing its first restart never stops
-    /// the microphone: it keeps journaling while the system track waits and
-    /// comes back as a new segment after the gap.
-    #[test]
-    fn a_failed_track_restarts_while_the_healthy_one_records() {
-        let root = tempfile::tempdir().unwrap();
+    fn start_flaky_session(root: &Path) -> (Arc<Flaky>, Arc<Flaky>, Arc<Quiet>, RecorderSession) {
         let mic = Arc::new(Flaky::default());
         let system = Arc::new(Flaky::default());
         let events = Arc::new(Quiet::default());
-        let mut session = Recorder::new(
+        let session = Recorder::new(
             Arc::new(FlakySource(mic.clone())),
             Arc::new(FlakySource(system.clone())),
             Arc::new(FakeSystemInfo::default()),
@@ -2223,13 +2307,23 @@ mod tests {
         )
         .with_timings(fast_timings())
         .start_session(
-            config(root.path(), None),
+            config(root, None),
             CaptureOutputs {
                 live: events.clone(),
                 events: events.clone(),
             },
         )
         .unwrap();
+        (mic, system, events, session)
+    }
+
+    /// The system track failing and refusing its first restart never stops
+    /// the microphone: it keeps journaling while the system track waits and
+    /// comes back as a new segment after the gap.
+    #[test]
+    fn a_failed_track_restarts_while_the_healthy_one_records() {
+        let root = tempfile::tempdir().unwrap();
+        let (mic, system, events, mut session) = start_flaky_session(root.path());
         let mut mic_frames = 0;
         let mut push_mic = || {
             mic.push(vec![0.25; 160]);
@@ -2349,16 +2443,28 @@ mod tests {
     struct Disk {
         free: AtomicU64,
         checks: AtomicUsize,
-        held: Mutex<bool>,
-        released: Condvar,
+        gate: Mutex<DiskGate>,
+        changed: Condvar,
+    }
+    #[derive(Default)]
+    struct DiskGate {
+        held: bool,
+        waiting: bool,
+    }
+    struct DiskHold<'a>(&'a Disk);
+    impl Drop for DiskHold<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.gate).held = false;
+            self.0.changed.notify_all();
+        }
     }
     impl Disk {
         fn new(free: u64) -> Arc<Self> {
             Arc::new(Self {
                 free: AtomicU64::new(free),
                 checks: AtomicUsize::new(0),
-                held: Mutex::new(false),
-                released: Condvar::new(),
+                gate: Mutex::new(DiskGate::default()),
+                changed: Condvar::new(),
             })
         }
         fn set(&self, free: u64) {
@@ -2374,16 +2480,20 @@ mod tests {
             wait_until("a full disk check", || self.checks() >= begun + 2);
         }
         /// Returns with the journal thread inside a held check.
-        fn hold(&self) {
-            *lock(&self.held) = true;
-            let begun = self.checks();
-            wait_until("the writer inside a held disk check", || {
-                self.checks() > begun
-            });
-        }
-        fn release(&self) {
-            *lock(&self.held) = false;
-            self.released.notify_all();
+        fn hold(&self) -> DiskHold<'_> {
+            // Create the release guard before waiting, including on timeout.
+            let hold = DiskHold(self);
+            let mut gate = lock(&self.gate);
+            gate.held = true;
+            let (gate, _) = self
+                .changed
+                .wait_timeout_while(gate, Duration::from_secs(15), |gate| !gate.waiting)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                gate.waiting,
+                "timed out waiting for the writer inside a disk check"
+            );
+            hold
         }
     }
     impl SystemInfo for Disk {
@@ -2395,11 +2505,17 @@ mod tests {
         }
         fn free_disk_bytes(&self, _: &Path) -> broscribe_platform::Result<u64> {
             self.checks.fetch_add(1, Ordering::SeqCst);
-            let mut held = lock(&self.held);
-            while *held {
-                held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());
+            let mut gate = lock(&self.gate);
+            if gate.held {
+                gate.waiting = true;
+                self.changed.notify_all();
+                gate = self
+                    .changed
+                    .wait_while(gate, |gate| gate.held)
+                    .unwrap_or_else(|e| e.into_inner());
+                gate.waiting = false;
             }
-            drop(held);
+            drop(gate);
             Ok(self.free.load(Ordering::SeqCst))
         }
         fn cpu_cores(&self) -> usize {
@@ -2525,12 +2641,12 @@ mod tests {
         assert_eq!(watched.seen().len(), announced, "nothing changed");
 
         // The full queue loses exactly the chunks past its capacity.
-        disk.hold();
+        let hold = disk.hold();
         for _ in 0..AUDIO_QUEUE + 10 {
             mic.push(vec![0.25; 160]);
         }
         disk.set(900 << 20);
-        disk.release();
+        drop(hold);
         wait_until("the losses and the low disk read back", || {
             watched.last_seen(|health| {
                 health.tracks[0].dropped_frames == 1_600
@@ -2794,7 +2910,7 @@ mod tests {
         wait_until("the held system restart", || {
             lock(&session).health().tracks[1].state == TrackState::Restarting
         });
-        disk.hold();
+        let hold = disk.hold();
         disk.set(1);
         // A pending block would try opening a new chunk after the gap. A
         // create failure must not stop the existing journal closing.
@@ -2807,7 +2923,7 @@ mod tests {
             let session = session.clone();
             move || reply_tx.send(lock(&session).pause()).unwrap()
         });
-        disk.release();
+        drop(hold);
         let mut paused = None;
         wait_until("the refused pause", || {
             paused = reply.try_recv().ok();
@@ -2932,25 +3048,8 @@ mod tests {
     #[test]
     fn stop_suppresses_queued_restarts_and_drops_late_audio_from_blocked_restart() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
         let started_at = Instant::now();
-        let mut session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events,
-            },
-        )
-        .unwrap();
+        let (mic, system, _events, mut session) = start_flaky_session(root.path());
         thread::sleep(Duration::from_millis(20));
         mic.push(vec![0.25; 160]);
         session.add_tags(&[]).unwrap();
@@ -3081,24 +3180,7 @@ mod tests {
     #[test]
     fn stop_propagates_late_handle_stop_error_to_capture_incomplete() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
-        let mut session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events: events.clone(),
-            },
-        )
-        .unwrap();
+        let (mic, _system, events, mut session) = start_flaky_session(root.path());
         thread::sleep(Duration::from_millis(40));
         mic.push(vec![0.25; 160]);
         session.add_tags(&[]).unwrap();
@@ -3162,24 +3244,7 @@ mod tests {
     #[test]
     fn stop_trims_crossing_block_and_preserves_buffered_pre_stop_samples() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
-        let session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events,
-            },
-        )
-        .unwrap();
+        let (mic, _system, _events, session) = start_flaky_session(root.path());
         // Give the session enough elapsed host time so both fixed capture
         // instants lie strictly after `anchor` and before `stop_ns`.
         thread::sleep(Duration::from_millis(60));

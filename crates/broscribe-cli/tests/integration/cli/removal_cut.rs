@@ -1,49 +1,59 @@
 use super::*;
+use std::process::Command;
+
+/// Use exactly the selectors supplied by the caller, including the default library.
+fn invoke(f: &Fixture, args: &[impl AsRef<str>]) -> (i32, String, String) {
+    let argv = std::iter::once("broscribe")
+        .chain(args.iter().map(AsRef::as_ref))
+        .map(OsString::from)
+        .collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(argv, &f.deps, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn printed_command<'a>(out: &'a str, fragment: &str) -> &'a str {
+    out.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("broscribe ") && line.contains(fragment))
+        .unwrap_or_else(|| panic!("missing command containing {fragment:?} in {out}"))
+}
+
+fn pasted_args(line: &str) -> Vec<String> {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(r#"broscribe() {{ printf '%s\0' "$@"; }}; {line}"#))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{line}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect()
+}
 
 #[test]
-#[cfg(unix)]
 fn r88_recording_confirmation_stays_in_the_backup_library() {
-    use std::process::Command;
-
     let f = Fixture::new();
-    let run_args = |args: &[&str]| {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run(
-            std::iter::once("broscribe")
-                .chain(args.iter().copied())
-                .map(OsString::from)
-                .collect(),
-            &f.deps,
-            &mut out,
-            &mut err,
-        );
-        (
-            code,
-            String::from_utf8(out).unwrap(),
-            String::from_utf8(err).unwrap(),
-        )
-    };
-    let pasted_args = |line: &str| {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(format!(r#"broscribe() {{ printf '%s\0' "$@"; }}; {line}"#))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{line}");
-        String::from_utf8(output.stdout).unwrap()
-    };
     let live = resolve_paths(f.deps.paths.as_ref())
         .unwrap()
         .default_library_dir;
     let backup = f.tmp.path().join("backup's library");
-    let (code, imported, err) = run_args(&[
-        "--json",
-        "import",
-        f.wav("synthetic.wav").to_str().unwrap(),
-        "--handling",
-        "copy",
-    ]);
+    let (code, imported, err) = invoke(
+        &f,
+        &[
+            "--json",
+            "import",
+            f.wav("synthetic.wav").to_str().unwrap(),
+            "--handling",
+            "copy",
+        ],
+    );
     assert_eq!(code, 0, "{imported}{err}");
     let imported: Value = serde_json::from_str(&imported).unwrap();
     let id = MeetingId::parse(imported["meeting_id"].as_str().unwrap()).unwrap();
@@ -66,48 +76,35 @@ fn r88_recording_confirmation_stays_in_the_backup_library() {
     let preview = |selector: &[&str]| {
         let mut args = selector.to_vec();
         args.extend(["retention", "delete-now", id_str, "--dry-run"]);
-        let (code, out, err) = run_args(&args);
+        let (code, out, err) = invoke(&f, &args);
         assert_eq!(code, 0, "{out}{err}");
         out
     };
     let selector = ["--library", backup.to_str().unwrap()];
     let canonical_backup =
         broscribe_platform::plain_verbatim(&broscribe_platform::stable_path(&backup));
-    let canonical_selector = ["--library", canonical_backup.to_str().unwrap()];
-    let confirm_line = |out: &str| {
-        out.lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("--expected-recording"))
-            .unwrap()
-            .to_owned()
-    };
+    let canonical_selector = ["--library", canonical_backup.to_str().unwrap()].map(str::to_owned);
     let backup_preview = preview(&selector);
-    let pasted = pasted_args(&confirm_line(&backup_preview));
-    let args: Vec<_> = pasted.split_terminator('\0').collect();
-    let without_selector = if args.starts_with(&canonical_selector) {
-        &args[2..]
-    } else {
-        &args
-    };
-    let (code, out, err) = run_args(without_selector);
+    let args = pasted_args(printed_command(&backup_preview, "--expected-recording"));
+    let without_selector = args.strip_prefix(&canonical_selector).unwrap_or(&args);
+    let (code, out, err) = invoke(&f, without_selector);
     assert_ne!(code, 0, "{out}{err}");
     assert!(err.contains("different library"), "{err}");
     assert!(live_wav.is_file() && backup_wav.is_file());
 
     assert!(args.starts_with(&canonical_selector), "{backup_preview}");
-    let (code, out, err) = run_args(&args);
+    let (code, out, err) = invoke(&f, &args);
     assert_eq!(code, 0, "{out}{err}");
     assert!(live_wav.is_file() && !backup_wav.exists());
 
     let default_preview = preview(&[]);
-    let pasted = pasted_args(&confirm_line(&default_preview));
-    let default_args: Vec<_> = pasted.split_terminator('\0').collect();
+    let default_args = pasted_args(printed_command(&default_preview, "--expected-recording"));
     assert_eq!(
-        default_args.first(),
-        Some(&"retention"),
+        default_args.first().map(String::as_str),
+        Some("retention"),
         "{default_preview}"
     );
-    let (code, out, err) = run_args(&default_args);
+    let (code, out, err) = invoke(&f, &default_args);
     assert_eq!(code, 0, "{out}{err}");
     assert!(!live_wav.exists());
 }
@@ -730,6 +727,16 @@ fn r33_foreign_corrupt_legacy_marker_lists_details_and_stays_dismissed() {
     assert!(lib.meeting_exists(&id).unwrap());
 }
 
+fn preview_recording_refusal(f: &Fixture, id: &MeetingId) -> Value {
+    f.json(&[
+        "retention",
+        "delete-now",
+        id.as_str(),
+        "--dry-run",
+        "--record-refusal",
+    ])
+}
+
 #[test]
 fn r28_why_ready_recording_preview_preserves_audio_under_either_policy() {
     for due in [true, false] {
@@ -748,13 +755,7 @@ fn r28_why_ready_recording_preview_preserves_audio_under_either_policy() {
         let blocker = staged_audio.parent().unwrap();
         let target = format!("recording:{id}");
         chmod(blocker, 0o000);
-        let preview = f.json(&[
-            "retention",
-            "delete-now",
-            id.as_str(),
-            "--dry-run",
-            "--record-refusal",
-        ]);
+        let preview = preview_recording_refusal(&f, &id);
         let blocked = f.json(&["cleanup", "retry", &target]);
         chmod(blocker, 0o700);
         assert_eq!(preview["pending"]["preview_only"], true, "{preview}");
@@ -909,19 +910,15 @@ fn r27_deletion_repair_lists_legacy_requests_successfully() {
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, "old marker").unwrap();
     let preview = f.json(&["library", "repair", "--only", "deletions", "--dry-run"]);
-    let (code, answer) = json_fail(
-        &f,
-        &[
-            "library",
-            "repair",
-            "--only",
-            "deletions",
-            "--yes",
-            "--expect-preview",
-            preview["preview_confirmation"].as_str().unwrap(),
-        ],
-    );
-    assert_eq!(code, 0, "{answer}");
+    let answer = f.json(&[
+        "library",
+        "repair",
+        "--only",
+        "deletions",
+        "--yes",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ]);
     let report = &answer["scopes"]["deletions"];
     assert_eq!(report["status"], "done");
     assert_eq!(report["pending"], 1);
@@ -978,14 +975,7 @@ fn r27_forget_preserves_model_evidence_until_recheck_is_recorded() {
     let advice = list["pending"][0]["advice"].as_str().unwrap();
     assert!(advice.contains("Restore access"), "{advice}");
 
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(b"fixture person");
-    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let block = lib
-        .root()
-        .join(broscribe_core::ops::FORGOTTEN_DIR)
-        .join(key);
-    std::fs::create_dir_all(&block).unwrap();
+    let block = super::forget_cleanup::block_name_tombstone(&lib);
     let args = ["cleanup", "retry", &format!("person:{id}")];
     let retry = f.json(&args);
     assert_eq!(retry["state"], "pending", "{retry}");
@@ -1369,13 +1359,7 @@ fn r92_retry_dismisses_an_untouched_preview_when_audio_is_gone() {
     let ledger = Store::library(lib.root()).file(&Owner::Meeting(id.clone()));
     let saved_ledger = std::fs::read(&ledger).unwrap();
     std::fs::write(&ledger, b"{ damaged").unwrap();
-    let preview = f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    let preview = preview_recording_refusal(&f, &id);
     assert_eq!(preview["pending"]["preview_only"], true, "{preview}");
     assert_eq!(preview["pending"]["untouched"], true, "{preview}");
 
@@ -1410,13 +1394,7 @@ fn r33_dismissal_invalidates_a_ready_recording_confirmation() {
     let (_, staged_audio) = finished_job_with_copy(&f, &id);
     let blocker = staged_audio.parent().unwrap();
     chmod(blocker, 0);
-    f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    preview_recording_refusal(&f, &id);
     chmod(blocker, 0o700);
     let target = format!("recording:{id}");
     let ready = f.json(&["cleanup", "retry", &target]);
@@ -1752,13 +1730,7 @@ fn r41_repaired_recording_confirmation_binds_current_request_and_plan() {
         let (_, staged) = finished_job_with_copy(&f, &id);
         let blocker = staged.parent().unwrap();
         chmod(blocker, 0);
-        let blocked = f.json(&[
-            "retention",
-            "delete-now",
-            id.as_str(),
-            "--dry-run",
-            "--record-refusal",
-        ]);
+        let blocked = preview_recording_refusal(&f, &id);
         chmod(blocker, 0o700);
         assert_eq!(blocked["pending"]["preview_only"], true);
         let ready = f.json(&["cleanup", "retry", &format!("recording:{id}")]);
@@ -1810,13 +1782,7 @@ fn r43_moved_profile_can_retry_its_removals() {
     let (_, staged) = finished_job_with_copy(&f, &id);
     let blocker = staged.parent().unwrap();
     chmod(blocker, 0);
-    let refused = f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    let refused = preview_recording_refusal(&f, &id);
     chmod(blocker, 0o700);
     assert_eq!(refused["pending"]["preview_only"], true);
 
@@ -2069,13 +2035,7 @@ fn r91_delete_recording_refused_while_queued_and_deletes_when_idle() {
             !out.contains("--yes") && !out.contains("cleanup dismiss"),
             "kept={kept}: {out}"
         );
-        let preview = f.json(&[
-            "retention",
-            "delete-now",
-            id.as_str(),
-            "--dry-run",
-            "--record-refusal",
-        ]);
+        let preview = preview_recording_refusal(&f, &id);
         assert_eq!(preview["delete_blocked"], advice, "kept={kept}: {preview}");
         assert!(
             !lib.root()
@@ -2138,13 +2098,7 @@ fn r86_recording_with_failed_transcription_refuses_deletion() {
         "{out}"
     );
 
-    let preview = f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    let preview = preview_recording_refusal(&f, &id);
     assert_eq!(preview["transcription_failed"], true, "{preview}");
     assert_eq!(preview["delete_blocked"], advice, "{preview}");
     assert!(
@@ -2268,11 +2222,24 @@ fn r86_delete_now_preview_reports_recording_outcome() {
     assert_eq!(edited_plan["audio_stays"], true, "{edited_plan}");
 }
 
+fn leave_fresh_reprocess_lease(lib: &Library) {
+    let q = Queue::open(lib.root()).unwrap();
+    let job = q
+        .list("reprocess")
+        .unwrap()
+        .into_iter()
+        .find(|job| job.state == JobState::Queued)
+        .unwrap()
+        .id;
+    let worker = FakeProcessProbe::new(21557);
+    let lease = q.claim(lib, &job, &worker).unwrap().unwrap();
+    lease.commit(lib, JobState::Done, |_, _| Ok(())).unwrap();
+    drop(lease); // Worker exits before releasing its fresh lease.
+}
+
 #[test]
 fn r87_recording_with_done_job_fresh_lease_and_exited_worker_refuses_deletion() {
-    use broscribe_core::queue::{JobState, Queue};
     use broscribe_core::schema::RetentionOverride;
-    use broscribe_platform::fakes::FakeProcessProbe;
 
     for preview_only in [true, false] {
         let f = Fixture::new();
@@ -2287,18 +2254,7 @@ fn r87_recording_with_done_job_fresh_lease_and_exited_worker_refuses_deletion() 
         f.json(&["retention", "keep", id.as_str()]);
         f.json(&["reprocess", id.as_str(), "--queue"]);
 
-        let q = Queue::open(lib.root()).unwrap();
-        let job = q
-            .list("reprocess")
-            .unwrap()
-            .into_iter()
-            .find(|job| job.state == JobState::Queued)
-            .unwrap()
-            .id;
-        let worker = FakeProcessProbe::new(21557);
-        let lease = q.claim(&lib, &job, &worker).unwrap().unwrap();
-        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
-        drop(lease); // Worker exits before releasing its fresh lease.
+        leave_fresh_reprocess_lease(&lib);
         assert!(!f.deps.process.is_alive(21557));
 
         let expected = "BroScribe is briefly using this recording’s job folder. Try Delete recording again shortly.";
@@ -2347,13 +2303,7 @@ fn r87_recording_with_done_job_fresh_lease_and_exited_worker_refuses_deletion() 
     let ledger = broscribe_core::ledger::Store::library(lib.root())
         .file(&broscribe_core::ledger::Owner::Meeting(id.clone()));
     std::fs::write(&ledger, b"{damaged").unwrap();
-    let preview = f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    let preview = preview_recording_refusal(&f, &id);
     assert_eq!(preview["verdict"], "cannot_inspect", "{preview}");
     assert!(preview["delete_blocked"].is_null(), "{preview}");
     assert_eq!(preview["pending"]["preview_only"], true, "{preview}");
@@ -2365,24 +2315,9 @@ fn r87_recording_with_done_job_fresh_lease_and_exited_worker_refuses_deletion() 
 }
 
 #[test]
-#[cfg(unix)]
 fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redirect() {
     use broscribe_core::cleanup::{Target, pending_entry};
-    use std::process::Command;
 
-    let pasted_args = |line: &str| {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(format!(r#"broscribe() {{ printf '%s\0' "$@"; }}; {line}"#))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{line}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .split_terminator('\0')
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
     let copy_dir = |from: &Path, to: &Path| {
         assert!(
             Command::new("cp")
@@ -2400,27 +2335,8 @@ fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redir
         std::os::unix::fs::symlink(target, &tmp).unwrap();
         std::fs::rename(tmp, link).unwrap();
     };
-    let invoke = |f: &Fixture, args: &[String]| {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run(
-            std::iter::once("broscribe".to_owned())
-                .chain(args.iter().cloned())
-                .map(OsString::from)
-                .collect(),
-            &f.deps,
-            &mut out,
-            &mut err,
-        );
-        (
-            code,
-            String::from_utf8(out).unwrap(),
-            String::from_utf8(err).unwrap(),
-        )
-    };
     let run_ok = |f: &Fixture, args: &[&str]| {
-        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        let (code, out, err) = invoke(f, &owned);
+        let (code, out, err) = invoke(f, args);
         assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
         out
     };
@@ -2464,12 +2380,7 @@ fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redir
 
         // Capture confirm commands (recording + meeting) while idle on live.
         let rec_preview = run_ok(&f, &["retention", "delete-now", id_str, "--dry-run"]);
-        let rec_confirm = rec_preview
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("--expected-recording"))
-            .unwrap()
-            .to_owned();
+        let rec_confirm = printed_command(&rec_preview, "--expected-recording").to_owned();
         let mtg_preview = run_ok(&f, &["delete", id_str, "--dry-run"]);
         let mtg_confirm = mtg_preview
             .lines()
@@ -2498,18 +2409,8 @@ fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redir
             .unwrap()
             .to_owned();
         let activity_ready = run_ok(&f, &["activity"]);
-        let activity_cancel = activity_ready
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("cleanup dismiss "))
-            .unwrap()
-            .to_owned();
-        let activity_retry = activity_ready
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("cleanup retry "))
-            .unwrap()
-            .to_owned();
+        let activity_cancel = printed_command(&activity_ready, "cleanup dismiss ").to_owned();
+        let activity_retry = printed_command(&activity_ready, "cleanup retry ").to_owned();
         for cmd in [&list_cancel, &activity_cancel, &activity_retry] {
             assert!(!cmd.contains("--library "), "{mode}: {cmd}");
         }
@@ -2521,18 +2422,8 @@ fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redir
         let canonical_live =
             broscribe_platform::plain_verbatim(&broscribe_platform::stable_path(&live));
         let alias_activity = run_ok(&f, &["--library", alias.to_str().unwrap(), "activity"]);
-        let alias_retry_line = alias_activity
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("cleanup retry "))
-            .unwrap()
-            .to_owned();
-        let alias_cancel_line = alias_activity
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("cleanup dismiss "))
-            .unwrap()
-            .to_owned();
+        let alias_retry_line = printed_command(&alias_activity, "cleanup retry ").to_owned();
+        let alias_cancel_line = printed_command(&alias_activity, "cleanup dismiss ").to_owned();
         for line in [&alias_retry_line, &alias_cancel_line] {
             let parsed = pasted_args(line);
             assert_eq!(
@@ -2619,10 +2510,8 @@ fn r89_bound_removal_commands_refuse_wrong_library_after_switch_or_symlink_redir
 }
 
 #[test]
-#[cfg(unix)]
 fn r89_relative_and_symlink_library_confirm_on_first_paste() {
     use std::path::Component;
-    use std::process::Command;
 
     let relative_path = |from: &Path, to: &Path| {
         let from_c: Vec<_> = from.components().collect();
@@ -2641,29 +2530,10 @@ fn r89_relative_and_symlink_library_confirm_on_first_paste() {
         }
         rel
     };
-    let pasted_args = |line: &str| {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(format!(r#"broscribe() {{ printf '%s\0' "$@"; }}; {line}"#))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{line}");
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .split_terminator('\0')
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
 
     for kind in ["relative", "symlink"] {
         let f = Fixture::new();
-        let imported = f.json(&[
-            "import",
-            f.wav("first-paste.wav").to_str().unwrap(),
-            "--handling",
-            "copy",
-        ]);
-        let id = MeetingId::parse(imported["meeting_id"].as_str().unwrap()).unwrap();
+        let id = copied_meeting(&f);
         let lib = f.library();
         let wav = lib
             .meeting_audio_path(&lib.load_meeting(&id).unwrap())
@@ -2682,40 +2552,20 @@ fn r89_relative_and_symlink_library_confirm_on_first_paste() {
             alias
         };
 
-        let invoke = |args: &[String]| {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run(
-                std::iter::once("broscribe".to_owned())
-                    .chain(args.iter().cloned())
-                    .map(OsString::from)
-                    .collect(),
-                &f.deps,
-                &mut out,
-                &mut err,
-            );
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
-        };
-
-        let (code, preview, err) = invoke(&[
-            "--library".into(),
-            selector.to_string_lossy().into_owned(),
-            "retention".into(),
-            "delete-now".into(),
-            id.as_str().into(),
-            "--dry-run".into(),
-        ]);
+        let (code, preview, err) = invoke(
+            &f,
+            &[
+                "--library",
+                selector.to_string_lossy().as_ref(),
+                "retention",
+                "delete-now",
+                id.as_str(),
+                "--dry-run",
+            ],
+        );
         assert_eq!(code, 0, "{kind}: {preview}{err}");
-        let confirm_line = preview
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("broscribe ") && line.contains("--expected-recording"))
-            .unwrap();
-        let (code, out, err) = invoke(&pasted_args(confirm_line));
+        let confirm_line = printed_command(&preview, "--expected-recording");
+        let (code, out, err) = invoke(&f, &pasted_args(confirm_line));
         assert_eq!(code, 0, "{kind}: {out}{err}");
         assert!(
             !out.contains("plan changed"),
@@ -2729,7 +2579,6 @@ fn r89_relative_and_symlink_library_confirm_on_first_paste() {
     }
 }
 
-#[cfg(unix)]
 fn r92_move_meeting_with_playback() -> (Fixture, MeetingId, PathBuf, PathBuf) {
     let f = Fixture::new();
     let source = f.wav("r92-moved.wav");
@@ -2749,7 +2598,6 @@ fn r92_move_meeting_with_playback() -> (Fixture, MeetingId, PathBuf, PathBuf) {
     (f, id, wav, cache)
 }
 
-#[cfg(unix)]
 fn r92_fail_delete_recording(f: &Fixture, id: &MeetingId, wav: &Path) {
     let dir = wav.parent().unwrap();
     chmod(dir, 0o500);
@@ -2760,36 +2608,15 @@ fn r92_fail_delete_recording(f: &Fixture, id: &MeetingId, wav: &Path) {
 }
 
 #[test]
-#[cfg(unix)]
 fn r92_mixed_held_job_folder_and_unreadable_playback_refuses_delete_recording() {
-    use broscribe_core::queue::{JobState, Queue};
-    use broscribe_platform::fakes::FakeProcessProbe;
-
     let (f, id, wav, cache) = r92_move_meeting_with_playback();
     f.json(&["reprocess", id.as_str(), "--queue"]);
     let lib = f.library();
-    let q = Queue::open(lib.root()).unwrap();
-    let job = q
-        .list("reprocess")
-        .unwrap()
-        .into_iter()
-        .find(|job| job.state == JobState::Queued)
-        .unwrap()
-        .id;
-    let worker = FakeProcessProbe::new(21557);
-    let lease = q.claim(&lib, &job, &worker).unwrap().unwrap();
-    lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
-    drop(lease);
+    leave_fresh_reprocess_lease(&lib);
 
     let playback_dir = cache.parent().unwrap();
     chmod(playback_dir, 0o000);
-    let preview = f.json(&[
-        "retention",
-        "delete-now",
-        id.as_str(),
-        "--dry-run",
-        "--record-refusal",
-    ]);
+    let preview = preview_recording_refusal(&f, &id);
     let (code, out, err) = f.run(&["--json", "retention", "delete-now", id.as_str(), "--yes"]);
     chmod(playback_dir, 0o700);
 
@@ -2810,7 +2637,6 @@ fn r92_mixed_held_job_folder_and_unreadable_playback_refuses_delete_recording() 
 }
 
 #[test]
-#[cfg(unix)]
 fn r92_retry_after_keep_with_failed_dismissal_leaves_wav_and_clears_entry() {
     use broscribe_core::schema::RetentionOverride;
 
@@ -2883,7 +2709,6 @@ fn r92_retry_after_keep_with_failed_dismissal_leaves_wav_and_clears_entry() {
 }
 
 #[test]
-#[cfg(unix)]
 fn r92_retry_after_archived_primary_removes_playback_and_reports_absent_primary() {
     use broscribe_core::schema::RecordingState;
 
@@ -2951,7 +2776,6 @@ fn r92_retry_after_archived_primary_removes_playback_and_reports_absent_primary(
 }
 
 #[test]
-#[cfg(unix)]
 fn r92_retry_reports_kept_for_edited_primary_and_deleted_for_removed_primary() {
     use broscribe_core::schema::{RecordingState, RetentionOverride};
 

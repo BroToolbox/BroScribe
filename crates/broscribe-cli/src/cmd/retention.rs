@@ -62,9 +62,8 @@ pub(super) fn apply(
     let lib = ctx.library_existing(&config)?;
     // Each deletion decides under the lock with the policy configured then:
     // the user may switch it during a long pass.
-    // Every meeting is decided on its own: one that cannot be is reported
-    // beside the others' outcomes (`unverified`, and the command fails),
-    // never in place of them (R19A-8).
+    // A target that cannot be decided is reported as pending alongside
+    // the other targets' outcomes (R19A-8).
     let opts = RetentionOptions {
         dry_run,
         meetings: (!ids.is_empty()).then_some(ids),
@@ -277,9 +276,32 @@ fn write_pending(
 fn preview(ctx: &mut Ctx<'_>, proposed: Retention) -> Result<()> {
     let config = ctx.config().map_err(|e| preview_error(&e, true))?;
     let preview = preview_report(ctx, config, proposed)?;
-    let mut value = preview_value(&preview.label, proposed);
+    let report = &preview.label;
+    let mut value = preview_counts(report, proposed);
+    // Settings reads these reason counts. Reserve titles and recovery
+    // instructions for the named policy and removal views.
+    value["pending"] = report
+        .pending
+        .iter()
+        .map(|entry| json!({"summary": entry.summary()}))
+        .collect::<Vec<_>>()
+        .into();
     value["preview_confirmation"] = preview.token.into();
-    ctx.emit(value, |out| write_preview(out, &preview.label, proposed))
+    ctx.emit(value, |out| {
+        write_preview_counts(out, report, proposed)?;
+        let kept = report.recording_count(RecordingOutcome::LeftInPlace);
+        if kept > 0 {
+            writeln!(out, "{kept} recording(s) would be left in place.")?;
+        }
+        if !report.pending.is_empty() {
+            writeln!(
+                out,
+                "Would wait for attention: {} removal(s).",
+                report.pending.len()
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn preview_report(
@@ -306,7 +328,7 @@ fn preview_report(
     .map_err(|e| preview_error(&e, false))
 }
 
-pub(super) fn preview_value(report: &RetentionReport, proposed: Retention) -> Value {
+fn preview_counts(report: &RetentionReport, proposed: Retention) -> Value {
     let recordings = report.recording_count(RecordingOutcome::Removed);
     let bytes: u64 = report.deleted.iter().map(|d| d.bytes).sum();
     json!({
@@ -326,18 +348,28 @@ pub(super) fn preview_value(report: &RetentionReport, proposed: Retention) -> Va
         "unreadable": report.unreadable,
         "unreadable_people": report.unreadable_people,
         "unreadable_jobs": report.unreadable_jobs,
-        // By name with the one instruction (no paths): the rule can still be
-        // saved, and these wait for Try again.
-        "pending": report.pending.iter().map(|entry| json!({
-            "heading": entry.heading(),
-            "title": entry.title,
-            "summary": entry.summary(),
-            "advice": entry.current_advice(),
-        })).collect::<Vec<_>>(),
     })
 }
 
-fn write_preview(
+pub(super) fn preview_value(report: &RetentionReport, proposed: Retention) -> Value {
+    let mut value = preview_counts(report, proposed);
+    value["pending"] = report
+        .pending
+        .iter()
+        .map(|entry| {
+            json!({
+                "heading": entry.heading(),
+                "title": entry.title,
+                "summary": entry.summary(),
+                "advice": entry.current_advice(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .into();
+    value
+}
+
+fn write_preview_counts(
     out: &mut dyn std::io::Write,
     report: &RetentionReport,
     proposed: Retention,
@@ -357,7 +389,6 @@ fn write_preview(
             report.recording_files - recordings
         )?;
     }
-    write_recordings_left_in_place(out, report, true)?;
     if report.kept_for_live_jobs > 0 {
         writeln!(
             out,
@@ -379,6 +410,16 @@ fn write_preview(
             report.unreadable
         )?;
     }
+    Ok(())
+}
+
+fn write_preview(
+    out: &mut dyn std::io::Write,
+    report: &RetentionReport,
+    proposed: Retention,
+) -> std::io::Result<()> {
+    write_preview_counts(out, report, proposed)?;
+    write_recordings_left_in_place(out, report, true)?;
     for entry in &report.pending {
         writeln!(
             out,
@@ -2003,12 +2044,7 @@ pub(super) mod tests {
         let root = tmp.path();
         let (edited, edited_audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
         let (other, other_audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
-        let participant = person_with_reading(root, None);
-        std::fs::write(
-            participant.join(broscribe_core::paths::VOICEPRINTS_JSON),
-            ENROLLMENT_VOICEPRINTS,
-        )
-        .unwrap();
+        let participant = person_with_reading(root, Some(ENROLLMENT_VOICEPRINTS));
         let reading = participant.join("enrollment/reading.wav");
         assert_eq!(
             run(root, &["retention", "policy", "processed", "--yes"]).0,
@@ -2164,13 +2200,7 @@ pub(super) mod tests {
     #[test]
     fn apply_with_an_expected_policy_refuses_a_different_current_rule() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_, file) = meeting_named(
-            tmp.path(),
-            Handling::Copy,
-            ProcessingStatus::Done,
-            None,
-            None,
-        );
+        let (_, file) = meeting(tmp.path(), Handling::Copy, ProcessingStatus::Done);
         let (code, result) = run(tmp.path(), &["retention", "policy", "processed", "--yes"]);
         assert_eq!(code, 0, "{result}");
         // The policy write can schedule retention but does not remove this file.
@@ -2393,16 +2423,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn proposed_policy_counts_changed_recordings_without_naming_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = "Synthetic private meeting";
+        let (named, first) = meeting_named(
+            tmp.path(),
+            Handling::Copy,
+            ProcessingStatus::Done,
+            Some(title),
+            None,
+        );
+        let (unnamed, second) = meeting(tmp.path(), Handling::Copy, ProcessingStatus::Done);
+        for path in [first, second] {
+            std::fs::write(path, b"changed after import").unwrap();
+        }
+        let args = ["retention", "apply", "--dry-run", "--policy", "processed"];
+        let (code, value) = run(tmp.path(), &args);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["recordings_left_in_place"], 2, "{value}");
+        let (code, text, err) = run_text(tmp.path(), &args);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            text.contains("2 recording(s) would be left in place"),
+            "{text}"
+        );
+        for private in [title, named.as_str(), unnamed.as_str()] {
+            assert!(!value.to_string().contains(private), "{value}");
+            assert!(!text.contains(private), "{text}");
+        }
+    }
+
+    fn dry_policy(root: &Path, policy: &str) -> Value {
+        let (code, value) = run(
+            root,
+            &["retention", "apply", "--dry-run", "--policy", policy],
+        );
+        assert_eq!(code, 0, "{policy}: {value}");
+        value
+    }
+
+    #[test]
     fn apply_dry_run_with_policy_counts_the_kept_voice_reading() {
         let tmp = tempfile::tempdir().unwrap();
-        let dry = |policy: &str| {
-            let (code, value) = run(
-                tmp.path(),
-                &["retention", "apply", "--dry-run", "--policy", policy],
-            );
-            assert_eq!(code, 0, "{value}");
-            value
-        };
+        let dry = |policy: &str| dry_policy(tmp.path(), policy);
 
         // Without voiceprints `processed` keeps the reading.
         let dir = person_with_reading(tmp.path(), None);
@@ -2472,6 +2535,7 @@ pub(super) mod tests {
         for private in [
             tmp.path().to_string_lossy().as_ref(),
             "p-c3c3c3",
+            "Synthetic Reader",
             "voiceprints",
             person.to_string_lossy().as_ref(),
         ] {
@@ -2483,9 +2547,25 @@ pub(super) mod tests {
         );
         assert_eq!(code, 0, "{err}");
         assert!(!text.contains("p-c3c3c3"), "{text}");
+        assert!(!text.contains("Synthetic Reader"), "{text}");
+        assert!(text.contains("2 removal(s)"), "{text}");
         assert!(
             !text.contains(tmp.path().to_string_lossy().as_ref()),
             "{text}"
+        );
+
+        let (code, named) = run(
+            tmp.path(),
+            &["retention", "policy", "processed", "--dry-run"],
+        );
+        assert_eq!(code, 0, "{named}");
+        assert!(
+            named["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["title"] == "Synthetic Reader"),
+            "{named}"
         );
 
         // A missing library folder says so, still path-free.
@@ -2507,14 +2587,7 @@ pub(super) mod tests {
     fn apply_dry_run_with_policy_counts_an_unreadable_profile_holding_a_reading() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = person_with_reading(tmp.path(), Some(ENROLLMENT_VOICEPRINTS));
-        let dry = |policy: &str| {
-            let (code, value) = run(
-                tmp.path(),
-                &["retention", "apply", "--dry-run", "--policy", policy],
-            );
-            assert_eq!(code, 0, "{value}");
-            value
-        };
+        let dry = |policy: &str| dry_policy(tmp.path(), policy);
         let readable = dry("processed");
         assert_eq!(readable["enrollment_files_removed"], 1);
         assert_eq!(readable["unreadable_people"], 0);

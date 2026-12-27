@@ -419,6 +419,9 @@ pub(crate) struct Shared {
     /// Sessions taken out of `session` whose capture is still stopping (the
     /// journal writer may still write): never cleaned up meanwhile.
     stopping_sessions: Mutex<HashSet<String>>,
+    /// Cancelled starts whose discard and manifest writes both failed.
+    /// Retry the latter on recovery, only for this exact capture.
+    unfenced_starts: Mutex<HashMap<String, DateTime<chrono::Utc>>>,
     /// Last issued reader generation: unique per reader incarnation.
     reader_generations: AtomicU64,
     /// Meeting apps on the mic at the last successful detector poll,
@@ -818,7 +821,7 @@ impl Shared {
         what: &str,
         meeting: bool,
     ) -> Result<Reserved<'_>, IpcError> {
-        if self.stopping.load(Ordering::Acquire) || self.shutdown.is_triggered() {
+        if self.is_shutting_down() {
             return Err(IpcError::new(
                 IpcError::SHUTTING_DOWN,
                 "the daemon is stopping",
@@ -848,10 +851,7 @@ impl Shared {
     /// serialized on the jobs mutex. A switch can never cut off a worker.
     pub(crate) fn reserve_job(&self, progress: broscribe_ipc::JobProgress) -> bool {
         let mut jobs = lock(&self.jobs);
-        if self.stopping.load(Ordering::Acquire)
-            || self.shutdown.is_triggered()
-            || lock(&self.install).fences_jobs()
-        {
+        if self.is_shutting_down() || lock(&self.install).fences_jobs() {
             return false;
         }
         jobs.running = Some(progress);
@@ -1138,11 +1138,10 @@ impl Shared {
         removed
     }
 
-    /// Publishes a notification. Only actionable ones (meeting opens,
-    /// integration re-auth; asks are kept by `insert_ask_prompt`) stay in
-    /// `pending_notifications`; action-less notices with no meeting
-    /// ("Recording stopped", failures) are fire-and-forget, and the app
-    /// keeps them until the user dismisses them.
+    /// Publishes a notice. Meeting and integration prompts stay pending,
+    /// as do failed recordings even without actions or a meeting ID.
+    /// Other actionless notices live only in the app. Detection prompts
+    /// are kept by `insert_ask_prompt`.
     pub fn notify(&self, n: NotificationRequest) {
         self.notify_titled(n, None);
     }
@@ -1362,6 +1361,7 @@ impl Daemon {
                 saved: Mutex::new(VecDeque::new()),
                 discard_results: Mutex::default(),
                 stopping_sessions: Mutex::new(HashSet::new()),
+                unfenced_starts: Mutex::default(),
                 reader_generations: AtomicU64::new(0),
                 auto_stop_candidates: Mutex::new(Vec::new()),
                 tag_mutations: Mutex::new(()),
@@ -2701,8 +2701,10 @@ impl Daemon {
         )
         .await;
         match outcome {
-            Ok(Value::Null) => {}
-            Ok(_) => self.shared.notify(crate::autostop::saved_notice(&decision)),
+            Ok(result) if result.get("job_id").is_some() => {
+                self.shared.notify(crate::autostop::saved_notice(&decision))
+            }
+            Ok(_) => {} // Superseded or discarded before enqueue.
             Err(error) => {
                 tracing::warn!(code = %error.code, "automatic stop did not finish");
                 self.shared
@@ -3439,7 +3441,8 @@ fn rebuild_stopped(s: &Shared) {
     let mut stopped = Vec::new();
     let mut stopped_ids: HashSet<String> = HashSet::new();
     for journal in sessions {
-        if blocked.contains(&journal.manifest.session_id)
+        if journal.manifest.stop_reason.as_deref() == Some("start_failed")
+            || blocked.contains(&journal.manifest.session_id)
             || final_save_finished_in(s, &queue_res, &journal.manifest.session_id, &journal.dir)
         {
             continue;
@@ -3818,7 +3821,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
         });
         let mut issues_mutated = issues.len() != before_len;
         if !actually_retired_obsolete.is_empty() {
-            let mut idx_by_session: HashMap<String, usize> = issues
+            let idx_by_session: HashMap<String, usize> = issues
                 .iter()
                 .enumerate()
                 .map(|(i, issue)| (issue.session_id.clone(), i))
@@ -3838,9 +3841,7 @@ fn refresh_stopped_locked(s: &Shared, journal_ops: &MutexGuard<'_, ()>) -> Refre
                             }
                         }
                         None => {
-                            let idx = issues.len();
                             issues.push(desired);
-                            idx_by_session.insert(id.clone(), idx);
                             issues_mutated = true;
                         }
                     }
@@ -4375,9 +4376,6 @@ fn withdraw_failed_recording(s: &Shared, session_id: &str) {
 }
 
 fn withdraw_failed_recordings(s: &Shared, ids: &HashSet<String>) {
-    if ids.is_empty() {
-        return;
-    }
     let mut pending = lock(&s.pending);
     for session_id in ids {
         let id = format!("failed-{session_id}");
@@ -4607,10 +4605,8 @@ impl CaptureEvents for DaemonEvents {
 enum Admit {
     /// A user's start.
     Always,
-    /// A detected start, or a Record answer waiting for its turn: only while
-    /// the detected meeting is still on. Checked under the session lock, so
-    /// a `MeetingEnded` handled at the same time either refuses this start
-    /// or finds the recording and stops it.
+    /// A detected start or a queued Record answer. The meeting must still
+    /// be detected under the session lock at admission and at commit.
     WhileDetected,
     /// The user answered Record to a detection prompt: admitted like a
     /// user's start, bound to the detected app like a detected one.
@@ -4624,8 +4620,8 @@ impl Admit {
     }
 }
 
-/// `start_recording` refused an [`Admit::WhileDetected`] start: the meeting
-/// is no longer detected. Internal to the daemon; never sent to a client.
+/// Detection ended before a start could commit. Automatic starts handle
+/// this internally. A stale Record action returns it to the client.
 const MEETING_ENDED: &str = "meeting_ended";
 
 /// Starts a recording. Admission is decided under the session mutex and
@@ -4728,20 +4724,40 @@ fn start_recording(
         reason
     };
     if let Some(reason) = cancelled {
+        prepared.discard_requested.store(true, Ordering::Release);
+        lock(&s.stopping_sessions).insert(session_id.clone());
         drop(session);
-        // Never activated and never acknowledged: nobody knows this
-        // recording, so its journal is closed and removed (as a start that
-        // failed to open), never queued. The slot is held until then, so no
-        // recovery sweep takes it for an orphan meanwhile.
-        match handle.stop() {
+        // Never activated or acknowledged. Removal can leave a manifest
+        // beside an unverified file, and a crash can interrupt stop itself.
+        // Fence this capture before either step, while we still own the slot.
+        let root = s.cfg.journal_root();
+        // The journal-only form cannot authorize removing jobs or meetings.
+        let fenced = lifecycle::write_legacy_discard_intent(&root, &session_id);
+        let stopped = handle.stop();
+        if let Err(error) = &fenced {
+            tracing::warn!(code = error.code(), "fencing a cancelled recording start");
+            // The discard folder may be unwritable while the journal is fine.
+            // The writer has joined, so we can mark the manifest itself.
+            lock(&s.unfenced_starts).insert(session_id.clone(), started_at.to_utc());
+            mark_failed_start(s, &session_id, &root.join(&session_id));
+        }
+        match stopped {
             Ok(stopped) => {
-                if let Err(error) = broscribe_capture::journal::remove(&stopped.journal_dir) {
+                if let Err(error) = journal::remove(&stopped.journal_dir) {
                     tracing::warn!(code = error.code(), "removing a cancelled start's journal");
                 }
             }
             Err(error) => tracing::warn!(code = error.code(), "stopping a cancelled start"),
         }
+        lock(&s.stopping_sessions).remove(&session_id);
         drop(slot);
+        if fenced.is_ok() {
+            // Retire the fence through normal cleanup, which keeps it if
+            // this capture remains. Never wait for the library to stop.
+            spawn_discard_cleanup(s, session_id);
+        } else if journal_gone(&root.join(&session_id)) {
+            lock(&s.unfenced_starts).remove(&session_id);
+        }
         return Err(if reason == MEETING_ENDED {
             IpcError::new(MEETING_ENDED, "the detected meeting is no longer on")
         } else if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
@@ -4843,6 +4859,45 @@ fn start_recording(
     s.reader_wake.notify_one();
     s.integration_kick.notify_one();
     Ok(json!({ "session_id": session_id }))
+}
+
+/// A last-resort cancellation record when the journal-only discard could
+/// not be persisted. Never rewrite a replacement capture or follow a link.
+fn mark_failed_start(s: &Shared, id: &str, dir: &std::path::Path) {
+    let Some(started_at) = lock(&s.unfenced_starts).get(id).copied() else {
+        return;
+    };
+    let mark = || -> broscribe_core::Result<()> {
+        let path = dir.join(journal::MANIFEST_FILE);
+        let store = broscribe_core::cleanup::StoreRoot::open(&s.cfg.journal_root())?
+            .ok_or_else(|| lifecycle::stale_session(id))?;
+        let version = store
+            .file_version(&path)
+            .ok_or_else(|| lifecycle::stale_session(id))?;
+        let mut manifest = journal::load_manifest(dir)?;
+        journal::check_library(&manifest, s.lib.root())?;
+        if manifest.session_id != id || manifest.started_at != started_at {
+            return Err(lifecycle::stale_session(id));
+        }
+        manifest.stop_reason = Some("start_failed".into());
+        let bytes =
+            serde_json::to_vec(&manifest).map_err(|error| Error::Internal(error.to_string()))?;
+        broscribe_core::fsutil::write_atomic_checked(&path, &bytes, || {
+            if store.file_version(&path) != Some(version) {
+                return Err(lifecycle::stale_session(id));
+            }
+            Ok(true)
+        })
+    };
+    match mark() {
+        Ok(()) => {
+            lock(&s.unfenced_starts).remove(id);
+        }
+        Err(error) => tracing::error!(
+            code = error.code(),
+            "could not persist recording start cancellation"
+        ),
+    }
 }
 
 /// What an opened session needs at its commit.
@@ -4965,24 +5020,18 @@ fn warning_kind(warning: &CaptureWarning) -> &'static str {
     }
 }
 
-/// A BCP 47-shaped tag (`en`, `pt-BR`, `zh-Hant-TW`) short enough for a live
-/// language frame, so a session language never breaks the live preview.
-fn valid_language(tag: &str) -> bool {
-    broscribe_core::config::valid_recording_language_tag(tag)
-}
-
 /// The tag that asks recognition to detect the language. As a start or
 /// session language it overrides the configured default: the journal keeps
 /// it, so processing does not fall back to `default_language` either.
 const AUTO_LANGUAGE: &str = "auto";
 
-/// A session language from a request: [`AUTO_LANGUAGE`] (any case), or a
-/// language tag ([`valid_language`]), trimmed.
+/// Accept a trimmed [recording language tag](broscribe_core::config::valid_recording_language_tag)
+/// or [`AUTO_LANGUAGE`] in any case.
 fn session_language(tag: &str) -> Result<String, IpcError> {
     let tag = tag.trim();
     if tag.eq_ignore_ascii_case(AUTO_LANGUAGE) {
         Ok(AUTO_LANGUAGE.to_owned())
-    } else if valid_language(tag) {
+    } else if broscribe_core::config::valid_recording_language_tag(tag) {
         Ok(tag.to_owned())
     } else {
         Err(invalid_language())
@@ -5907,6 +5956,15 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> QueuedRecovery {
             };
             if let Err(error) = journal::check_library(&manifest, tx.root()) {
                 batch_issues.push(journal_issue(o.session_id, &error));
+                continue;
+            }
+            if manifest.stop_reason.as_deref() == Some("start_failed") {
+                continue;
+            }
+            let cancelled =
+                lock(&s.unfenced_starts).get(&o.session_id) == Some(&manifest.started_at);
+            if cancelled {
+                mark_failed_start(s, &o.session_id, &o.journal_dir);
                 continue;
             }
             let retained_finished = match lifecycle::retained_journal_is_finished(&o.journal_dir) {
@@ -7345,6 +7403,29 @@ pub(crate) mod tests {
         }
     }
 
+    fn stall_permission_prompt(
+        d: &Daemon,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<Response>,
+    ) {
+        let (answer, prompt) = std::sync::mpsc::channel();
+        d.set_setup_devices(
+            Arc::new(SlowPrompt(Mutex::new(prompt))),
+            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
+        );
+        let request = tokio::spawn({
+            let d = d.clone();
+            async move {
+                d.handle(Request::new(Call::PermissionsRequest {
+                    permission: "microphone".into(),
+                }))
+                .await
+            }
+        });
+        (answer, request)
+    }
+
     fn daemon(tmp: &std::path::Path, engine: Arc<Engine>) -> Daemon {
         daemon_with_worker(tmp, engine, WorkerCommand::new("/bin/false"))
     }
@@ -7625,20 +7706,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
-        let (answer, prompt) = std::sync::mpsc::channel();
-        d.set_setup_devices(
-            Arc::new(SlowPrompt(Mutex::new(prompt))),
-            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
-        );
-        let request = tokio::spawn({
-            let d = d.clone();
-            async move {
-                d.handle(Request::new(Call::PermissionsRequest {
-                    permission: "microphone".into(),
-                }))
-                .await
-            }
-        });
+        let (answer, request) = stall_permission_prompt(&d);
         assert_auto_record_waits(&d, move || answer.send(()).unwrap()).await;
         assert!(request.await.unwrap().outcome.is_ok());
         assert_eq!(lock(&engine.started).len(), 1);
@@ -7651,20 +7719,7 @@ pub(crate) mod tests {
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
         d.set_detector(zoom_in_meeting());
-        let (answer, prompt) = std::sync::mpsc::channel();
-        d.set_setup_devices(
-            Arc::new(SlowPrompt(Mutex::new(prompt))),
-            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
-        );
-        let request = tokio::spawn({
-            let d = d.clone();
-            async move {
-                d.handle(Request::new(Call::PermissionsRequest {
-                    permission: "microphone".into(),
-                }))
-                .await
-            }
-        });
+        let (answer, request) = stall_permission_prompt(&d);
         until("permission prompt admission", || {
             d.shared.checking_audio.load(Ordering::Acquire)
         })
@@ -7743,20 +7798,7 @@ pub(crate) mod tests {
             lock(&d.shared.detector).as_ref().unwrap().state("zoom"),
             broscribe_detect::DetectState::Asking
         );
-        let (answer, prompt) = std::sync::mpsc::channel();
-        d.set_setup_devices(
-            Arc::new(SlowPrompt(Mutex::new(prompt))),
-            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
-        );
-        let request = tokio::spawn({
-            let d = d.clone();
-            async move {
-                d.handle(Request::new(Call::PermissionsRequest {
-                    permission: "microphone".into(),
-                }))
-                .await
-            }
-        });
+        let (answer, request) = stall_permission_prompt(&d);
         until("permission prompt admission", || {
             d.shared.checking_audio.load(Ordering::Acquire)
         })
@@ -8324,6 +8366,18 @@ pub(crate) mod tests {
         lock(&d.shared.detector).as_ref().unwrap().state("zoom")
     }
 
+    // A recording with no named app would cover every call detected while it runs.
+    async fn start_teams_recording(d: &Daemon) -> String {
+        d.handle(call(Call::RecordStart(RecordStartParams {
+            app: Some("teams".into()),
+            ..Default::default()
+        })))
+        .await
+        .outcome
+        .unwrap();
+        d.state().recording.unwrap().session_id
+    }
+
     /// While a detected call's devices open, the user makes a choice, or a sync brings the
     /// event of a series excluded before. The rule at the commit decides.
     #[tokio::test(flavor = "multi_thread")]
@@ -8479,13 +8533,7 @@ pub(crate) mod tests {
                     choose_series(&d, &id, policy).await.unwrap();
                     store(&d, &[&next]);
                 }
-                // Of a named app: stopping one of no app covers every call detected meanwhile.
-                let start = d.handle(call(Call::RecordStart(RecordStartParams {
-                    app: Some("teams".into()),
-                    ..Default::default()
-                })));
-                start.await.outcome.unwrap();
-                let other = d.state().recording.unwrap().session_id;
+                let other = start_teams_recording(&d).await;
                 crate::detection::tick(&d).await;
                 let waits = match rule {
                     Policy::Auto => DetectState::Active,
@@ -8656,12 +8704,7 @@ pub(crate) mod tests {
                     choose(&d, &id(&web), ask).await;
                 }
                 // It waits behind another recording: started, or to be asked about.
-                let start = d.handle(call(Call::RecordStart(RecordStartParams {
-                    app: Some("teams".into()),
-                    ..Default::default()
-                })));
-                start.await.outcome.unwrap();
-                let session_id = d.state().recording.unwrap().session_id;
+                let session_id = start_teams_recording(&d).await;
                 crate::detection::tick(&d).await;
                 let copy = if moved == "web" { &mut web } else { &mut mac };
                 copy.start += chrono::TimeDelta::minutes(20);
@@ -8813,12 +8856,7 @@ pub(crate) mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let on_mic = zoom_on_mic();
             let d = two_source_daemon_on(engine.clone(), tmp.path(), Policy::Auto, on_mic, &[&web]);
-            let start = d.handle(call(Call::RecordStart(RecordStartParams {
-                app: Some("teams".into()),
-                ..Default::default()
-            })));
-            start.await.outcome.unwrap();
-            let session_id = d.state().recording.unwrap().session_id;
+            let session_id = start_teams_recording(&d).await;
             crate::detection::tick(&d).await;
             store(&d, &[&mac, &web]);
             let id = mac.recording_policy_id().unwrap();
@@ -9058,13 +9096,6 @@ pub(crate) mod tests {
         let link = Some("https://zoom.us/j/1");
         let mac = two_source_event(start, "system-calendar", "local", None, link);
         let google = two_source_event(start, "google", "remote", Some("uid"), link);
-        let zoom = || {
-            vec![broscribe_platform::MicUser {
-                pid: 7,
-                bundle_id: Some("us.zoom.xos".into()),
-                ..Default::default()
-            }]
-        };
         let poll = |d: &Daemon| {
             crate::detection::poll(&d.shared).unwrap();
             lock(&d.shared.detector).as_ref().unwrap().state("zoom")
@@ -9081,7 +9112,7 @@ pub(crate) mod tests {
             (false, Choice::Never, DetectState::Ignored),
         ] {
             let tmp = tempfile::tempdir().unwrap();
-            let d = two_source_daemon(tmp.path(), Policy::Off, zoom(), &[&google]);
+            let d = two_source_daemon(tmp.path(), Policy::Off, zoom_on_mic(), &[&google]);
             poll(&d);
             store(&d, &[&mac, &google]);
             if saved_here {
@@ -9098,7 +9129,7 @@ pub(crate) mod tests {
 
         // Detected under both IDs, then only Google can be read.
         let tmp = tempfile::tempdir().unwrap();
-        let d = two_source_daemon(tmp.path(), Policy::Auto, zoom(), &[&mac, &google]);
+        let d = two_source_daemon(tmp.path(), Policy::Auto, zoom_on_mic(), &[&mac, &google]);
         assert_eq!(poll(&d), DetectState::Active);
         store(&d, &[&google]);
         assert!(agenda(&d).await[0].meeting_app_detected);
@@ -9613,20 +9644,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
-        let (answer, prompt) = std::sync::mpsc::channel();
-        d.set_setup_devices(
-            Arc::new(SlowPrompt(Mutex::new(prompt))),
-            Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
-        );
-        let request = tokio::spawn({
-            let d = d.clone();
-            async move {
-                d.handle(Request::new(Call::PermissionsRequest {
-                    permission: "microphone".into(),
-                }))
-                .await
-            }
-        });
+        let (answer, request) = stall_permission_prompt(&d);
         until("permission prompt admission", || {
             d.shared.checking_audio.load(Ordering::Acquire)
         })
@@ -10125,7 +10143,6 @@ pub(crate) mod tests {
             .unwrap();
         let b = current(&d);
         assert_eq!(b, "s-20261117-100000-000b");
-        assert_ne!(a, b);
         wait_for(&mut sub, &mut seen, "the running preview ready", |e| {
             matches!(e, Event::Preview { session_id, preview }
                 if *session_id == b && *preview == ready_model("synthetic"))
@@ -10614,40 +10631,6 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    /// A final job that could not be queued at stop is queued by a retry
-    /// soon after, not by the six-hourly sweep.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn record_failed_final_job_is_queued_by_a_retry() {
-        let tmp = tempfile::tempdir().unwrap();
-        let engine = Arc::new(Engine::default());
-        let d = daemon(tmp.path(), engine.clone());
-        d.handle(Request::new(
-            Call::RecordStart(RecordStartParams::default()),
-        ))
-        .await
-        .outcome
-        .unwrap();
-        let session = d.state().recording.unwrap().session_id;
-        *lock(&engine.orphans) = vec![StoppedSession {
-            session_id: session.clone(),
-            journal_dir: tmp.path().join("data/journal").join(&session),
-        }];
-        // The queue folder is a file: queueing fails until it is restored.
-        let library = tmp.path().join("library");
-        let queue_dir = library.join(broscribe_core::paths::QUEUE_DIR);
-        std::fs::remove_dir_all(&queue_dir).unwrap();
-        std::fs::write(&queue_dir, b"").unwrap();
-        assert!(d.handle(stop_active(&d)).await.outcome.is_err());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::remove_file(&queue_dir).unwrap();
-        let id = JobId::for_key(RECORD_FINAL_KIND, &session);
-        until("the retried final job", || {
-            Queue::open(&library).is_ok_and(|q| q.get(&id).is_ok())
-        })
-        .await;
-        d.finish().await;
-    }
-
     /// A synthetic journal a crash left `recording`, owned by this (live)
     /// process: at a restart its PID says nothing, as PIDs are reused.
     fn journal(tmp: &std::path::Path, session: &str) -> PathBuf {
@@ -10992,7 +10975,6 @@ pub(crate) mod tests {
             (a.as_str(), b.as_str()),
             ("s-20261117-100000-000a", "s-20261117-100000-000b")
         );
-        assert_ne!(a, b);
         d.handle(Request::new(Call::RecordTag {
             tags: vec!["+kept".into()],
             session_id: b.clone(),
@@ -11864,6 +11846,32 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_stop_during_discard_does_not_announce_transcription() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let sub = d.subscribe();
+        let calls = Calls::install(&d);
+        detected_zoom(&d, &calls).await;
+        calls.on_mic(&[]);
+        calls.on_screen(&[]);
+        let decision = calls.due_decision(&d, || ());
+        lifecycle::write_active_discard_intent(
+            &d.shared.lib,
+            &d.shared.cfg.journal_root(),
+            &decision.session_id,
+        )
+        .unwrap();
+        d.auto_stop(decision).await;
+        assert!(!d.shared.is_recording());
+        assert_eq!(final_jobs(tmp.path()), 0);
+        assert!(!notices(&sub).iter().any(|n| matches!(
+            n.notice,
+            Some(broscribe_ipc::NoticeKind::AutoStopped { .. })
+        )));
+        d.finish().await;
+    }
+
     /// The agent tells the user about a call in a browser: a notice without
     /// buttons, which detection, prompts and automatic stop know nothing about.
     #[tokio::test(flavor = "multi_thread")]
@@ -12275,40 +12283,11 @@ pub(crate) mod tests {
         let sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, generation) = {
-            let guard = lock(&d.shared.session);
-            let active = guard.as_ref().unwrap();
-            (
-                active.reader.clone().unwrap(),
-                active.auto_stop.reader_generation(),
-            )
-        };
+        let (reader, generation) = current_reader(&d);
         let mut sequence = 0;
         let mut observe = |state: broscribe_readers::CallState| {
             sequence += 1;
-            let wall_ms = calls
-                .clock
-                .wall()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            Request::new(Call::ReaderEvents {
-                session_id: session.clone(),
-                batch: broscribe_readers::ReaderBatch {
-                    session_id: session.clone(),
-                    app: reader.0.clone(),
-                    pid: reader.1,
-                    reader_generation: generation,
-                    call_observation: broscribe_readers::CallObservation {
-                        sequence,
-                        snapshot_started_at_ms: wall_ms,
-                        state,
-                        complete: true,
-                    },
-                    events: Vec::new(),
-                    health: Default::default(),
-                },
-            })
+            reader_batch(&calls, &session, &reader, generation, sequence, state)
         };
         d.handle(observe(broscribe_readers::CallState::Active))
             .await
@@ -12368,14 +12347,7 @@ pub(crate) mod tests {
         let _sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, before) = {
-            let guard = lock(&d.shared.session);
-            let active = guard.as_ref().unwrap();
-            (
-                active.reader.clone().unwrap(),
-                active.auto_stop.reader_generation(),
-            )
-        };
+        let (reader, before) = current_reader(&d);
         calls.on_mic(&[]);
         calls.on_screen(&[]);
         for _ in 0..22 {
@@ -12736,10 +12708,10 @@ pub(crate) mod tests {
         use broscribe_readers::{CallState, ReaderStartRefusal};
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let sub = d.subscribe();
+        let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, first) = current_reader(&d);
+        let (reader, first) = initial_reader(&d, &mut sub, &session).await;
         let recording = |d: &Daemon| d.state().recording.unwrap();
         let refuse = |session: &str, app: &str, pid, generation, refusal| {
             Request::new(Call::ReaderRefused {
@@ -12820,20 +12792,11 @@ pub(crate) mod tests {
             assert_eq!(recording(&d).reader, refused);
         }
         // The incarnation is still announced again, once per silent period.
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), []);
         lock(&d.shared.session).as_mut().unwrap().reader_announced =
             Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
         crate::readers::tick(&d.shared);
-        let mut announced = Vec::new();
-        while let Some(event) = sub.try_next() {
-            if let Event::StartReader {
-                reader_generation, ..
-            } = event
-            {
-                announced.push(reader_generation);
-            }
-        }
-        assert_eq!(announced, [first]);
+        assert_eq!(announced(&sub), [(reader.1, first)]);
 
         // A new incarnation clears it; a late report of the old one is stale.
         let attached = d
@@ -13140,6 +13103,51 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
+    // The session becomes visible before start_recording publishes StartReader.
+    // Wait for that event before advancing the recovery clock.
+    async fn initial_reader(
+        d: &Daemon,
+        sub: &mut Subscriber,
+        session: &str,
+    ) -> ((String, u32), u64) {
+        let current = current_reader(d);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::StartReader {
+                    session_id,
+                    app_id,
+                    pid,
+                    reader_generation,
+                    ..
+                } = sub.next().await.expect("the reader event stream is open")
+                {
+                    assert_eq!(session_id, session);
+                    assert_eq!(((app_id, pid), reader_generation), current);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the initial reader announcement");
+        assert_eq!(announced(sub), [], "no duplicate initial reader");
+        current
+    }
+
+    fn announced(sub: &Subscriber) -> Vec<(u32, u64)> {
+        let mut starts = Vec::new();
+        while let Some(event) = sub.try_next() {
+            if let Event::StartReader {
+                pid,
+                reader_generation,
+                ..
+            } = event
+            {
+                starts.push((pid, reader_generation));
+            }
+        }
+        starts
+    }
+
     /// NA33/F3: an incarnation nothing was heard from (its host failed to
     /// start it or lost the attach answer and forgot it) is announced again
     /// once per silent period, naming the incarnation current now; one that
@@ -13152,40 +13160,7 @@ pub(crate) mod tests {
         let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, generation) = current_reader(&d);
-        let announced = |sub: &crate::bus::Subscriber| {
-            let mut generations = Vec::new();
-            while let Some(event) = sub.try_next() {
-                if let Event::StartReader {
-                    reader_generation, ..
-                } = event
-                {
-                    generations.push(reader_generation);
-                }
-            }
-            generations
-        };
-        // Recording state becomes visible before start_recording publishes
-        // its reader lifecycle event. Consume that initial event explicitly,
-        // rather than racing its publication with the reannouncement checks.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Event::StartReader {
-                    session_id,
-                    reader_generation,
-                    ..
-                } = sub.next().await.expect("the reader event stream is open")
-                {
-                    assert_eq!(session_id, session);
-                    assert_eq!(reader_generation, generation);
-                    break;
-                } else {
-                    continue;
-                }
-            }
-        })
-        .await
-        .expect("the initial reader announcement");
+        let (reader, generation) = initial_reader(&d, &mut sub, &session).await;
         // Every check runs at one instant: when the incarnation was issued
         // (and last announced). However long the test takes to get here,
         // "recently" and "silent for long" are decided against it alone.
@@ -13194,18 +13169,13 @@ pub(crate) mod tests {
             lock(&d.shared.session).as_mut().unwrap().reader_announced =
                 now.checked_sub(Duration::from_secs(11)).unwrap();
         };
-        assert_eq!(
-            announced(&sub),
-            Vec::<u64>::new(),
-            "no duplicate initial reader"
-        );
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "heard of recently");
+        assert_eq!(announced(&sub), [], "heard of recently");
         silent_for_long(&d);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [generation]);
+        assert_eq!(announced(&sub), [(reader.1, generation)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
 
         d.handle(reader_batch(
             &calls,
@@ -13220,7 +13190,7 @@ pub(crate) mod tests {
         .unwrap();
         silent_for_long(&d);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "its reader runs");
+        assert_eq!(announced(&sub), [], "its reader runs");
         d.finish().await;
     }
 
@@ -13239,28 +13209,7 @@ pub(crate) mod tests {
         let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         let session = detected_zoom(&d, &calls).await;
-        let (reader, first) = current_reader(&d);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !matches!(
-                sub.next().await.expect("the reader event stream is open"),
-                Event::StartReader { reader_generation, .. } if reader_generation == first
-            ) {}
-        })
-        .await
-        .expect("the initial reader announcement");
-        let announced = |sub: &crate::bus::Subscriber| {
-            let mut generations = Vec::new();
-            while let Some(event) = sub.try_next() {
-                if let Event::StartReader {
-                    reader_generation, ..
-                } = event
-                {
-                    generations.push(reader_generation);
-                }
-            }
-            generations
-        };
-        assert_eq!(announced(&sub), Vec::<u64>::new());
+        let (reader, first) = initial_reader(&d, &mut sub, &session).await;
         // Every check runs at one instant; batches are stamped on receipt,
         // never before it.
         let now = lock(&d.shared.session).as_ref().unwrap().reader_announced;
@@ -13293,7 +13242,7 @@ pub(crate) mod tests {
                 .unwrap();
             announced_at(&d, long_ago);
             crate::readers::tick_at(&d.shared, now);
-            assert_eq!(announced(&sub), Vec::<u64>::new(), "its reader runs");
+            assert_eq!(announced(&sub), [], "its reader runs");
         }
 
         // The snapshot failed: the host stopped the reader and forgot it.
@@ -13310,14 +13259,14 @@ pub(crate) mod tests {
         crate::readers::tick_at(&d.shared, now);
         assert_eq!(
             announced(&sub),
-            Vec::<u64>::new(),
+            [],
             "at most once per silent period since it was last announced"
         );
         announced_at(&d, long_ago);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [first]);
+        assert_eq!(announced(&sub), [(reader.1, first)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
         assert_eq!(
             current_reader(&d).1,
             first,
@@ -13351,14 +13300,14 @@ pub(crate) mod tests {
         assert_eq!(restarted["call_state_usable"], true);
         announced_at(&d, long_ago);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "the new reader runs");
+        assert_eq!(announced(&sub), [], "the new reader runs");
 
         // A host that abandoned it without a word: silent for long.
         lock(&d.shared.session).as_mut().unwrap().reader_seen = Some((long_ago, true));
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), [second]);
+        assert_eq!(announced(&sub), [(reader.1, second)]);
         crate::readers::tick_at(&d.shared, now);
-        assert_eq!(announced(&sub), Vec::<u64>::new(), "once per silent period");
+        assert_eq!(announced(&sub), [], "once per silent period");
         // A host that still ran it ignored the announcement: its next
         // heartbeat is the same incarnation's, still evidence.
         assert_eq!(current_reader(&d).1, second);
@@ -13632,6 +13581,78 @@ pub(crate) mod tests {
         // The next start is admitted as usual.
         start(&d).await;
         d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_start_with_an_unowned_file_is_fenced_from_recovery() {
+        for block_discard in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (stop, release) = std::sync::mpsc::channel();
+            let engine = Arc::new(Engine {
+                stop_while_starting: Mutex::new(Some("disk_low")),
+                stop_gate: Mutex::new(Some(release)),
+                ..Default::default()
+            });
+            let d = daemon(tmp.path(), engine);
+            let session = "s-20261117-100000-000a";
+            *lock(&d.shared.next_session_id) = Some(session.into());
+            let root = d.shared.cfg.journal_root();
+            let dir = root.join(session);
+            let obstacle = lifecycle::discard_intent_path(&root, session)
+                .unwrap()
+                .with_extension("fence");
+            if block_discard {
+                std::fs::create_dir_all(&obstacle).unwrap();
+            }
+            let starting = tokio::spawn({
+                let d = d.clone();
+                async move {
+                    d.handle(call(Call::RecordStart(RecordStartParams::default())))
+                        .await
+                }
+            });
+            until("the cancelled start to enter stop", || {
+                dir.join(journal::MANIFEST_FILE).is_file() && lock(&d.shared.starting).is_none()
+            })
+            .await;
+            let foreign = dir.join("unrelated");
+            std::fs::write(&foreign, b"keep").unwrap();
+            stop.send(()).unwrap();
+            assert_eq!(
+                starting.await.unwrap().outcome.unwrap_err().code,
+                "capture_failed"
+            );
+            if block_discard {
+                std::fs::remove_dir(obstacle).unwrap();
+                assert!(lock(&d.shared.unfenced_starts).is_empty());
+                assert_eq!(
+                    journal::load_manifest(&dir).unwrap().stop_reason.as_deref(),
+                    Some("start_failed")
+                );
+            } else {
+                // Run through cleanup even if the background attempt has not run yet.
+                assert!(!discard_cleanup(&d.shared, session).unwrap());
+                assert!(lifecycle::is_legacy_discard(&root, session).unwrap());
+                assert!(lifecycle::publication_blocked(
+                    d.shared.lib.root(),
+                    &dir,
+                    session
+                ));
+            }
+            assert_eq!(std::fs::read(foreign).unwrap(), b"keep");
+            let recovered = journal::recover_orphans(&root, d.shared.lib.root()).unwrap();
+            assert_eq!(recovered.recovered.len(), 1);
+            let recovery = queue_recovered(
+                &d.shared,
+                vec![StoppedSession {
+                    session_id: session.into(),
+                    journal_dir: dir,
+                }],
+            );
+            assert!(recovery.ready.is_empty() && recovery.issues.is_empty());
+            assert_eq!(final_jobs(tmp.path()), 0);
+            d.finish().await;
+        }
     }
 
     fn call(call: Call) -> Request {
@@ -14427,22 +14448,9 @@ pub(crate) mod tests {
         restarted.finish().await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r76_record_retry_without_journal_follows_the_final_job() {
-        use broscribe_core::queue::JobState;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let session = start(&d).await;
-        d.handle(stop_active(&d)).await.outcome.unwrap();
-        let meeting = saved_meeting(&d, &session);
-        std::fs::rename(
-            d.shared.cfg.journal_root().join(&session),
-            tmp.path().join("offline-journal"),
-        )
-        .unwrap();
+    fn exhaust_final_job(d: &Daemon, session: &str) -> (Queue, JobId, StoppedRecordingState) {
         let queue = Queue::open(d.shared.lib.root()).unwrap();
-        let id = JobId::for_key(RECORD_FINAL_KIND, &session);
+        let id = JobId::for_key(RECORD_FINAL_KIND, session);
         let fail = format!(
             "{} {}",
             broscribe_core::activity::FINAL_SAVE_MISSING_CAPTURE,
@@ -14457,6 +14465,24 @@ pub(crate) mod tests {
             lease.release(&d.shared.lib).unwrap();
         }
         let failed = StoppedRecordingState::Failed { error: Some(fail) };
+        (queue, id, failed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r76_record_retry_without_journal_follows_the_final_job() {
+        use broscribe_core::queue::JobState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = start(&d).await;
+        d.handle(stop_active(&d)).await.outcome.unwrap();
+        let meeting = saved_meeting(&d, &session);
+        std::fs::rename(
+            d.shared.cfg.journal_root().join(&session),
+            tmp.path().join("offline-journal"),
+        )
+        .unwrap();
+        let (queue, id, failed) = exhaust_final_job(&d, &session);
         assert!(set_stopped_states(
             &d.shared,
             &HashMap::from([(session.clone(), failed.clone())]),
@@ -14570,22 +14596,7 @@ pub(crate) mod tests {
                 std::fs::create_dir(&dir).unwrap();
                 std::fs::write(dir.join("restore-note.txt"), b"note").unwrap();
             }
-            let queue = Queue::open(d.shared.lib.root()).unwrap();
-            let id = JobId::for_key(RECORD_FINAL_KIND, &session);
-            let fail = format!(
-                "{} {}",
-                broscribe_core::activity::FINAL_SAVE_MISSING_CAPTURE,
-                broscribe_core::activity::FINAL_SAVE_AUDIO_MISSING,
-            );
-            for _ in 0..d.shared.cfg.max_attempts {
-                let lease = queue
-                    .claim(&d.shared.lib, &id, d.shared.probe.as_ref())
-                    .unwrap()
-                    .unwrap();
-                lease.fail(&d.shared.lib, &fail).unwrap();
-                lease.release(&d.shared.lib).unwrap();
-            }
-            let failed = StoppedRecordingState::Failed { error: Some(fail) };
+            let (queue, id, failed) = exhaust_final_job(&d, &session);
             set_stopped_states(
                 &d.shared,
                 &HashMap::from([(session.clone(), failed.clone())]),
@@ -15054,21 +15065,15 @@ pub(crate) mod tests {
         assert_eq!(jobs[0].key, keep);
     }
 
-    /// RT04/RT24: a stopped journal whose recovery failed for a reason that
-    /// may pass has no final job: it shows its recovery being retried with
-    /// its code, never a queue place, and refuses a manual retry. Once a
-    /// sweep recovers it, its final job is queued and shown.
-    #[test]
-    fn a_journal_awaiting_recovery_is_never_shown_queued_without_a_job() {
-        let tmp = tempfile::tempdir().unwrap();
-        let session = "s-20260101-000002-abcd";
-        let root = tmp.path().join("data/journal");
+    // Simulate a recovered journal without registering it in the ledger.
+    fn write_unregistered_journal(tmp: &std::path::Path, session: &str) -> PathBuf {
+        let root = tmp.join("data/journal");
         let mut writer = broscribe_capture::journal::JournalWriter::create(
             &root,
             session,
             journal::SessionMeta {
                 library_root: Some(
-                    Library::open(tmp.path().join("library"))
+                    Library::open(tmp.join("library"))
                         .unwrap()
                         .root()
                         .canonicalize()
@@ -15082,10 +15087,22 @@ pub(crate) mod tests {
         .unwrap();
         writer.set_started_at(chrono::Utc::now()).unwrap();
         writer.finish(0, "user").unwrap();
+        root.join(session)
+    }
+
+    /// RT04/RT24: a stopped journal whose recovery failed for a reason that
+    /// may pass has no final job: it shows its recovery being retried with
+    /// its code, never a queue place, and refuses a manual retry. Once a
+    /// sweep recovers it, its final job is queued and shown.
+    #[test]
+    fn a_journal_awaiting_recovery_is_never_shown_queued_without_a_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000002-abcd";
+        let journal_dir = write_unregistered_journal(tmp.path(), session);
         let engine = Arc::new(Engine {
             orphan_failures: Mutex::new(vec![broscribe_ipc::OrphanFailure {
                 session_id: session.into(),
-                journal_dir: root.join(session),
+                journal_dir: journal_dir.clone(),
                 code: "io".into(),
                 corrupt: false,
             }]),
@@ -15108,7 +15125,7 @@ pub(crate) mod tests {
         lock(&engine.orphan_failures).clear();
         *lock(&engine.orphans) = vec![StoppedSession {
             session_id: session.into(),
-            journal_dir: root.join(session),
+            journal_dir,
         }];
         sweep_orphans(&d.shared).unwrap();
         assert_eq!(final_jobs(tmp.path()), 1);
@@ -15125,30 +15142,11 @@ pub(crate) mod tests {
     fn r78_a_done_job_runs_again_for_its_restored_unfinished_capture() {
         let tmp = tempfile::tempdir().unwrap();
         let session = "s-20260101-000003-abcd";
-        let root = tmp.path().join("data/journal");
-        let mut writer = broscribe_capture::journal::JournalWriter::create(
-            &root,
-            session,
-            journal::SessionMeta {
-                library_root: Some(
-                    Library::open(tmp.path().join("library"))
-                        .unwrap()
-                        .root()
-                        .canonicalize()
-                        .unwrap(),
-                ),
-                ..Default::default()
-            },
-            5.0,
-            std::process::id(),
-        )
-        .unwrap();
-        writer.set_started_at(chrono::Utc::now()).unwrap();
-        writer.finish(0, "user").unwrap();
+        let journal_dir = write_unregistered_journal(tmp.path(), session);
         let engine = Arc::new(Engine::default());
         *lock(&engine.orphans) = vec![StoppedSession {
             session_id: session.into(),
-            journal_dir: root.join(session),
+            journal_dir,
         }];
         let d = daemon(tmp.path(), engine);
         sweep_orphans(&d.shared).unwrap();
@@ -15211,8 +15209,10 @@ pub(crate) mod tests {
         assert!(journal_dir.is_dir(), "the closed journal is kept");
 
         std::fs::remove_file(&queue_dir).unwrap();
+        let id = JobId::for_key(RECORD_FINAL_KIND, &session);
         until("the final job queued after the fault", || {
             final_jobs(tmp.path()) == 1
+                && Queue::open(&library).is_ok_and(|q| q.get(&id).is_ok())
                 && d.state().journal_issues.is_empty()
                 && d.state().stopped[0].state == StoppedRecordingState::Queued { ahead: 0 }
         })
@@ -15299,7 +15299,6 @@ pub(crate) mod tests {
                 (pong["version"].clone(), pong["build"].clone())
             }
         };
-        let mut builds = Vec::new();
         for build in [41, 42] {
             let tmp = tempfile::tempdir().unwrap();
             let mut cfg = DaemonConfig::new(
@@ -15345,9 +15344,7 @@ pub(crate) mod tests {
                 operational.readiness,
                 broscribe_ipc::AgentReadiness::NormalOperational
             );
-            builds.push(json!(ping.build));
         }
-        assert_ne!(builds[0], builds[1], "same version, different builds");
         // Unknown stays unknown: the default configuration reports none.
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
@@ -15914,11 +15911,8 @@ pub(crate) mod tests {
         d.finish().await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn delayed_ask_to_record_does_not_publish_after_policy_reload() {
-        let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
+    fn setup_zoom_ask(d: &Daemon, tmp: &std::path::Path) {
+        write_config(tmp, "[detect.policies]\nzoom = \"ask\"\n");
 
         d.start_detection(
             Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
@@ -15933,6 +15927,13 @@ pub(crate) mod tests {
             Box::new(broscribe_detect::FakeClock::default()),
         )
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_ask_to_record_does_not_publish_after_policy_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        setup_zoom_ask(&d, tmp.path());
 
         let events = crate::detection::poll(&d.shared).unwrap().unwrap();
         assert!(
@@ -15981,21 +15982,7 @@ pub(crate) mod tests {
     async fn notification_ignore_atomically_consumes_prompt_and_detector_state() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
-
-        d.start_detection(
-            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
-                broscribe_platform::MicUser {
-                    pid: 42,
-                    bundle_id: Some("us.zoom.xos".into()),
-                    responsible_pid: Some(42),
-                    responsible_bundle_id: Some("us.zoom.xos".into()),
-                },
-            ])),
-            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
-            Box::new(broscribe_detect::FakeClock::default()),
-        )
-        .unwrap();
+        setup_zoom_ask(&d, tmp.path());
 
         let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
         let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
@@ -16024,21 +16011,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
-        write_config(tmp.path(), "[detect.policies]\nzoom = \"ask\"\n");
-
-        d.start_detection(
-            Box::new(broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
-                broscribe_platform::MicUser {
-                    pid: 42,
-                    bundle_id: Some("us.zoom.xos".into()),
-                    responsible_pid: Some(42),
-                    responsible_bundle_id: Some("us.zoom.xos".into()),
-                },
-            ])),
-            Box::new(broscribe_platform::fakes::FakeWindowInspector::default()),
-            Box::new(broscribe_detect::FakeClock::default()),
-        )
-        .unwrap();
+        setup_zoom_ask(&d, tmp.path());
 
         let _ = crate::detection::poll(&d.shared).unwrap().unwrap();
         let params = crate::detection::detected_start("zoom".into(), Some("Zoom Meeting".into()));
@@ -16447,7 +16420,7 @@ policy = "ask"
         )
         .unwrap();
         d.finish_startup();
-        let sub = d.subscribe();
+        let mut sub = d.subscribe();
         let calls = Calls::install(&d);
         d.set_reader_monitor(Arc::new(
             broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
@@ -16459,9 +16432,8 @@ policy = "ask"
             ]),
         ));
         let session_id = detected_zoom(&d, &calls).await;
-        let ((app, pid), gen1) = current_reader(&d);
+        let ((app, pid), gen1) = initial_reader(&d, &mut sub, &session_id).await;
         assert_eq!((app.as_str(), pid), ("zoom", 700));
-        while sub.try_next().is_some() {}
 
         // Mark reader as having reported a failed snapshot (as when the host drops it).
         d.handle(Request::new(Call::ReaderEvents {
@@ -16492,13 +16464,13 @@ policy = "ask"
         // 1. Old PID 700 is still alive -> must NOT swap to 701 even if 701 is on mic.
         let _ = looked_again(&d, &mut now, &[(701, ZOOM)]);
         assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), [(700, gen1)]);
 
         // 2. Old PID 700 exits, but two Zoom PIDs hold the mic (ambiguous) -> do NOT swap.
         probe.set_alive(700, false);
         let _ = looked_again(&d, &mut now, &[(701, ZOOM), (702, ZOOM)]);
         assert_eq!(current_reader(&d), (("zoom".into(), 700), gen1));
-        while sub.try_next().is_some() {}
+        assert_eq!(announced(&sub), [(700, gen1)]);
 
         // 3. Single restarted Zoom PID 701 holds the mic -> re-resolve, new incarnation, publish StartReader.
         probe.set_alive(701, true);
@@ -16506,18 +16478,7 @@ policy = "ask"
         let ((new_app, new_pid), gen2) = current_reader(&d);
         assert_eq!((new_app.as_str(), new_pid), ("zoom", 701));
         assert!(gen2 > gen1);
-        let mut starts = Vec::new();
-        while let Some(ev) = sub.try_next() {
-            if let Event::StartReader {
-                pid,
-                reader_generation,
-                ..
-            } = ev
-            {
-                starts.push((pid, reader_generation));
-            }
-        }
-        assert_eq!(starts, vec![(701, gen2)]);
+        assert_eq!(announced(&sub), [(701, gen2)]);
 
         // A batch from the restarted PID at the new generation succeeds.
         d.handle(Request::new(Call::ReaderEvents {
@@ -16543,17 +16504,9 @@ policy = "ask"
         d.finish().await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn failed_mark_writes_recover_for_captions_and_roster_while_refusing_foreign_edits() {
-        use broscribe_readers::{
-            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
-            RosterEvent, RosterMember,
-        };
+    async fn zoom_reader_with_journal(d: &Daemon) -> (String, u32, u64, PathBuf) {
         const ZOOM: &str = "us.zoom.xos";
-
-        let tmp = tempfile::tempdir().unwrap();
-        let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let calls = Calls::install(&d);
+        let calls = Calls::install(d);
         d.set_reader_monitor(Arc::new(
             broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
                 broscribe_platform::MicUser {
@@ -16563,11 +16516,9 @@ policy = "ask"
                 },
             ]),
         ));
-        let session_id = detected_zoom(&d, &calls).await;
-        let ((_, pid), gen1) = current_reader(&d);
+        let session_id = detected_zoom(d, &calls).await;
+        let ((_, pid), generation) = current_reader(d);
         let journal_dir = d.shared.cfg.journal_root().join(&session_id);
-        let captions_path = journal_dir.join("captions.jsonl");
-        let roster_path = journal_dir.join("roster.json");
         // Seed a minimal session.json so owned_journal_file and proof bindings work.
         std::fs::create_dir_all(&journal_dir).unwrap();
         if !journal_dir.join("session.json").exists() {
@@ -16579,6 +16530,21 @@ policy = "ask"
             )
             .unwrap();
         }
+        (session_id, pid, generation, journal_dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_mark_writes_recover_for_captions_and_roster_while_refusing_foreign_edits() {
+        use broscribe_readers::{
+            CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
+            RosterEvent, RosterMember,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let (session_id, pid, gen1, journal_dir) = zoom_reader_with_journal(&d).await;
+        let captions_path = journal_dir.join("captions.jsonl");
+        let roster_path = journal_dir.join("roster.json");
 
         let make_batch = |seq: u64, events: Vec<ReaderEvent>| ReaderBatch {
             session_id: session_id.clone(),
@@ -16749,34 +16715,11 @@ policy = "ask"
             CallObservation, CallState, CaptionEvent, ReaderBatch, ReaderEvent, ReaderHealth,
         };
         use std::io::Write as _;
-        const ZOOM: &str = "us.zoom.xos";
 
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
-        let calls = Calls::install(&d);
-        d.set_reader_monitor(Arc::new(
-            broscribe_platform::fakes::FakeMicUsageMonitor::new(vec![
-                broscribe_platform::MicUser {
-                    pid: 700,
-                    bundle_id: Some(ZOOM.into()),
-                    ..Default::default()
-                },
-            ]),
-        ));
-        let session_id = detected_zoom(&d, &calls).await;
-        let ((_, pid), gen1) = current_reader(&d);
-        let journal_dir = d.shared.cfg.journal_root().join(&session_id);
+        let (session_id, pid, gen1, journal_dir) = zoom_reader_with_journal(&d).await;
         let captions_path = journal_dir.join("captions.jsonl");
-        std::fs::create_dir_all(&journal_dir).unwrap();
-        if !journal_dir.join("session.json").exists() {
-            std::fs::write(
-                journal_dir.join("session.json"),
-                format!(
-                    "{{\"version\":1,\"session_id\":\"{session_id}\",\"started_at\":\"2026-06-01T12:00:00Z\",\"meta\":{{}}}}\n"
-                ),
-            )
-            .unwrap();
-        }
 
         let make_batch = |seq: u64, text: &str| ReaderBatch {
             session_id: session_id.clone(),

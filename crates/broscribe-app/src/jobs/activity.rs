@@ -321,6 +321,7 @@ fn preserve_older_storage_row(
     }
 }
 
+#[derive(Default)]
 pub struct ActivityFeed {
     queue: Vec<ActivityItem>,
     queue_ids: HashSet<String>,
@@ -393,10 +394,14 @@ pub(crate) struct SummaryCacheKey {
     pub(crate) dismissed_failures_revision: u64,
 }
 
-impl Default for ActivityFeed {
-    fn default() -> Self {
-        Self::new(Arc::new(AtomicU64::new(0)))
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorityReset {
+    /// A new subscription only publishes when it drops recording sessions.
+    Attach,
+    /// Disconnect or confirmed library mismatch.
+    Lost,
+    /// Retain dismissed failures until the next authoritative snapshot.
+    Gap,
 }
 
 struct LocalActivity {
@@ -408,46 +413,8 @@ struct LocalActivity {
 impl ActivityFeed {
     pub(crate) fn new(failure_seq: Arc<AtomicU64>) -> Self {
         Self {
-            queue: Vec::new(),
-            queue_ids: HashSet::new(),
-            cleanup_details: HashMap::new(),
-            extra_cleanup_details: HashMap::new(),
-            extra_cleanup_folders: HashMap::new(),
-            job_details: HashMap::new(),
-            generation_failures: HashMap::new(),
-            suppressed_failures: HashMap::new(),
-            daemon_retained_suppressions: HashSet::new(),
-            provisional_failed_daemon_jobs: HashSet::new(),
-            suppressed_import_paths: HashMap::new(),
-            session_meetings: HashMap::new(),
-            removal_results: Vec::new(),
-            local: BTreeMap::new(),
-            setup_download: None,
-            downloads: BTreeMap::new(),
-            shown: Vec::new(),
-            pending_removal_ids: HashSet::new(),
-            queue_snapshot_state: QueueSnapshotState::Unloaded,
-            daemon_activity: None,
-            published_readiness: PublishedReadiness::default(),
-            commands: BTreeMap::new(),
-            download_actions: BTreeMap::new(),
-            recording_sessions: None,
-            queue_recording_sessions: None,
-            open_canonical: None,
-            verified_library: None,
-            pending_daemon_state: None,
-            authority_task: None,
-            daemon_subscription: None,
-            state: None,
             failure_seq,
-            refresh_generation: 0,
-            next_id: 0,
-            loading: false,
-            pending_refresh: None,
-            expiry: None,
-            lease_check: None,
-            revision: 0,
-            summary_cache: std::cell::RefCell::new(None),
+            ..Self::default()
         }
     }
 
@@ -931,13 +898,7 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         self.open_canonical = None;
-        self.verified_library = None;
-        self.pending_daemon_state = None;
-        self.authority_task = None;
-        self.daemon_activity = None;
-        self.daemon_retained_suppressions.clear();
-        self.provisional_failed_daemon_jobs.clear();
-        self.set_recording_sessions(None, &library, cx);
+        self.invalidate_reported_authority(AuthorityReset::Attach, &library, cx);
 
         let root = library.root().to_path_buf();
         let lib_init = library.clone();
@@ -962,7 +923,7 @@ impl ActivityFeed {
             Some(cx.subscribe(daemon, move |feed, _, event, cx| match event {
                 DaemonEvent::Received(Event::State(state)) => {
                     if state.startup_pending {
-                        feed.invalidate_reported_authority(false, &library, cx);
+                        feed.invalidate_reported_authority(AuthorityReset::Gap, &library, cx);
                         return;
                     }
                     let recording_sessions =
@@ -982,14 +943,14 @@ impl ActivityFeed {
                     feed.resolve_daemon_authority(pending, &library, cx);
                 }
                 DaemonEvent::Disconnected => {
-                    feed.invalidate_reported_authority(true, &library, cx);
+                    feed.invalidate_reported_authority(AuthorityReset::Lost, &library, cx);
                 }
                 DaemonEvent::Received(Event::Lagged { .. }) => {
                     // Keep daemon-retained suppressions provisionally across the
                     // immediate lagged resync; `apply_authorized_daemon_state`
                     // reconciles them against the verified library and fresh
                     // stopped-session inventory.
-                    feed.invalidate_reported_authority(false, &library, cx);
+                    feed.invalidate_reported_authority(AuthorityReset::Gap, &library, cx);
                 }
                 _ => {}
             }));
@@ -997,39 +958,38 @@ impl ActivityFeed {
 
     fn clear_daemon_authority_state(
         &mut self,
-        clear_retained_suppressions: bool,
+        reset: AuthorityReset,
         library: &Library,
         cx: &mut Context<Self>,
     ) {
-        if clear_retained_suppressions {
+        let had_retained =
+            reset != AuthorityReset::Gap && !self.daemon_retained_suppressions.is_empty();
+        if reset != AuthorityReset::Gap {
             self.provisional_failed_daemon_jobs.clear();
+            self.daemon_retained_suppressions.clear();
         } else if self.daemon_activity.is_some() {
             let failed = self.active_failed_daemon_jobs();
             self.provisional_failed_daemon_jobs.extend(failed);
         }
         let had_daemon = self.daemon_activity.take().is_some();
-        let had_retained =
-            clear_retained_suppressions && !self.daemon_retained_suppressions.is_empty();
-        if clear_retained_suppressions {
-            self.daemon_retained_suppressions.clear();
-        }
-        if self.recording_sessions.is_some() {
-            self.set_recording_sessions(None, library, cx);
-        } else if had_daemon || had_retained {
+        if self.recording_sessions.take().is_some() {
+            self.publish(cx);
+            self.refresh(library, cx);
+        } else if reset != AuthorityReset::Attach && (had_daemon || had_retained) {
             self.publish(cx);
         }
     }
 
     fn invalidate_reported_authority(
         &mut self,
-        clear_retained_suppressions: bool,
+        reset: AuthorityReset,
         library: &Library,
         cx: &mut Context<Self>,
     ) {
         self.verified_library = None;
         self.pending_daemon_state = None;
         self.authority_task = None;
-        self.clear_daemon_authority_state(clear_retained_suppressions, library, cx);
+        self.clear_daemon_authority_state(reset, library, cx);
     }
 
     fn resolve_daemon_authority(
@@ -1067,7 +1027,7 @@ impl ActivityFeed {
             return;
         }
         self.verified_library = None;
-        self.clear_daemon_authority_state(false, library, cx);
+        self.clear_daemon_authority_state(AuthorityReset::Gap, library, cx);
         let reported_str = pending.library.clone();
         let open_root = library.root().to_path_buf();
         let open_canon = self.open_canonical.clone();
@@ -1108,7 +1068,7 @@ impl ActivityFeed {
                         }
                         None => {
                             feed.verified_library = None;
-                            feed.clear_daemon_authority_state(false, &lib_clone, cx);
+                            feed.clear_daemon_authority_state(AuthorityReset::Gap, &lib_clone, cx);
                         }
                     }
                 });
@@ -1118,7 +1078,7 @@ impl ActivityFeed {
 
     /// Applies an authority-checked daemon snapshot. Runs ONLY from the daemon
     /// subscription or off-UI authority completion — never inside
-    /// `AppState::update`, `set_recording_sessions`, or `publish`.
+    /// `AppState::update`, `clear_daemon_authority_state`, or `publish`.
     fn apply_authorized_daemon_state(
         &mut self,
         pending: PendingDaemonState,
@@ -1127,7 +1087,7 @@ impl ActivityFeed {
         cx: &mut Context<Self>,
     ) {
         if !matches_open {
-            self.clear_daemon_authority_state(true, library, cx);
+            self.clear_daemon_authority_state(AuthorityReset::Lost, library, cx);
             return;
         }
         for (id, receipt) in &pending.discard_receipts {
@@ -1200,19 +1160,6 @@ impl ActivityFeed {
                 }
             }
         } else if sessions_changed || new_saved {
-            self.refresh(library, cx);
-        }
-    }
-
-    fn set_recording_sessions(
-        &mut self,
-        sessions: Option<DaemonRecordingSessions>,
-        library: &Library,
-        cx: &mut Context<Self>,
-    ) {
-        if sessions != self.recording_sessions {
-            self.recording_sessions = sessions;
-            self.publish(cx);
             self.refresh(library, cx);
         }
     }
@@ -1763,14 +1710,10 @@ fn accepted_retry_transitions(
     prev: &DaemonActivitySnapshot,
     next: &DaemonActivitySnapshot,
 ) -> Vec<String> {
-    let prev_issues: HashSet<&str> = prev
+    let issues: HashSet<&str> = prev
         .journal_issues
         .iter()
-        .map(|i| i.session_id.as_str())
-        .collect();
-    let next_issues: HashSet<&str> = next
-        .journal_issues
-        .iter()
+        .chain(&next.journal_issues)
         .map(|i| i.session_id.as_str())
         .collect();
     let prev_failed: HashSet<&str> = prev
@@ -1778,7 +1721,7 @@ fn accepted_retry_transitions(
         .iter()
         .filter(|s| {
             matches!(s.phase, StoppedSessionPhase::Failed { .. })
-                && !prev_issues.contains(s.session_id.as_str())
+                && !issues.contains(s.session_id.as_str())
         })
         .map(|s| s.session_id.as_str())
         .collect();
@@ -1789,7 +1732,6 @@ fn accepted_retry_transitions(
         .iter()
         .filter(|s| {
             prev_failed.contains(s.session_id.as_str())
-                && !next_issues.contains(s.session_id.as_str())
                 && matches!(
                     s.phase,
                     StoppedSessionPhase::Queued { .. }
@@ -2551,12 +2493,24 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn library_state(reported: &Path) -> Event {
+        let state = serde_json::from_value(serde_json::json!({
+            "pid": 1,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": reported,
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" },
+        }))
+        .unwrap();
+        Event::State(Box::new(state))
+    }
+
     #[gpui::test]
     fn p3a_authority_sync_fast_path_cancels_stale_async_canonicalization(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_ipc::Event;
-
         let (dir, state) = crate::test_support::activity_state(cx);
         let lib = state.read_with(cx, |s, _| s.library().clone());
         let foreign_dir = dir.path().join("other-lib");
@@ -2575,28 +2529,16 @@ mod tests {
         cx.run_until_parked();
 
         let open_canon = lib.root().canonicalize().unwrap();
-        let make_state = |reported: &Path| -> broscribe_ipc::DaemonState {
-            serde_json::from_value(serde_json::json!({
-                "pid": 1,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": reported,
-                "recording": null,
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" },
-            }))
-            .unwrap()
-        };
 
         // First: trigger async canonicalization path with a non-matching foreign path.
         // Deliver a second snapshot for the SAME unresolved path before background
         // canonicalize completes: must reuse the in-flight lookup without replacing it.
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
+            d.received(library_state(&foreign_dir), cx);
         });
         assert!(feed.read_with(cx, |feed, _| feed.authority_task.is_some()));
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&foreign_dir))), cx);
+            d.received(library_state(&foreign_dir), cx);
         });
         assert!(feed.read_with(cx, |feed, _| {
             feed.authority_task
@@ -2606,7 +2548,7 @@ mod tests {
         // Immediately before background canonicalize completes, deliver a newer snapshot
         // matching open_canon synchronously via the fast path.
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&open_canon))), cx);
+            d.received(library_state(&open_canon), cx);
         });
         cx.run_until_parked();
 
@@ -2623,8 +2565,6 @@ mod tests {
     fn p3a_open_canonical_retries_after_io_failure_and_disconnect_reset(
         cx: &mut gpui::TestAppContext,
     ) {
-        use broscribe_ipc::Event;
-
         let (dir, state) = crate::test_support::activity_state(cx);
         let lib = state.read_with(cx, |s, _| s.library().clone());
         let lib_dir = dir.path().join("lib");
@@ -2637,19 +2577,6 @@ mod tests {
             )
         });
 
-        let make_state = |reported: &Path| -> broscribe_ipc::DaemonState {
-            serde_json::from_value(serde_json::json!({
-                "pid": 1,
-                "version": "synthetic",
-                "protocol": broscribe_ipc::PROTOCOL_VERSION,
-                "library": reported,
-                "recording": null,
-                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-                "preview": { "state": "off" },
-            }))
-            .unwrap()
-        };
-
         // 1. Make the library root temporarily inaccessible during initial canonicalization.
         std::fs::remove_dir_all(&lib_dir).unwrap();
         feed.update(cx, |feed, cx| {
@@ -2659,7 +2586,7 @@ mod tests {
 
         // While inaccessible, State events keep daemon authority withheld (no Retry/Discard grants).
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+            d.received(library_state(&lib_dir), cx);
         });
         cx.run_until_parked();
         feed.read_with(cx, |feed, _| {
@@ -2676,7 +2603,7 @@ mod tests {
         let half = OPEN_CANONICAL_RETRY_INITIAL / 2;
         cx.background_executor.advance_clock(half);
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+            d.received(library_state(&lib_dir), cx);
         });
         cx.run_until_parked();
         std::fs::create_dir_all(&lib_dir).unwrap();
@@ -2697,14 +2624,14 @@ mod tests {
         });
         cx.run_until_parked();
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+            d.received(library_state(&lib_dir), cx);
             cx.emit(DaemonEvent::Disconnected);
         });
         cx.run_until_parked();
 
         std::fs::create_dir_all(&lib_dir).unwrap();
         daemon.update(cx, |d, cx| {
-            d.received(Event::State(Box::new(make_state(&lib_dir))), cx);
+            d.received(library_state(&lib_dir), cx);
         });
         cx.run_until_parked();
         feed.read_with(cx, |feed, _| {
@@ -2782,15 +2709,7 @@ mod tests {
                         broscribe_core::schema::now(),
                     ),
                 ],
-                next_lease_check: None,
-                cleanup_details: Default::default(),
-                generation_failures: Default::default(),
-                job_details: Default::default(),
-                suppressed_failures: Default::default(),
-                suppressed_import_paths: Default::default(),
-                queue_unreadable: false,
-                unreadable_job_ids: Default::default(),
-                session_meetings: Default::default(),
+                ..ActivitySnapshot::default()
             };
 
             s.reconcile_queue_snapshot(
@@ -3067,24 +2986,27 @@ mod tests {
         // None, and reconcile it against the resynced daemon snapshot without
         // resurrecting the dismissed failure.
         feed.update(cx, |feed, cx| {
-            feed.invalidate_reported_authority(false, &lib, cx);
+            feed.invalidate_reported_authority(AuthorityReset::Gap, &lib, cx);
             feed.refresh(&lib, cx);
         });
         cx.run_until_parked();
-        feed.update(cx, |feed, cx| {
-            feed.apply_authorized_daemon_state(
-                PendingDaemonState {
-                    library: lib.root().display().to_string(),
-                    discard_receipts: BTreeMap::new(),
-                    discard_left_in_place: BTreeMap::new(),
-                    daemon_snapshot: failed_daemon.clone(),
-                    recording_sessions: None,
-                },
-                true,
-                &lib,
-                cx,
-            );
-        });
+        let apply = |cx: &mut gpui::TestAppContext, daemon_snapshot| {
+            feed.update(cx, |feed, cx| {
+                feed.apply_authorized_daemon_state(
+                    PendingDaemonState {
+                        library: lib.root().display().to_string(),
+                        discard_receipts: BTreeMap::new(),
+                        discard_left_in_place: BTreeMap::new(),
+                        daemon_snapshot,
+                        recording_sessions: None,
+                    },
+                    true,
+                    &lib,
+                    cx,
+                );
+            });
+        };
+        apply(cx, failed_daemon);
         cx.run_until_parked();
         assert_eq!(
             state
@@ -3108,20 +3030,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        feed.update(cx, |feed, cx| {
-            feed.apply_authorized_daemon_state(
-                PendingDaemonState {
-                    library: lib.root().display().to_string(),
-                    discard_receipts: BTreeMap::new(),
-                    discard_left_in_place: BTreeMap::new(),
-                    daemon_snapshot: retrying_daemon,
-                    recording_sessions: None,
-                },
-                true,
-                &lib,
-                cx,
-            );
-        });
+        apply(cx, retrying_daemon);
         cx.run_until_parked();
         feed.read_with(cx, |feed, _| {
             assert!(
@@ -3153,24 +3062,11 @@ mod tests {
                 .insert(lag_job_id.clone(), Some("queue:2".into()));
             feed.authorize_daemon_for_tests(lag_failed_daemon.clone(), cx);
             // Lagged arrives BEFORE any refresh observes the pruned queue.
-            feed.invalidate_reported_authority(false, &lib, cx);
+            feed.invalidate_reported_authority(AuthorityReset::Gap, &lib, cx);
             feed.refresh(&lib, cx);
         });
         cx.run_until_parked();
-        feed.update(cx, |feed, cx| {
-            feed.apply_authorized_daemon_state(
-                PendingDaemonState {
-                    library: lib.root().display().to_string(),
-                    discard_receipts: BTreeMap::new(),
-                    discard_left_in_place: BTreeMap::new(),
-                    daemon_snapshot: lag_failed_daemon,
-                    recording_sessions: None,
-                },
-                true,
-                &lib,
-                cx,
-            );
-        });
+        apply(cx, lag_failed_daemon);
         cx.run_until_parked();
         assert_eq!(
             state

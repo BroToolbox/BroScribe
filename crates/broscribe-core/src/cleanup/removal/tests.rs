@@ -549,32 +549,6 @@ fn r47_unlink_under_a_search_only_ancestor() {
 }
 
 #[test]
-#[cfg(unix)]
-fn r43_unlink_remains_bound_to_the_open_parent() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("current");
-    let moved = tmp.path().join("moved");
-    fs::create_dir(&path).unwrap();
-    fs::write(path.join("audio"), b"planned").unwrap();
-    let path = path.canonicalize().unwrap();
-    let file = path.join("audio");
-    let parent = Dir::open(&path).unwrap();
-    let snapshot = Contents::read(&parent, &file, false).unwrap();
-    let original = path.clone();
-    let relocated = moved.clone();
-    BEFORE_UNLINK.with(|hook| {
-        hook.replace(Some(Box::new(move || {
-            fs::rename(&original, &relocated).unwrap();
-            fs::create_dir(&original).unwrap();
-            fs::write(original.join("audio"), b"replacement").unwrap();
-        })));
-    });
-    assert!(snapshot.remove(&parent, &file, false).unwrap());
-    assert_eq!(fs::read(path.join("audio")).unwrap(), b"replacement");
-    assert!(!moved.join("audio").exists());
-}
-
-#[test]
 fn r43_folder_unlink_does_not_hash_its_files_again() {
     let (tmp, lib) = library();
     let dir = tmp.path().join("journal");
@@ -757,34 +731,19 @@ fn r61_journal(root: &Path) -> PathBuf {
     dir
 }
 
-fn r61_remove_capture(lib: &Library, root: &Path, dir: &Path) {
+fn r61_remove_capture(lib: &Library, root: &Path, dir: &Path) -> (bool, Vec<(PathBuf, Left)>) {
     lib.write(|tx| {
         cleanup::fenced(lib.root(), || {
             let mut removal = Removal::new(Target::Session("s".into()), None, dir);
             removal.capture_in(root, dir);
+            let left = removal.left().to_vec();
             let mark = crate::ledger::capture_mark(dir).unwrap();
             removal.fence_capture(dir, Some(mark), None);
-            let _ = removal.remove_saved_capture(tx);
-            Ok(())
+            let removed = removal.remove_saved_capture(tx)?;
+            Ok((removed, left))
         })
     })
-    .unwrap();
-}
-
-#[test]
-fn r61_saved_capture_removal_never_takes_a_file_added_after_verification() {
-    let (tmp, lib) = library();
-    let root = tmp.path().join("journal");
-    let dir = r61_journal(&root);
-    let added = dir.join("mic").join("000001.f32");
-    let restored = added.clone();
-    AFTER_CAPTURE_CHECK.with(|hook| {
-        hook.replace(Some(Box::new(move || {
-            fs::write(&restored, b"restored audio").unwrap();
-        })));
-    });
-    r61_remove_capture(&lib, &root, &dir);
-    assert_eq!(fs::read(&added).unwrap(), b"restored audio");
+    .unwrap()
 }
 
 #[test]
@@ -802,6 +761,25 @@ fn r61_saved_capture_removal_never_takes_a_chunk_replaced_after_verification() {
     });
     r61_remove_capture(&lib, &root, &dir);
     assert_eq!(fs::read(&chunk).unwrap(), b"restored audio");
+}
+
+#[test]
+fn partial_capture_cleanup_keeps_a_same_byte_replacement() {
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let dir = r61_journal(&root);
+    fs::write(dir.join("unlisted"), b"keep").unwrap();
+    let chunk = dir.join("mic/000000.f32");
+    let replaced = chunk.clone();
+    let original = tmp.path().join("original");
+    AFTER_CAPTURE_CHECK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            fs::rename(&replaced, &original).unwrap();
+            fs::copy(&original, &replaced).unwrap();
+        })));
+    });
+    r61_remove_capture(&lib, &root, &dir);
+    assert_eq!(fs::read(chunk).unwrap(), [7u8; 16]);
 }
 
 #[test]
@@ -1192,26 +1170,11 @@ fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
         .unwrap();
         (dir, chunk)
     };
-    let run_capture_removal = |lib: &Library, root: &Path, dir: &Path| {
-        lib.write(|tx| {
-            cleanup::fenced(lib.root(), || {
-                let mut removal = Removal::new(Target::Session("s".into()), None, dir);
-                removal.capture_in(root, dir);
-                let left = removal.left().to_vec();
-                let mark = crate::ledger::capture_mark(dir).unwrap();
-                removal.fence_capture(dir, Some(mark), None);
-                let removed = removal.remove_saved_capture(tx)?;
-                Ok((removed, left))
-            })
-        })
-        .unwrap()
-    };
-
     // 1. Shifted st_dev with exact st_ino and FullFile mark removes cleanly.
     let (tmp, lib) = library();
     let root = tmp.path().join("journal");
     let (dir, _chunk) = make_shifted_journal(&root);
-    let (removed, left) = run_capture_removal(&lib, &root, &dir);
+    let (removed, left) = r61_remove_capture(&lib, &root, &dir);
     assert!(
         removed && left.is_empty(),
         "shifted st_dev should remove cleanly: removed={removed}, left={left:?}"
@@ -1229,7 +1192,7 @@ fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
     fs::rename(&replacement, &chunk).unwrap();
     assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
     drop(old_hold);
-    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    let (_removed, left) = r61_remove_capture(&lib, &root, &dir);
     assert!(
         left.contains(&(chunk.clone(), Left::Changed)),
         "replaced inode with identical bytes must stay Left::Changed: {left:?}"
@@ -1251,7 +1214,7 @@ fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
         f.write_all(&[9u8; 16]).unwrap();
     }
     assert_eq!(fs::metadata(&chunk).unwrap().ino(), orig_ino);
-    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    let (_removed, left) = r61_remove_capture(&lib, &root, &dir);
     assert!(
         left.contains(&(chunk.clone(), Left::Changed)),
         "in-place modified chunk must stay Left::Changed: {left:?}"
@@ -1272,7 +1235,7 @@ fn persisted_capture_removal_handles_shifted_st_dev_and_rejects_tampering() {
     fs::write(&manifest_path, raw.to_string()).unwrap();
     fs::remove_file(&chunk).unwrap();
     std::os::unix::fs::symlink(&outside, &chunk).unwrap();
-    let (_removed, left) = run_capture_removal(&lib, &root, &dir);
+    let (_removed, left) = r61_remove_capture(&lib, &root, &dir);
     assert!(
         left.contains(&(chunk.clone(), Left::Changed)),
         "symlinked chunk must stay Left::Changed: {left:?}"

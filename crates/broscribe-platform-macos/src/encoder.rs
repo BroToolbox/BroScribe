@@ -471,9 +471,11 @@ fn writer_error(writer: &AVAssetWriter, operation: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_audio::energy;
+    use broscribe_platform::MediaDecoder;
     use broscribe_platform::encoder::SliceSource;
+    use broscribe_platform::fakes::CollectSink;
     use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
-    use broscribe_platform::{MediaDecoder, PcmSink};
 
     struct Tone {
         at: usize,
@@ -495,27 +497,6 @@ mod tests {
             self.at += count;
             Ok(count)
         }
-    }
-    #[derive(Default)]
-    struct Decoded(Vec<f32>);
-    impl PcmSink for Decoded {
-        fn format(&mut self, rate: u32) -> Result<()> {
-            assert_eq!(rate, 48_000);
-            Ok(())
-        }
-        fn samples(&mut self, samples: &[f32]) -> Result<()> {
-            self.0.extend_from_slice(samples);
-            Ok(())
-        }
-    }
-    fn energy(samples: &[f32], frequency: f64) -> f64 {
-        let (mut real, mut imaginary) = (0.0, 0.0);
-        for (index, sample) in samples.iter().enumerate() {
-            let phase = std::f64::consts::TAU * frequency * index as f64 / 48_000.0;
-            real += *sample as f64 * phase.cos();
-            imaginary += *sample as f64 * phase.sin();
-        }
-        real * real + imaginary * imaginary
     }
 
     #[test]
@@ -561,19 +542,24 @@ mod tests {
             (0, 440.0, 880.0, 48_000usize),
             (1, 880.0, 440.0, 72_000usize),
         ] {
-            let mut decoded = Decoded::default();
+            let mut decoded = CollectSink::default();
             decoder.decode_track(&path, index, &mut decoded).unwrap();
+            assert_eq!(decoded.format_calls, 1);
+            assert_eq!(decoded.sample_rate, Some(48_000));
             // Symphonia exposes raw AAC-LC frames rather than applying the
             // container's priming/trailing trims. Apple's AAC encoder primes
             // with 2112 frames and pads the tail to a 1024-frame packet. Do not
             // mistake that codec padding for extra source PCM or permit loss.
             const MAX_AAC_PADDING: usize = 2112 + 1023;
             assert!(
-                (length..=length + MAX_AAC_PADDING).contains(&decoded.0.len()),
+                (length..=length + MAX_AAC_PADDING).contains(&decoded.samples.len()),
                 "track {index}: decoded {} frames for {length} source frames",
-                decoded.0.len(),
+                decoded.samples.len(),
             );
-            assert!(energy(&decoded.0, own) > 100.0 * energy(&decoded.0, other));
+            assert!(
+                energy(&decoded.samples, own, 48_000.0)
+                    > 100.0 * energy(&decoded.samples, other, 48_000.0)
+            );
         }
     }
 

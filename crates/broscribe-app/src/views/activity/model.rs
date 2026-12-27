@@ -21,7 +21,7 @@ use crate::views::import_sheet::{ImportRunStatus, ImportRuns, file_label};
 use broscribe_core::MeetingId;
 use broscribe_core::activity::{
     self, ActivityAction, ActivityCopyMeta, ActivityItem, ActivityKind, ActivityMeeting,
-    ActivityProgress, ActivityState, ActivityVerb, GeneratedTitle, UNREADABLE_QUEUE_ROW,
+    ActivityState, ActivityVerb, GeneratedTitle, UNREADABLE_QUEUE_ROW,
 };
 use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_core::queue::{
@@ -193,16 +193,20 @@ pub(super) struct JobEvents {
     pub(super) worker_notice: Option<WorkerNotice>,
 }
 
+fn worker_starting(state: &AppState) -> bool {
+    let jobs = state.jobs();
+    jobs.worker == WorkerState::Running
+        && !jobs
+            .active
+            .iter()
+            .any(|job| job.source == JobSource::LocalWorker)
+}
+
 impl JobEvents {
     pub(super) fn of(state: &AppState, include_daemon: bool) -> Self {
         Self {
             running_jobs: running_jobs(state, include_daemon),
-            worker_starting: state.jobs().worker == WorkerState::Running
-                && !state
-                    .jobs()
-                    .active
-                    .iter()
-                    .any(|j| j.source == JobSource::LocalWorker),
+            worker_starting: worker_starting(state),
             worker_notice: WorkerNotice::from_worker_state(&state.jobs().worker),
             job_failure: state
                 .shown_job_failure(include_daemon)
@@ -656,10 +660,7 @@ impl Row {
     }
 
     pub(super) fn dismissible(&self) -> bool {
-        !self.daemon_managed_non_dismissible()
-            && !self.has_durable_dismiss
-            && !self.item.holds_only_copy
-            && dismissible(&self.item)
+        !self.has_durable_dismiss && !self.item.holds_only_copy && dismissible(&self.item)
     }
 
     pub(super) fn failure_attempt(&self) -> String {
@@ -845,47 +846,6 @@ pub(super) fn group_band_id(group: ActivityGroup) -> &'static str {
     }
 }
 
-pub(super) fn button_element_id(kind: ButtonIdKind) -> gpui::ElementId {
-    match kind {
-        ButtonIdKind::Ok => "job-ok".into(),
-        ButtonIdKind::KeepRecording => "job-keep-recording".into(),
-        ButtonIdKind::DismissForeign => "job-dismiss-request-from-another-profile".into(),
-        ButtonIdKind::DismissLegacy => "job-dismiss-older-request".into(),
-        ButtonIdKind::Dismiss => "job-dismiss".into(),
-        ButtonIdKind::Cancel => "job-cancel".into(),
-        ButtonIdKind::ReviewDiscard => "job-review-discard".into(),
-        ButtonIdKind::TryAgain => "job-try-again".into(),
-        ButtonIdKind::OpenMeeting => "job-open-meeting".into(),
-        ButtonIdKind::OpenRecording => "job-open-recording".into(),
-        ButtonIdKind::DiscardRecording => "job-discard-recording".into(),
-        ButtonIdKind::ShowImport => "job-show-import".into(),
-        ButtonIdKind::OpenModels => "job-models".into(),
-        ButtonIdKind::OpenRelated(index) => format!("job-open-related-{index}").into(),
-        ButtonIdKind::ShowFolder => "job-show-folder".into(),
-        ButtonIdKind::CopyDetails => "job-copy-details".into(),
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ButtonIdKind {
-    Ok,
-    KeepRecording,
-    DismissForeign,
-    DismissLegacy,
-    Dismiss,
-    Cancel,
-    ReviewDiscard,
-    TryAgain,
-    OpenMeeting,
-    OpenRecording,
-    DiscardRecording,
-    ShowImport,
-    OpenModels,
-    OpenRelated(usize),
-    ShowFolder,
-    CopyDetails,
-}
-
 fn dismissible(item: &ActivityItem) -> bool {
     // Cleanup rows, daemon-managed issues/blocked discards, and the older-recording
     // notice follow their persisted/daemon state and cannot be dismissed locally.
@@ -916,32 +876,20 @@ fn transient(
     meeting: Option<ActivityMeeting>,
 ) -> ActivityItem {
     ActivityItem {
-        id,
-        kind: ActivityKind::Other,
-        label,
         actions: meeting
             .as_ref()
             .map(|m| ActivityAction::cli(ActivityVerb::Open, ["show", m.id.as_str()]))
             .into_iter()
             .collect(),
         meeting,
-        target: None,
-        state,
-        confirmation: None,
-        progress: ActivityProgress {
-            fraction: None,
-            words: String::new(),
-        },
-        started_at: Default::default(),
-        failure_attempt: None,
-        needs_model: false,
-        holds_only_copy: false,
-        expires_at: None,
-        related_meetings: Vec::new(),
-        import_path: None,
-        session_id: None,
-        missing_model_id: None,
-        copy_meta: None,
+        ..ActivityItem::new(
+            id,
+            ActivityKind::Other,
+            label,
+            state,
+            "",
+            Default::default(),
+        )
     }
 }
 
@@ -973,6 +921,7 @@ fn apply_journal_issue_overlay(
     let meta = item.copy_meta.get_or_insert_with(ActivityCopyMeta::default);
     meta.daemon_managed_non_dismissible = true;
     item.expires_at = None;
+    item.progress.fraction = None;
     item.needs_model = false;
     item.missing_model_id = None;
     // Strip durable Dismiss from daemon-managed rows so neither UI buttons nor
@@ -984,7 +933,6 @@ fn apply_journal_issue_overlay(
         // ONLY if existing capability checks already granted it.
         item.state = ActivityState::Failed;
         item.actions.retain(|a| a.verb != ActivityVerb::Retry);
-        item.progress.fraction = None;
         item.progress.words = i18n::t_in(locale, Key::ActivityDaemonCorruptJournal).to_owned();
     } else if recording_words::journal_library_issue(&issue.code).is_some() {
         // Tier B: LibraryBlocked -> DoneWithProblems (attention, excluded from
@@ -992,7 +940,6 @@ fn apply_journal_issue_overlay(
         item.state = ActivityState::DoneWithProblems;
         item.actions
             .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
-        item.progress.fraction = None;
         item.progress.words = crate::views::panel::library_blocked_text_in(
             issue.code == recording_words::JOURNAL_LIBRARY_UNKNOWN,
             locale,
@@ -1003,7 +950,6 @@ fn apply_journal_issue_overlay(
         item.state = ActivityState::Queued;
         item.actions
             .retain(|a| !matches!(a.verb, ActivityVerb::Retry | ActivityVerb::Discard));
-        item.progress.fraction = None;
         item.progress.words = i18n::t_in(locale, Key::ActivityDaemonAutoRetry).to_owned();
     }
     if item.label.is_empty()
@@ -1048,31 +994,20 @@ fn daemon_discarding_item(
         ),
     };
     ActivityItem {
-        id: format!("daemon-discard:{}", stopped.session_id),
-        kind: ActivityKind::Other,
-        label,
-        meeting: None,
-        target: None, // The heading already includes the recording title.
-        state,
-        confirmation: None,
-        progress: ActivityProgress {
-            fraction: None,
-            words,
-        },
-        started_at: stopped.stopped_at.fixed_offset(),
-        failure_attempt: None,
-        needs_model: false,
-        holds_only_copy: false,
-        actions: Vec::new(),
-        expires_at: None,
-        related_meetings: Vec::new(),
-        import_path: None,
+        // The heading already includes the recording title, so leave target unset.
         session_id: Some(stopped.session_id.clone()),
-        missing_model_id: None,
         copy_meta: Some(ActivityCopyMeta {
             daemon_managed_non_dismissible: true,
             ..Default::default()
         }),
+        ..ActivityItem::new(
+            format!("daemon-discard:{}", stopped.session_id),
+            ActivityKind::Other,
+            label,
+            state,
+            words,
+            stopped.stopped_at.fixed_offset(),
+        )
     }
 }
 
@@ -1172,32 +1107,22 @@ fn daemon_stopped_fallback_item(stopped: &StoppedSessionSnapshot, locale: Locale
         }
     };
     ActivityItem {
-        id: final_job_id,
-        kind: ActivityKind::Transcription,
-        label,
-        meeting: None,
         // The daemon-only heading already names the recording.
-        target: None,
-        state,
-        confirmation: None,
-        progress: ActivityProgress {
-            fraction: None,
-            words,
-        },
-        started_at: stopped.stopped_at.fixed_offset(),
-        failure_attempt: None,
         needs_model,
-        holds_only_copy: false,
-        actions: Vec::new(),
-        expires_at: None,
-        related_meetings: Vec::new(),
-        import_path: None,
         session_id: Some(stopped.session_id.clone()),
         missing_model_id,
         copy_meta: Some(ActivityCopyMeta {
             daemon_managed_non_dismissible: true,
             ..ActivityCopyMeta::default()
         }),
+        ..ActivityItem::new(
+            final_job_id,
+            ActivityKind::Transcription,
+            label,
+            state,
+            words,
+            stopped.stopped_at.fixed_offset(),
+        )
     }
 }
 
@@ -1494,24 +1419,25 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
         }
     }
 
-    // Pre-index Tier 1 session winners in O(N).
-    let mut has_cleanup_session: HashSet<String> = HashSet::new();
-    let mut blocking_discard_receipts: HashSet<String> = HashSet::new();
-    for item in &items {
-        if item.id.starts_with("cleanup-session:") {
-            if let Some(session) = &item.session_id {
-                has_cleanup_session.insert(session.clone());
-            }
-        } else if item.id.starts_with("discard-result:")
-            && !item
-                .copy_meta
-                .as_ref()
-                .is_some_and(|meta| meta.recording_remains)
-            && let Some(session) = &item.session_id
-        {
-            blocking_discard_receipts.insert(session.clone());
-        }
-    }
+    // Tier 1 winners stay fixed as lower tiers add covered sessions.
+    let tier_one_sessions: HashSet<_> = feed
+        .items()
+        .iter()
+        .filter(|item| {
+            item.id.starts_with("cleanup-session:")
+                || (item.id.starts_with("discard-result:")
+                    && !item
+                        .copy_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.recording_remains))
+        })
+        .filter_map(|item| item.session_id.as_deref())
+        .collect();
+    let mut covered_sessions: HashSet<String> = tier_one_sessions
+        .iter()
+        .copied()
+        .map(str::to_owned)
+        .collect();
 
     // Pass 1: 7-tier per-session_id reconciliation for existing feed items.
     // `reconciled_final_job_ids` records `JobId::for_key(RECORD_FINAL_KIND, sid)`
@@ -1519,28 +1445,13 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
     // transient `events.running_jobs` and `events.job_failure` cannot resurrect
     // duplicate rows alongside `cleanup-session:`, `discard-result:`,
     // `daemon-discard:`, `daemon-issue:`, or a `saved_sessions` completion fence.
-    let mut covered_sessions: HashSet<String> = HashSet::new();
-    let mut reconciled_final_job_ids: HashSet<String> = HashSet::new();
+    let mut reconciled_final_job_ids: HashSet<_> = tier_one_sessions
+        .iter()
+        .map(|session| JobId::for_key(RECORD_FINAL_KIND, session).to_string())
+        .collect();
     items.retain_mut(|item| {
-        if item.id.starts_with("cleanup-session:") {
-            if let Some(session) = &item.session_id {
-                covered_sessions.insert(session.clone());
-                reconciled_final_job_ids
-                    .insert(JobId::for_key(RECORD_FINAL_KIND, session).to_string());
-            }
-            return true;
-        }
-        if item.id.starts_with("discard-result:") {
-            if !item
-                .copy_meta
-                .as_ref()
-                .is_some_and(|meta| meta.recording_remains)
-                && let Some(session) = &item.session_id
-            {
-                covered_sessions.insert(session.clone());
-                reconciled_final_job_ids
-                    .insert(JobId::for_key(RECORD_FINAL_KIND, session).to_string());
-            }
+        // Keep every receipt, including those that leave the recording in place.
+        if item.id.starts_with("cleanup-session:") || item.id.starts_with("discard-result:") {
             return true;
         }
         // Provisional draft jobs (`Process now`) are independent of the final
@@ -1558,11 +1469,7 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             return true;
         };
         // Tier 1: cleanup-session or !recording_remains discard-result wins.
-        if has_cleanup_session.contains(&session_id)
-            || blocking_discard_receipts.contains(&session_id)
-        {
-            reconciled_final_job_ids
-                .insert(JobId::for_key(RECORD_FINAL_KIND, &session_id).to_string());
+        if tier_one_sessions.contains(session_id.as_str()) {
             return false;
         }
         // Tier 2: authoritative daemon Discarding wins over stale queue final rows.
@@ -1616,31 +1523,19 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
                 i18n::t_in(locale, Key::ActivityStateRecording)
             };
             items.push(ActivityItem {
-                id: format!("daemon-recording:{}", active.session_id),
-                kind: ActivityKind::Transcription,
-                label: title,
-                meeting: None,
-                target: None,
-                state: ActivityState::Running,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: words.into(),
-                },
-                started_at: active.started_at,
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                actions: Vec::new(),
-                expires_at: None,
-                related_meetings: Vec::new(),
-                import_path: None,
                 session_id: Some(active.session_id.clone()),
-                missing_model_id: None,
                 copy_meta: Some(ActivityCopyMeta {
                     daemon_managed_non_dismissible: true,
                     ..Default::default()
                 }),
+                ..ActivityItem::new(
+                    format!("daemon-recording:{}", active.session_id),
+                    ActivityKind::Transcription,
+                    title,
+                    ActivityState::Running,
+                    words,
+                    active.started_at,
+                )
             });
         }
         // Tier 2: authoritative daemon Discarding rows.
@@ -1673,33 +1568,18 @@ fn visible_items(state: &AppState, events: &JobEvents, cx: &App) -> Vec<Activity
             let title = recording_display_title(stopped.and_then(|s| s.title.as_deref()), locale)
                 .to_owned();
             let mut item = ActivityItem {
-                id: format!("daemon-issue:{}", issue.session_id),
-                kind: ActivityKind::Transcription,
-                label: title,
-                meeting: None,
                 target: stopped.and_then(|s| s.title.clone()),
-                state: ActivityState::Failed,
-                confirmation: None,
-                progress: ActivityProgress {
-                    fraction: None,
-                    words: String::new(),
-                },
-                started_at: stopped
-                    .map(|s| s.stopped_at.fixed_offset())
-                    .unwrap_or_else(broscribe_core::schema::now),
-                failure_attempt: None,
-                needs_model: false,
-                holds_only_copy: false,
-                actions: Vec::new(),
-                expires_at: None,
-                related_meetings: Vec::new(),
-                import_path: None,
                 session_id: Some(issue.session_id.clone()),
-                missing_model_id: None,
-                copy_meta: Some(ActivityCopyMeta {
-                    daemon_managed_non_dismissible: true,
-                    ..Default::default()
-                }),
+                ..ActivityItem::new(
+                    format!("daemon-issue:{}", issue.session_id),
+                    ActivityKind::Transcription,
+                    title,
+                    ActivityState::Failed,
+                    "",
+                    stopped
+                        .map(|s| s.stopped_at.fixed_offset())
+                        .unwrap_or_else(broscribe_core::schema::now),
+                )
             };
             apply_journal_issue_overlay(&mut item, issue, stopped, locale);
             items.push(item);
@@ -2090,6 +1970,28 @@ fn pending_row_title(
         .to_owned()
 }
 
+fn daemon_session_maps(
+    daemon: Option<&DaemonActivitySnapshot>,
+) -> (
+    HashMap<&str, &JournalIssue>,
+    HashMap<&str, &StoppedSessionSnapshot>,
+) {
+    let Some(daemon) = daemon else {
+        return Default::default();
+    };
+    let issues = daemon
+        .journal_issues
+        .iter()
+        .map(|issue| (issue.session_id.as_str(), issue))
+        .collect();
+    let stopped = daemon
+        .stopped
+        .iter()
+        .map(|s| (s.session_id.as_str(), s))
+        .collect();
+    (issues, stopped)
+}
+
 fn project_pending_recordings(
     feed: &ActivityFeed,
     items: &[ActivityItem],
@@ -2099,22 +2001,7 @@ fn project_pending_recordings(
 ) -> Vec<PendingRecordingRow> {
     use crate::views::panel::{SaveFailure, save_failure_text_in};
 
-    let daemon_issues_by_session: HashMap<&str, &JournalIssue> = daemon
-        .map(|d| {
-            d.journal_issues
-                .iter()
-                .map(|issue| (issue.session_id.as_str(), issue))
-                .collect()
-        })
-        .unwrap_or_default();
-    let daemon_stopped_by_session: HashMap<&str, &StoppedSessionSnapshot> = daemon
-        .map(|d| {
-            d.stopped
-                .iter()
-                .map(|s| (s.session_id.as_str(), s))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (issues, stopped_sessions) = daemon_session_maps(daemon);
     // `daemon_activity()` is already cleared on Disconnected, Event::Lagged,
     // startup_pending, and canonical library mismatch, so `daemon.is_some()` is
     // the single display-time authorization predicate.
@@ -2136,8 +2023,8 @@ fn project_pending_recordings(
         let Some(session_id) = item.session_id.as_deref() else {
             continue;
         };
-        let stopped = daemon_stopped_by_session.get(session_id).copied();
-        let issue = daemon_issues_by_session.get(session_id).copied();
+        let stopped = stopped_sessions.get(session_id).copied();
+        let issue = issues.get(session_id).copied();
         let from_queue = feed.is_queue_item(&item.id);
         let display_time = if from_queue {
             (item.started_at != DateTime::<FixedOffset>::default()).then_some(item.started_at)
@@ -2274,25 +2161,11 @@ fn project_pending_recordings(
     rows
 }
 
-/// Shared E12 pending-recording projection consumed by Meetings (`Waiting`).
-pub(crate) fn pending_recordings(state: &AppState, cx: &App) -> Vec<PendingRecordingRow> {
-    let feed = state.activity().read(cx);
-    let daemon = feed.daemon_activity();
-    let events = JobEvents::of(state, daemon.is_some());
-    let mut items = visible_items(state, &events, cx);
-    activity::sort(&mut items);
-    let running_by_id: HashMap<&str, &JobLine> = events
-        .running_jobs
-        .iter()
-        .map(|job| (job.id.as_str(), job))
-        .collect();
-    let ranks = compute_rank_context(&items, daemon, &running_by_id);
-    project_pending_recordings(feed, &items, daemon, &ranks, i18n::locale(cx))
-}
-
-/// Value-compared, provenance-preserving Activity snapshot for Today.
-pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivitySnapshot {
-    let feed = state.activity().read(cx);
+fn items_and_pending_recordings(
+    state: &AppState,
+    feed: &ActivityFeed,
+    cx: &App,
+) -> (Vec<ActivityItem>, Vec<PendingRecordingRow>) {
     let daemon = feed.daemon_activity();
     let events = JobEvents::of(state, daemon.is_some());
     let mut items = visible_items(state, &events, cx);
@@ -2305,6 +2178,19 @@ pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivi
     let ranks = compute_rank_context(&items, daemon, &running_by_id);
     let pending_recordings =
         project_pending_recordings(feed, &items, daemon, &ranks, i18n::locale(cx));
+    (items, pending_recordings)
+}
+
+/// Shared E12 pending-recording projection consumed by Meetings (`Waiting`).
+pub(crate) fn pending_recordings(state: &AppState, cx: &App) -> Vec<PendingRecordingRow> {
+    items_and_pending_recordings(state, state.activity().read(cx), cx).1
+}
+
+/// Value-compared, provenance-preserving Activity snapshot for Today.
+pub(crate) fn today_activity_snapshot(state: &AppState, cx: &App) -> TodayActivitySnapshot {
+    let feed = state.activity().read(cx);
+    let daemon = feed.daemon_activity();
+    let (items, pending_recordings) = items_and_pending_recordings(state, feed, cx);
 
     let mut active_reprocess_meetings = BTreeSet::new();
     let mut failed_transcriptions = Vec::new();
@@ -2445,22 +2331,7 @@ pub(super) fn rows_from(
         .iter()
         .map(|job| (job.id.as_str(), job))
         .collect();
-    let daemon_issues_by_session: HashMap<&str, &JournalIssue> = daemon
-        .map(|d| {
-            d.journal_issues
-                .iter()
-                .map(|issue| (issue.session_id.as_str(), issue))
-                .collect()
-        })
-        .unwrap_or_default();
-    let daemon_stopped_by_session: HashMap<&str, &StoppedSessionSnapshot> = daemon
-        .map(|d| {
-            d.stopped
-                .iter()
-                .map(|s| (s.session_id.as_str(), s))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (issues, stopped_sessions) = daemon_session_maps(daemon);
     let ranks = compute_rank_context(&items, daemon, &running_by_id);
     let mut imports_by_id: HashMap<u64, _> = HashMap::new();
     let mut imports_by_path: HashMap<&std::path::Path, _> = HashMap::new();
@@ -2493,7 +2364,7 @@ pub(super) fn rows_from(
             let stopped = item
                 .session_id
                 .as_deref()
-                .and_then(|id| daemon_stopped_by_session.get(id).copied());
+                .and_then(|id| stopped_sessions.get(id).copied());
             let ahead = tasks_ahead(
                 &item,
                 &ranks.daemon_queued_ahead,
@@ -2687,10 +2558,7 @@ pub(super) fn rows_from(
             {
                 Some(SemanticText::Static(Key::CommonUntitledMeeting))
             } else if item.id.starts_with("daemon-discard:") {
-                let title = item
-                    .session_id
-                    .as_deref()
-                    .and_then(|id| daemon_stopped_by_session.get(id))
+                let title = stopped
                     .and_then(|stopped| stopped.title.clone())
                     .filter(|title| !title.trim().is_empty());
                 let key = match item.state {
@@ -2699,8 +2567,7 @@ pub(super) fn rows_from(
                 };
                 Some(SemanticText::Title { key, title })
             } else if !from_queue
-                && let Some(sid) = item.session_id.as_deref()
-                && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                && let Some(stopped) = stopped
                 && !item.id.starts_with("daemon-issue:")
                 && !item.id.starts_with("cleanup-session:")
                 && !is_active_recording(&item)
@@ -2721,14 +2588,11 @@ pub(super) fn rows_from(
                 detail
             } else if item.state == ActivityState::Failed {
                 if let Some(sid) = item.session_id.as_deref()
-                    && daemon_issues_by_session
-                        .get(sid)
-                        .is_some_and(|issue| issue.corrupt)
+                    && issues.get(sid).is_some_and(|issue| issue.corrupt)
                 {
                     SemanticText::Static(Key::ActivityDaemonCorruptJournal)
                 } else if !from_queue
-                    && let Some(sid) = item.session_id.as_deref()
-                    && let Some(stopped) = daemon_stopped_by_session.get(sid).copied()
+                    && let Some(stopped) = stopped
                     && !item.id.starts_with("daemon-issue:")
                     && !item.id.starts_with("cleanup-session:")
                     && let StoppedSessionPhase::Failed { error } = &stopped.phase
@@ -2789,12 +2653,6 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
     let include_daemon = feed.daemon_activity().is_some();
     let worker = &state.jobs().worker;
     let worker_unavailable = matches!(worker, WorkerState::Unavailable { .. });
-    let worker_starting = *worker == WorkerState::Running
-        && !state
-            .jobs()
-            .active
-            .iter()
-            .any(|j| j.source == JobSource::LocalWorker);
     let mut seen_active = HashSet::new();
     let active_jobs: Vec<(String, JobSource)> = state
         .jobs()
@@ -2812,7 +2670,7 @@ pub fn summary(state: &AppState, cx: &App) -> ActivitySummary {
     let key = crate::jobs::activity::SummaryCacheKey {
         feed_revision: feed.revision(),
         worker_unavailable,
-        worker_starting,
+        worker_starting: worker_starting(state),
         active_jobs,
         shown_failure,
         dismissed_failures_revision: state.dismissed_failures_revision(),
@@ -3959,29 +3817,24 @@ mod tests {
             s.jobs_mut()
                 .apply(heartbeat.clone(), JobSource::LocalWorker);
         });
-        let phase_after_heartbeat = state.read_with(cx, |s, _| {
-            running_jobs(s, true)
-                .into_iter()
-                .find(|j| j.id == "j-clear")
-                .and_then(|j| j.phase)
-                .unwrap()
-        });
+        let current_phase = |cx: &mut gpui::TestAppContext| {
+            state.read_with(cx, |s, _| {
+                running_jobs(s, true)
+                    .into_iter()
+                    .find(|j| j.id == "j-clear")
+                    .and_then(|j| j.phase)
+                    .unwrap()
+            })
+        };
         assert_eq!(
-            phase_after_heartbeat.resolve(Locale::EnUs),
+            current_phase(cx).resolve(Locale::EnUs),
             i18n::t_in(Locale::EnUs, Key::MaintenanceStopPolicy)
         );
         state.update(cx, |s, _| {
             s.jobs_mut().apply(next.clone(), JobSource::LocalWorker);
         });
-        let phase_after_next = state.read_with(cx, |s, _| {
-            running_jobs(s, true)
-                .into_iter()
-                .find(|j| j.id == "j-clear")
-                .and_then(|j| j.phase)
-                .unwrap()
-        });
         assert_eq!(
-            phase_after_next.resolve(Locale::EnUs),
+            current_phase(cx).resolve(Locale::EnUs),
             i18n::t_in(Locale::EnUs, Key::ActivityPhaseSpeaker)
         );
 

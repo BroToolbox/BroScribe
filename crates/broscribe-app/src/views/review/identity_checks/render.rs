@@ -287,15 +287,13 @@ impl ReviewView {
         let person = group.person_id.clone();
         let locale = i18n::locale(cx);
         let name = self.names.display(&person, &group.person_name, locale);
-        let person_name = if self.names.unnamed_self.is_some()
-            && name == i18n::t_in(locale, Key::PeopleListMe)
-            && checks.groups.iter().any(|other| {
-                other.person_id != person
-                    && self
-                        .names
-                        .display(&other.person_id, &other.person_name, locale)
-                        == name
-            }) {
+        let person_name = if checks.groups.iter().any(|other| {
+            other.person_id != person
+                && self
+                    .names
+                    .display(&other.person_id, &other.person_name, locale)
+                    .eq_ignore_ascii_case(name)
+        }) {
             profile_name_in(locale, &person, name)
         } else {
             name.to_owned()

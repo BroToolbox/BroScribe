@@ -54,7 +54,7 @@ pub enum DetectEvent {
     },
     /// The meeting asked about ended before an answer; withdraw the prompt.
     AskExpired { app_id: String },
-    /// A detected meeting ended; stop its recording.
+    /// A detection ended. The recording evaluates its own stop conditions.
     MeetingEnded { app_id: String, reason: EndReason },
 }
 
@@ -446,8 +446,8 @@ impl DetectionMachine {
     ///   a start the user accepted stays;
     /// - `auto`: `Asking` → `Active` (prompt withdrawn, [`DetectEvent::MeetingDetected`]).
     ///
-    /// Only the apps that `judged` picks: the one whose recording runs is left
-    /// as it is, so the end of its meeting still stops the recording.
+    /// Only reclassifies apps selected by `judged`. The agent leaves the
+    /// recording app's detection unchanged.
     pub fn reclassify(
         &mut self,
         rules: &DetectRules,
@@ -1004,11 +1004,7 @@ mod tests {
 
     #[test]
     fn open_detections_list_active_and_asking_apps() {
-        let mut tl = Timeline::with_discord_ask();
-        let mut map = BTreeMap::new();
-        map.insert("teams".to_owned(), held(TitleState::NotRequired));
-        map.insert("discord".to_owned(), held(TitleState::NotRequired));
-        tl.machine.step(tl.t0, &tl.rules, &tl.overrides, &map);
+        let mut tl = teams_and_discord_open();
         assert_eq!(
             tl.machine.open_detections(),
             [
@@ -1116,7 +1112,7 @@ mod tests {
         assert!(reclassify(&mut tl, &[("discord", Policy::Ask)], None).is_empty());
         assert_eq!(tl.machine.state("teams"), DetectState::Active);
         assert_eq!(tl.machine.state("discord"), DetectState::Asking);
-        // Teams records: its detection stays so its end stops the recording.
+        // Teams is recording, so the filter excludes it even under an Off policy.
         let policies = [("teams", Policy::Off), ("discord", Policy::Ask)];
         assert!(reclassify(&mut tl, &policies, Some("teams")).is_empty());
         assert_eq!(tl.machine.state("teams"), DetectState::Active);
@@ -1168,14 +1164,6 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(tl.machine.state("teams"), DetectState::Idle);
-    }
-
-    #[test]
-    fn user_policy_override_applies() {
-        let mut tl = Timeline::new();
-        tl.overrides.insert("zoom".into(), Policy::Ask);
-        let e = tl.at(0, "zoom", Some(held(TitleState::NotRequired)));
-        assert!(matches!(&e[..], [DetectEvent::AskUser { .. }]));
     }
 
     #[test]

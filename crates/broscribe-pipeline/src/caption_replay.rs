@@ -31,7 +31,7 @@ use crate::record::CaptionWrites;
 /// transaction, because the resolver replaces unconfirmed names. Confirmed
 /// speakers, grouped members (frozen) and remembered rejections are left
 /// alone. Caption samples come from `embeddings`, computed outside the lock
-/// by [`embed_saved_captions`] (empty: names only, no new samples).
+/// by [`embed_saved_captions_with_staged`] (empty: names only, no new samples).
 /// `provisional` are speaker groups this same publish formed but has not
 /// stored yet: captions align with them folded (one voice, one naming) and
 /// their members are not frozen. Returns the number of speakers whose
@@ -307,21 +307,6 @@ pub(crate) fn caption_view(meeting: &Meeting, groups: &[SpeakerGroup]) -> Result
     crate::finish::fold_view(meeting, &model, groups)
 }
 
-/// Embeds, outside the library lock, the agreed clean ranges of every
-/// speaker the saved captions name in `meeting` ([`saved_namings`] with the
-/// `provisional` groups): a snapshot of the speakers and transcript about
-/// to be published (the folder's saved captions and the recording's tracks
-/// are read). Empty without saved captions.
-#[cfg(test)]
-pub(crate) fn embed_saved_captions(
-    env: &Env<'_>,
-    meeting: &Meeting,
-    provisional: &[SpeakerGroup],
-    embedder: &dyn SpeakerEmbedder,
-) -> Result<RangeEmbeddings> {
-    embed_saved_captions_with_staged(env, meeting, provisional, embedder, None)
-}
-
 /// Whether `meeting_id`'s folder has a `captions.jsonl` sidecar (present or
 /// unreadable) that might need audio during replay.
 pub(crate) fn has_saved_captions(lib: &Library, meeting_id: &MeetingId) -> Result<bool> {
@@ -329,9 +314,13 @@ pub(crate) fn has_saved_captions(lib: &Library, meeting_id: &MeetingId) -> Resul
     Ok(cleanup::present_or_unknown(&dir.join("captions.jsonl")))
 }
 
-/// Same as [`embed_saved_captions`], reading only the wanted clean ranges from
-/// pre-staged [`crate::multitrack::StagedTrackPcm`] files when provided instead
-/// of holding full tracks in RAM or decoding every track from disk a second time.
+/// Embeds, outside the library lock, the agreed clean ranges of every
+/// speaker the saved captions name in `meeting` ([`saved_namings`] with the
+/// `provisional` groups): a snapshot of the speakers and transcript about
+/// to be published (the folder's saved captions and the recording's tracks
+/// are read). Empty without saved captions.
+/// When available, read only the wanted ranges from pre-staged
+/// [`crate::multitrack::StagedTrackPcm`] files to avoid decoding tracks twice.
 pub(crate) fn embed_saved_captions_with_staged(
     env: &Env<'_>,
     meeting: &Meeting,
@@ -719,7 +708,14 @@ pub(crate) mod tests {
     /// What reprocessing embeds outside the lock, for the stored analysis.
     pub(crate) fn caption_embeddings(fx: &Fixture, id: &MeetingId) -> RangeEmbeddings {
         let meeting = fx.lib.load_meeting(id).unwrap();
-        embed_saved_captions(&fx.env(), &meeting, &[], caption_models().embedder.as_ref()).unwrap()
+        embed_saved_captions_with_staged(
+            &fx.env(),
+            &meeting,
+            &[],
+            caption_models().embedder.as_ref(),
+            None,
+        )
+        .unwrap()
     }
 
     /// Imports the two-voice recording and saves captions reading
@@ -841,10 +837,7 @@ pub(crate) mod tests {
         bytes.push(b'\n');
         std::fs::write(&path, &bytes).unwrap();
 
-        let outcome =
-            crate::reprocess::reprocess(&fx.env(), &mut caption_models(), &id, Default::default())
-                .unwrap();
-        assert!(outcome.skipped.is_none());
+        reprocess_captions(&fx, &id);
         assert!(second_voice(&fx, &id).person_id.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let activity =
@@ -984,8 +977,15 @@ pub(crate) mod tests {
         let paths = changed_caption_paths(&fx);
         std::fs::create_dir_all(data.join("activity/receipts.lock")).unwrap();
         let mut meeting = fx.lib.load_meeting_at(paths[0].parent().unwrap()).unwrap();
-        let old_text = "Synthetic obsolete transcript";
-        meeting.segments[0].text = old_text.into();
+        let transcript = |meeting: &Meeting| {
+            meeting
+                .segments
+                .iter()
+                .map(|s| s.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = transcript(&meeting);
+        meeting.segments[0].text = "Synthetic obsolete transcript".into();
         fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
         let result = reprocess(
             &fx.env(),
@@ -994,12 +994,7 @@ pub(crate) mod tests {
             Default::default(),
         );
         let saved = fx.lib.load_meeting(&meeting.id).unwrap();
-        assert!(
-            saved
-                .segments
-                .iter()
-                .all(|segment| segment.text != old_text)
-        );
+        assert_eq!(transcript(&saved), expected);
         assert!(result.unwrap().skipped.is_none());
     }
 
@@ -1208,14 +1203,7 @@ pub(crate) mod tests {
         assert!(!migrated.entries.iter().any(|e| e.kind == Kind::Sidecar));
 
         // 3. Reprocess keeps the caption name and its caption voiceprint sample, with no notice.
-        let outcome = reprocess(
-            &fx.env(),
-            &mut caption_models(),
-            &id,
-            ReprocessOptions::default(),
-        )
-        .unwrap();
-        assert!(outcome.skipped.is_none());
+        reprocess_captions(&fx, &id);
         assert_eq!(second_voice(&fx, &id).person_id.as_ref(), Some(&person_id));
         assert!(
             fx.lib
@@ -1548,16 +1536,17 @@ pub(crate) mod tests {
             saved.speaker(speaker_id).unwrap().assignment,
             Assignment::None
         );
-        assert!(
-            saved.review_notes.iter().all(|note| {
+        let assert_derived_conflict = |saved: &Meeting| {
+            assert!(saved.review_notes.iter().all(|note| {
                 note.source != broscribe_core::schema::ReviewSource::SpeakerIdentity
-            })
-        );
-        assert!(ops::visible_review_notes(&saved, &people).any(|(_, note)| {
-            note.source == broscribe_core::schema::ReviewSource::SpeakerIdentity
-                && note.text.contains(&caption_person.name)
-                && note.text.contains(&person.name)
-        }));
+            }));
+            assert!(ops::visible_review_notes(saved, &people).any(|(_, note)| {
+                note.source == broscribe_core::schema::ReviewSource::SpeakerIdentity
+                    && note.text.contains(&caption_person.name)
+                    && note.text.contains(&person.name)
+            }));
+        };
+        assert_derived_conflict(&saved);
         assert!(
             fx.lib
                 .load_voiceprints(&caption_person.id)
@@ -1573,16 +1562,7 @@ pub(crate) mod tests {
                 .iter()
                 .all(|s| s.named_person() != Some(&caption_person.id))
         );
-        assert!(
-            saved.review_notes.iter().all(|note| {
-                note.source != broscribe_core::schema::ReviewSource::SpeakerIdentity
-            })
-        );
-        assert!(ops::visible_review_notes(&saved, &people).any(|(_, note)| {
-            note.source == broscribe_core::schema::ReviewSource::SpeakerIdentity
-                && note.text.contains(&caption_person.name)
-                && note.text.contains(&person.name)
-        }));
+        assert_derived_conflict(&saved);
     }
 
     #[test]
@@ -1590,26 +1570,22 @@ pub(crate) mod tests {
         let fx = Fixture::new();
         let id = caption_named_meeting(&fx);
         let person = niko(&fx);
-        let out = reprocess(
-            &fx.env(),
-            &mut caption_models(),
-            &id,
-            ReprocessOptions::default(),
-        )
-        .unwrap();
-        assert!(out.skipped.is_none());
+        reprocess_captions(&fx, &id);
         let speaker = second_voice(&fx, &id);
         assert_eq!(speaker.person_id.as_ref(), Some(&person.id));
         assert_eq!(speaker.assignment, Assignment::Auto);
         // Replay sees the samples under the reprocessed speaker IDs.
         let prints = fx.lib.load_voiceprints(&person.id).unwrap();
+        let mut captions = prints
+            .embeddings
+            .iter()
+            .filter(|v| v.source.kind == VoiceprintKind::Captions)
+            .peekable();
         assert!(
-            prints
-                .embeddings
-                .iter()
-                .filter(|v| v.source.kind == VoiceprintKind::Captions)
-                .all(|v| v.source.speaker_id.is_none_or(|s| s == speaker.id))
+            captions.peek().is_some(),
+            "missing reprocessed caption sample"
         );
+        assert!(captions.all(|v| v.source.speaker_id == Some(speaker.id)));
     }
 
     fn reprocess_captions(fx: &Fixture, id: &MeetingId) {
@@ -1877,11 +1853,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The captions name a speaker that other-meeting evidence already named
-    /// correctly: replay changes no assignment but must still save the
-    /// caption link, so a later rename and forget keeps the name forgotten.
-    #[test]
-    fn reprocess_saves_the_caption_link_of_an_already_named_speaker() {
+    fn fixture_with_auto_naming_and_grouping() -> Fixture {
         let mut fx = Fixture::new();
         fx.config.identity.insert(
             fx.config.profile.speaker_embedding.clone(),
@@ -1893,6 +1865,15 @@ pub(crate) mod tests {
                 auto_merge: Some(0.95),
             },
         );
+        fx
+    }
+
+    /// The captions name a speaker that other-meeting evidence already named
+    /// correctly: replay changes no assignment but must still save the
+    /// caption link, so a later rename and forget keeps the name forgotten.
+    #[test]
+    fn reprocess_saves_the_caption_link_of_an_already_named_speaker() {
+        let fx = fixture_with_auto_naming_and_grouping();
         let daria = Person::new(fx.lib.new_person_id(), "Daria Solis");
         ops::with_index(&fx.lib, |tx, index| {
             tx.save_person(&daria)?;
@@ -1984,17 +1965,7 @@ pub(crate) mod tests {
     /// voice, both clusters stay as diarized and the group survives.
     #[test]
     fn reprocess_embeds_caption_samples_for_namings_that_need_the_merge() {
-        let mut fx = Fixture::new();
-        fx.config.identity.insert(
-            fx.config.profile.speaker_embedding.clone(),
-            broscribe_core::config::Thresholds {
-                auto_name: Some(0.8),
-                suggest: Some(0.6),
-                margin: Some(0.1),
-                merge: Some(0.95),
-                auto_merge: Some(0.95),
-            },
-        );
+        let fx = fixture_with_auto_naming_and_grouping();
         let split = || {
             let mut set = caption_models();
             set.diarizer = Box::new(SplitDiarizer);
@@ -2257,60 +2228,42 @@ mod bounded_caption_tests {
             id
         };
 
-        let speaking_events = vec![
-            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
-                methods: Default::default(),
-                participant_key: "carla mendes".into(),
-                display_name: "Carla Mendes".into(),
-                is_self: false,
-                signal: ActivitySignal::Speaking,
-                start_s: 1.0,
-                end_s: 5.0,
-            }),
-            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
-                methods: Default::default(),
-                participant_key: "carla mendes".into(),
-                display_name: "Carla Mendes".into(),
-                is_self: false,
-                signal: ActivitySignal::Speaking,
-                start_s: 6.0,
-                end_s: 10.0,
-            }),
-            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
-                methods: Default::default(),
-                participant_key: "carla mendes".into(),
-                display_name: "Carla Mendes".into(),
-                is_self: false,
-                signal: ActivitySignal::Speaking,
-                start_s: 11.0,
-                end_s: 15.0,
-            }),
-        ];
+        let speaking_events: Vec<_> = [(1.0, 5.0), (6.0, 10.0), (11.0, 15.0)]
+            .into_iter()
+            .map(|(start_s, end_s)| {
+                ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                    methods: Default::default(),
+                    participant_key: "carla mendes".into(),
+                    display_name: "Carla Mendes".into(),
+                    is_self: false,
+                    signal: ActivitySignal::Speaking,
+                    start_s,
+                    end_s,
+                })
+            })
+            .collect();
+
+        let resolve = |mode| {
+            crate::reresolve::re_resolve_with_live(
+                &lib,
+                "test-embed",
+                None,
+                &LiveConfig::default(),
+                mode,
+            )
+            .unwrap();
+        };
 
         // 1. `reresolve` with `Off` must leave the speaker untouched and create no people.
         let m_off = make_meeting(MeetingId::random(), false, &speaking_events);
-        crate::reresolve::re_resolve_with_live(
-            &lib,
-            "test-embed",
-            None,
-            &LiveConfig::default(),
-            UiSpeakerNaming::Off,
-        )
-        .unwrap();
+        resolve(UiSpeakerNaming::Off);
         let loaded = lib.load_meeting(&m_off).unwrap();
         let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
         assert_eq!(spk.assignment, Assignment::None);
         assert!(spk.person_id.is_none());
 
         // 2. `reresolve` with `Suggest` suggests an existing person without auto-naming.
-        crate::reresolve::re_resolve_with_live(
-            &lib,
-            "test-embed",
-            None,
-            &LiveConfig::default(),
-            UiSpeakerNaming::Suggest,
-        )
-        .unwrap();
+        resolve(UiSpeakerNaming::Suggest);
         let loaded = lib.load_meeting(&m_off).unwrap();
         let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
         assert_eq!(spk.assignment, Assignment::Suggested);
@@ -2357,14 +2310,7 @@ mod bounded_caption_tests {
             end_s: 20.0,
         })];
         let m_presence = make_meeting(MeetingId::random(), false, &presence_only);
-        crate::reresolve::re_resolve_with_live(
-            &lib,
-            "test-embed",
-            None,
-            &LiveConfig::default(),
-            UiSpeakerNaming::Auto,
-        )
-        .unwrap();
+        resolve(UiSpeakerNaming::Auto);
         let loaded = lib.load_meeting(&m_presence).unwrap();
         let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
         assert_eq!(spk.assignment, Assignment::Suggested);
@@ -2420,14 +2366,7 @@ mod bounded_caption_tests {
             },
         ));
         let m_mixed = make_meeting(MeetingId::random(), false, &mixed_events);
-        crate::reresolve::re_resolve_with_live(
-            &lib,
-            "test-embed",
-            None,
-            &LiveConfig::default(),
-            UiSpeakerNaming::Auto,
-        )
-        .unwrap();
+        resolve(UiSpeakerNaming::Auto);
         let loaded = lib.load_meeting(&m_mixed).unwrap();
         let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
         assert_eq!(spk.assignment, Assignment::Auto);

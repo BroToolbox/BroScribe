@@ -246,25 +246,14 @@ impl SetupAssistant {
     }
 
     pub(super) fn essential_steps_done(&self, cx: &App) -> usize {
-        let config = self.state.read(cx).config();
-        Step::DISPLAYED[..ESSENTIAL_SETUP_COUNT]
-            .iter()
-            .filter(|step| step.completed(config))
-            .count()
+        completed_essentials(self.state.read(cx).config())
     }
 
     pub(in crate::views::setup) fn all_steps(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let current = self.step;
         let rows = Step::DISPLAYED.map(|step| (step, self.step_name(step, cx)));
-        let finished = self
-            .state
-            .read(cx)
-            .config()
-            .setup
-            .completed_steps
-            .iter()
-            .any(|id| id == ASSISTANT_DONE);
+        let finished = Step::Overview.completed(self.state.read(cx).config());
         Button::new("setup-all-steps")
             .label(i18n::t(Key::SetupFrameAllSteps, cx))
             .outline()

@@ -46,7 +46,7 @@ use crate::cleanup::{
 use crate::config::MeetingDeleteActions;
 use crate::index::Index;
 use crate::ledger::{self, Ledger, Mark, Owner, Scope, Stores, Taken};
-use crate::library::{CachedCandidate, MeetingCandidateCache, TolerantMeetingLookup};
+use crate::library::{CachedCandidate, MeetingCandidateCache, TolerantMeetingLookup, is_digits};
 use crate::process::ProcessProbe;
 use crate::queue::{JobId, Queue};
 use crate::retention::PLAYBACK_CACHE_DIR;
@@ -259,9 +259,7 @@ pub(crate) fn is_session_id(s: &str) -> bool {
 
 /// The recording session a meeting was published from, if it is a
 /// recording with a valid session ID ([`cleanup::recording_session`]).
-pub fn recording_session(meeting: &Meeting) -> Option<&str> {
-    cleanup::recording_session(meeting)
-}
+pub use crate::cleanup::recording_session;
 
 /// The `stale_session` error.
 pub fn stale_session(session_id: &str) -> Error {
@@ -1073,6 +1071,10 @@ pub fn discard_requested(library: &Path, journal_root: &Path, session: &str) -> 
 /// Recording status can rely on local discard evidence when the shared list is
 /// unreadable. Destructive operations must use `discard_requested`.
 pub fn discard_fenced(library: &Path, journal_root: &Path, session: &str) -> bool {
+    discard_fence_status(library, journal_root, session).unwrap_or(true)
+}
+
+fn discard_fence_status(library: &Path, journal_root: &Path, session: &str) -> Result<bool> {
     match cleanup::discard_status(library, session, journal_root) {
         Ok((pending, dismissed)) => {
             discard_from_status(library, journal_root, session, pending, dismissed)
@@ -1080,7 +1082,6 @@ pub fn discard_fenced(library: &Path, journal_root: &Path, session: &str) -> boo
         // Activity reports the list error. The local fence and its receipts still apply.
         Err(_) => discard_from_status(library, journal_root, session, false, Vec::new()),
     }
-    .unwrap_or(true)
 }
 
 fn discard_from_status(
@@ -1178,20 +1179,12 @@ impl DiscardStatusBatch {
     /// Batched equivalent of [`discard_fenced`], preserving its exact local
     /// discard-evidence fallback when `pending.json` could not be read.
     pub fn discard_fenced(&self, session: &str) -> bool {
-        let result = match &self.statuses {
-            Ok(map) => {
-                let (pending, dismissed) = match map.get(session) {
-                    Some((pending, dismissed)) => (*pending, dismissed.clone()),
-                    None => (false, Vec::new()),
-                };
-                discard_from_status(
-                    &self.library_root,
-                    &self.journal_root,
-                    session,
-                    pending,
-                    dismissed,
-                )
-            }
+        self.discard_fence_status(session).unwrap_or(true)
+    }
+
+    fn discard_fence_status(&self, session: &str) -> Result<bool> {
+        match &self.statuses {
+            Ok(_) => self.discard_requested(session),
             Err(_) => discard_from_status(
                 &self.library_root,
                 &self.journal_root,
@@ -1199,47 +1192,16 @@ impl DiscardStatusBatch {
                 false,
                 Vec::new(),
             ),
-        };
-        result.unwrap_or(true)
+        }
     }
 
     /// Classifies whether `journal_dir` for `session_id` may be queued or
     /// published, distinguishing proven blocks from transient inspection errors.
     pub fn classify_publication(&self, journal_dir: &Path, session_id: &str) -> PublicationCheck {
-        let discard_result = if journal_dir.parent() == Some(self.journal_root.as_path()) {
-            match &self.statuses {
-                Ok(map) => {
-                    let (pending, dismissed) = match map.get(session_id) {
-                        Some((pending, dismissed)) => (*pending, dismissed.clone()),
-                        None => (false, Vec::new()),
-                    };
-                    discard_from_status(
-                        &self.library_root,
-                        &self.journal_root,
-                        session_id,
-                        pending,
-                        dismissed,
-                    )
-                }
-                Err(_) => discard_from_status(
-                    &self.library_root,
-                    &self.journal_root,
-                    session_id,
-                    false,
-                    Vec::new(),
-                ),
-            }
-        } else if let Some(root) = journal_dir.parent() {
-            match cleanup::discard_status(&self.library_root, session_id, root) {
-                Ok((pending, dismissed)) => {
-                    discard_from_status(&self.library_root, root, session_id, pending, dismissed)
-                }
-                Err(_) => {
-                    discard_from_status(&self.library_root, root, session_id, false, Vec::new())
-                }
-            }
-        } else {
-            Ok(false)
+        let discard_result = match journal_dir.parent() {
+            Some(root) if root == self.journal_root => self.discard_fence_status(session_id),
+            Some(root) => discard_fence_status(&self.library_root, root, session_id),
+            None => Ok(false),
         };
         match discard_result {
             Ok(true) => return PublicationCheck::Blocked,
@@ -1750,11 +1712,26 @@ pub fn set_meeting_title_checked(
     title: &str,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<TitleOutcome> {
+    set_meeting_title_with_history_checked(lib, journal_root, id, title, check)
+        .map(|(outcome, _)| outcome)
+}
+
+/// Return the exact title fields replaced and saved by this write. A subsequent
+/// reader could already see a different writer's title.
+pub fn set_meeting_title_with_history_checked(
+    lib: &Library,
+    journal_root: &Path,
+    id: &MeetingId,
+    title: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<(TitleOutcome, [MeetingTitle; 2])> {
     let title = ops::validate_title(title)?;
     ops::with_index_checked(lib, check, |tx, index| {
-        if tx.load_meeting(id)?.processing.status != ProcessingStatus::Done {
+        let before = tx.load_meeting(id)?;
+        if before.processing.status != ProcessingStatus::Done {
             require_local_recording(tx.library(), &Owner::Meeting(id.clone()), None, None)?;
         }
+        let before = MeetingTitle::from(&before);
         let meeting = ops::set_title(tx, index, id, &title)?;
         let mut session_id = None;
         if meeting.processing.status != ProcessingStatus::Done
@@ -1776,16 +1753,20 @@ pub fn set_meeting_title_checked(
                 session_id = Some(session.to_owned());
             }
         }
-        Ok(TitleOutcome {
-            meeting_id: meeting.id,
-            title,
-            session_id,
-        })
+        let history = [before, MeetingTitle::from(&meeting)];
+        Ok((
+            TitleOutcome {
+                meeting_id: meeting.id,
+                title,
+                session_id,
+            },
+            history,
+        ))
     })
 }
 
 /// The canonical title fields, before display fallbacks or a new user edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingTitle {
     pub text: Option<String>,
     pub source: Option<schema::TitleSource>,
@@ -2291,9 +2272,9 @@ pub fn plan_recording_removal_with_preflight(
         meeting.title.clone(),
         dir.join(crate::paths::MEETING_JSON),
     );
-    if meeting.recording.is_none() {
+    let Some(recording) = &meeting.recording else {
         return (removal, Taken::default());
-    }
+    };
     if meeting.processing.status != ProcessingStatus::Done
         && let Err(error) = require_local_recording(
             lib,
@@ -2311,10 +2292,7 @@ pub fn plan_recording_removal_with_preflight(
         return (removal, Taken::default());
     }
     let saved_hold = meeting_journal_hold(meeting.processing.status == ProcessingStatus::Done);
-    let requested = meeting
-        .recording
-        .as_ref()
-        .is_some_and(|rec| rec.retention_override == Some(schema::RetentionOverride::DeleteNow));
+    let requested = recording.retention_override == Some(schema::RetentionOverride::DeleteNow);
     let hold = |journal: &Path, session: &str| {
         saved_hold(journal, session).or_else(|| {
             (!requested
@@ -2334,9 +2312,7 @@ pub fn plan_recording_removal_with_preflight(
         Some((dir, meeting)),
         &mut removal,
     );
-    if let Some(recording) = &meeting.recording {
-        report_unlisted_playback(stores, meeting.started_at, &recording.sha256, &mut removal);
-    }
+    report_unlisted_playback(stores, meeting.started_at, &recording.sha256, &mut removal);
     // The file the record names, when no ledger entry took it, stays and
     // is reported.
     if let Some(file) = owned_recording_file(dir, meeting)
@@ -2353,12 +2329,7 @@ pub fn plan_recording_removal_with_preflight(
             .iter()
             .any(|(path, reason)| *path == file && *reason == cleanup::Left::LegacyAudio)
     });
-    if meeting
-        .recording
-        .as_ref()
-        .is_some_and(|rec| rec.state != crate::schema::RecordingState::Deleted)
-        && !legacy_only
-    {
+    if recording.state != schema::RecordingState::Deleted && !legacy_only {
         match preflight {
             Some(preflight) => {
                 lib.preflight_meeting_record_update_with(dir, meeting, &mut removal, preflight);
@@ -2403,13 +2374,12 @@ pub fn remaining_meeting_recordings(
 /// Report additional media (or unreadable subfolders) inside this meeting's
 /// folder without following links.
 fn report_unlisted_meeting_recordings(root: &Path, dir: &Path, removal: &mut Removal) {
-    if !scan_meeting_folder_recordings(root, dir, |path, reason| {
+    // inspected: missing or inaccessible meeting folder already handled by the caller.
+    scan_meeting_folder_recordings(root, dir, |path, reason| {
         if !removal.lists(&path) {
             removal.leave(path, reason);
         }
-    }) {
-        // inspected: missing or inaccessible meeting folder already handled by the caller.
-    }
+    });
 }
 
 fn scan_meeting_folder_recordings(
@@ -2535,7 +2505,7 @@ pub(crate) fn record_meeting_gone(
     if !models.is_empty() {
         learning::request_all(tx, models)?;
     }
-    remove_samples(tx, &samples)?;
+    remove_samples(tx, id, &samples)?;
     index.remove_meeting(tx, id)?;
     index.prune_vectors(tx)?;
     // Its recording is gone with it.
@@ -2929,7 +2899,11 @@ fn describe_audio(
         .map(|p| (p, true))
         .chain(references.map(|p| (p, false)))
     {
-        let absolute = dir.join(path);
+        let absolute = if is_owned {
+            path.clone()
+        } else {
+            dir.join(path)
+        };
         let identity = cleanup::path_identity(&absolute);
         if !seen.insert(identity.clone()) {
             continue;
@@ -3260,6 +3234,11 @@ pub fn delete_meeting_checked(
 
 type LearnedSamples = Vec<(PersonId, BTreeSet<String>)>;
 
+fn learned_from(sample: &schema::Voiceprint, id: &MeetingId) -> bool {
+    sample.source.kind != VoiceprintKind::Enrollment
+        && sample.source.meeting_id.as_ref() == Some(id)
+}
+
 /// Voice samples learned from meeting `id` (enrollments excluded), per
 /// person, and the embedding models they use; a failure names its file.
 fn meeting_samples(
@@ -3277,10 +3256,7 @@ fn meeting_samples(
         let ids: BTreeSet<String> = prints
             .embeddings
             .iter()
-            .filter(|e| {
-                e.source.kind != VoiceprintKind::Enrollment
-                    && e.source.meeting_id.as_ref() == Some(id)
-            })
+            .filter(|e| learned_from(e, id))
             .map(|e| {
                 models.insert(e.model.clone());
                 e.id.clone()
@@ -3294,11 +3270,17 @@ fn meeting_samples(
     Ok((samples, models))
 }
 
-fn remove_samples(tx: &mut WriteTx<'_>, samples: &[(PersonId, BTreeSet<String>)]) -> Result<()> {
+fn remove_samples(
+    tx: &mut WriteTx<'_>,
+    id: &MeetingId,
+    samples: &[(PersonId, BTreeSet<String>)],
+) -> Result<()> {
     for (person, ids) in samples {
         let mut prints = tx.library().load_own_voiceprints(person)?;
         let before = prints.embeddings.len();
-        prints.embeddings.retain(|e| !ids.contains(&e.id));
+        prints
+            .embeddings
+            .retain(|e| !learned_from(e, id) || !ids.contains(&e.id));
         if prints.embeddings.len() != before {
             tx.save_voiceprints(&prints)?;
         }
@@ -3897,11 +3879,6 @@ pub const RECORD_MEETING_ID_FILE: &str = cleanup::JobArtifact::MEETING_ID_FILE;
 /// Meeting folders `YYYY/MM/<name>` that hold no `meeting.json`, each with
 /// the meeting ID its name ends in (`-<6 hex>`) when it does; sorted.
 fn folders_without_meeting(root: &Path) -> Result<Vec<(PathBuf, Option<MeetingId>)>> {
-    let digits = |p: &Path, n: usize| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|s| s.len() == n && s.bytes().all(|b| b.is_ascii_digit()))
-    };
     let subdirs = |dir: &Path| -> Result<Vec<PathBuf>> {
         let mut subdirs = Vec::new();
         for entry in cleanup::entries(dir)? {
@@ -3916,8 +3893,8 @@ fn folders_without_meeting(root: &Path) -> Result<Vec<(PathBuf, Option<MeetingId
         Ok(subdirs)
     };
     let mut out = Vec::new();
-    for year in subdirs(root)?.into_iter().filter(|p| digits(p, 4)) {
-        for month in subdirs(&year)?.into_iter().filter(|p| digits(p, 2)) {
+    for year in subdirs(root)?.into_iter().filter(|p| is_digits(p, 4)) {
+        for month in subdirs(&year)?.into_iter().filter(|p| is_digits(p, 2)) {
             for dir in subdirs(&month)? {
                 if cleanup::present(&dir.join(crate::paths::MEETING_JSON))? {
                     continue;
@@ -4582,12 +4559,12 @@ pub fn diagnose(
     let mut marked = BTreeSet::new();
     let deleting = root.join(DELETING_DIR);
     for name in file_names(&deleting)? {
-        if Path::new(&name).extension().is_none_or(|x| x != "json") {
+        let Some(stem) = name.strip_suffix(".json") else {
             continue;
-        }
-        let marker: DeletionMarker = match fsutil::read_json(&deleting.join(&name)) {
-            Ok(marker) => marker,
-            Err(Error::NotFound(_)) => continue,
+        };
+        let marker = match MeetingId::parse(stem).and_then(|id| read_marker(root, &id)) {
+            Ok(Some(marker)) => marker,
+            Ok(None) => continue,
             Err(_) => {
                 out.unreadable_deletion_markers += 1;
                 continue;

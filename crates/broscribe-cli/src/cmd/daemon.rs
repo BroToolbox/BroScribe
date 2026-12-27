@@ -1184,26 +1184,10 @@ mod tests {
 
     #[test]
     fn waiting_for_exit_follows_the_process_probe() {
-        struct Gone;
-        impl ProcessProbe for Gone {
-            fn is_alive(&self, _: u32) -> bool {
-                false
-            }
-            fn current_pid(&self) -> u32 {
-                1
-            }
-        }
-        struct Alive;
-        impl ProcessProbe for Alive {
-            fn is_alive(&self, _: u32) -> bool {
-                true
-            }
-            fn current_pid(&self) -> u32 {
-                1
-            }
-        }
-        assert!(wait_exit(&Gone, 42, Duration::ZERO));
-        assert!(!wait_exit(&Alive, 42, Duration::from_millis(20)));
+        let probe = broscribe_platform::fakes::FakeProcessProbe::new(1);
+        assert!(wait_exit(&probe, 42, Duration::ZERO));
+        probe.set_alive(42, true);
+        assert!(!wait_exit(&probe, 42, Duration::from_millis(20)));
     }
 
     #[test]

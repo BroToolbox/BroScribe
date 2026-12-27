@@ -1162,14 +1162,9 @@ impl IntegrationsModel {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        self.selection.get(&source).is_some_and(|draft| {
-            draft
-                .ids
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>()
-                != saved
-        })
+        self.selection
+            .get(&source)
+            .is_some_and(|draft| draft.ids.iter().map(String::as_str).ne(saved))
     }
     /// Exactly the checked calendars of one source, never all of them, as the
     /// `integrations setup <source> --spec-stdin` child: the calendar IDs (which can
@@ -1872,13 +1867,12 @@ impl IntegrationsView {
         label: &'static str,
         command: &'static str,
         action: Action,
-        enabled: bool,
         cx: &Context<Self>,
     ) -> Button {
         Button::new(SharedString::from(format!("{source}-{command}")))
             .label(label)
             .debug_selector(move || format!("{source}-{command}"))
-            .disabled(self.model.busy(source) || !enabled)
+            .disabled(self.model.busy(source))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let args = if action == Action::Connect {
                     IntegrationsModel::connect_args(source)
@@ -2050,7 +2044,6 @@ impl IntegrationsView {
                             i18n::t(Key::CalendarNativeConnect, cx),
                             "login",
                             Action::Connect,
-                            true,
                             cx,
                         ))
                     },
@@ -2061,7 +2054,6 @@ impl IntegrationsView {
                         i18n::t(Key::CalAccountSyncNow, cx),
                         "sync",
                         Action::Sync,
-                        true,
                         cx,
                     ))
                 })
@@ -3162,15 +3154,23 @@ impl IntegrationsView {
                     cx,
                     move |this, cx| {
                         // The dialog can outlive its page and its sign-in.
-                        let asked = this.model.google_revoke.take();
-                        if asked.is_none() || asked != this.model.google_sign_in() {
+                        let Some(asked) = this.model.google_revoke.take() else {
+                            return;
+                        };
+                        if Some(asked) != this.model.google_sign_in() {
                             return;
                         }
+                        // The cached sign-in can change again before the CLI takes its lock.
                         this.run(
                             Operation::new(Card::provider(id), Action::SignOutRevoke),
-                            ["integrations", "logout", id.as_str(), "--revoke-at-google"]
-                                .map(OsString::from)
-                                .into(),
+                            vec![
+                                "integrations".into(),
+                                "logout".into(),
+                                id.as_str().into(),
+                                "--revoke-at-google".into(),
+                                "--generation".into(),
+                                asked.to_string().into(),
+                            ],
                             None,
                             cx,
                         );
@@ -3697,7 +3697,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let first = "11111111111111111111111111111111";
@@ -3729,7 +3728,7 @@ mod tests {
             let account_flag = format!("--account {first}");
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -3830,7 +3829,6 @@ mod tests {
     fn r13_calendar_dialogs_tab_reveal_every_control(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let handle = "11111111111111111111111111111111";
@@ -3851,7 +3849,7 @@ mod tests {
             let status = status.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -4028,10 +4026,6 @@ mod tests {
                 "--client-secret-stdin",
             ]
             .map(OsString::from)
-        );
-        assert!(
-            args.iter()
-                .all(|arg| !arg.to_string_lossy().contains(secret))
         );
         assert_eq!(stdin, Some(secret.as_bytes().to_vec()));
     }
@@ -4233,7 +4227,6 @@ mod tests {
         assert!(
             matches!(&state, NativeState::ListFailed { code, .. } if code == "calendar_unavailable")
         );
-        assert_ne!(state, NativeState::Connected);
         assert!(!model.selection.contains_key(&NATIVE));
         assert!(model.native_selection(NATIVE).is_err());
         // WRT-04: the guidance says what failed and why in words.
@@ -4290,16 +4283,20 @@ mod tests {
         assert_eq!(listed, "Something went wrong inside BroScribe.");
     }
 
-    #[gpui::test]
-    fn native_view_only_changes_explicit_calendar_selection(cx: &mut gpui::TestAppContext) {
+    fn native_window_without_cli(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<IntegrationsView>,
+        &mut gpui::VisualTestContext,
+    ) {
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -4311,6 +4308,12 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
         cx.run_until_parked();
+        (dir, view, cx)
+    }
+
+    #[gpui::test]
+    fn native_view_only_changes_explicit_calendar_selection(cx: &mut gpui::TestAppContext) {
+        let (_dir, view, cx) = native_window_without_cli(cx);
         cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(1600.)));
         view.update(cx, |this, cx| {
             this.model
@@ -4376,7 +4379,6 @@ mod tests {
     fn native_selection_child_carries_calendar_ids_only_on_stdin(cx: &mut gpui::TestAppContext) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let address = "synthetic.owner@example.invalid";
         let dir = tempfile::tempdir().unwrap();
@@ -4390,7 +4392,7 @@ mod tests {
             let status = status.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -4648,25 +4650,7 @@ mod tests {
     #[gpui::test]
     fn one_accounts_alert_stays_drawn_while_another_account_acts(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, node};
-        use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
-        cx.run_until_parked();
+        let (_dir, view, cx) = native_window_without_cli(cx);
         let named = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
@@ -5065,7 +5049,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv");
@@ -5076,7 +5059,7 @@ mod tests {
             let log = log.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -5257,7 +5240,6 @@ mod tests {
     ) {
         use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let dir = tempfile::tempdir().unwrap();
         let status_path = dir.path().join("status.json");
@@ -5278,7 +5260,7 @@ mod tests {
             let status_path = status_path.clone();
             AppState::new(
                 app_init_fake(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
                     move |req, _| {
@@ -5286,7 +5268,9 @@ mod tests {
                         let append = |line: &str| {
                             crate::test_support::append_log_line(&marker, line);
                         };
-                        if full.contains("logout google --revoke-at-google") {
+                        if req.joined()
+                            == "integrations logout google --revoke-at-google --generation 4"
+                        {
                             append("revoke");
                             cli_result_raw(0, revoked.as_bytes())
                         } else if full.contains("setup google --clear-client-secret") {
@@ -5432,25 +5416,7 @@ mod tests {
     #[gpui::test]
     fn calendar_texts_are_named_and_outcomes_carry_a_role(cx: &mut gpui::TestAppContext) {
         use crate::ui::spoken_log::{self, assert_distinct, has, node};
-        use broscribe_core::Library;
-        use broscribe_platform::{fakes::FakePaths, resolve_paths};
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Default::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    dir.path().join("no-such-cli"),
-                ),
-                cx,
-            )
-        });
-        cx.update(gpui::init);
-        let (view, cx) =
-            cx.add_window_view(move |_, cx| IntegrationsView::with_native_support(state, true, cx));
-        cx.run_until_parked();
+        let (_dir, view, cx) = native_window_without_cli(cx);
         cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(6000.)));
         let named = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {

@@ -39,6 +39,9 @@ fn poll_millis(deadline: Option<Instant>) -> io::Result<i32> {
 impl framing::Wire for Wire {
     fn read_some(&mut self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         loop {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(timed_out());
+            }
             match self.0.read(buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -56,6 +59,9 @@ impl framing::Wire for Wire {
 
     fn write_some_by(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
         loop {
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             match self.0.write(bytes) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -168,4 +174,31 @@ pub(super) fn write_stdin(stdin: &mut ChildStdin, bytes: &[u8]) -> io::Result<us
 pub(super) fn wait_stdin_writable(stdin: &ChildStdin, timeout: Duration) -> io::Result<bool> {
     let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
     broscribe_platform_unix::pipe::wait_writable(stdin.as_fd(), millis)
+}
+
+#[test]
+fn expired_deadlines_leave_ready_bytes_untouched() {
+    use framing::Wire as _;
+
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut wire = Wire(stream);
+    peer.write_all(b"r").unwrap();
+    let expired = Instant::now();
+    let mut buf = [0];
+    assert_eq!(
+        wire.read_some(&mut buf, Some(expired)).unwrap_err().kind(),
+        ErrorKind::TimedOut
+    );
+    assert_eq!(
+        wire.write_some_by(b"w", expired).unwrap_err().kind(),
+        ErrorKind::TimedOut
+    );
+    assert_eq!(
+        peer.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(wire.read_some(&mut buf, None).unwrap(), 1);
+    assert_eq!(&buf, b"r");
 }

@@ -677,7 +677,6 @@ fn run_with_confirm(
         templates::validate_id(id)?;
     }
     if let Some(id) = &a.template {
-        templates::validate_id(id)?;
         templates::get(ctx.data_dir(), id)?;
     }
     let instructions = if a.instructions_stdin {
@@ -1237,11 +1236,7 @@ pub(super) fn queue_after_import(
                     if current.import_kind == ImportKind::OtherAudio {
                         return Ok(None);
                     }
-                    if missing_or_stale
-                        && (!has_input(&current)
-                            || (current.enrichment.is_some()
-                                && !ops::enrichment_is_stale(&current)))
-                    {
+                    if missing_or_stale && !eligible_for_enrichment(&current, false) {
                         return Ok(None);
                     }
                     if matches!(approval, Approval::Requested(_)) {
@@ -1288,7 +1283,9 @@ pub(super) fn queue_after_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_core::config::ProviderConfig;
     use broscribe_core::index::Index;
+    use std::sync::atomic::AtomicUsize;
 
     fn outcome(id: &str, needs_review: Vec<String>) -> EnrichOutcome {
         EnrichOutcome {
@@ -1374,10 +1371,9 @@ mod tests {
         let index = Index::path(library.root());
         std::fs::remove_dir_all(library.root().join(broscribe_core::paths::INDEX_DIR)).unwrap();
         assert!(!index.exists());
-        assert_eq!(
-            meetings_to_enrich(&library, true).unwrap().targets[0].meeting(),
-            &expected
-        );
+        let targets = meetings_to_enrich(&library, true).unwrap().targets;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].meeting(), &expected);
         assert!(!index.exists(), "the preview must not create an index");
     }
 
@@ -1563,7 +1559,6 @@ mod tests {
         assert!(!batch.stopped());
 
         let one = ids(&["m-0000a1"]);
-        cancelled.store(false, Ordering::SeqCst);
         let err = enrich_each(&one, false, &cancelled, |_| {
             cancelled.store(true, Ordering::SeqCst);
             Err(interrupted())
@@ -1612,11 +1607,73 @@ mod tests {
         assert!(skipped.failed.is_empty());
     }
 
+    fn test_provider(
+        data_dir: &std::path::Path,
+        template: &str,
+        summary: &str,
+        mut before_reply: impl FnMut(usize) + Send + 'static,
+    ) -> (crate::loopback::Server, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let reply_json = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({
+                        "title": null,
+                        "summary": summary,
+                        "decisions": [],
+                        "actions": [],
+                        "topics": [],
+                        "keywords": [],
+                        "tags": []
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let server = crate::loopback::Server::start(move |mut stream, _| {
+            let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            before_reply(n);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                reply_json.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let mut config = Config::default();
+        config.providers.insert(
+            "openai-http".into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some(format!("http://{}/v1", server.addr)),
+                model: Some("gpt-test".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.enrichment.default_template = Some(template.into());
+        config.save(data_dir).unwrap();
+        (server, hits)
+    }
+
     #[test]
     fn f33_body_edit_during_confirmation_is_refused_without_sending() {
-        use std::sync::atomic::AtomicUsize;
-
-        use broscribe_core::config::ProviderConfig;
         use broscribe_core::schema::{Note, Source, now};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1650,74 +1707,14 @@ mod tests {
             })
             .unwrap();
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits_bg = hits.clone();
-        let stop_bg = stop.clone();
-        let server = std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Read, Write};
-            let reply_json = json!({
-                "choices": [{
-                    "message": {
-                        "content": json!({
-                            "title": null,
-                            "summary": "Unexpected provider call.",
-                            "decisions": [],
-                            "actions": [],
-                            "topics": [],
-                            "keywords": [],
-                            "tags": []
-                        }).to_string()
-                    }
-                }]
-            })
-            .to_string();
-            for stream in listener.incoming() {
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut stream = stream.unwrap();
-                hits_bg.fetch_add(1, Ordering::SeqCst);
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                }
-                let mut payload = vec![0u8; len];
-                reader.read_exact(&mut payload).unwrap();
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
-                    reply_json.len()
-                );
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-
-        let mut config = Config::default();
-        config.providers.insert(
-            "openai-http".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at: Some(now()),
-                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
-                model: Some("gpt-test".into()),
-                ..ProviderConfig::default()
-            },
+        let (_server, hits) = test_provider(
+            &paths.data_dir,
+            "weekly-confirm",
+            "Unexpected provider call.",
+            |_| {},
         );
-        config.enrichment.default_template = Some("weekly-confirm".into());
-        config.save(&paths.data_dir).unwrap();
 
-        // Case 1: `--all --expect-preview` followed by a body-only template edit
-        // during the interactive `[y/N]` prompt (after `lib.admit` succeeded).
+        // Capture the preview before the template changes during confirmation.
         templates::save_user(
             &paths.data_dir,
             "weekly-confirm",
@@ -1751,75 +1748,45 @@ mod tests {
         let preview: Value = serde_json::from_slice(&dry_out).unwrap();
         let preview_token = preview["preview_confirmation"].as_str().unwrap().to_owned();
 
-        let data_dir = paths.data_dir.clone();
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let res = Ctx::scoped(
-            &deps,
-            false,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                run_with_confirm(
-                    ctx,
-                    EnrichArgs {
-                        all: true,
-                        expect_preview: Some(preview_token),
-                        ..Default::default()
-                    },
-                    |_, _| {
-                        templates::save_user(
-                            &data_dir,
-                            "weekly-confirm",
-                            "Weekly confirm",
-                            "",
-                            "Mutated during preview confirmation.",
-                        )?;
-                        Ok(Some(true))
-                    },
-                )
-            },
-        );
-        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // Case 2: plain `--all` (no `--expect-preview`) followed by a body-only
-        // edit during the interactive `[y/N]` prompt.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let res = Ctx::scoped(
-            &deps,
-            false,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                run_with_confirm(
-                    ctx,
-                    EnrichArgs {
-                        all: true,
-                        ..Default::default()
-                    },
-                    |_, _| {
-                        templates::save_user(
-                            &data_dir,
-                            "weekly-confirm",
-                            "Weekly confirm",
-                            "",
-                            "Mutated during plain terminal confirmation.",
-                        )?;
-                        Ok(Some(true))
-                    },
-                )
-            },
-        );
-        assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // Both preview-bound and plain terminal confirmations must recheck the template.
+        for (expect_preview, body) in [
+            (Some(preview_token), "Mutated during preview confirmation."),
+            (None, "Mutated during plain terminal confirmation."),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = Ctx::scoped(
+                &deps,
+                false,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    run_with_confirm(
+                        ctx,
+                        EnrichArgs {
+                            all: true,
+                            expect_preview,
+                            ..Default::default()
+                        },
+                        |_, _| {
+                            templates::save_user(
+                                &paths.data_dir,
+                                "weekly-confirm",
+                                "Weekly confirm",
+                                "",
+                                body,
+                            )?;
+                            Ok(Some(true))
+                        },
+                    )
+                },
+            );
+            assert_eq!(res.unwrap_err().code(), TEMPLATE_CHANGED);
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
         assert!(
             library
                 .load_meeting(&meeting.id)
@@ -1827,15 +1794,10 @@ mod tests {
                 .enrichment
                 .is_none()
         );
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-        server.join().unwrap();
     }
 
     #[test]
     fn unreadable_meeting_is_reported_and_skipped_in_batch_and_manifest_enrich() {
-        use broscribe_core::config::ProviderConfig;
         use broscribe_core::schema::{
             Handling, Note, ProcessingStatus, Recording, RecordingState, Source, now, sha256_hex,
         };
@@ -2120,9 +2082,7 @@ mod tests {
 
     #[test]
     fn approval_refusal_keeps_prior_outcomes_and_avoids_false_interrupt_exit() {
-        use broscribe_core::config::ProviderConfig;
         use broscribe_core::schema::{Note, Source, now};
-        use std::sync::atomic::AtomicUsize;
 
         // 1. Unit checks on `enrich_each` (first, middle after failed/skipped, last, real cancel).
         let all = ids(&["m-0000f1", "m-0000f2", "m-0000f3", "m-0000f4"]);
@@ -2240,51 +2200,12 @@ mod tests {
         )
         .unwrap();
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits_bg = hits.clone();
-        let stop_bg = stop.clone();
         let data_bg = paths.data_dir.clone();
-        let server = std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Read, Write};
-            let reply_json = json!({
-                "choices": [{
-                    "message": {
-                        "content": json!({
-                            "title": null,
-                            "summary": "Synthetic summary.",
-                            "decisions": [],
-                            "actions": [],
-                            "topics": [],
-                            "keywords": [],
-                            "tags": []
-                        }).to_string()
-                    }
-                }]
-            })
-            .to_string();
-            for stream in listener.incoming() {
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut stream = stream.unwrap();
-                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                }
-                let mut payload = vec![0u8; len];
-                reader.read_exact(&mut payload).unwrap();
+        let (_server, hits) = test_provider(
+            &paths.data_dir,
+            "mid-edit",
+            "Synthetic summary.",
+            move |n| {
                 // Mutate the template body after each completed provider call so
                 // the very next meeting in the batch hits `template_changed`.
                 templates::save_user(
@@ -2295,54 +2216,38 @@ mod tests {
                     &format!("Mutated body after call {n}."),
                 )
                 .unwrap();
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
-                    reply_json.len()
-                );
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-
-        let mut config = Config::default();
-        config.providers.insert(
-            "openai-http".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at: Some(now()),
-                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
-                model: Some("gpt-test".into()),
-                ..ProviderConfig::default()
             },
         );
-        config.enrichment.default_template = Some("mid-edit".into());
-        config.save(&paths.data_dir).unwrap();
+
+        let run_batch = || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit_code = Ctx::scoped(
+                &deps,
+                true,
+                None,
+                paths.clone(),
+                None,
+                &mut out,
+                &mut err,
+                |ctx| {
+                    run(
+                        ctx,
+                        EnrichArgs {
+                            all: true,
+                            yes: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    ctx.exit_code
+                },
+            );
+            (exit_code, serde_json::from_slice::<Value>(&out).unwrap())
+        };
 
         // Run 1 (3 targets): m-0000f1 succeeds, m-0000f2 refused, m-0000f3 not_started -> exit 1.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut exit_code = None;
-        Ctx::scoped(
-            &deps,
-            true,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                run(
-                    ctx,
-                    EnrichArgs {
-                        all: true,
-                        yes: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                exit_code = ctx.exit_code;
-            },
-        );
-        let first: Value = serde_json::from_slice(&out).unwrap();
+        let (exit_code, first) = run_batch();
         assert_eq!(exit_code, Some(1), "middle refusal must exit 1: {first}");
         assert_eq!(first["status"], "refused", "{first}");
         assert_eq!(first["enriched"].as_array().unwrap().len(), 1, "{first}");
@@ -2354,31 +2259,7 @@ mod tests {
 
         // Run 2 (2 remaining targets: m-0000f2, m-0000f3): m-0000f2 succeeds, last-row m-0000f3
         // refused with empty `not_started` -> still exits 1 with `status: "refused"`.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut exit_code = None;
-        Ctx::scoped(
-            &deps,
-            true,
-            None,
-            paths.clone(),
-            None,
-            &mut out,
-            &mut err,
-            |ctx| {
-                run(
-                    ctx,
-                    EnrichArgs {
-                        all: true,
-                        yes: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                exit_code = ctx.exit_code;
-            },
-        );
-        let second: Value = serde_json::from_slice(&out).unwrap();
+        let (exit_code, second) = run_batch();
         assert_eq!(exit_code, Some(1), "last-row refusal must exit 1: {second}");
         assert_eq!(second["status"], "refused", "{second}");
         assert_eq!(second["enriched"].as_array().unwrap().len(), 1, "{second}");
@@ -2386,9 +2267,5 @@ mod tests {
         assert_eq!(second["refused"]["code"], TEMPLATE_CHANGED, "{second}");
         assert_eq!(second["not_started"], json!([]), "{second}");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-        server.join().unwrap();
     }
 }

@@ -67,11 +67,10 @@ impl LibraryChange {
             Self::ModelsConfig => root.join("models.toml"),
             Self::ModelsDir => root.join("models"),
             Self::People => root.join(PEOPLE_DIR),
-            Self::Pending(rel) => root.join(rel),
+            Self::Pending(rel) | Self::Meeting(rel) => root.join(rel),
             Self::Index => root.join(INDEX_DB),
             Self::Queue => root.join(QUEUE_DIR),
             Self::QueueJob(job) => root.join(QUEUE_DIR).join(job).join(JOB_JSON),
-            Self::Meeting(rel) => root.join(rel),
         }
     }
 }

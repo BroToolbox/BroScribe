@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use crate::i18n::{self, Key, Locale, MenuKey, PluralKey};
 use crate::ui::kit::Button;
 use broscribe_core::schema::{ProcessingStatus, Source};
@@ -105,7 +103,6 @@ impl TodayView {
         let locale = i18n::locale(cx);
         let t = |key| i18n::t_in(locale, key);
         let mut rows = self.prompt_rows(cx);
-        let mut seen = BTreeSet::new();
         let failed = self
             .today_activity
             .failed_transcriptions
@@ -152,10 +149,8 @@ impl TodayView {
                     false,
                 )
             });
-        for (id, title, save_failed) in failed.chain(recent_failed) {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
+        // Leave room for other kinds of decisions.
+        if let Some((id, title, save_failed)) = failed.chain(recent_failed).next() {
             let id = id.clone();
             let button = kit::design_button(
                 format!("today-failed-open-{id}"),
@@ -189,8 +184,6 @@ impl TodayView {
                 [kit::focus_target(button).into_any_element()],
                 cx,
             ));
-            // Leave room for other kinds of decisions.
-            break;
         }
 
         let update = match &self.update {
@@ -271,12 +264,11 @@ impl TodayView {
         if let Some(due) = self.due_today(cx) {
             rows.push(due);
         }
-        let limit = rows.len() + remaining_decisions;
         let count = self.review_count.filter(|count| *count > 0);
         if count.is_some()
             && let Some(library) = &self.rows
         {
-            for (i, review) in library.review.iter().enumerate() {
+            for (i, review) in library.review.iter().take(remaining_decisions).enumerate() {
                 let (title, detail, destination) = review.display_in(locale);
                 let label = match destination {
                     ReviewDestination::Identify(_) => {
@@ -362,16 +354,11 @@ impl TodayView {
                 kit::desk_card("today-needs-list", cx)
                     .role(Role::List)
                     .aria_label(t(Key::TodayNeedsList))
-                    .children(
-                        rows.into_iter()
-                            .take(limit)
-                            .enumerate()
-                            .map(|(index, need)| {
-                                row(("today-need-row", index), index != 0, cx)
-                                    .role(Role::ListItem)
-                                    .child(need)
-                            }),
-                    ),
+                    .children(rows.into_iter().enumerate().map(|(index, need)| {
+                        row(("today-need-row", index), index != 0, cx)
+                            .role(Role::ListItem)
+                            .child(need)
+                    })),
             );
         }
         Some(section.children(self.review_error.as_ref().map(|message| {
@@ -385,7 +372,7 @@ impl TodayView {
     }
 
     fn due_today(&self, cx: &Context<Self>) -> Option<Div> {
-        let n = self.rows.as_ref()?.actions.due_count;
+        let n = self.rows.as_ref()?.actions.today.len();
         (n > 0).then(|| {
             div()
                 .flex()
@@ -443,7 +430,7 @@ impl TodayView {
             );
         }
         let actions = &rows.actions;
-        let due = actions.due_count > 0;
+        let due = !actions.today.is_empty();
         if actions.items.is_empty() && !due && feedback.is_none() {
             return None;
         }
@@ -463,7 +450,7 @@ impl TodayView {
                 Key::ActionsYours
             }),
             Some(if due {
-                format::integer_in(i18n::locale(cx), actions.due_count)
+                format::integer_in(i18n::locale(cx), actions.today.len())
             } else {
                 i18n::plural(PluralKey::ActionsPersonalCount, actions.total as u64, cx)
             }),

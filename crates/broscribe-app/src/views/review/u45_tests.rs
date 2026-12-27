@@ -121,7 +121,6 @@ fn duplicate_review_and_undo_redo_work_across_tabs(cx: &mut TestAppContext) {
     assert!(tree.all("review-undo").is_empty());
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn localized_review_keeps_the_same_tabs_and_score_at_both_widths(cx: &mut TestAppContext) {
     let (window, _, _lib, seed, _dir) = open_review_with(cx, with_audio);
@@ -288,7 +287,6 @@ fn today_duplicate_request_reveals_the_section_after_loading(cx: &mut TestAppCon
         .unwrap();
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn waiting_rows_keep_shortcuts_and_promote_the_selected_suggestion(cx: &mut TestAppContext) {
     use gpui::base::test_support::{snapshots, texts};
@@ -419,7 +417,27 @@ fn waiting_rows_keep_shortcuts_and_promote_the_selected_suggestion(cx: &mut Test
     .unwrap();
 }
 
-#[cfg(test)]
+fn review_main_window(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> WindowHandle<gpui::component::Root> {
+    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+
+    cx.update(|cx| {
+        crate::ui::theme::init(cx);
+        crate::menu::install_app_menu(Some(state), |_, _| {}, cx);
+        crate::ui::open_main_window(
+            state,
+            &crate::views::setup::SetupDeps {
+                mic: Arc::new(FakeMicCapture::new(16_000)),
+                system: Arc::new(FakeSystemInfo::default()),
+            },
+            cx,
+        )
+        .unwrap()
+    })
+}
+
 fn largest_review_window(
     cx: &mut TestAppContext,
 ) -> (
@@ -431,7 +449,6 @@ fn largest_review_window(
     use broscribe_core::config::ReadingSize;
     use broscribe_core::learning::{self, LearningReport, ReidentifyInput};
     use broscribe_core::queue::{JOB_JSON, Job};
-    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
 
     let dir = tempfile::tempdir().unwrap();
     let (state, lib, synthetic) = fixtures::state(cx, dir.path());
@@ -468,19 +485,7 @@ fn largest_review_window(
         state.set_config(config, cx);
         state.refresh_recheck(cx);
     });
-    let main = cx.update(|cx| {
-        crate::ui::theme::init(cx);
-        crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
-        crate::ui::open_main_window(
-            &state,
-            &crate::views::setup::SetupDeps {
-                mic: Arc::new(FakeMicCapture::new(16_000)),
-                system: Arc::new(FakeSystemInfo::default()),
-            },
-            cx,
-        )
-        .unwrap()
-    });
+    let main = review_main_window(&state, cx);
     state.update(cx, |state, cx| state.open_review(cx));
     cx.run_until_parked();
     let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
@@ -506,7 +511,6 @@ fn largest_review_window(
     (main.into(), state, synthetic, dir)
 }
 
-#[cfg(test)]
 fn review_control_bounds(window: &Window, id: &str) -> gpui::Bounds<gpui::Pixels> {
     gpui::base::test_support::snapshots(window)
         .iter()
@@ -519,7 +523,6 @@ fn review_control_bounds(window: &Window, id: &str) -> gpui::Bounds<gpui::Pixels
         .bounds()
 }
 
-#[cfg(test)]
 #[track_caller]
 fn assert_inside(control: gpui::Bounds<gpui::Pixels>, container: gpui::Bounds<gpui::Pixels>) {
     assert!(
@@ -532,7 +535,6 @@ fn assert_inside(control: gpui::Bounds<gpui::Pixels>, container: gpui::Bounds<gp
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn identify_finishes_recheck_with_an_inline_summary(cx: &mut TestAppContext) {
     let (window, app, _, _dir) = largest_review_window(cx);
@@ -553,7 +555,6 @@ fn identify_finishes_recheck_with_an_inline_summary(cx: &mut TestAppContext) {
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn largest_review_shows_the_first_voice_controls_above_the_fold(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::{click, draw};
@@ -630,7 +631,6 @@ fn review_and_identify_tab_reveal_scroll_controls(cx: &mut TestAppContext) {
     }
 }
 
-#[cfg(test)]
 /// A review queue of `extra` more voices than the fixture's, long enough to
 /// be a virtual list, in a 1280 × 720 window under the app's root.
 fn long_review_queue(
@@ -675,14 +675,12 @@ fn long_review_queue(
 
 /// Round 13: a long review queue renders as a virtual list in a share of
 /// the window; at both sizes, Tab and Shift+Tab reveal each row's controls.
-#[cfg(test)]
 #[gpui::test]
 fn r13_long_review_queue_tab_reveals_row_controls(cx: &mut TestAppContext) {
     let (_view, visual, _s, _dir) = long_review_queue(cx, 11);
     crate::ui::kit::assert_tab_region_at_both_sizes(visual, "Review rows", "review-rows", &[]);
 }
 
-#[cfg(test)]
 /// Scroll the review page so `list` sits at the top of its viewport, as a
 /// person does before turning the wheel over it.
 fn show_list(
@@ -701,7 +699,6 @@ fn show_list(
     visual.run_until_parked();
 }
 
-#[cfg(test)]
 /// The selected row's first and last Tab stops, as labels.
 fn selected_row_stops(
     view: &Entity<ReviewView>,
@@ -721,7 +718,6 @@ fn selected_row_stops(
 /// before the list and Shift+Tab from after it still enter the list at the
 /// selected row, shown whole; at Standard (wide rows) and Largest (compact
 /// rows), with the selection at the start and in the middle of the queue.
-#[cfg(test)]
 #[gpui::test]
 fn r14_review_queue_tab_enters_the_selected_row_after_the_wheel_moved_it_away(
     cx: &mut TestAppContext,
@@ -766,7 +762,6 @@ fn r14_review_queue_tab_enters_the_selected_row_after_the_wheel_moved_it_away(
 /// the selected row was 1,132 px in a 1,336 px list, its selection and
 /// click target ending short. Every drawn row spans the list, at both
 /// sizes.
-#[cfg(test)]
 #[gpui::test]
 fn r14_virtual_review_rows_span_the_list(cx: &mut TestAppContext) {
     use broscribe_core::config::ReadingSize;
@@ -810,7 +805,6 @@ fn r14_virtual_review_rows_span_the_list(cx: &mut TestAppContext) {
 /// Round 14, council (R14C-1): the queue as a virtual list hands
 /// AccessKit its rows' places from 0 (Linux read the first as "2") and the
 /// list box its size; the rows drawn from the top are 0, 1, ….
-#[cfg(test)]
 #[gpui::test]
 fn r14_virtual_review_rows_count_from_zero(cx: &mut TestAppContext) {
     let (view, visual, _s, _dir) = long_review_queue(cx, 11);
@@ -828,7 +822,6 @@ fn r14_virtual_review_rows_count_from_zero(cx: &mut TestAppContext) {
 /// Round 14: a list box whose selected row the wheel moved out of view
 /// shows that row again when Tab brings focus to it, so its keys never act
 /// on a row the person cannot see; the selection itself stays.
-#[cfg(test)]
 #[gpui::test]
 fn r14_review_list_box_shows_its_selection_when_it_takes_focus(cx: &mut TestAppContext) {
     use broscribe_core::config::ReadingSize;
@@ -860,12 +853,10 @@ fn r14_review_list_box_shows_its_selection_when_it_takes_focus(cx: &mut TestAppC
     }
 }
 
-#[cfg(test)]
 /// Round 14: the naming popover a long queue's selected row opens is drawn
 /// after everything else; Tab from the page's last control must not fall
 /// into it and back to the controls after the list. The Tab cycle closes
 /// through the whole page, the popover right after its row, at both sizes.
-#[cfg(test)]
 #[gpui::test]
 fn r14_review_naming_popover_keeps_the_tab_cycle_whole(cx: &mut TestAppContext) {
     use broscribe_core::config::ReadingSize;
@@ -902,7 +893,6 @@ fn r14_review_naming_popover_keeps_the_tab_cycle_whole(cx: &mut TestAppContext) 
 /// selected row, then turns the wheel until the row is out of view. Focus
 /// stays in the popover's field and the keyboard goes on working: Tab
 /// moves on through the page, at both sizes.
-#[cfg(test)]
 #[gpui::test]
 fn r14_review_naming_keeps_focus_when_the_wheel_moves_its_row_away(cx: &mut TestAppContext) {
     use broscribe_core::config::ReadingSize;
@@ -1020,13 +1010,32 @@ fn fill_secondary_lists(view: &mut ReviewView, n: u32) -> Vec<String> {
     ]
 }
 
+#[gpui::test]
+fn live_keyboard_paging_stops_when_the_list_becomes_inline(cx: &mut TestAppContext) {
+    let (view, visual, _, _dir) = long_review_queue(cx, 8);
+    view.update(visual, |view, cx| {
+        fill_secondary_lists(view, 8);
+        cx.notify();
+    });
+    visual.update(crate::ui::a11y_tree::draw_and_read);
+    view.update(visual, |view, cx| {
+        assert_eq!(view.live_list.item_count(), 8);
+        view.live.pop();
+        cx.notify();
+    });
+    visual.update(crate::ui::a11y_tree::draw_and_read);
+    assert_eq!(
+        view.read_with(visual, |view, _| view.live_list.item_count()),
+        7
+    );
+}
+
 /// Round 14: the review page's other long lists, at Standard and Largest.
 /// The dismissed and short lists, like the queue, are one Tab stop each, the
 /// selected row; after the wheel moved it away, Tab and Shift+Tab still
 /// enter the list there. The live-names and coverage lists, whose every row
 /// has a button, take Tab through every row, drawn or not: forward from
 /// their start to their last row, backward from their end to their first.
-#[cfg(test)]
 fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel(
     cx: &mut TestAppContext,
     size: broscribe_core::config::ReadingSize,
@@ -1099,7 +1108,6 @@ fn r14_review_secondary_lists_tab_reaches_their_rows_after_the_wheel_at_largest(
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn largest_identify_uses_the_window_and_fits_the_player_and_decisions(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::{click, draw};
@@ -1194,7 +1202,6 @@ fn largest_identify_uses_the_window_and_fits_the_player_and_decisions(cx: &mut T
     assert!(visual.debug_bounds("main-toolbar").is_some());
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn identify_key_legend_stays_on_one_line_when_shown(cx: &mut TestAppContext) {
     let (window, _app, _lib, _synthetic, _dir) = open_review_with(cx, with_audio);
@@ -1221,7 +1228,6 @@ fn identify_key_legend_stays_on_one_line_when_shown(cx: &mut TestAppContext) {
     }
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
     cx: &mut TestAppContext,
@@ -1338,7 +1344,6 @@ fn review_loading_and_secondary_sections_keep_the_waiting_list_independent(
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn waiting_keyboard_moves_active_descendant_by_pages_and_enters_name(cx: &mut TestAppContext) {
     let (window, _app, lib, synthetic, _dir) = open_review(cx);
@@ -1399,7 +1404,6 @@ fn waiting_keyboard_moves_active_descendant_by_pages_and_enters_name(cx: &mut Te
     assert_eq!(named(&lib, &synthetic, 1), (Assignment::None, None));
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn review_write_feedback_stays_on_its_row_and_unreadable_decisions_retry(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
@@ -1480,7 +1484,6 @@ fn review_write_feedback_stays_on_its_row_and_unreadable_decisions_retry(cx: &mu
         .unwrap();
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
@@ -1570,7 +1573,6 @@ fn dismissed_section_plays_and_restores_with_focus_on_dismissed(cx: &mut TestApp
     });
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn review_keyboard_undo_survives_ten_seconds_and_clears_on_leaving(cx: &mut TestAppContext) {
     let (window, app, lib, synthetic, _dir) = open_review(cx);
@@ -1601,7 +1603,6 @@ fn review_keyboard_undo_survives_ten_seconds_and_clears_on_leaving(cx: &mut Test
     assert!(rendered(window, cx).all("review-undo").is_empty());
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn review_menus_share_visible_commands_and_keep_restore_fenced(cx: &mut TestAppContext) {
     let (window, _, lib, synthetic, _dir) = open_review_with(cx, with_audio);
@@ -1684,11 +1685,9 @@ fn review_menus_share_visible_commands_and_keep_restore_fenced(cx: &mut TestAppC
     );
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn shell_review_link_and_edit_undo_keep_the_row_and_history(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
-    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
 
     let dir = tempfile::tempdir().unwrap();
     let (state, lib, synthetic) = fixtures::state(cx, dir.path());
@@ -1700,19 +1699,7 @@ fn shell_review_link_and_edit_undo_keep_the_row_and_history(cx: &mut TestAppCont
         Ok(())
     })
     .unwrap();
-    let main = cx.update(|cx| {
-        crate::ui::theme::init(cx);
-        crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
-        crate::ui::open_main_window(
-            &state,
-            &crate::views::setup::SetupDeps {
-                mic: Arc::new(FakeMicCapture::new(16_000)),
-                system: Arc::new(FakeSystemInfo::default()),
-            },
-            cx,
-        )
-        .unwrap()
-    });
+    let main = review_main_window(&state, cx);
     state.update(cx, |state, cx| state.navigate(Route::Review, cx));
     cx.run_until_parked();
     let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
@@ -1817,6 +1804,37 @@ fn review_identity_buttons_undo_and_redo_an_accepted_name(cx: &mut TestAppContex
     assert_eq!(named(&lib, &s, 2), (Assignment::Confirmed, Some(s.jose)));
 }
 
+fn seed_confirmed(
+    lib: &Library,
+    model: &str,
+    id_str: &str,
+    title: &str,
+    person: &PersonId,
+    voice: [f32; 2],
+) {
+    use broscribe_core::schema::{Centroid, ProcessingStatus, Source, Speaker};
+
+    let id = MeetingId::parse(id_str).unwrap();
+    let mut m = Meeting::new(
+        id.clone(),
+        Source::Import,
+        chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+    );
+    m.title = Some(title.into());
+    m.processing.status = ProcessingStatus::Done;
+    let mut sp = Speaker::new(sid(1), "t0");
+    sp.talk_s = 6.0;
+    sp.centroid = Some(Centroid::new(model, &voice, 2));
+    m.speakers.push(sp);
+    ops::with_index(lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        ops::name_speaker(tx, index, &id, sid(1), person.as_str(), vec![], model)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn open_double_check_review(
     cx: &mut TestAppContext,
 ) -> (
@@ -1826,8 +1844,7 @@ fn open_double_check_review(
     tempfile::TempDir,
 ) {
     use broscribe_core::schema::{
-        Centroid, Meeting, ProcessingStatus, Source, Speaker, Strength, Voiceprint, VoiceprintKind,
-        VoiceprintSource, encode_vector, now,
+        Strength, Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector, now,
     };
 
     let model = broscribe_core::config::Config::default()
@@ -1836,36 +1853,19 @@ fn open_double_check_review(
     let m_outlier_1 = MeetingId::parse("m-000101").unwrap();
     let m_outlier_2 = MeetingId::parse("m-000102").unwrap();
     let (window, _app, lib, s, dir) = open_review_with(cx, |lib, s| {
-        let seed_confirmed = |id_str: &str, title: &str, person: &PersonId, voice: [f32; 2]| {
-            let id = MeetingId::parse(id_str).unwrap();
-            let mut m = Meeting::new(
-                id.clone(),
-                Source::Import,
-                chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
-            );
-            m.title = Some(title.into());
-            m.processing.status = ProcessingStatus::Done;
-            let mut sp = Speaker::new(sid(1), "t0");
-            sp.talk_s = 6.0;
-            sp.centroid = Some(Centroid::new(&model, &voice, 2));
-            m.speakers.push(sp);
-            ops::with_index(lib, |tx, index| {
-                tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                ops::name_speaker(tx, index, &id, sid(1), person.as_str(), vec![], &model)?;
-                Ok(())
-            })
-            .unwrap();
-        };
-        // Three consistent recordings of Ana ([0, 1]) and two of José ([1, 0]).
-        seed_confirmed("m-000111", "Ana ref one", &s.ana, [0.0, 1.0]);
-        seed_confirmed("m-000112", "Ana ref two", &s.ana, [0.0, 1.0]);
-        seed_confirmed("m-000113", "Ana ref three", &s.ana, [0.0, 1.0]);
-        seed_confirmed("m-000121", "Jose ref one", &s.jose, [1.0, 0.0]);
-        seed_confirmed("m-000122", "Jose ref two", &s.jose, [1.0, 0.0]);
-        // Two mis-confirmed meetings on Ana that sound exactly like José.
-        seed_confirmed(m_outlier_1.as_str(), "Wrong sync one", &s.ana, [1.0, 0.0]);
-        seed_confirmed(m_outlier_2.as_str(), "Wrong sync two", &s.ana, [1.0, 0.0]);
+        for (id, title, person, voice) in [
+            // Three consistent recordings of Ana ([0, 1]) and two of José ([1, 0]).
+            ("m-000111", "Ana ref one", &s.ana, [0.0, 1.0]),
+            ("m-000112", "Ana ref two", &s.ana, [0.0, 1.0]),
+            ("m-000113", "Ana ref three", &s.ana, [0.0, 1.0]),
+            ("m-000121", "Jose ref one", &s.jose, [1.0, 0.0]),
+            ("m-000122", "Jose ref two", &s.jose, [1.0, 0.0]),
+            // Two mis-confirmed meetings on Ana that sound exactly like José.
+            (m_outlier_1.as_str(), "Wrong sync one", &s.ana, [1.0, 0.0]),
+            (m_outlier_2.as_str(), "Wrong sync two", &s.ana, [1.0, 0.0]),
+        ] {
+            seed_confirmed(lib, &model, id, title, person, voice);
+        }
         // Plus one standalone outlier enrollment sample on Ana.
         lib.write(|tx| {
             tx.upsert_voiceprints(
@@ -1898,6 +1898,39 @@ fn open_double_check_review(
     (window, lib, s, dir)
 }
 
+fn play_comparison(
+    window: WindowHandle<ReviewView>,
+    visual: &mut gpui::VisualTestContext,
+    key: SharedString,
+    meeting_id: MeetingId,
+) {
+    window
+        .update(visual, |view, _, cx| {
+            let state = view.state.clone();
+            view.playback.toggle(
+                key,
+                crate::views::people::Clip {
+                    source: ClipSource::Meeting {
+                        meeting_id,
+                        sha256: None,
+                    },
+                    start_s: 0.0,
+                    end_s: 2.0,
+                },
+                &state,
+                cx,
+                playback_of,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(visual, |view, _| view.playback.active().is_some())
+            .unwrap()
+    );
+}
+
 #[gpui::test]
 fn double_check_picker_relabels_the_target_without_losing_the_query(cx: &mut TestAppContext) {
     use crate::ui::kit::dialog_gate::click;
@@ -1910,30 +1943,11 @@ fn double_check_picker_relabels_the_target_without_losing_the_query(cx: &mut Tes
         &format!("identity-check-toggle/{}", s.ana),
         Role::Button,
     );
-    window
-        .update(&mut visual, |view, _, cx| {
-            let state = view.state.clone();
-            view.playback.toggle(
-                SharedString::from("identity-check/m-000101/S1/reference"),
-                crate::views::people::Clip {
-                    source: broscribe_core::ops::ClipSource::Meeting {
-                        meeting_id: MeetingId::parse("m-000101").unwrap(),
-                        sha256: None,
-                    },
-                    start_s: 0.0,
-                    end_s: 2.0,
-                },
-                &state,
-                cx,
-                |this| &mut this.playback,
-            );
-        })
-        .unwrap();
-    visual.run_until_parked();
-    assert!(
-        window
-            .read_with(&visual, |view, _| view.playback.active().is_some())
-            .unwrap()
+    play_comparison(
+        window,
+        &mut visual,
+        "identity-check/m-000101/S1/reference".into(),
+        MeetingId::parse("m-000101").unwrap(),
     );
     click(&mut visual, "identity-check/m-000101/S1/name", Role::Button);
     visual.run_until_parked();
@@ -2035,6 +2049,37 @@ fn double_check_history_relabels_the_saved_name_and_undone_decision(cx: &mut Tes
                     && node.name == expected
             }));
         });
+    }
+}
+
+#[gpui::test]
+fn double_check_distinguishes_namesakes_in_headings_and_actions(cx: &mut TestAppContext) {
+    let (window, _lib, s, _dir) = open_double_check_review(cx);
+    let ids = [s.ana, s.ana_other];
+    let name = "Synthetic contact";
+    window
+        .update(cx, |view, _, cx| {
+            let checks = view.identity_checks.as_mut().unwrap().as_mut().unwrap();
+            checks.groups = ids
+                .iter()
+                .map(|id| ops::IdentityCheckGroup {
+                    person_id: id.clone(),
+                    person_name: name.into(),
+                    meeting_count: 1,
+                    alert_indices: vec![],
+                    sample_outlier_indices: vec![],
+                })
+                .collect();
+            cx.notify();
+        })
+        .unwrap();
+    let tree = rendered(window, cx);
+    for id in ids {
+        let label = profile_name_in(Locale::EnUs, &id, name);
+        for part in ["toggle", "person"] {
+            let node = tree.find(&format!("identity-check-{part}/{id}"));
+            assert!(tree.read(node).1.contains(&label));
+        }
     }
 }
 
@@ -2229,31 +2274,11 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     visual.run_until_parked();
 
     // Playing a kept clip and collapsing the kept disclosure must stop playback.
-    let kept_ref_key = format!("identity-check/kept/{m_outlier_2}/S1/reference");
-    window
-        .update(&mut visual, |view, _, cx| {
-            let state = view.state.clone();
-            view.playback.toggle(
-                SharedString::from(kept_ref_key.clone()),
-                crate::views::people::Clip {
-                    source: broscribe_core::ops::ClipSource::Meeting {
-                        meeting_id: m_outlier_2.clone(),
-                        sha256: None,
-                    },
-                    start_s: 0.0,
-                    end_s: 2.0,
-                },
-                &state,
-                cx,
-                |this| &mut this.playback,
-            );
-        })
-        .unwrap();
-    visual.run_until_parked();
-    assert!(
-        window
-            .read_with(&visual, |view, _| view.playback.active().is_some())
-            .unwrap()
+    play_comparison(
+        window,
+        &mut visual,
+        format!("identity-check/kept/{m_outlier_2}/S1/reference").into(),
+        m_outlier_2.clone(),
     );
     click(&mut visual, "identity-checks-kept-toggle", Role::Button);
     visual.run_until_parked();
@@ -2308,17 +2333,6 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     });
     click(&mut visual, &reopen_sample_id, Role::Button);
     visual.run_until_parked();
-    // Reopen group to access the restored sample outlier again.
-    let toggle_group = format!("identity-check-toggle/{}", s.ana);
-    if window
-        .read_with(&visual, |view, _| {
-            view.open_identity_check.as_ref() != Some(&s.ana)
-        })
-        .unwrap()
-    {
-        click(&mut visual, &toggle_group, Role::Button);
-        visual.run_until_parked();
-    }
 
     click(&mut visual, &remove_sample_id, Role::Button);
     visual.run_until_parked();
@@ -2352,25 +2366,14 @@ fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppConte
     let m_target = MeetingId::parse("m-009210").unwrap();
     let (window, app, lib, s, _dir) = open_review_with(cx, |lib, s| {
         for n in 1..=3 {
-            let id = MeetingId::parse(&format!("m-00920{n}")).unwrap();
-            let mut m = Meeting::new(
-                id.clone(),
-                Source::Import,
-                chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+            seed_confirmed(
+                lib,
+                &model,
+                &format!("m-00920{n}"),
+                &format!("Ref {n}"),
+                &s.ana,
+                [1.0, 0.0],
             );
-            m.title = Some(format!("Ref {n}"));
-            m.processing.status = ProcessingStatus::Done;
-            let mut sp = Speaker::new(sid(1), "t0");
-            sp.talk_s = 6.0;
-            sp.centroid = Some(Centroid::new(&model, &[1.0, 0.0], 2));
-            m.speakers.push(sp);
-            ops::with_index(lib, |tx, index| {
-                tx.create_meeting_dir(&m)?;
-                tx.save_meeting(&m)?;
-                ops::name_speaker(tx, index, &id, sid(1), s.ana.as_str(), vec![], &model)?;
-                Ok(())
-            })
-            .unwrap();
         }
         let mut target = Meeting::new(
             m_target.clone(),
@@ -2425,6 +2428,16 @@ fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppConte
     })
     .unwrap();
 
+    let grouped = lib.load_meeting(&m_target).unwrap();
+    assert_eq!(
+        grouped.speaker(sid(2)).unwrap().assignment,
+        Assignment::Confirmed
+    );
+    assert_eq!(
+        grouped.speaker(sid(2)).unwrap().person_id.as_ref(),
+        Some(&s.ana)
+    );
+
     // Both stale rename and stale unconfirm must refuse with speakers_regrouped and touch neither S1 nor S2.
     let unconfirm_err = crate::views::meeting::unconfirm_with_history(
         &lib,
@@ -2439,6 +2452,7 @@ fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppConte
     .err()
     .expect("stale unconfirm must fail after regrouping");
     assert_eq!(unconfirm_err.code(), "speakers_regrouped");
+    assert_eq!(lib.load_meeting(&m_target).unwrap(), grouped);
 
     let rename_err = crate::views::meeting::rename_confirmed_with_history(
         &lib,
@@ -2452,16 +2466,7 @@ fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppConte
     .err()
     .expect("stale rename must fail after regrouping");
     assert_eq!(rename_err.code(), "speakers_regrouped");
-
-    let after = lib.load_meeting(&m_target).unwrap();
-    assert_eq!(
-        after.speaker(sid(2)).unwrap().assignment,
-        Assignment::Confirmed
-    );
-    assert_eq!(
-        after.speaker(sid(2)).unwrap().person_id.as_ref(),
-        Some(&s.ana)
-    );
+    assert_eq!(lib.load_meeting(&m_target).unwrap(), grouped);
 }
 
 #[gpui::test]
@@ -2526,6 +2531,20 @@ fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut
         })
         .unwrap();
 
+    let reload_and_restore_focus = |visual: &mut gpui::VisualTestContext| {
+        window
+            .update(visual, |view, _, cx| view.reload(cx))
+            .unwrap();
+        visual.run_until_parked();
+        let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
+        visual.run_until_parked();
+        // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        visual.run_until_parked();
+    };
+
     // An external change resolves the alert out from under the open picker.
     let m1 = MeetingId::parse("m-000101").unwrap();
     let model = broscribe_core::config::Config::default()
@@ -2536,17 +2555,7 @@ fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut
         Ok(())
     })
     .unwrap();
-    window
-        .update(&mut visual, |view, _, cx| view.reload(cx))
-        .unwrap();
-    visual.run_until_parked();
-    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
-    visual.run_until_parked();
-    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
-    visual
-        .executor()
-        .advance_clock(std::time::Duration::from_millis(1));
-    visual.run_until_parked();
+    reload_and_restore_focus(&mut visual);
 
     window
         .update(&mut visual, |view, win, cx| {
@@ -2587,17 +2596,7 @@ fn stale_check_naming_ends_on_reload_restores_focus_and_blocks_row_menu(cx: &mut
         index.upsert_meeting(tx, &meeting)
     })
     .unwrap();
-    window
-        .update(&mut visual, |view, _, cx| view.reload(cx))
-        .unwrap();
-    visual.run_until_parked();
-    let _ = visual.update(crate::ui::a11y_tree::draw_and_read);
-    visual.run_until_parked();
-    // Linux waits 1 ms for AT-SPI to publish the new tree before restoring focus.
-    visual
-        .executor()
-        .advance_clock(std::time::Duration::from_millis(1));
-    visual.run_until_parked();
+    reload_and_restore_focus(&mut visual);
     window
         .update(&mut visual, |view, win, cx| {
             assert!(
@@ -2687,17 +2686,8 @@ fn stale_previous_frame_check_name_click_does_not_open_picker(cx: &mut TestAppCo
         );
         review.update(cx, |view, cx| {
             let snapshot = ReviewSnapshot {
-                names: ReviewNames::default(),
-                rows: Vec::new(),
-                decision_count: 0,
-                short_preview: None,
-                without_transcript: Vec::new(),
-                dismissed: Vec::new(),
-                identity: identity::Snapshot::default(),
                 identity_checks: Some(Ok(refreshed)),
-                live: Vec::new(),
-                live_evidence: live_conflicts::Evidence::default(),
-                latest_live_naming: None,
+                ..Default::default()
             };
             view.generation += 1;
             let generation = view.generation;
@@ -2815,17 +2805,8 @@ fn virtualized_check_list_shrink_keeps_deep_check_naming_picker_visible(cx: &mut
         window
             .update(visual, |view, _, cx| {
                 let snapshot = ReviewSnapshot {
-                    names: ReviewNames::default(),
-                    rows: Vec::new(),
-                    decision_count: 0,
-                    short_preview: None,
-                    without_transcript: Vec::new(),
-                    dismissed: Vec::new(),
-                    identity: identity::Snapshot::default(),
                     identity_checks: Some(Ok(checks)),
-                    live: Vec::new(),
-                    live_evidence: live_conflicts::Evidence::default(),
-                    latest_live_naming: None,
+                    ..Default::default()
                 };
                 view.generation += 1;
                 let generation = view.generation;

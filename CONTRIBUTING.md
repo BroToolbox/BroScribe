@@ -48,14 +48,14 @@ models are necessary only for tests that explicitly require them.
 ## Screenshots
 
 The README screenshots come from invented data in a Linux XFCE desktop in
-Docker. To see them locally, run:
+Docker. The host needs Docker with linux/arm64 support (native on Apple silicon
+and arm64 Linux) and GNU `timeout` on its path. To see them locally, run:
 
 ```sh
 scripts/linux-desktop/screenshots.sh /tmp/broscribe-shots
 ```
 
-It needs Docker with linux/arm64 (native on Apple silicon and arm64 Linux) and
-writes the four images and their manifest. A pull request that changes the UI
+The script writes ten PNGs and their manifest. A pull request that changes the UI
 gets the same images as a `screenshots` artifact of its workflow run; `main`
 publishes them to the `screenshots` branch. See
 [scripts/linux-desktop/README.md](scripts/linux-desktop/README.md).

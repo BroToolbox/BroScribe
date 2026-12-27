@@ -8,8 +8,8 @@
 //!   person over the segment's speaker; a merged member shows as its
 //!   group's kept speaker ([`ops::effective_speaker`]), with the diarized
 //!   one kept as `original_speaker`.
-//! - **Label:** a corrected line shows its person's name; every other line
-//!   (and a corrected line whose person has no name) shows its shown
+//! - **Label:** a corrected line shows its person's name, or `Unknown`
+//!   (the overlap label for overlapping speech) if unavailable. Other lines use the
 //!   speaker's label ([`render::speaker_label`]: the person, else
 //!   `Unknown (mic)` or `Voice N`, `Unknown` without a speaker).
 //! - **Provenance:** whether a line correction or the speaker attributes
@@ -307,6 +307,7 @@ impl PreparedTranscript {
         };
         let label = match (&person_name, a.line) {
             (Some(name), true) => name.clone(),
+            (None, true) if !overlapping_speech => render::speaker_label(meeting, None, people),
             _ => speaker_label.clone(),
         };
         TranscriptSegment {
@@ -427,7 +428,8 @@ impl TranscriptLine {
         } else if self.overlapping_speech {
             OVERLAP_LABEL.to_owned()
         } else {
-            render::speaker_label_as(meeting, self.speaker, people, NameStyle::Json)
+            let speaker = self.speaker.filter(|_| self.line_person.is_none());
+            render::speaker_label_as(meeting, speaker, people, NameStyle::Json)
         }
     }
 
@@ -548,17 +550,11 @@ pub(crate) fn emptied_edit_attachments(
                 }
                 pos += 1;
             }
-            let gap_end = pos;
-            if emptied_ids.is_empty() {
-                continue;
-            }
             let left = (0..gap_start)
                 .rev()
                 .map(|k| run[k])
                 .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
-            let right = (gap_end..run.len())
-                .map(|k| run[k])
-                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let right = run.get(pos).copied();
             let mut targets = Vec::new();
             match (left, right) {
                 (Some(l), Some(r))
@@ -675,6 +671,40 @@ mod tests {
     };
 
     #[test]
+    fn missing_corrected_person_never_labels_the_line_as_its_speaker() {
+        let mut meeting = sample_meeting();
+        let people = PeopleLookup::new([Person::new(
+            meeting.speakers[0].person_id.clone().unwrap(),
+            "Morgan",
+        )]);
+        let missing = PersonId::parse("p-b2b2b2").unwrap();
+        let fp = ops::segment_fingerprint(&meeting.segments[0]);
+        meeting.utterance_people.push(UtterancePerson {
+            track: fp.track,
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256,
+            person_id: missing.clone(),
+            at: now(),
+            live_decision: None,
+        });
+        for expected in ["Unknown", OVERLAP_LABEL] {
+            let rows = transcript(&meeting, &people, &TranscriptFilter::default());
+            let row = &rows[0];
+            assert_eq!(row.line_person(), Some(&missing));
+            assert_eq!(row.label, expected);
+            assert_eq!(row.diarized_speaker(), meeting.segments[0].speaker);
+            if !row.overlapping_speech {
+                assert_eq!(row.speaker_label, "Morgan");
+            }
+            let lines = merge_lines(&rows);
+            assert_eq!(lines[0].json_speaker_label(&meeting, &people), expected);
+            assert!(!line_matches(&lines[0], "morgan"));
+            meeting.segments[0].speech_overlap = vec![[1.0, 2.5]];
+        }
+    }
+
+    #[test]
     fn prepared_transcript_page_matches_full_transcript_across_filters() {
         let mut meeting = sample_meeting();
         let p1 = PersonId::parse("p-a1a1a1").unwrap();
@@ -687,72 +717,18 @@ mod tests {
             .push(SpeakerGroup::new(s1, [s3], GroupOrigin::User));
         let corrected_overlap_text = "Corrected overlap";
         meeting.segments = vec![
+            Segment::new(3, "t0", Some(s2), 10.0, 15.0, "Second voice"),
+            Segment::new(1, "t0", Some(s1), 0.0, 5.0, "First voice"),
             Segment {
-                id: 3,
-                track: "t0".into(),
-                start: 10.0,
-                end: 15.0,
-                speaker: Some(s2),
-                text: "Second voice".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 1,
-                track: "t0".into(),
-                start: 0.0,
-                end: 5.0,
-                speaker: Some(s1),
-                text: "First voice".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 2,
-                track: "t0".into(),
-                start: 5.0,
-                end: 10.0,
-                speaker: Some(s2),
-                text: "Overlapping talk".into(),
-                original_text: None,
-                words: Vec::new(),
                 speech_overlap: vec![[5.0, 10.0]],
+                ..Segment::new(2, "t0", Some(s2), 5.0, 10.0, "Overlapping talk")
             },
+            Segment::new(5, "t0", Some(s3), 15.0, 20.0, "Grouped member line"),
             Segment {
-                id: 5,
-                track: "t0".into(),
-                start: 15.0,
-                end: 20.0,
-                speaker: Some(s3),
-                text: "Grouped member line".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
-            Segment {
-                id: 6,
-                track: "t0".into(),
-                start: 20.0,
-                end: 22.0,
-                speaker: Some(s2),
-                text: corrected_overlap_text.into(),
-                original_text: None,
-                words: Vec::new(),
                 speech_overlap: vec![[20.0, 22.0]],
+                ..Segment::new(6, "t0", Some(s2), 20.0, 22.0, corrected_overlap_text)
             },
-            Segment {
-                id: 4,
-                track: "t0".into(),
-                start: 22.0,
-                end: 25.0,
-                speaker: Some(s1),
-                text: "Closing remark".into(),
-                original_text: None,
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            },
+            Segment::new(4, "t0", Some(s1), 22.0, 25.0, "Closing remark"),
         ];
         meeting.utterance_people.push(UtterancePerson {
             track: "t0".into(),

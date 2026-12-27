@@ -389,9 +389,6 @@ impl SearchView {
     }
 
     fn focus_row(&mut self, key: ResultKey, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
-            return;
-        }
         // The kit's list reveals the focused row, measured or not (GPUI's
         // own reveal cannot reach a row it has not measured).
         self.row_focus[&key].focus(window, cx);
@@ -660,6 +657,10 @@ impl SearchView {
     }
 
     fn activate(&mut self, key: ResultKey, cx: &mut Context<Self>) {
+        // Settled results survive navigation so Back can restore them.
+        if !self.visible || !matches!(self.state.read(cx).route(), Route::Search { .. }) {
+            return;
+        }
         // A click can land on a row of the last frame that is gone by now.
         let Some(source) = self.rows.iter().find_map(|row| match row {
             Row::Result(row_key, source) if row_key == &key => Some(*source),
@@ -749,7 +750,6 @@ fn advance<'a>(
 mod tests {
     use std::sync::Mutex;
 
-    use broscribe_platform::fakes::FakePaths;
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
 
@@ -802,7 +802,7 @@ mod tests {
             let next = (from + size < 5_000).then(|| format!("c{}", from + size));
             Ok(json!({"mode": "hybrid", "results": results, "next_cursor": next}))
         };
-        let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let library = broscribe_core::Library::open(dir.join("lib")).unwrap();
         let id = MeetingId::parse("m-00000a").unwrap();
         let source = broscribe_core::schema::Source::Import;
@@ -861,9 +861,17 @@ mod tests {
         assert_eq!(read(&view, &fake, cx, refresh), shown);
     }
 
-    /// It can land before the next frame, on a row that is gone.
     #[gpui::test]
     fn a_second_click_after_leaving_during_a_refresh_opens_nothing(cx: &mut TestAppContext) {
+        check_second_click_after_leaving(cx, true);
+    }
+
+    #[gpui::test]
+    fn a_second_click_after_leaving_settled_results_opens_nothing(cx: &mut TestAppContext) {
+        check_second_click_after_leaving(cx, false);
+    }
+
+    fn check_second_click_after_leaving(cx: &mut TestAppContext, refreshing: bool) {
         use crate::state::AppEvent;
 
         let dir = tempfile::tempdir().unwrap();
@@ -879,11 +887,16 @@ mod tests {
             })
         });
         let id = MeetingId::parse("m-00000a").unwrap();
-        let moment = ResultKey::Moment(id.clone(), 0);
-        view.update_in(cx, |view, window, cx| {
-            view.read(Load::Refresh, window, cx);
-        });
-        for key in [moment.clone(), moment, ResultKey::Meeting(id)] {
+        if refreshing {
+            view.update_in(cx, |view, window, cx| {
+                view.read(Load::Refresh, window, cx);
+            });
+        }
+        for key in [
+            ResultKey::Moment(id.clone(), 0),
+            ResultKey::Moment(id.clone(), 1),
+            ResultKey::Meeting(id),
+        ] {
             view.update(cx, |view, cx| view.activate(key, cx));
         }
         assert_eq!(*opened.lock().unwrap(), 1);

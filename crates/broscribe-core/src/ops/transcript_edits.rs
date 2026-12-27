@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use super::attribution::{line_confirmation_requests, segment_fingerprint, withdraw_line_samples};
 use super::{
     EditBusy, SegmentFingerprint, SpeakerFence, check_speaker_fence, editable_meeting,
-    effective_speaker, group_of, identity_checks, live_speaker, mark_generated_stale,
-    sample_of_speaker, unique_weak_sample_id, validate_voiceprints_owner,
+    effective_speaker, identity_checks, live_speaker, mark_generated_stale, sample_of_speaker,
+    unique_weak_sample_id, validate_voiceprints_owner,
 };
 use crate::confirmation;
 use crate::index::Index;
@@ -400,35 +400,66 @@ pub fn plan_line_text_edits(
 
 /// Groups segment indices of `meeting` into chronological runs sharing one
 /// displayed line key `(effective_speaker, line_person, overlapping_speech)`.
-/// When `include_empty` is false, matches `transcript::merge_lines` exactly.
-fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<usize>> {
+/// Only include hidden segments if this batch is editing them. A previously
+/// cleared sentence lost its name and must not split a visible named line.
+fn chronological_line_runs(
+    meeting: &Meeting,
+    edits: Option<&BTreeMap<u32, &str>>,
+) -> Vec<Vec<usize>> {
     let attribution = super::effective_attribution(meeting);
-    let mut order: Vec<usize> = (0..meeting.segments.len())
-        .filter(|&i| include_empty || !meeting.segments[i].text.trim().is_empty())
-        .collect();
+    let mut order: Vec<usize> = (0..meeting.segments.len()).collect();
     order.sort_by(|&a, &b| {
         crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
-    let key_of = |i: usize| {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut current = None;
+    for i in order {
         let seg = &meeting.segments[i];
-        (
+        let turn = (
             seg.speaker.map(|id| effective_speaker(meeting, id)),
-            attribution[i].line_person().cloned(),
             !seg.speech_overlap.is_empty(),
-        )
-    };
-    let mut runs = Vec::new();
-    let mut start = 0;
-    while start < order.len() {
-        let key = key_of(order[start]);
-        let mut end = start + 1;
-        while meeting.import_kind.is_meeting() && end < order.len() && key_of(order[end]) == key {
-            end += 1;
+        );
+        if seg.text.trim().is_empty() && edits.is_none_or(|batch| !batch.contains_key(&seg.id)) {
+            // Restore cannot attach a cleared sentence across another turn,
+            // even if the intervening segment has no visible text.
+            if edits.is_some() && current.is_some_and(|(previous, _)| previous != turn) {
+                current = None;
+            }
+            continue;
         }
-        runs.push(order[start..end].to_vec());
-        start = end;
+        let key = (turn, attribution[i].line_person());
+        if meeting.import_kind.is_meeting()
+            && current == Some(key)
+            && let Some(run) = runs.last_mut()
+        {
+            run.push(i);
+        } else {
+            runs.push(vec![i]);
+        }
+        current = Some(key);
     }
     runs
+}
+
+/// Edited segment IDs whose displayed line would lose all of its words.
+pub(super) fn emptied_line_segments(
+    meeting: &Meeting,
+    edits: &BTreeMap<u32, &str>,
+) -> BTreeSet<u32> {
+    let mut emptied = BTreeSet::new();
+    if edits.values().all(|text| !text.trim().is_empty()) {
+        return emptied;
+    }
+    for run in chronological_line_runs(meeting, Some(edits)) {
+        if run.iter().all(|&i| {
+            let seg = &meeting.segments[i];
+            let text = edits.get(&seg.id).copied().unwrap_or(&seg.text);
+            text.trim().is_empty()
+        }) {
+            emptied.extend(run.into_iter().map(|i| meeting.segments[i].id));
+        }
+    }
+    emptied
 }
 
 /// Plans fingerprints of every edited segment belonging to the displayed
@@ -562,6 +593,11 @@ pub fn replacement_matches(
     matches
 }
 
+/// An edit finds its segment by track, exact times and words.
+pub(super) fn text_position<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
+    (&s.track, s.start.to_bits(), s.end.to_bits(), text)
+}
+
 /// Plans correcting the folded `query` to `with` in `lines`, the displayed
 /// lines of `meeting`. Only a match that is one piece of one segment is
 /// corrected. The others are counted and left alone.
@@ -573,16 +609,17 @@ pub fn plan_text_replacement<'a>(
     whole_words: bool,
 ) -> Result<TextReplacement> {
     let with = validate_replacement(query, with)?;
-    // An edit finds its segment by its track, times and words.
-    fn place<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
-        (&s.track, s.start.to_bits(), s.end.to_bits(), text)
-    }
     let mut planned = Vec::new();
     let mut segments = std::collections::HashMap::new();
     let mut twins = std::collections::HashMap::<_, usize>::new();
     for segment in &meeting.segments {
-        segments.insert(segment.id, segment);
-        *twins.entry(place(segment, &segment.text)).or_default() += 1;
+        segments
+            .entry(segment.id)
+            .and_modify(|s| *s = None)
+            .or_insert(Some(segment));
+        *twins
+            .entry(text_position(segment, &segment.text))
+            .or_default() += 1;
     }
     let mut plan = TextReplacement::default();
     for line in lines {
@@ -595,14 +632,20 @@ pub fn plan_text_replacement<'a>(
             if matches.peek().is_none() {
                 break;
             }
-            let segment = *segments
+            let segment = segments
                 .get(id)
-                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?
+                .ok_or_else(|| {
+                    Error::InvalidInput("duplicate segment ID in transcript; reload".into())
+                })?;
             let text = segment.text.trim();
             if text.is_empty() {
                 continue;
             }
             let end = start + text.len();
+            if line.text.get(start..end) != Some(text) {
+                return Err(Error::InvalidInput("the transcript changed; reload".into()));
+            }
             let (mut edited, mut copied, mut count) = (String::new(), start, 0);
             while let Some(found) = matches.next_if(|found| found.start < end) {
                 // "1" is also found in "½", which holds more than a 1.
@@ -618,7 +661,7 @@ pub fn plan_text_replacement<'a>(
             }
             edited.push_str(&line.text[copied..end]);
             start = end + 1;
-            if count == 0 || twins[&place(segment, &segment.text)] > 1 {
+            if count == 0 || twins[&text_position(segment, &segment.text)] > 1 {
                 continue;
             }
             let Ok(text) = validate_transcript_text(&edited) else {
@@ -632,10 +675,10 @@ pub fn plan_text_replacement<'a>(
     }
     // Nor may an edit make its segment read like another one, edited or not.
     for (segment, text, _) in &planned {
-        *twins.entry(place(segment, text)).or_default() += 1;
+        *twins.entry(text_position(segment, text)).or_default() += 1;
     }
     for (segment, text, count) in &planned {
-        if twins[&place(segment, text)] > 1 {
+        if twins[&text_position(segment, text)] > 1 {
             plan.skipped += count;
             continue;
         }
@@ -799,69 +842,72 @@ fn apply_transcript_text_edits_inner(
     }
     ensure_unique_segment_ids(&meeting, all_segment_ids.iter().copied())?;
 
-    if resolved_plan.is_empty() {
-        return Ok(EditTextOutcome {
-            meeting_id: meeting.id,
-            segments: all_segment_ids,
-            changed: false,
-            followup_warnings: Vec::new(),
-        });
-    }
-
-    // Allow emptying a segment only when its merged displayed line still has at
-    // least one non-empty segment after all restores and edits in this call apply.
-    let new_text_by_idx: BTreeMap<usize, &str> = resolved_plan
+    let new_text: BTreeMap<_, _> = resolved_plan
         .iter()
-        .map(|(idx, text)| (*idx, text.as_str()))
+        .map(|(i, text)| (meeting.segments[*i].id, text.as_str()))
         .collect();
-    if new_text_by_idx.values().any(|text| text.is_empty()) {
-        for run in chronological_line_runs(&meeting, true) {
-            let empties_here = run
-                .iter()
-                .any(|idx| new_text_by_idx.get(idx).is_some_and(|t| t.is_empty()));
-            if !empties_here {
-                continue;
-            }
-            let any_non_empty = run.iter().any(|idx| {
-                let text = new_text_by_idx
-                    .get(idx)
-                    .copied()
-                    .unwrap_or_else(|| meeting.segments[*idx].text.trim());
-                !text.is_empty()
-            });
-            if !any_non_empty {
-                return Err(Error::InvalidInput(
-                    "Transcript text can't be empty.".into(),
-                ));
-            }
-        }
-    }
-
-    // Refuse emptying every remaining non-empty segment in the meeting.
-    let has_non_empty_result = meeting.segments.iter().enumerate().any(|(i, s)| {
-        let text = new_text_by_idx
-            .get(&i)
-            .copied()
-            .unwrap_or_else(|| s.text.trim());
-        !text.is_empty()
-    });
-    if !has_non_empty_result {
+    if !emptied_line_segments(&meeting, &new_text).is_empty() {
         return Err(Error::InvalidInput(
             "Transcript text can't be empty.".into(),
         ));
     }
 
+    // Fingerprints cannot tell two existing copies apart, even if the
+    // requested replacement would give one of them a unique spelling.
+    let sources: HashMap<_, _> = seen_indices
+        .into_iter()
+        .map(|i| {
+            let s = &meeting.segments[i];
+            (text_position(s, &s.text), i)
+        })
+        .collect();
+    // Edits can exchange words at one span, but their final fingerprints
+    // must still distinguish each changed segment from every other one.
+    let destinations: HashMap<_, _> = resolved_plan
+        .iter()
+        .filter(|(i, text)| meeting.segments[*i].text != *text)
+        .map(|(i, text)| (text_position(&meeting.segments[*i], text), *i))
+        .collect();
+    for (i, s) in meeting.segments.iter().enumerate() {
+        if sources
+            .get(&text_position(s, &s.text))
+            .is_some_and(|&other| other != i)
+        {
+            return Err(Error::InvalidInput(
+                "cannot distinguish identical transcript segments at the same timestamps".into(),
+            ));
+        }
+        let text = new_text.get(&s.id).copied().unwrap_or(&s.text);
+        if destinations
+            .get(&text_position(s, text))
+            .is_some_and(|&other| other != i)
+        {
+            return Err(Error::InvalidInput(
+                "the edit would create duplicate transcript segments".into(),
+            ));
+        }
+    }
     // Emptied text also withdraws samples of the meeting's other lines.
-    if new_text_by_idx.values().any(|text| text.is_empty()) {
+    if new_text.values().any(|text| text.is_empty()) {
         super::check_sample_owners(&lib, &meeting)?;
     }
     // Preflight voiceprint ownership for any person with line attributions on
     // the edited segments before writing.
     let mut affected_people = BTreeSet::new();
-    for &(idx, _) in &resolved_plan {
-        let old_fp = segment_fingerprint(&meeting.segments[idx]);
+    for (idx, text) in &resolved_plan {
+        let segment = &meeting.segments[*idx];
+        let old_fp = segment_fingerprint(segment);
         for up in &meeting.utterance_people {
             if old_fp.matches_utterance(up) && up.live_decision.is_none() {
+                // An emptied line has no new key for its samples and Keep
+                // decisions. Don't let another edit take that key before withdrawal.
+                if text.is_empty()
+                    && destinations.contains_key(&text_position(segment, &segment.text))
+                {
+                    return Err(Error::InvalidInput(
+                        "cannot clear a named segment and give its text to another segment with the same timestamps".into(),
+                    ));
+                }
                 affected_people.insert(up.person_id.clone());
             }
         }
@@ -884,17 +930,15 @@ fn apply_transcript_text_edits_inner(
         }
     }
 
-    let mut changed = false;
+    let mut rekeys = HashMap::new();
     let mut line_fp_updates: Vec<(PersonId, SegmentFingerprint, SegmentFingerprint)> = Vec::new();
     let mut rekeyed_utterances: Vec<UtterancePerson> = Vec::new();
-    let mut empty_line_fps: Vec<SegmentFingerprint> = Vec::new();
 
     for &(idx, ref new_text) in &resolved_plan {
         let seg = &mut meeting.segments[idx];
         if seg.text == *new_text {
             continue;
         }
-        changed = true;
         let old_fp = segment_fingerprint(seg);
         match &seg.original_text {
             None => {
@@ -907,39 +951,13 @@ fn apply_transcript_text_edits_inner(
         }
         seg.words = realign_words(&seg.words, seg.start, seg.end, new_text);
         seg.text.clone_from(new_text);
-        let new_fp = segment_fingerprint(seg);
-        if new_text.is_empty() {
-            empty_line_fps.push(old_fp);
-        } else {
-            for up in &mut meeting.utterance_people {
-                if old_fp.matches_utterance(up) {
-                    up.text_sha256.clone_from(&new_fp.text_sha256);
-                    if up.live_decision.is_none() {
-                        line_fp_updates.push((
-                            up.person_id.clone(),
-                            old_fp.clone(),
-                            new_fp.clone(),
-                        ));
-                        // Editing text preserves the name, but cannot renew voice consent.
-                        let has_sample = match preflight_line_fps.get(&up.person_id) {
-                            Some(fps) => fps.contains(&old_fp),
-                            None => line_has_voice_sample(
-                                &lib,
-                                meeting_id,
-                                std::slice::from_ref(&old_fp),
-                                &up.person_id,
-                            )?,
-                        };
-                        if has_sample {
-                            rekeyed_utterances.push(up.clone());
-                        }
-                    }
-                }
-            }
-        }
+        rekeys.insert(
+            old_fp.key(),
+            (!new_text.is_empty()).then(|| segment_fingerprint(seg)),
+        );
     }
 
-    if !changed {
+    if rekeys.is_empty() {
         return Ok(EditTextOutcome {
             meeting_id: meeting.id,
             segments: all_segment_ids,
@@ -948,22 +966,43 @@ fn apply_transcript_text_edits_inner(
         });
     }
 
-    let before_utterance_people = meeting.utterance_people.clone();
-    if !empty_line_fps.is_empty() {
-        meeting
-            .utterance_people
-            .retain(|up| !empty_line_fps.iter().any(|fp| fp.matches_utterance(up)));
-    }
+    // Match each original attribution once, even if its new fingerprint
+    // is another edit's source (A -> B, B -> C).
+    let before_utterance_people = rekeys
+        .values()
+        .any(Option::is_none)
+        .then(|| meeting.utterance_people.clone());
+    meeting.utterance_people.retain_mut(|up| {
+        let Some(rekey) = rekeys.get(&up.fingerprint_key()) else {
+            return true;
+        };
+        let Some(new_fp) = rekey else {
+            return false;
+        };
+        let old_fp = SegmentFingerprint::from(&*up);
+        up.text_sha256.clone_from(&new_fp.text_sha256);
+        if up.live_decision.is_none() {
+            // Editing text preserves the name, but cannot renew voice consent.
+            if preflight_line_fps
+                .get(&up.person_id)
+                .is_some_and(|fps| fps.contains(&old_fp))
+            {
+                rekeyed_utterances.push(up.clone());
+            }
+            line_fp_updates.push((up.person_id.clone(), old_fp, new_fp.clone()));
+        }
+        true
+    });
 
     // Voice samples follow the new words before the meeting is saved. If it
     // isn't, they go back.
     tx.begin_transcript_merge(meeting_id)?;
     let published = (|| {
         rekey_line_samples(tx, &meeting, line_fp_updates)?;
-        if !empty_line_fps.is_empty() {
+        if let Some(before) = &before_utterance_people {
             let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
             let revision = TranscriptRevision::capture(&meeting)?;
-            let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+            let _ = withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
         }
         mark_generated_stale(&mut meeting);
         // A replacement job must not bypass the sample cap on pending merge work.
@@ -1257,6 +1296,20 @@ pub fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineW
     slots
 }
 
+fn check_split_contiguity(meeting: &Meeting, indices: &[usize]) -> Result<()> {
+    if indices.len() > 1
+        && !chronological_line_runs(meeting, None)
+            .iter()
+            .any(|run| run.windows(indices.len()).any(|window| window == indices))
+    {
+        return Err(Error::InvalidInput(
+            "All segments in a split must be consecutive segments of the same transcript line."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Plans a [`SplitSegmentSpec`] for splitting a merged `TranscriptLine`
 /// (`segment_ids`) right before `flat_word_index` in [`line_word_slots`].
 pub fn plan_line_split(
@@ -1270,19 +1323,7 @@ pub fn plan_line_split(
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
     let seg_indices = resolve_segment_indices(meeting, segment_ids)?;
-    if seg_indices.len() > 1 {
-        let line_runs = chronological_line_runs(meeting, false);
-        let contiguous = line_runs.iter().any(|run| {
-            run.windows(seg_indices.len())
-                .any(|window| window == seg_indices.as_slice())
-        });
-        if !contiguous {
-            return Err(Error::InvalidInput(
-                "All segments in a split must be consecutive segments of the same transcript line."
-                    .into(),
-            ));
-        }
-    }
+    check_split_contiguity(meeting, &seg_indices)?;
     let slots = line_word_slots_at(meeting, &seg_indices);
     if slots.len() < 2 {
         return Err(Error::InvalidInput(
@@ -1436,19 +1477,7 @@ pub fn split_transcript_line(
             ));
         }
     }
-    if affected_indices.len() > 1 {
-        let line_runs = chronological_line_runs(&meeting, false);
-        let contiguous_in_line = line_runs.iter().any(|run| {
-            run.windows(affected_indices.len())
-                .any(|window| window == affected_indices.as_slice())
-        });
-        if !contiguous_in_line {
-            return Err(Error::InvalidInput(
-                "All segments in a split must be consecutive segments of the same transcript line."
-                    .into(),
-            ));
-        }
-    }
+    check_split_contiguity(&meeting, &affected_indices)?;
 
     // If moving whole segments (no intra-segment split) to a brand-new speaker,
     // require at least one other segment to remain on the original speaker so we
@@ -1949,7 +1978,7 @@ impl MergeLinesSpec {
         from: &[SegmentFingerprint],
     ) -> Option<bool> {
         let indices = SegmentLookup::for_count(meeting, into.len() + from.len());
-        let runs = chronological_line_runs(meeting, false);
+        let runs = chronological_line_runs(meeting, None);
         let resolve = |fps: &[SegmentFingerprint]| -> Option<usize> {
             let indices = indices.resolve_unique(fps).ok()?;
             runs.iter().position(|run| *run == indices)
@@ -2029,7 +2058,7 @@ pub fn plan_line_merge(
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
     let wanted = resolve_segment_indices(meeting, first_line_segment_ids)?;
-    let runs = chronological_line_runs(meeting, false);
+    let runs = chronological_line_runs(meeting, None);
     let at = runs
         .iter()
         .position(|run| wanted.iter().all(|idx| run.contains(idx)))
@@ -2107,36 +2136,41 @@ fn attached_empty_segments(
         .filter(|&i| {
             let seg = &meeting.segments[i];
             empty(i)
-                && !run.contains(&i)
                 && seg.speech_overlap.is_empty()
                 && seg.speaker.map(|id| effective_speaker(meeting, id)) == shown
         })
         .collect()
 }
 
-/// Whether `meeting` refers to `id` in current or previous generated content
-/// (structured decision/action speaker fields or `{{S#}}` prose placeholders).
-pub(crate) fn speaker_referenced_in_generated(meeting: &Meeting, id: SpeakerId) -> bool {
-    let mut referenced = false;
+fn for_each_generated_speaker(meeting: &Meeting, mut visit: impl FnMut(SpeakerId)) {
     for generated in meeting.generated() {
         generated.for_each_speaker_ref(&mut |_, speaker_ref| {
-            referenced |= speaker_ref == Some(id);
+            if let Some(id) = speaker_ref {
+                visit(id);
+            }
         });
         generated.for_each_text(&mut |_, text| {
             let _ = crate::render::map_placeholders(text, |inner| {
-                if SpeakerId::parse(inner).ok() == Some(id) {
-                    referenced = true;
+                if let Ok(id) = SpeakerId::parse(inner) {
+                    visit(id);
                 }
                 None
             });
         });
     }
+}
+
+/// Whether `meeting` refers to `id` in current or previous generated content
+/// (structured decision/action speaker fields or `{{S#}}` prose placeholders).
+pub(crate) fn speaker_referenced_in_generated(meeting: &Meeting, id: SpeakerId) -> bool {
+    let mut referenced = false;
+    for_each_generated_speaker(meeting, |speaker| referenced |= speaker == id);
     referenced
 }
 
 /// Highest speaker number still referenced anywhere in `meeting` (active speakers,
 /// forget revisions, segments, groups, separations or generated content).
-fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
+pub fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
     let mut max = meeting
         .speakers
         .iter()
@@ -2165,21 +2199,7 @@ fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
         )
         .max()
         .unwrap_or(0);
-    for generated in meeting.generated() {
-        generated.for_each_speaker_ref(&mut |_, speaker_ref| {
-            if let Some(id) = speaker_ref {
-                max = max.max(id.number());
-            }
-        });
-        generated.for_each_text(&mut |_, text| {
-            let _ = crate::render::map_placeholders(text, |inner| {
-                if let Ok(id) = SpeakerId::parse(inner) {
-                    max = max.max(id.number());
-                }
-                None
-            });
-        });
-    }
+    for_each_generated_speaker(meeting, |id| max = max.max(id.number()));
     max
 }
 
@@ -2297,8 +2317,7 @@ fn speaker_refresh_requests(
         let Some(speaker) = meeting.speaker(sp_id) else {
             continue;
         };
-        let shown = effective_speaker(meeting, sp_id);
-        if shown != sp_id && group_of(meeting, sp_id).is_some() {
+        if effective_speaker(meeting, sp_id) != sp_id {
             continue;
         }
         if let Some(capture) = &mut tx.review_edit {
@@ -2310,10 +2329,7 @@ fn speaker_refresh_requests(
         if speakers_to_reembed.contains(&sp_id) {
             let fence = live_identity::forget_fence(tx.library(), pid.as_str())?;
             deferred_reconfirm.insert(sp_id, (pid, fence));
-            if let Some(promo) = meeting
-                .speaker(sp_id)
-                .and_then(|s| s.live_promotion.as_ref())
-            {
+            if let Some(promo) = speaker.live_promotion.as_ref() {
                 reconfirm_live_promotions.insert(sp_id, promo.at);
             }
         } else {
@@ -2628,7 +2644,7 @@ fn merge_lines_locked(
         &meeting,
         first.iter().chain(&second).map(|&i| meeting.segments[i].id),
     )?;
-    let runs = chronological_line_runs(&meeting, false);
+    let runs = chronological_line_runs(&meeting, None);
     let first_at = runs.iter().position(|r| *r == first).ok_or_else(stale)?;
     let second_at = runs.iter().position(|r| *r == second).ok_or_else(stale)?;
     if second_at != first_at + 1 {
@@ -2670,11 +2686,6 @@ fn merge_lines_locked(
     };
     let kept_person = person_of(kept_run);
     let moved_person = person_of(moved_run);
-    if kept_shown == moved_shown && kept_person == moved_person {
-        return Err(Error::InvalidInput(
-            "These lines already share one speaker.".into(),
-        ));
-    }
     let track = meeting.segments[kept_run[0]].track.clone();
     if first
         .iter()
@@ -3024,8 +3035,8 @@ fn merge_lines_locked(
     })
 }
 
-/// Pure segment split at `word_index` (1-based boundary between words).
-pub(crate) fn split_segment_at_word(
+/// Split a non-overlapping segment at `word_index` (1-based boundary between words).
+fn split_segment_at_word(
     seg: &Segment,
     word_index: usize,
     split_at_s: Option<f64>,
@@ -3133,17 +3144,6 @@ pub(crate) fn split_segment_at_word(
         }
     };
 
-    let clip_overlap = |a: f64, b: f64| -> Vec<[f64; 2]> {
-        seg.speech_overlap
-            .iter()
-            .filter_map(|&[s, e]| {
-                let s = s.max(a);
-                let e = e.min(b);
-                (e > s).then_some([s, e])
-            })
-            .collect()
-    };
-
     let left = Segment {
         id: seg.id,
         track: seg.track.clone(),
@@ -3153,7 +3153,7 @@ pub(crate) fn split_segment_at_word(
         text: left_text,
         original_text: left_original,
         words: left_words,
-        speech_overlap: clip_overlap(seg.start, left_end),
+        speech_overlap: Vec::new(),
     };
     let right = Segment {
         id: right_id,
@@ -3164,7 +3164,7 @@ pub(crate) fn split_segment_at_word(
         text: right_text,
         original_text: right_original,
         words: right_words,
-        speech_overlap: clip_overlap(right_start, seg.end),
+        speech_overlap: Vec::new(),
     };
     let split_time = right.start;
     Ok((left, right, split_time))
@@ -3596,8 +3596,6 @@ mod tests {
 
     #[test]
     fn replace_all_corrects_whole_words_once_and_undoes_in_one_step() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let mut m = test_meeting();
         let say = |m: &mut Meeting, ix: usize, speaker: u32, text: &str| {
             let seg = &mut m.segments[ix];
@@ -3625,13 +3623,7 @@ mod tests {
         );
         say(&mut m, 1, 1, "Lima e Zé saíram, Jose.");
         say(&mut m, 2, 2, "Nada aqui.");
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
         let before = lib.load_meeting(&m.id).unwrap();
 
         let split = plan_meeting_replacement(&before, "jose lima", "Zé Lima", true).unwrap();
@@ -3723,18 +3715,7 @@ mod tests {
         let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
         m.speakers[0].person_id = Some(ana.id.clone());
         m.speakers[0].assignment = Assignment::Confirmed;
-        m.recording = Some(schema::Recording {
-            state: RecordingState::Available,
-            handling: schema::Handling::Copy,
-            path: "audio.wav".into(),
-            original_path: None,
-            sha256: "aa".repeat(32),
-            bytes: 100,
-            source_sha256: None,
-            sources: Vec::new(),
-            retention_override: None,
-            delete_after: None,
-        });
+        m.recording = Some(available_recording());
 
         let mut prints = schema::Voiceprints::empty(ana.id.clone());
         // Contaminated sample covering the merged segment [1.0..9.0]
@@ -3856,8 +3837,6 @@ mod tests {
 
     #[test]
     fn split_multi_segment_line_between_segments_moves_tail_cleanly() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let mut m = test_meeting();
         // Make segments 0 and 1 adjacent on S1 so merge_lines merges them into one line.
         m.segments[0].text = "First part.".into();
@@ -3869,13 +3848,7 @@ mod tests {
         m.segments[1].words = make_words(&[("Second", 2.5, 4.0), ("part.", 4.0, 6.0)]);
         m.speakers[0].clean_speech = vec![[1.0, 2.0], [2.5, 6.0]];
 
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         // Split right before "Second" (flat word index 2 -> segment 1 word 0) into existing S2!
         let spec = plan_line_split(
@@ -3940,8 +3913,6 @@ mod tests {
 
     #[test]
     fn split_refuses_overlapping_speech_and_non_contiguous_segments() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let mut m = test_meeting();
         m.segments[0].speaker = None;
         m.segments[0].speech_overlap = vec![[2.0, 5.0]];
@@ -3956,13 +3927,7 @@ mod tests {
             "Mais tarde pela primeira voz.",
         ));
 
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
         let err = super::super::with_index(&lib, |tx, idx| {
@@ -3991,16 +3956,8 @@ mod tests {
 
     #[test]
     fn edit_and_split_refuse_stale_fingerprint_and_stale_fence() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let m = test_meeting();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         let mut stale_fp = segment_fingerprint(&m.segments[0]);
         stale_fp.text_sha256 = "00".repeat(32);
@@ -4063,16 +4020,8 @@ mod tests {
 
     #[test]
     fn undo_split_succeeds_after_background_centroid_worker_populates_centroids() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let m = test_meeting();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
         let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
@@ -4108,18 +4057,9 @@ mod tests {
     #[test]
     fn undo_split_succeeds_after_background_reidentify_auto_names_new_speaker_and_withdraws_auto_sample()
      {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let m = test_meeting();
         let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
-        lib.write(|tx| {
-            tx.save_person(&bruno)?;
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[&bruno]);
 
         let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
         let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
@@ -4273,20 +4213,12 @@ mod tests {
 
     #[test]
     fn deleting_sentence_from_merged_line_succeeds_and_restores_completely() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
         let mut m = test_meeting();
         m.segments[0].text = "Thank you for watching.".into();
         m.segments[0].words.clear();
         m.segments[1].text = "Let's start.".into();
         m.segments[1].words.clear();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         let edits = plan_line_text_edits(&m, &[0, 1], "Let's start.").unwrap();
         assert_eq!(edits.len(), 1);
@@ -4359,17 +4291,27 @@ mod tests {
     }
 
     #[test]
-    fn mixed_restore_and_edit_is_atomic_when_edit_fingerprint_is_stale() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
-        let m = test_meeting();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
+    fn restore_refuses_a_whitespace_only_transcript() {
+        let mut m = test_meeting();
+        m.segments.truncate(1);
+        // A restore uses the stored words verbatim, bypassing edit normalization.
+        m.segments[0].original_text = Some("   ".into());
+        let (_tmp, lib) = merge_library(&m, &[]);
+        let fp = segment_fingerprint(&m.segments[0]);
+        let error = super::super::with_index(&lib, |tx, idx| {
+            restore_transcript_text(tx, idx, &m.id, &[fp], None, None)
         })
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput(msg) if msg == "Transcript text can't be empty.")
+        );
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+    }
+
+    #[test]
+    fn mixed_restore_and_edit_is_atomic_when_edit_fingerprint_is_stale() {
+        let m = test_meeting();
+        let (_tmp, lib) = merge_library(&m, &[]);
 
         let orig0 = m.segments[0].text.clone();
         let orig1 = m.segments[1].text.clone();
@@ -4451,37 +4393,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn undo_split_into_speaker_without_centroid_clears_worker_centroid_and_requeues_reembed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
-        let mut m = test_meeting();
-        // Existing same-track speaker S2 starts with centroid = None (e.g. previous split pending).
-        m.speakers[1].centroid = None;
-        m.speakers[1].clean_speech = vec![[15.0, 18.0]];
-        m.recording = Some(schema::Recording {
-            state: RecordingState::Available,
-            handling: schema::Handling::Copy,
-            path: "audio.wav".into(),
-            original_path: None,
-            sha256: "aa".repeat(32),
-            bytes: 100,
-            source_sha256: None,
-            sources: Vec::new(),
-            retention_override: None,
-            delete_after: None,
-        });
-        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
-        lib.write(|tx| {
-            tx.save_person(&bruno)?;
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
-
-        let spec = SplitSegmentSpec {
+    fn split_first_segment_into_s2(m: &Meeting) -> SplitSegmentSpec {
+        SplitSegmentSpec {
             split_segment: Some(SegmentSplitPoint {
                 fingerprint: segment_fingerprint(&m.segments[0]),
                 word_index: 2,
@@ -4489,8 +4402,21 @@ mod tests {
             }),
             trailing_fingerprints: Vec::new(),
             target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
-            fence: Some(SpeakerFence::of(&m)),
-        };
+            fence: Some(SpeakerFence::of(m)),
+        }
+    }
+
+    #[test]
+    fn undo_split_into_speaker_without_centroid_clears_worker_centroid_and_requeues_reembed() {
+        let mut m = test_meeting();
+        // Existing same-track speaker S2 starts with centroid = None (e.g. previous split pending).
+        m.speakers[1].centroid = None;
+        m.speakers[1].clean_speech = vec![[15.0, 18.0]];
+        m.recording = Some(available_recording());
+        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        let (_tmp, lib) = merge_library(&m, &[&bruno]);
+
+        let spec = split_first_segment_into_s2(&m);
 
         let (_, Some(mut edit)) = super::super::with_index(&lib, |tx, idx| {
             super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
@@ -4614,8 +4540,8 @@ mod tests {
 
     #[test]
     fn deleting_sentence_from_attributed_merged_line_keeps_edited_badge_and_restores() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = crate::Library::open(tmp.path()).unwrap();
+        use crate::ops::{record_review_edit, set_utterance_people, with_index};
+        let model = "nemo-titanet-large";
         let mut m = test_meeting();
         let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
         m.segments[0].text = "Thank you for watching.".into();
@@ -4624,34 +4550,21 @@ mod tests {
         m.segments[1].words.clear();
         let fp0 = segment_fingerprint(&m.segments[0]);
         let fp1 = segment_fingerprint(&m.segments[1]);
-        lib.write(|tx| {
-            tx.save_person(&ana)?;
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::rebuild(tx)?;
-            Ok(())
+        let (_tmp, lib) = merge_library(&m, &[&ana]);
+        let attributed = with_index(&lib, |tx, idx| {
+            set_utterance_people(tx, idx, &m.id, &[fp0, fp1], Some(ana.id.as_str()), model)
         })
         .unwrap();
-        super::super::with_index(&lib, |tx, idx| {
-            super::super::set_utterance_people(
-                tx,
-                idx,
-                &m.id,
-                &[fp0, fp1],
-                Some(ana.id.as_str()),
-                "nemo-titanet-large",
-            )
-        })
-        .unwrap();
-
-        let attributed = lib.load_meeting(&m.id).unwrap();
         let edits = plan_line_text_edits(&attributed, &[0, 1], "Let's start.").unwrap();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].text, "");
-        super::super::with_index(&lib, |tx, idx| {
-            edit_transcript_text(tx, idx, &m.id, &edits, None, Some("nemo-titanet-large"))
+        let (_, deletion) = with_index(&lib, |tx, idx| {
+            record_review_edit(tx, idx, model, |tx, idx| {
+                edit_transcript_text(tx, idx, &m.id, &edits, None, Some(model))
+            })
         })
         .unwrap();
+        let mut deletion = deletion.unwrap();
 
         let after = lib.load_meeting(&m.id).unwrap();
         // Voice evidence on the emptied segment was dropped, leaving only segment 1 attributed.
@@ -4669,20 +4582,31 @@ mod tests {
 
         let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
-        super::super::with_index(&lib, |tx, idx| {
-            restore_transcript_text(
-                tx,
-                idx,
-                &m.id,
-                &restore_fps,
-                None,
-                Some("nemo-titanet-large"),
-            )
+        let (_, restore) = with_index(&lib, |tx, idx| {
+            record_review_edit(tx, idx, model, |tx, idx| {
+                restore_transcript_text(tx, idx, &m.id, &restore_fps, None, Some(model))
+            })
         })
         .unwrap();
+        let mut restore = restore.unwrap();
         let restored = lib.load_meeting(&m.id).unwrap();
         assert_eq!(restored.segments[0].text, "Thank you for watching.");
         assert_eq!(restored.segments[0].original_text, None);
+
+        restore.replay(&lib, false).unwrap();
+        let cleared = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(cleared.segments, after.segments);
+        assert_eq!(cleared.utterance_people, after.utterance_people);
+        deletion.replay(&lib, false).unwrap();
+        assert_eq!(
+            lib.load_meeting(&m.id).unwrap().utterance_people,
+            attributed.utterance_people
+        );
+        deletion.replay(&lib, true).unwrap();
+        restore.replay(&lib, true).unwrap();
+        let redone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(redone.segments, restored.segments);
+        assert_eq!(redone.utterance_people, restored.utterance_people);
     }
 
     #[test]
@@ -4720,16 +4644,7 @@ mod tests {
         .unwrap();
 
         // Part 1: Split into confirmed Bruno; worker adds ranged sample AND evicts old centroid sample.
-        let spec = SplitSegmentSpec {
-            split_segment: Some(SegmentSplitPoint {
-                fingerprint: segment_fingerprint(&m.segments[0]),
-                word_index: 2,
-                split_at_s: None,
-            }),
-            trailing_fingerprints: Vec::new(),
-            target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
-            fence: Some(SpeakerFence::of(&m)),
-        };
+        let spec = split_first_segment_into_s2(&m);
         let (_, Some(mut split_edit)) = super::super::with_index(&lib, |tx, idx| {
             super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
                 split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
@@ -5032,7 +4947,7 @@ mod tests {
             s1.clean_speech,
             vec![[1.0, 9.0], [12.0, 14.0], [15.0, 18.0]]
         );
-        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        assert_eq!(chronological_line_runs(&merged, None).len(), 1);
         // The core op never queues search vectors; its caller does.
         let queue = crate::queue::Queue::open(lib.root()).unwrap();
         assert!(queue.list(crate::queue::VECTORS_KIND).unwrap().is_empty());
@@ -5270,7 +5185,7 @@ mod tests {
         let (_, mut edit) = recorded_merge(&lib, &m.id, &spec);
         let merged = lib.load_meeting(&m.id).unwrap();
         assert!(merged.utterance_people.is_empty());
-        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        assert_eq!(chronological_line_runs(&merged, None).len(), 1);
         edit.replay(&lib, false).unwrap();
         assert_eq!(
             evidence(&lib.load_meeting(&m.id).unwrap()),
@@ -5289,7 +5204,7 @@ mod tests {
                 .iter()
                 .all(|up| up.person_id == bob.id)
         );
-        let runs = chronological_line_runs(&merged, false);
+        let runs = chronological_line_runs(&merged, None);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 3);
         edit.replay(&lib, false).unwrap();
@@ -5493,13 +5408,8 @@ mod tests {
         // 3. Merge the halves back under the first speaker.
         let merge_spec = plan_line_merge(&split_meeting, &[0], MergeKeep::First).unwrap();
         assert_eq!(merge_spec.second.len(), 1);
-        let (merged, edit) = super::super::with_index(&lib, |tx, idx| {
-            super::super::record_review_edit(tx, idx, model, |tx, idx| {
-                merge_transcript_lines(tx, idx, &m.id, &merge_spec, model, &Default::default())
-            })
-        })
-        .unwrap();
-        edits.push(edit.expect("merge receipt"));
+        let (merged, edit) = recorded_merge(&lib, &m.id, &merge_spec);
+        edits.push(edit);
         assert!(merged.speaker_removed);
         assert_eq!(merged.previous_speaker, split.new_speaker);
         let merged_meeting = lib.load_meeting(&m.id).unwrap();
@@ -5803,7 +5713,7 @@ mod tests {
         assert!(!outcome.speaker_removed);
         let after = lib.load_meeting(&m.id).unwrap();
         assert_eq!(after.utterance_people.len(), 2);
-        assert_eq!(chronological_line_runs(&after, false).len(), 1);
+        assert_eq!(chronological_line_runs(&after, None).len(), 1);
 
         // Equal `start` tie-breaker uses chronological_line_runs order regardless of argument order.
         let mut tied = test_meeting();

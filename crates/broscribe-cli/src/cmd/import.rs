@@ -145,6 +145,10 @@ fn participants_from_args(
                 if known.name.is_none() {
                     known.name = participant.name;
                 }
+                if known.person_id.is_none() && !known.is_self {
+                    known.person_id = participant.person_id;
+                    known.is_self = participant.is_self;
+                }
             }
             None => out.push(participant),
         }
@@ -349,11 +353,7 @@ fn import_manifest_input(args: &ImportArgs) -> Result<Option<manifest::Manifest>
 }
 
 fn manifest_has_audio(entry: &manifest::ManifestMeeting, file_ok: impl Fn(&Path) -> bool) -> bool {
-    if entry.sources.is_empty() {
-        file_ok(&entry.audio_path)
-    } else {
-        file_ok(&entry.audio_path) && entry.sources.iter().all(|s| file_ok(&s.path))
-    }
+    file_ok(&entry.audio_path) && entry.sources.iter().all(|s| file_ok(&s.path))
 }
 
 fn utf8_recording_paths(recordings: &[PathBuf]) -> Result<Vec<String>> {
@@ -994,6 +994,28 @@ mod tests {
                 (Some("Bo Test"), Some("bo@example.com")),
             ]
         );
+    }
+
+    #[test]
+    fn a_duplicate_with_an_address_links_an_unknown_alias_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let id = broscribe_core::PersonId::parse("p-000001").unwrap();
+        let mut person = broscribe_core::schema::Person::new(id.clone(), "Sam Test");
+        person.emails.push("a@example.com".into());
+        for is_self in [false, true] {
+            person.is_self = is_self;
+            ops::with_index(&lib, |tx, _| tx.save_person(&person)).unwrap();
+            let mut args = ["Alias", "Alias <a@example.com>"].map(String::from);
+            for _ in 0..2 {
+                let rows =
+                    participants_from_args(Some(&lib), &Config::default(), &args, None).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].person_id.as_ref(), Some(&id));
+                assert_eq!(rows[0].is_self, is_self);
+                args.reverse();
+            }
+        }
     }
 
     #[test]

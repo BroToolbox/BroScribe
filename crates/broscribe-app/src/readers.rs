@@ -4,10 +4,9 @@
 //! background executor: making the platform reader (on the first start), a
 //! start's rule lookup, permission check, `reader.attach` and
 //! `AXManualAccessibility` acquisition, a stopped reader's release of that
-//! switch, snapshots (blocking tree reads) and event transport. Every
-//! completed snapshot is sent, deduplicated events or not: its call
-//! observation is the heartbeat the daemon's automatic stop needs (plan H),
-//! at least every 2 s while a reader runs.
+//! switch, snapshots (blocking tree reads) and event transport. Unchanged
+//! reads coalesce until the automatic-stop heartbeat is due. Delivery is
+//! best effort: a full outgoing channel drops the batch.
 //!
 //! Incarnations are daemon-issued: before a reader starts (first start,
 //! after this host stopped it on a lag, a reconnect or a failed snapshot)
@@ -604,7 +603,6 @@ struct Prepared {
     reader: Arc<StagedReader>,
     generation: u64,
     acquired: Vec<Acquired>,
-    visual_fallback_enabled: bool,
 }
 
 /// The `reader.attach` a start makes.
@@ -635,7 +633,6 @@ async fn prepare(
     attach: AttachRequest,
     app: String,
     pid: u32,
-    data_dir: PathBuf,
 ) -> std::result::Result<Prepared, NotPrepared> {
     use NotPrepared::Refused;
     let reader = Arc::clone(LazyLock::force(&native));
@@ -676,12 +673,10 @@ async fn prepare(
     {
         acquired.push(claim);
     }
-    let visual_fallback_enabled = visual_fallback_enabled(&data_dir);
     Ok(Prepared {
         reader,
         generation,
         acquired,
-        visual_fallback_enabled,
     })
 }
 
@@ -703,8 +698,7 @@ pub struct AppReaders {
     link: Arc<dyn ReaderLink>,
     outgoing: mpsc::Sender<ReaderBatch>,
     data_dir: PathBuf,
-    /// Active library root (honors `--library` override); `None` falls back to
-    /// `config.toml` / platform default in unit tests.
+    /// Active library root (including any `--library` override), absent in some tests.
     library_root: Option<PathBuf>,
     /// Most recent library root reported by the connected daemon (`Event::State`),
     /// cleared on disconnect so self-alias loading only trusts a verified match.
@@ -933,7 +927,6 @@ impl AppReaders {
                     },
                     app_id.clone(),
                     *pid,
-                    self.data_dir.clone(),
                 ));
                 cx.spawn(async move |this, cx| {
                     let prepared = preparing.await;
@@ -1003,15 +996,15 @@ impl AppReaders {
         cx: &mut Context<Self>,
     ) {
         let session_id = start.session_id.clone();
-        let wanted = self
+        let Some(held) = self
             .incarnations
-            .get(&session_id)
-            .is_some_and(|held| held.issued.is_none() && held.told == start.reader_generation);
-        if !wanted {
+            .get_mut(&session_id)
+            .filter(|held| held.issued.is_none() && held.told == start.reader_generation)
+        else {
             // Its claim goes back with it: the switch stays on while a newer
             // start or a running reader still claims it.
             return;
-        }
+        };
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(not) => {
@@ -1034,9 +1027,6 @@ impl AppReaders {
                 .with_visual_reader(Arc::clone(&self.visual)),
             reader: prepared.reader.clone(),
         });
-        hosted
-            .host
-            .set_visual_fallback_enabled(prepared.visual_fallback_enabled);
         // This session's earlier run stopped when this incarnation was
         // announced: the host has nothing of it to release here.
         let (started, claims) = hosted
@@ -1044,9 +1034,7 @@ impl AppReaders {
             .start(&mut hosted.host, start, prepared.acquired);
         // Held for as long as this incarnation is: a failed start below
         // gives it back once its reader stopped.
-        if let Some(held) = self.incarnations.get_mut(&session_id) {
-            held._claims = claims;
-        }
+        held._claims = claims;
         match started {
             Ok(true) => {}
             Ok(false) => {
@@ -1063,9 +1051,7 @@ impl AppReaders {
                 return;
             }
         }
-        if let Some(held) = self.incarnations.get_mut(&session_id) {
-            held.issued = Some(generation);
-        }
+        held.issued = Some(generation);
         let (anchor, elapsed_s) = announced;
         self.clocks.insert(
             session_id.clone(),
@@ -1087,18 +1073,12 @@ impl AppReaders {
         auth_gen: u64,
         cx: &mut Context<Self>,
     ) {
-        let data_dir = self.data_dir.clone();
         let library_root = self.library_root.clone();
         let reported_library = self.reported_library.clone();
-        let reported_for_bg = reported_library.clone();
         let admission = self.admission.clone();
         let load = cx.background_executor().spawn(async move {
             let _admission = admission;
-            load_self_aliases(
-                &data_dir,
-                library_root.as_deref(),
-                reported_for_bg.as_deref(),
-            )
+            load_self_aliases(library_root.as_deref(), reported_library.as_deref())
         });
         cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -1110,7 +1090,6 @@ impl AppReaders {
                     .get(&session_id)
                     .is_none_or(|held| held.issued != Some(generation))
                     || this.authority_generation != auth_gen
-                    || this.reported_library != reported_library
                 {
                     return;
                 }
@@ -1308,40 +1287,17 @@ impl Drop for AppReaders {
         self.manual.close();
     }
 }
-/// Loads library-specific self aliases bound to the verified recording library.
-///
-/// When an open library (`library_override`) is bound (production `AppReaders::attach`),
-/// aliases are loaded ONLY if the daemon has reported a library that canonically
-/// matches `library_override`. On mismatch or unresolved authority, this returns
-/// `Ok(Vec::new())` so built-in self labels remain active without leaking another
-/// library's self identity into the recording.
+/// Keep only built-in self labels until the open library and the daemon's
+/// recording library are both known and verified to match.
 fn load_self_aliases(
-    data_dir: &std::path::Path,
-    library_override: Option<&std::path::Path>,
+    library_root: Option<&std::path::Path>,
     reported_library: Option<&std::path::Path>,
 ) -> Result<Vec<String>> {
-    let root = match library_override {
-        Some(open) => {
-            let Some(reported) = reported_library else {
-                return Ok(Vec::new());
-            };
-            let Some(verified) = crate::state::verify_library_paths(open, reported) else {
-                return Ok(Vec::new());
-            };
-            verified
-        }
-        None => {
-            let config = Config::load(data_dir)?;
-            let paths = broscribe_platform::resolve_paths(NativePlatform::paths().as_ref())?;
-            let configured = paths.library(None, config.library.as_deref());
-            match reported_library {
-                Some(reported) => match crate::state::verify_library_paths(&configured, reported) {
-                    Some(verified) => verified,
-                    None => return Ok(Vec::new()),
-                },
-                None => configured,
-            }
-        }
+    let (Some(open), Some(reported)) = (library_root, reported_library) else {
+        return Ok(Vec::new());
+    };
+    let Some(root) = crate::state::verify_library_paths(open, reported) else {
+        return Ok(Vec::new());
     };
     let library = Library::open_existing(root)?;
     Ok(library
@@ -1401,14 +1357,10 @@ mod tests {
     fn link() -> Arc<dyn ReaderLink> {
         Arc::new(FakeLink::default())
     }
-    /// A data directory with a synthetic library, so self aliases never read
-    /// the owner's.
+    /// An isolated data directory for the per-poll configuration read.
     fn synthetic_data() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path().join("library")).unwrap();
-        let mut config = Config::default();
-        config.library = Some(library.root().to_owned());
-        config.save(dir.path()).unwrap();
+        Config::default().save(dir.path()).unwrap();
         dir
     }
     fn made(reader: Arc<dyn AppUiReader>) -> ReaderFactory {
@@ -1429,12 +1381,13 @@ mod tests {
         }
     }
 
-    /// Counts what a reader start or stop may do only off GPUI's loop.
+    /// Counts reader operations that must run off GPUI's loop.
     #[derive(Default)]
     struct Counting {
         inner: broscribe_platform::fakes::FakeAppUiReader,
         trust_checks: std::sync::atomic::AtomicUsize,
         manual_reads: std::sync::atomic::AtomicUsize,
+        snapshots: std::sync::atomic::AtomicUsize,
     }
     impl AppUiReader for Counting {
         fn is_trusted(&self) -> bool {
@@ -1445,6 +1398,7 @@ mod tests {
             self.inner.request_trust()
         }
         fn snapshot(&self, pid: u32, limits: AxLimits) -> Result<AxTree> {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
             self.inner.snapshot(pid, limits)
         }
         fn observe(
@@ -1665,13 +1619,8 @@ mod tests {
             // Generation 1: its preparation attaches (the daemon issues 2)
             // and turns the switch on; its result waits for GPUI's loop.
             let held = if replacement_first {
-                let (native, link, data_dir) = readers.read_with(cx, |r, _| {
-                    (
-                        Arc::clone(&r.native),
-                        Arc::clone(&r.link),
-                        r.data_dir.clone(),
-                    )
-                });
+                let (native, link) =
+                    readers.read_with(cx, |r, _| (Arc::clone(&r.native), Arc::clone(&r.link)));
                 Some(cx.executor().spawn(prepare(
                     native,
                     link,
@@ -1682,7 +1631,6 @@ mod tests {
                     },
                     "teams".into(),
                     4242,
-                    data_dir,
                 )))
             } else {
                 readers.update(cx, |r, cx| {
@@ -1972,13 +1920,7 @@ mod tests {
                 cx,
             )
         });
-        let start = |generation| Event::StartReader {
-            session_id: "synthetic-session".into(),
-            app_id: "teams".into(),
-            pid: 4242,
-            elapsed_s: 1.0,
-            reader_generation: generation,
-        };
+        let start = |generation| start_reader("teams", generation);
         let handle = |event: &Event, cx: &mut gpui::TestAppContext| {
             readers.update(cx, |r, cx| r.handle_event(event, cx).unwrap());
             cx.run_until_parked();
@@ -2313,9 +2255,6 @@ mod tests {
     fn each_alias_load_uses_current_me_name_and_aliases_for_caption_identity() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path().join("library")).unwrap();
-        let mut config = Config::default();
-        config.library = Some(library.root().to_owned());
-        config.save(dir.path()).unwrap();
         let mut me = Person::new(PersonId::parse("p-111111").unwrap(), "Synthetic Owner");
         me.is_self = true;
         me.aliases = vec!["Synthetic Alias".into()];
@@ -2327,13 +2266,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            load_self_aliases(dir.path(), None, None).unwrap(),
+            load_self_aliases(Some(library.root()), Some(library.root())).unwrap(),
             vec!["Synthetic Owner", "Synthetic Alias"]
         );
         me.name = "Updated Owner".into();
         me.aliases = vec!["Updated Alias".into()];
         library.write(|tx| tx.save_person(&me)).unwrap();
-        let aliases = load_self_aliases(dir.path(), None, None).unwrap();
+        let aliases = load_self_aliases(Some(library.root()), Some(library.root())).unwrap();
         assert_eq!(aliases, vec!["Updated Owner", "Updated Alias"]);
 
         // An explicit `--library` override loads its self aliases only when the
@@ -2347,25 +2286,27 @@ mod tests {
             .write(|tx| tx.save_person(&override_me))
             .unwrap();
         assert_eq!(
-            load_self_aliases(
-                dir.path(),
-                Some(override_lib.root()),
-                Some(override_lib.root())
-            )
-            .unwrap(),
+            load_self_aliases(Some(override_lib.root()), Some(override_lib.root())).unwrap(),
             vec!["Override Owner", "Override Alias"]
         );
         assert!(
-            load_self_aliases(dir.path(), Some(override_lib.root()), Some(library.root()))
+            load_self_aliases(Some(override_lib.root()), Some(library.root()))
                 .unwrap()
                 .is_empty(),
             "mismatched daemon library must omit app library self aliases"
         );
         assert!(
-            load_self_aliases(dir.path(), Some(override_lib.root()), None)
+            load_self_aliases(Some(override_lib.root()), None)
                 .unwrap()
                 .is_empty(),
             "unresolved daemon library must omit app library self aliases"
+        );
+
+        assert!(
+            load_self_aliases(None, Some(override_lib.root()))
+                .unwrap()
+                .is_empty(),
+            "a daemon library alone cannot authorize self aliases"
         );
 
         let tree = teams_caption("Updated Alias");
@@ -2438,21 +2379,13 @@ mod tests {
             .unwrap();
             Event::State(Box::new(st))
         };
-        let start_session = |session: &str, generation: u64| Event::StartReader {
-            session_id: session.into(),
-            app_id: "teams".into(),
-            pid: 4242,
-            elapsed_s: 1.0,
-            reader_generation: generation,
-        };
-
         // 1) Daemon records into library A while app opened `--library B`:
         //    Bob Override (B's self) must NOT be classified as `is_self`,
         //    while built-in "You" still classifies as `is_self`.
         reader.set_tree(4242, teams_caption("Bob Override"));
         host.update(cx, |this, cx| {
             this.handle_event(&state_for(&lib_a, "s1"), cx).unwrap();
-            this.handle_event(&start_session("s1", 1), cx).unwrap();
+            this.handle_event(&announce("s1", 1), cx).unwrap();
         });
         cx.run_until_parked();
         clock.advance(Duration::from_secs(2));
@@ -2484,7 +2417,7 @@ mod tests {
         reader.set_tree(4242, teams_caption("Bob Override"));
         host.update(cx, |this, cx| {
             this.handle_event(&state_for(&lib_b, "s2"), cx).unwrap();
-            this.handle_event(&start_session("s2", 1), cx).unwrap();
+            this.handle_event(&announce("s2", 1), cx).unwrap();
         });
         cx.run_until_parked();
         clock.advance(Duration::from_secs(2));
@@ -2637,62 +2570,17 @@ mod tests {
         assert_eq!(observed, [16.0]);
     }
 
-    /// Counts snapshots and takes its time, like a large AT-SPI tree.
-    struct SlowReader {
-        inner: broscribe_platform::fakes::FakeAppUiReader,
-        snapshots: std::sync::atomic::AtomicUsize,
-    }
-    impl AppUiReader for SlowReader {
-        fn is_trusted(&self) -> bool {
-            self.inner.is_trusted()
-        }
-        fn request_trust(&self) -> bool {
-            self.inner.request_trust()
-        }
-        fn snapshot(
-            &self,
-            pid: u32,
-            limits: broscribe_platform::AxLimits,
-        ) -> broscribe_platform::Result<AxTree> {
-            std::thread::sleep(Duration::from_millis(200));
-            self.snapshots
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.snapshot(pid, limits)
-        }
-        fn observe(
-            &self,
-            pid: u32,
-            changes: &[broscribe_platform::AxChange],
-            callback: broscribe_platform::AxChangeCallback,
-        ) -> broscribe_platform::Result<Box<dyn broscribe_platform::AxObservation>> {
-            self.inner.observe(pid, changes, callback)
-        }
-        fn manual_accessibility(&self, pid: u32) -> broscribe_platform::Result<Option<bool>> {
-            self.inner.manual_accessibility(pid)
-        }
-        fn set_manual_accessibility(
-            &self,
-            pid: u32,
-            enabled: bool,
-        ) -> broscribe_platform::Result<()> {
-            self.inner.set_manual_accessibility(pid, enabled)
-        }
-    }
-
-    #[gpui::test]
-    async fn tick_never_snapshots_on_the_foreground(cx: &mut gpui::TestAppContext) {
-        let inner = broscribe_platform::fakes::FakeAppUiReader::default();
-        inner.set_tree(
+    fn polling_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (tempfile::TempDir, Arc<Counting>, Entity<AppReaders>) {
+        let reader = Arc::new(Counting::default());
+        reader.inner.set_tree(
             4242,
             AxTree {
                 root: AxNode::new("AXApplication"),
                 incomplete: Default::default(),
             },
         );
-        let reader = Arc::new(SlowReader {
-            inner,
-            snapshots: Default::default(),
-        });
         let data = synthetic_data();
         let readers = cx.update(|cx| {
             AppReaders::with_reader(
@@ -2703,25 +2591,18 @@ mod tests {
                 cx,
             )
         });
+        (data, reader, readers)
+    }
+
+    #[gpui::test]
+    async fn tick_never_snapshots_on_the_foreground(cx: &mut gpui::TestAppContext) {
+        let (_data, reader, readers) = polling_fixture(cx);
         readers.update(cx, |readers, cx| {
-            readers
-                .handle_event(
-                    &Event::StartReader {
-                        session_id: "synthetic-session".into(),
-                        app_id: "teams".into(),
-                        pid: 4242,
-                        elapsed_s: 1.0,
-                        reader_generation: 1,
-                    },
-                    cx,
-                )
-                .unwrap();
+            readers.handle_event(&start_reader("teams", 1), cx).unwrap();
         });
         cx.run_until_parked();
-        let count = || reader.snapshots.load(std::sync::atomic::Ordering::SeqCst);
-        let started = Instant::now();
+        let count = || reader.snapshots.load(Ordering::SeqCst);
         readers.update(cx, |readers, cx| readers.tick(cx));
-        assert!(started.elapsed() < Duration::from_millis(150));
         assert_eq!(count(), 0, "tick read the tree on GPUI's loop");
         // The snapshot runs on the background executor and is applied later.
         readers.update(cx, |readers, cx| readers.tick(cx));
@@ -2731,40 +2612,11 @@ mod tests {
 
     #[gpui::test]
     async fn polls_only_while_a_reader_session_exists(cx: &mut gpui::TestAppContext) {
-        let inner = broscribe_platform::fakes::FakeAppUiReader::default();
-        inner.set_tree(
-            4242,
-            AxTree {
-                root: AxNode::new("AXApplication"),
-                incomplete: Default::default(),
-            },
-        );
-        let reader = Arc::new(SlowReader {
-            inner,
-            snapshots: Default::default(),
-        });
-        let data = synthetic_data();
-        let readers = cx.update(|cx| {
-            AppReaders::with_reader(
-                reader.clone(),
-                link(),
-                data.path().into(),
-                crate::test_support::admission(data.path()),
-                cx,
-            )
-        });
+        let (_data, reader, readers) = polling_fixture(cx);
         let polling =
             |cx: &mut gpui::TestAppContext| readers.read_with(cx, |r, _| r.poll.is_some());
-        let start = Event::StartReader {
-            session_id: "synthetic-session".into(),
-            app_id: "teams".into(),
-            pid: 4242,
-            elapsed_s: 1.0,
-            reader_generation: 1,
-        };
-        let stop = Event::StopReader {
-            session_id: "synthetic-session".into(),
-        };
+        let start = start_reader("teams", 1);
+        let stop = stop_reader();
         let handle = |event: &Event, cx: &mut gpui::TestAppContext| {
             readers.update(cx, |r, cx| r.handle_event(event, cx).unwrap());
             cx.run_until_parked();
@@ -2773,19 +2625,13 @@ mod tests {
         assert!(!polling(cx));
         cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
-        assert_eq!(
-            reader.snapshots.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(reader.snapshots.load(Ordering::SeqCst), 0);
 
         handle(&start, cx);
         assert!(polling(cx));
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(
-            reader.snapshots.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(reader.snapshots.load(Ordering::SeqCst), 1);
 
         handle(&stop, cx);
         assert!(!polling(cx));

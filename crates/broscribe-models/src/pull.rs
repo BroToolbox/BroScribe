@@ -830,14 +830,12 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESUME_RETRIES: usize = 3;
 const RESUME_BASE_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Whether `url` points to a binary or already-compressed file where sending
+/// Whether the file is binary or already compressed, so sending
 /// `Accept-Encoding: identity` avoids useless server compression, preserves
 /// `Content-Length` oversize pre-checks, and matches raw byte offsets.
-fn prefers_identity_encoding(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+fn prefers_identity_encoding(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
     [
-        ".tar.bz2",
         ".bz2",
         ".gz",
         ".tgz",
@@ -1012,7 +1010,7 @@ fn download(
             if let Some(tag) = etag.as_deref() {
                 request = request.header("If-Range", tag);
             }
-        } else if prefers_identity_encoding(url) {
+        } else if prefers_identity_encoding(source.pin.file_name()) {
             request = request.header("Accept-Encoding", "identity");
         } else {
             request = request.header("Accept-Encoding", "gzip");

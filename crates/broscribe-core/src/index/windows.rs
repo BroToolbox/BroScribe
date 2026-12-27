@@ -99,7 +99,7 @@ pub(crate) fn attributed_windows(
             Some(g)
                 if shown(g[0].1) == shown(seg)
                     && attribution[g[0].0].line_person() == attribution[i].line_person()
-                    && seg.end - g[0].1.start <= WINDOW_MAX_S =>
+                    && g[0].1.end.max(seg.end).max(seg.start) - g[0].1.start <= WINDOW_MAX_S =>
             {
                 g.push((i, seg));
             }
@@ -220,6 +220,18 @@ mod tests {
         assert_eq!(w[0].id.len(), 32);
         assert_eq!(w[0].text_sha256, sha256_hex(b"Hello there."));
         assert!(w.iter().all(|w| !w.is_empty()));
+    }
+
+    #[test]
+    fn a_long_segment_stays_alone_even_when_the_next_is_nested() {
+        let m = meeting(vec![
+            seg(0, Some(1), 0.0, 80.0, "Long."),
+            seg(1, Some(1), 10.0, 12.0, "Nested."),
+        ]);
+        let windows = meeting_windows(&m);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].segment_ids, [0]);
+        assert_eq!(windows[1].segment_ids, [1]);
     }
 
     #[test]

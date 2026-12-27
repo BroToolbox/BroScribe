@@ -47,7 +47,7 @@ pub struct ReplayOptions {
     pub drift_ppm: f64,
     /// A pause after this many seconds of audio, lasting this long.
     pub pause: Option<(f64, f64)>,
-    /// Spacing of the synthetic ASR turn starts checked (seconds).
+    /// Spacing of the synthetic ASR turn starts (seconds), at least one live sample.
     pub turn_s: f64,
     pub settings: LiveIdentitySettings,
 }
@@ -107,13 +107,14 @@ pub fn replay(
 ) -> Result<ReplaySummary> {
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let non_negative = |v: f64| v.is_finite() && v >= 0.0;
-    if opts.rate == 0
-        || !positive(opts.block_s)
-        || !positive(opts.turn_s)
-        || !positive(opts.chunk_s)
-    {
+    if opts.rate == 0 || !positive(opts.block_s) || !positive(opts.chunk_s) {
         return Err(Error::InvalidInput(
-            "replay rate, chunk, block and turn must be positive".into(),
+            "replay rate, chunk and block must be positive".into(),
+        ));
+    }
+    if !opts.turn_s.is_finite() || opts.turn_s < seconds(1) {
+        return Err(Error::InvalidInput(
+            "replay turn spacing must be finite and at least one live sample".into(),
         ));
     }
     // Pace 0 replays as fast as possible; drift keeps the clock moving
@@ -227,6 +228,9 @@ pub fn replay(
             events.push((Instant::now(), e));
             Ok(())
         })?;
+        summary.retained_max_samples = summary
+            .retained_max_samples
+            .max(driver.retained().into_iter().max().unwrap_or(0));
         for (at, event) in events {
             note(
                 &event,

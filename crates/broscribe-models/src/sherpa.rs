@@ -376,7 +376,7 @@ pub(crate) fn diarization_clustering_threshold(
     emb_entry: &ModelEntry,
 ) -> Result<f32> {
     if let Some(threshold) = emb_entry.param_f64("clustering_threshold")? {
-        if !threshold.is_finite() || threshold <= 0.0 || threshold > 2.0 {
+        if !threshold.is_finite() || (threshold as f32) <= 0.0 || threshold > 2.0 {
             return Err(Error::InvalidInput(format!(
                 "model {}: parameter `clustering_threshold` must be in (0, 2]",
                 emb_entry.id
@@ -606,14 +606,8 @@ pub struct SherpaAsr {
     batch_size: usize,
 }
 
-impl Asr for SherpaAsr {
-    fn transcribe(&self, samples_16k: &[f32]) -> Result<AsrOutput> {
-        if samples_16k.is_empty() {
-            return Ok(AsrOutput::default());
-        }
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(SAMPLE_RATE, samples_16k);
-        self.recognizer.decode(&stream);
+impl SherpaAsr {
+    fn stream_result(&self, stream: &so::OfflineStream) -> Result<AsrOutput> {
         let result = stream
             .get_result()
             .ok_or_else(|| Error::Inference("speech recognition returned no result".into()))?;
@@ -626,6 +620,18 @@ impl Asr for SherpaAsr {
                 self.allow_untimed,
             )?,
         })
+    }
+}
+
+impl Asr for SherpaAsr {
+    fn transcribe(&self, samples_16k: &[f32]) -> Result<AsrOutput> {
+        if samples_16k.is_empty() {
+            return Ok(AsrOutput::default());
+        }
+        let stream = self.recognizer.create_stream();
+        stream.accept_waveform(SAMPLE_RATE, samples_16k);
+        self.recognizer.decode(&stream);
+        self.stream_result(&stream)
     }
 
     fn transcribe_batch(
@@ -667,18 +673,7 @@ impl Asr for SherpaAsr {
             let refs: Vec<&so::OfflineStream> = streams.iter().collect();
             self.recognizer.decode_multiple_streams(&refs);
             for (&idx, stream) in chunk.iter().zip(&streams) {
-                let result = stream.get_result().ok_or_else(|| {
-                    Error::Inference("speech recognition returned no result".into())
-                })?;
-                outputs[idx] = Some(AsrOutput {
-                    text: result.text.trim().to_owned(),
-                    tokens: tokens_for_result(
-                        &result.tokens,
-                        result.timestamps.as_deref(),
-                        result.durations.as_deref(),
-                        self.allow_untimed,
-                    )?,
-                });
+                outputs[idx] = Some(self.stream_result(stream)?);
             }
             done(chunk.iter().map(|&idx| items[idx].0.len()).sum());
         }
@@ -819,6 +814,34 @@ impl SpeakerEmbedder for SherpaEmbedder {
     }
 }
 
+/// The Parakeet archive's `en.wav` (24 kHz) at 16 kHz, resampled chunk by chunk
+/// with a flush at the end, as the pipeline does per decoded packet.
+#[cfg(test)]
+pub(crate) fn en_wav(p: &SherpaProvider) -> Vec<f32> {
+    let entry = p.registry().get("parakeet-tdt-0.6b-v3").unwrap();
+    let path = p.store.content_dir(entry).unwrap().join("test_wavs/en.wav");
+    let wave = so::Wave::read(path.to_str().unwrap()).expect("read en.wav");
+    let samples = wave.samples();
+    if wave.sample_rate() == SAMPLE_RATE {
+        return samples.to_vec();
+    }
+    let resampler =
+        so::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE).expect("create resampler");
+    let mut out =
+        Vec::with_capacity(samples.len() * SAMPLE_RATE as usize / wave.sample_rate() as usize + 1);
+    let chunks: Vec<&[f32]> = samples.chunks(4_096).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        out.extend(resampler.resample(chunk, i + 1 == chunks.len()));
+    }
+    let expected = samples.len() as f64 * f64::from(SAMPLE_RATE) / f64::from(wave.sample_rate());
+    assert!(
+        (out.len() as f64 - expected).abs() <= 2.0,
+        "{} resampled samples, expected {expected}",
+        out.len()
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,7 +932,7 @@ mod tests {
         );
         assert!((diarization_clustering_threshold(diar, campplus).unwrap() - 0.7).abs() < 1e-6);
 
-        for bad in [0.0, -0.5, 2.01, f64::NAN] {
+        for bad in [0.0, 1e-50, -0.5, 2.01, f64::NAN] {
             let mut emb = campplus.clone();
             emb.params
                 .insert("clustering_threshold".into(), toml::Value::Float(bad));
@@ -1285,35 +1308,6 @@ archive = false
                 segs.len(),
                 speakers.len()
             );
-        }
-
-        /// The archive's `en.wav` (24 kHz) at 16 kHz, resampled chunk by chunk
-        /// with a flush at the end, as the pipeline does per decoded packet.
-        fn en_wav(p: &SherpaProvider) -> Vec<f32> {
-            let entry = p.registry().get("parakeet-tdt-0.6b-v3").unwrap();
-            let path = p.store.content_dir(entry).unwrap().join("test_wavs/en.wav");
-            let wave = so::Wave::read(path.to_str().unwrap()).expect("read en.wav");
-            let samples = wave.samples();
-            if wave.sample_rate() == SAMPLE_RATE {
-                return samples.to_vec();
-            }
-            let resampler = so::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE)
-                .expect("create resampler");
-            let mut out = Vec::with_capacity(
-                samples.len() * SAMPLE_RATE as usize / wave.sample_rate() as usize + 1,
-            );
-            let chunks: Vec<&[f32]> = samples.chunks(4_096).collect();
-            for (i, chunk) in chunks.iter().enumerate() {
-                out.extend(resampler.resample(chunk, i + 1 == chunks.len()));
-            }
-            let expected =
-                samples.len() as f64 * f64::from(SAMPLE_RATE) / f64::from(wave.sample_rate());
-            assert!(
-                (out.len() as f64 - expected).abs() <= 2.0,
-                "{} resampled samples, expected {expected}",
-                out.len()
-            );
-            out
         }
 
         #[test]

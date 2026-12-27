@@ -5,7 +5,7 @@
 use broscribe_core::config::ReadingSize;
 use gpui::{Focusable as _, TestAppContext, VisualTestContext, px, size};
 
-use super::tests::{shell_state, split_meeting, split_shell};
+use super::tests::{save_reading_size, setup_deps, shell_state, split_meeting, split_shell};
 use super::*;
 
 /// The main window inside gpui-component's `Root`, as the app opens it, so
@@ -14,34 +14,27 @@ pub(crate) fn root_shell<'a>(
     state: &Entity<AppState>,
     cx: &'a mut TestAppContext,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext) {
-    use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
-    let state = state.clone();
     cx.update(|cx| {
         theme::init(cx);
         cx.bind_keys(crate::menu::key_bindings(cx));
     });
-    let main = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let (_, vcx) = cx.add_window_view({
-        let main = main.clone();
-        move |window, cx| {
-            let view = cx.new(|cx| {
-                MainWindow::new(
-                    state,
-                    SetupDeps {
-                        mic: Arc::new(FakeMicCapture::new(16_000)),
-                        system: Arc::new(FakeSystemInfo::default()),
-                    },
-                    window,
-                    cx,
-                )
-            });
-            *main.borrow_mut() = Some(view.clone());
-            Root::new(view, window, cx)
-        }
-    });
-    let main = main.borrow_mut().take().expect("the main window was built");
+    let (main, vcx) = mount_root(state, cx);
     vcx.update(|window, _| window.activate_window());
     vcx.run_until_parked();
+    (main, vcx)
+}
+
+pub(crate) fn mount_root<'a>(
+    state: &Entity<AppState>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<MainWindow>, &'a mut VisualTestContext) {
+    let mut main = None;
+    let (_, vcx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| MainWindow::new(state.clone(), setup_deps(), window, cx));
+        main = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let main = main.expect("the main window was built");
     (main, vcx)
 }
 
@@ -253,11 +246,7 @@ fn the_main_window_fits_at_200_percent_text(cx: &mut TestAppContext) {
     let standard = vcx.update(|window, _| window.rem_size());
     let data_dir = state.read_with(vcx, |s, _| s.paths().data_dir.clone());
     std::fs::create_dir_all(&data_dir).unwrap();
-    let (saved, ()) = broscribe_core::config::Config::update(&data_dir, |config| {
-        config.appearance.reading_size = ReadingSize::Largest;
-        Ok(())
-    })
-    .unwrap();
+    let saved = save_reading_size(&data_dir, ReadingSize::Largest);
     state.update(vcx, |s, cx| s.set_config(saved, cx));
     vcx.run_until_parked();
     for (width, height) in [(1120., 720.), (1000., 600.), (600., 420.)] {

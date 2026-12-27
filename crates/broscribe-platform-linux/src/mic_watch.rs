@@ -15,8 +15,7 @@ const ANSWER: Duration = Duration::from_secs(3);
 const RESYNC: Duration = Duration::from_secs(5);
 /// Wait between two attempts to connect.
 const RETRY: Duration = Duration::from_secs(1);
-/// Age at which the idle check stops believing the last list: a resync and the
-/// longest the server may take to answer it.
+/// Age at which the idle check stops trusting an empty list.
 const MAX_AGE: Duration = Duration::from_secs(12);
 /// The worker and its connection end once nobody asked for this long.
 const KEEP: Duration = Duration::from_secs(10);

@@ -338,6 +338,53 @@ fn edits_keep_me_and_refuse_bad_values_without_writing() {
 }
 
 #[test]
+fn new_emails_need_one_separator_but_existing_values_are_preserved() {
+    let (_tmp, lib) = library();
+    let invalid = "a@@example.invalid";
+    let spec = PersonEditSpec {
+        add_emails: vec![invalid.into()],
+        ..Default::default()
+    };
+    assert_eq!(code(edit(&lib, &spec)), "invalid_input");
+    let create = with_index(&lib, |tx, index| {
+        add_person(
+            tx,
+            index,
+            &NewPersonSpec {
+                name: "Clara Fiction".into(),
+                emails: vec![invalid.into()],
+                ..Default::default()
+            },
+        )
+    });
+    assert_eq!(code(create), "invalid_input");
+    let mut legacy = lib.load_person(&pid(ANA)).unwrap();
+    legacy.emails.push(invalid.into());
+    lib.write(|tx| tx.save_person(&legacy)).unwrap();
+    let retained = edit(
+        &lib,
+        &PersonEditSpec {
+            emails: Some(legacy.emails.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(retained.person.emails, legacy.emails);
+}
+
+#[test]
+fn person_view_refuses_another_profiles_voiceprints() {
+    let (_tmp, lib) = library();
+    fs::copy(
+        lib.person_dir(&pid(ANA)).join(paths::VOICEPRINTS_JSON),
+        lib.person_dir(&pid(BIA)).join(paths::VOICEPRINTS_JSON),
+    )
+    .unwrap();
+    let index = Index::open_readonly(lib.root()).unwrap();
+    assert_eq!(code(person_view(&lib, &index, &pid(BIA))), "invalid_input");
+}
+
+#[test]
 fn person_view_reads_the_indexed_meetings_files_decide() {
     let (_tmp, lib) = library();
     // Ana is only a participant here: the index lists the meeting, its
@@ -381,8 +428,7 @@ fn person_view_reads_the_indexed_meetings_files_decide() {
         .map(|m| (m.meeting_id.as_str(), m.speakers.clone()))
         .collect();
     assert_eq!(meetings, vec![(MC, vec![sid(1)]), (MA, vec![sid(1)])]);
-    let stored = lib.load_meeting(&mid(MC)).unwrap();
-    assert_eq!(view.meetings[0].talk_s, effective_talk_s(&stored, sid(1)));
+    assert_eq!(view.meetings[0].talk_s, 30.0); // S1 (10 s) plus S2 (20 s).
     assert_eq!(view.voiceprints.len(), 1);
     assert_eq!(view.voiceprints[0].count, 1);
     assert_eq!(view.voiceprints[0].strength, Strength::Confirmed);
@@ -493,23 +539,21 @@ fn company_and_role_validate_edit_clear_and_undo() {
     );
 
     let (_tmp, lib) = library();
-    let created = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            add_person(
-                tx,
-                &mut index,
-                &NewPersonSpec {
-                    name: "Clara Fiction".into(),
-                    aliases: vec!["  CF  ".into()],
-                    emails: vec!["clara@example.invalid".into()],
-                    company: Some("  Northstar Labs  ".into()),
-                    role: Some("  Staff Engineer  ".into()),
-                    notes: String::new(),
-                },
-            )
-        })
-        .unwrap();
+    let created = with_index(&lib, |tx, index| {
+        add_person(
+            tx,
+            index,
+            &NewPersonSpec {
+                name: "Clara Fiction".into(),
+                aliases: vec!["  CF  ".into()],
+                emails: vec!["clara@example.invalid".into()],
+                company: Some("  Northstar Labs  ".into()),
+                role: Some("  Staff Engineer  ".into()),
+                notes: String::new(),
+            },
+        )
+    })
+    .unwrap();
     assert_eq!(created.aliases, vec!["CF"]);
     assert_eq!(created.company.as_deref(), Some("Northstar Labs"));
     assert_eq!(created.role.as_deref(), Some("Staff Engineer"));
@@ -522,34 +566,30 @@ fn company_and_role_validate_edit_clear_and_undo() {
     assert_eq!(clara_row.role.as_deref(), Some("Staff Engineer"));
 
     // None -> Some("Acme") -> Undo -> None, then Some("Beta") -> clear "" -> Undo -> Some("Beta").
-    let bare = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            add_person(
-                tx,
-                &mut index,
-                &NewPersonSpec {
-                    name: "Dara Fiction".into(),
-                    ..NewPersonSpec::default()
-                },
-            )
-        })
-        .unwrap();
-    let set_crm = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            edit_person(
-                tx,
-                &mut index,
-                &bare.id,
-                &PersonEditSpec {
-                    company: Some("  Acme Corp  ".into()),
-                    role: Some("Director".into()),
-                    ..PersonEditSpec::default()
-                },
-            )
-        })
-        .unwrap();
+    let bare = with_index(&lib, |tx, index| {
+        add_person(
+            tx,
+            index,
+            &NewPersonSpec {
+                name: "Dara Fiction".into(),
+                ..NewPersonSpec::default()
+            },
+        )
+    })
+    .unwrap();
+    let set_crm = with_index(&lib, |tx, index| {
+        edit_person(
+            tx,
+            index,
+            &bare.id,
+            &PersonEditSpec {
+                company: Some("  Acme Corp  ".into()),
+                role: Some("Director".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    })
+    .unwrap();
     assert_eq!(
         set_crm.fields,
         vec![PersonField::Company, PersonField::Role]
@@ -557,25 +597,17 @@ fn company_and_role_validate_edit_clear_and_undo() {
     assert_eq!(set_crm.person.company.as_deref(), Some("Acme Corp"));
     assert_eq!(set_crm.person.role.as_deref(), Some("Director"));
 
-    let undone = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            undo_person_edit(
-                tx,
-                &mut index,
-                &bare.id,
-                set_crm.undo_id.as_deref().unwrap(),
-            )
-        })
-        .unwrap();
+    let undone = with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &bare.id, set_crm.undo_id.as_deref().unwrap())
+    })
+    .unwrap();
     assert_eq!(undone.person.company, None);
     assert_eq!(undone.person.role, None);
 
-    lib.write(|tx| {
-        let mut index = crate::index::Index::open(tx.library().root())?;
+    with_index(&lib, |tx, index| {
         edit_person(
             tx,
-            &mut index,
+            index,
             &bare.id,
             &PersonEditSpec {
                 company: Some("Beta Inc".into()),
@@ -584,60 +616,42 @@ fn company_and_role_validate_edit_clear_and_undo() {
         )
     })
     .unwrap();
-    let cleared = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            edit_person(
-                tx,
-                &mut index,
-                &bare.id,
-                &PersonEditSpec {
-                    company: Some("   ".into()),
-                    ..PersonEditSpec::default()
-                },
-            )
-        })
-        .unwrap();
+    let cleared = with_index(&lib, |tx, index| {
+        edit_person(
+            tx,
+            index,
+            &bare.id,
+            &PersonEditSpec {
+                company: Some("   ".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    })
+    .unwrap();
     assert_eq!(cleared.person.company, None);
-    let restored = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            undo_person_edit(
-                tx,
-                &mut index,
-                &bare.id,
-                cleared.undo_id.as_deref().unwrap(),
-            )
-        })
-        .unwrap();
+    let restored = with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &bare.id, cleared.undo_id.as_deref().unwrap())
+    })
+    .unwrap();
     assert_eq!(restored.person.company.as_deref(), Some("Beta Inc"));
 
     // An unrelated undo (only changing `name`) must leave `company` untouched.
-    let renamed = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            edit_person(
-                tx,
-                &mut index,
-                &bare.id,
-                &PersonEditSpec {
-                    name: Some("Dara Renamed".into()),
-                    ..PersonEditSpec::default()
-                },
-            )
-        })
-        .unwrap();
-    let rename_undone = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            undo_person_edit(
-                tx,
-                &mut index,
-                &bare.id,
-                renamed.undo_id.as_deref().unwrap(),
-            )
-        })
-        .unwrap();
+    let renamed = with_index(&lib, |tx, index| {
+        edit_person(
+            tx,
+            index,
+            &bare.id,
+            &PersonEditSpec {
+                name: Some("Dara Renamed".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    })
+    .unwrap();
+    let rename_undone = with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &bare.id, renamed.undo_id.as_deref().unwrap())
+    })
+    .unwrap();
     assert_eq!(rename_undone.person.name, "Dara Fiction");
     assert_eq!(rename_undone.person.company.as_deref(), Some("Beta Inc"));
 
@@ -654,11 +668,10 @@ fn company_and_role_validate_edit_clear_and_undo() {
     .unwrap();
     assert_eq!(legacy.company, "");
     assert_eq!(legacy.role, "");
-    let stale_company = lib.write(|tx| {
-        let mut index = crate::index::Index::open(tx.library().root())?;
+    let stale_company = with_index(&lib, |tx, index| {
         edit_person(
             tx,
-            &mut index,
+            index,
             &bare.id,
             &PersonEditSpec {
                 expected: Some(legacy.clone()),
@@ -668,11 +681,10 @@ fn company_and_role_validate_edit_clear_and_undo() {
         )
     });
     assert_eq!(code(stale_company), "stale_person");
-    let stale_unset_role = lib.write(|tx| {
-        let mut index = crate::index::Index::open(tx.library().root())?;
+    let stale_unset_role = with_index(&lib, |tx, index| {
         edit_person(
             tx,
-            &mut index,
+            index,
             &bare.id,
             &PersonEditSpec {
                 expected: Some(legacy.clone()),
@@ -682,21 +694,19 @@ fn company_and_role_validate_edit_clear_and_undo() {
         )
     });
     assert_eq!(code(stale_unset_role), "stale_person");
-    let ok_notes = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            edit_person(
-                tx,
-                &mut index,
-                &bare.id,
-                &PersonEditSpec {
-                    expected: Some(legacy),
-                    notes: Some("Unrelated note".into()),
-                    ..PersonEditSpec::default()
-                },
-            )
-        })
-        .unwrap();
+    let ok_notes = with_index(&lib, |tx, index| {
+        edit_person(
+            tx,
+            index,
+            &bare.id,
+            &PersonEditSpec {
+                expected: Some(legacy),
+                notes: Some("Unrelated note".into()),
+                ..PersonEditSpec::default()
+            },
+        )
+    })
+    .unwrap();
     assert_eq!(ok_notes.person.company.as_deref(), Some("Beta Inc"));
 
     // Explicit legacy pre-E6 `.edit-undo.json` entry (without company/role) restores name
@@ -713,12 +723,10 @@ fn company_and_role_validate_edit_clear_and_undo() {
     });
     let history_path = lib.person_dir(&bare.id).join(PERSON_UNDO_FILE);
     fs::write(&history_path, serde_json::to_vec(&pre_e6_history).unwrap()).unwrap();
-    let legacy_undone = lib
-        .write(|tx| {
-            let mut index = crate::index::Index::open(tx.library().root())?;
-            undo_person_edit(tx, &mut index, &bare.id, "legacy-pre-e6")
-        })
-        .unwrap();
+    let legacy_undone = with_index(&lib, |tx, index| {
+        undo_person_edit(tx, index, &bare.id, "legacy-pre-e6")
+    })
+    .unwrap();
     assert_eq!(legacy_undone.person.name, "Pre-E6 Name");
     assert_eq!(legacy_undone.person.company.as_deref(), Some("Beta Inc"));
     assert_eq!(legacy_undone.person.role, None);
@@ -1083,20 +1091,7 @@ fn a_conflicting_folder_stops_a_merge_replay_before_its_first_change() {
     let people = [(ANA, "Ana Example"), (BIA, "Bia Example")]
         .map(|(id, name)| (Person::new(pid(id), name), vec![]));
     let (_tmp, lib) = setup(people.into(), vec![ana_named(MA, 1), ana_named(MB, 2)]);
-    let pair = PersonPair::new(pid(ANA), pid(BIA));
-    let request = MergePeople {
-        source: pid(ANA),
-        keep: pid(BIA),
-        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
-    };
-    let mut merge = with_index(&lib, |tx, index| {
-        record_review_edit(tx, index, MODEL, |tx, index| {
-            merge_people(tx, index, &request, MODEL, None)
-        })
-    })
-    .unwrap()
-    .1
-    .unwrap();
+    let mut merge = merged(&lib);
     let dir = lib.meeting_dir(&mid(MB)).unwrap();
     let second = dir.with_file_name("Copy of 0000b2-0000b2");
     for redo in [false, true] {
@@ -2051,9 +2046,7 @@ fn a_repair_waits_for_a_profile_it_cannot_read() {
         let other = lib.meeting_dir(&mid(MC)).unwrap().join(paths::MEETING_MD);
         fs::write(&other, "an older version").unwrap();
 
-        let profile = lib.person_dir(&pid(ANA)).join(paths::PERSON_MD);
-        let saved = fs::read(&profile).unwrap();
-        fs::write(&profile, "---\nnot: [valid\n").unwrap();
+        let (profile, saved) = break_profile(&lib, ANA);
         let run = || -> Vec<bool> {
             if finish != "one meeting" {
                 lib.write(|tx| match finish {
@@ -2109,21 +2102,8 @@ fn a_forget_indexes_its_meetings_in_one_commit() {
     );
 }
 
-fn merged(lib: &Library) -> crate::ops::ReviewEdit {
-    let pair = PersonPair::new(pid(ANA), pid(BIA));
-    let request = MergePeople {
-        source: pid(ANA),
-        keep: pid(BIA),
-        revision: preview_person_merge(lib, &pair, MODEL).unwrap().revision,
-    };
-    with_index(lib, |tx, index| {
-        record_review_edit(tx, index, MODEL, |tx, index| {
-            merge_people(tx, index, &request, MODEL, None)
-        })
-    })
-    .unwrap()
-    .1
-    .unwrap()
+fn merged(lib: &Library) -> ReviewEdit {
+    merge_ana_into_bia(lib, &PersonPair::new(pid(ANA), pid(BIA)))
 }
 
 #[test]

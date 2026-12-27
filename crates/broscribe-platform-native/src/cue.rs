@@ -49,7 +49,6 @@ fn play_blocking(samples: &Arc<[f32]>, rate: u32) -> Result<()> {
     let format = config.sample_format();
     let config = config.config();
     let played = Arc::new(AtomicBool::new(false));
-    let samples = samples.clone();
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, config, samples.clone(), rate, &played),
         SampleFormat::F64 => build::<f64>(&device, config, samples.clone(), rate, &played),

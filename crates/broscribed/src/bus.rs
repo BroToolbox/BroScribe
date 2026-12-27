@@ -89,6 +89,18 @@ struct QueueState {
     closed: bool,
 }
 
+impl QueueState {
+    fn pop(&mut self) -> Option<PublishedEvent> {
+        if self.dropped > 0 {
+            let dropped = std::mem::take(&mut self.dropped);
+            return Some(PublishedEvent(Arc::new(SharedEvent::new(Event::Lagged {
+                dropped,
+            }))));
+        }
+        self.events.pop_front().map(PublishedEvent)
+    }
+}
+
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -183,14 +195,7 @@ impl Subscriber {
     /// The next published item without waiting: a `lagged` marker first when
     /// events were dropped. `None` when the queue is empty.
     pub fn try_next_published(&self) -> Option<PublishedEvent> {
-        let mut st = lock(&self.queue.state);
-        if st.dropped > 0 {
-            let dropped = std::mem::take(&mut st.dropped);
-            return Some(PublishedEvent(Arc::new(SharedEvent::new(Event::Lagged {
-                dropped,
-            }))));
-        }
-        st.events.pop_front().map(PublishedEvent)
+        lock(&self.queue.state).pop()
     }
 
     /// The next event without waiting: a `lagged` marker first when events
@@ -204,11 +209,12 @@ impl Subscriber {
     pub async fn next_published(&mut self) -> Option<PublishedEvent> {
         loop {
             let notified = self.queue.notify.notified();
-            if let Some(item) = self.try_next_published() {
-                return Some(item);
-            }
-            if lock(&self.queue.state).closed {
-                return None;
+            {
+                let mut state = lock(&self.queue.state);
+                let item = state.pop();
+                if item.is_some() || state.closed {
+                    return item;
+                }
             }
             notified.await;
         }
@@ -280,13 +286,15 @@ mod tests {
 
     #[tokio::test]
     async fn next_wakes_on_publish_and_ends_on_close() {
-        let bus = EventBus::new(4);
+        let bus = EventBus::new(1);
         let mut sub = bus.subscribe();
         let b = bus.clone();
         let task = tokio::spawn(async move {
+            b.publish(ev(0));
             b.publish(ev(1));
             b.close();
         });
+        assert_eq!(sub.next().await, Some(Event::Lagged { dropped: 1 }));
         assert_eq!(sub.next().await, Some(ev(1)));
         assert_eq!(sub.next().await, None);
         task.await.unwrap();

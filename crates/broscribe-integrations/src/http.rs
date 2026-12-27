@@ -191,16 +191,15 @@ impl Http {
         read(resp)
     }
 
-    /// GET with an optional bearer token, query pairs, extra headers and optional `If-None-Match`.
+    /// GET with an optional bearer token, extra headers and optional `If-None-Match`.
     pub fn get(
         &self,
         url: &str,
         bearer: Option<&str>,
-        query: &[(&str, &str)],
         headers: &[(&str, &str)],
         if_none_match: Option<&str>,
     ) -> Result<Reply> {
-        let mut req = self.ready()?.get(url).query_pairs(query.iter().copied());
+        let mut req = self.ready()?.get(url);
         if let Some(token) = bearer {
             req = req.header("Authorization", &format!("Bearer {token}"));
         }
@@ -215,13 +214,6 @@ impl Http {
 }
 
 fn read(resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Reply> {
-    read_with_limit(resp, BODY_LIMIT)
-}
-
-fn read_with_limit(
-    resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    limit: u64,
-) -> Result<Reply> {
     use std::io::Read as _;
 
     let mut resp = resp.map_err(|e| IntegrationError::Transient(error_kind(&e).into()))?;
@@ -234,15 +226,15 @@ fn read_with_limit(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     // ureq's `.limit(...)` bounds compressed wire bytes inside its gzip decoder;
-    // the outer `.take(limit + 1)` also caps decompressed output against gzip bombs.
-    let cap = limit.saturating_add(1);
+    // the outer `.take(cap)` also caps decompressed output against gzip bombs.
+    let cap = BODY_LIMIT + 1;
     let mut reader = resp.body_mut().with_config().limit(cap).reader().take(cap);
     let mut body = Vec::new();
     reader.read_to_end(&mut body).map_err(|e| {
         let ureq_err: ureq::Error = e.into();
         IntegrationError::Transient(format!("reading the reply: {}", error_kind(&ureq_err)))
     })?;
-    if body.len() as u64 > limit {
+    if body.len() as u64 > BODY_LIMIT {
         return Err(IntegrationError::Transient(
             "reading the reply: reply too large".into(),
         ));

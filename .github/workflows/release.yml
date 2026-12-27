@@ -63,9 +63,8 @@ jobs:
       branch: ${{ steps.plan.outputs.branch }}
       release_date: ${{ steps.plan.outputs.release_date }}
     steps:
-      - name: Check out main with release tag history
+      - name: Validate stable release inputs
         env:
-          CHECKOUT_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DISPATCH_CHANNEL: ${{ inputs.channel }}
@@ -84,6 +83,12 @@ jobs:
             echo "overwrite_existing_branch only applies to channel=stable, not stable-preview." >&2
             exit 1
           fi
+
+      - name: Check out main with release tag history
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: &checkout_with_tags |
+          set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
           git init --quiet .
@@ -141,25 +146,7 @@ jobs:
       - name: Check out main with release tag history
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --tags origin main; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach "${GITHUB_SHA}"
-          git log -1 --format='checked out %H'
+        run: *checkout_with_tags
 
       - name: Update Cargo.toml, Cargo.lock and CHANGELOG.md
         run: |
@@ -364,7 +351,7 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
+        run: &checkout_release |
           set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
@@ -561,29 +548,11 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Native Linux prerequisites
         if: runner.os == 'Linux'
-        run: |
+        run: &linux_prerequisites |
           set -euo pipefail
           for attempt in 1 2 3; do
             if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
@@ -907,43 +876,11 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Native Linux prerequisites
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
-              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
-                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sudo rm -rf /var/lib/apt/lists/*
-            sleep $((attempt * 5))
-          done
-          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
+        run: *linux_prerequisites
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
@@ -1007,25 +944,7 @@ jobs:
       - name: Check out the exact release commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_release
 
       - name: Build update signer from the reviewed checkout
         run: |
@@ -1053,11 +972,8 @@ jobs:
           pattern: windows-x64-*
           path: downloads/windows-x64-stage
 
-      - name: Build the combined update manifest
-        env:
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
-          BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
-        run: |
+      - name: Normalize downloaded packages
+        run: &normalize_packages |
           set -euo pipefail
           shopt -s nullglob
           mkdir -p artifacts
@@ -1094,6 +1010,14 @@ jobs:
             fi
             mv downloads/windows-x64-stage "artifacts/windows-x64-${win_status}"
           fi
+
+      - name: Build the combined update manifest
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
           assets=(artifacts/*/*)
           # Exactly one release's assets by name: four packages with two
           # sidecars each, and the DMG pair only for a notarized macOS build.
@@ -1284,16 +1208,7 @@ jobs:
               sleep $((attempt * 5))
             done
             # Remove stale assets from any prior build number or signing mode on this draft.
-            python3 - "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-assets.txt" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          existing = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
-          desired = {Path(p).name for p in sys.argv[2:]}
-          for name in sorted(existing - desired):
-              print(name)
-          PY
+            python3 scripts/release-assets.py stale "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-assets.txt"
             while IFS= read -r stale; do
               [[ -n "$stale" ]] || continue
               for attempt in 1 2 3; do
@@ -1363,47 +1278,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          python3 - "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME" "${assets[@]}" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tempfile
-          import time
-
-          staged = {a["name"]: a for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["assets"]}
-          tag = sys.argv[2]
-          local = {Path(p).name: Path(p) for p in sys.argv[3:]}
-          if set(staged) != set(local):
-              raise SystemExit(f"Staged asset mismatch: {sorted(staged)} != {sorted(local)}")
-          for name, path in sorted(local.items()):
-              size = path.stat().st_size
-              if staged[name].get("size") != size:
-                  raise SystemExit(f"Staged size mismatch for {name}: {staged[name].get('size')} != {size}")
-              expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-              digest = staged[name].get("digest")
-              if digest:
-                  if digest != expected:
-                      raise SystemExit(f"Staged digest mismatch for {name}: {digest} != {expected}")
-              else:
-                  with tempfile.TemporaryDirectory() as tmp:
-                      for attempt in (1, 2, 3):
-                          try:
-                              subprocess.run(
-                                  ["gh", "release", "download", tag, "--pattern", name, "--dir", tmp, "--clobber"],
-                                  check=True,
-                              )
-                              break
-                          except subprocess.CalledProcessError:
-                              if attempt == 3:
-                                  raise
-                              time.sleep(attempt * 5)
-                      actual = "sha256:" + hashlib.sha256((Path(tmp) / name).read_bytes()).hexdigest()
-                  if actual != expected:
-                      raise SystemExit(f"Downloaded staged digest mismatch for {name}: {actual} != {expected}")
-          print(f"verified {len(local)} staged release assets")
-          PY
+          python3 scripts/release-assets.py verify "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME" "${assets[@]}"
 
   publish_nightly:
     name: Publish rolling nightly pre-release
@@ -1423,25 +1298,7 @@ jobs:
       - name: Check out main with release tag history
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --tags origin main; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach "${GITHUB_SHA}"
-          git log -1 --format='checked out %H'
+        run: *checkout_with_tags
 
       - name: Build update signer from the reviewed checkout
         run: |
@@ -1469,44 +1326,13 @@ jobs:
           pattern: windows-x64-*
           path: downloads/windows-x64-stage
 
+      - name: Normalize downloaded packages
+        run: *normalize_packages
+
       - name: Build the combined nightly update manifest
         run: |
           set -euo pipefail
           shopt -s nullglob
-          mkdir -p artifacts
-          # actions/download-artifact extracts a single-match pattern directly
-          # into `path` without an artifact-name subdirectory, while multi-match
-          # patterns create `path/<artifact-name>/`. Normalize both layouts.
-          macos_nested=(downloads/macos-arm64-stage/macos-arm64-*)
-          if [[ ${#macos_nested[@]} -gt 0 ]]; then
-            mv "${macos_nested[@]}" artifacts/
-          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64-adhoc.zip' >/dev/null; then
-            mv downloads/macos-arm64-stage artifacts/macos-arm64-adhoc
-          elif compgen -G 'downloads/macos-arm64-stage/*-macos-arm64.zip' >/dev/null; then
-            mv downloads/macos-arm64-stage artifacts/macos-arm64-notarized
-          else
-            echo 'Expected a downloaded macOS package archive in downloads/macos-arm64-stage.' >&2
-            exit 1
-          fi
-          for folder in downloads/linux-x86_64 downloads/linux-aarch64; do
-            mv "$folder" artifacts/
-          done
-          win_nested=(downloads/windows-x64-stage/windows-x64-*)
-          if [[ ${#win_nested[@]} -gt 0 ]]; then
-            mv "${win_nested[@]}" artifacts/
-          else
-            win_prov=(downloads/windows-x64-stage/*.provenance.json)
-            if [[ ${#win_prov[@]} -ne 1 ]]; then
-              echo 'Expected exactly one Windows provenance file in downloads/windows-x64-stage.' >&2
-              exit 1
-            fi
-            win_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("signing", {}).get("status", ""))' "${win_prov[0]}")"
-            if [[ ! "$win_status" =~ ^[a-z0-9-]+$ ]]; then
-              echo "Unexpected Windows provenance signing status: ${win_status}" >&2
-              exit 1
-            fi
-            mv downloads/windows-x64-stage "artifacts/windows-x64-${win_status}"
-          fi
           # Public nightly pre-releases require a notarized macOS build (never publish ad-hoc previews).
           if [[ -d artifacts/macos-arm64-adhoc || ! -d artifacts/macos-arm64-notarized ]]; then
             echo 'Refusing to publish nightly without a notarized macOS package (macos-arm64-notarized).' >&2
@@ -1671,8 +1497,8 @@ jobs:
           out_path = Path(sys.argv[2])
           releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
           asset_re = re.compile(r"^BroScribe-\d+\.\d+\.\d+-(\d+)-")
-          highest = 0
           highest_other = 0
+          nightly_build = 0
           for rel in releases:
               if rel.get("draft"):
                   continue
@@ -1681,9 +1507,11 @@ jobs:
                   m = asset_re.match(asset.get("name", ""))
                   if m:
                       b = int(m.group(1))
-                      highest = max(highest, b)
-                      if not is_nightly_rel:
+                      if is_nightly_rel:
+                          nightly_build = max(nightly_build, b)
+                      else:
                           highest_other = max(highest_other, b)
+          highest = max(highest_other, nightly_build)
 
           matches = [rel for rel in releases if rel.get("tag_name") == "nightly"]
           if not matches:
@@ -1705,11 +1533,6 @@ jobs:
               raise SystemExit("Refusing to modify a draft release tagged nightly; delete or resolve the draft first.")
           if not rel.get("prerelease", False):
               raise SystemExit("Refusing to modify a non-prerelease release tagged nightly.")
-          nightly_build = 0
-          for asset in rel.get("assets", []):
-              m = asset_re.match(asset.get("name", ""))
-              if m:
-                  nightly_build = max(nightly_build, int(m.group(1)))
           assets = [
               {"name": a["name"], "size": a.get("size"), "digest": a.get("digest")}
               for a in rel.get("assets", [])
@@ -1988,16 +1811,7 @@ jobs:
               [[ "$attempt" -lt 3 ]] || exit 1
               sleep $((attempt * 5))
             done
-            python3 - "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-nightly-assets.txt" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          existing = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
-          desired = {Path(p).name for p in sys.argv[2:]}
-          for name in sorted(existing - desired):
-              print(name)
-          PY
+            python3 scripts/release-assets.py stale "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-nightly-assets.txt"
             while IFS= read -r stale; do
               [[ -n "$stale" ]] || continue
               for attempt in 1 2 3; do
@@ -2034,43 +1848,4 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          python3 - "$RUNNER_TEMP/published-nightly-assets.json" "${assets[@]}" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tempfile
-          import time
-
-          staged = {a["name"]: a for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["assets"]}
-          local = {Path(p).name: Path(p) for p in sys.argv[2:]}
-          if set(staged) != set(local):
-              raise SystemExit(f"Published nightly asset mismatch: {sorted(staged)} != {sorted(local)}")
-          for name, path in sorted(local.items()):
-              size = path.stat().st_size
-              if staged[name].get("size") != size:
-                  raise SystemExit(f"Published nightly size mismatch for {name}: {staged[name].get('size')} != {size}")
-              expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-              digest = staged[name].get("digest")
-              if digest:
-                  if digest != expected:
-                      raise SystemExit(f"Published nightly digest mismatch for {name}: {digest} != {expected}")
-              else:
-                  with tempfile.TemporaryDirectory() as tmp:
-                      for attempt in (1, 2, 3):
-                          try:
-                              subprocess.run(
-                                  ["gh", "release", "download", "nightly", "--pattern", name, "--dir", tmp, "--clobber"],
-                                  check=True,
-                              )
-                              break
-                          except subprocess.CalledProcessError:
-                              if attempt == 3:
-                                  raise
-                              time.sleep(attempt * 5)
-                      actual = "sha256:" + hashlib.sha256((Path(tmp) / name).read_bytes()).hexdigest()
-                  if actual != expected:
-                      raise SystemExit(f"Downloaded nightly digest mismatch for {name}: {actual} != {expected}")
-          print(f"verified {len(local)} published nightly release assets")
-          PY
+          python3 scripts/release-assets.py verify "$RUNNER_TEMP/published-nightly-assets.json" nightly "${assets[@]}"

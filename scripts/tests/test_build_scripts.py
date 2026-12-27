@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -66,18 +67,42 @@ class BuildScriptTests(unittest.TestCase):
                 link.unlink()
 
     def test_profile_comparison_builds_every_line_of_the_list(self):
+        self.fake("rustc", 'echo "host: x86_64-unknown-linux-gnu"')
+        self.fake("uname", "echo Linux")
         self.fake("cargo", '[ "$1" = --version ] && echo "cargo 1.100.0" && exit\n'
+                  '[ "$2 $3" = "--target x86_64-unknown-linux-gnu" ] || exit 1\n'
+                  'dir="$CARGO_TARGET_DIR/$3"\n'
                   'while [ "$1" != --profile ]; do shift; done\n'
-                  'mkdir -p "$CARGO_TARGET_DIR/$2" && cd "$CARGO_TARGET_DIR/$2"\n'
+                  'mkdir -p "$dir/$2" && cd "$dir/$2"\n'
                   'touch broscribe broscribed broscribe-app broscribe-worker broscribe-transcribe '
                   'broscribe-update-runner')
-        self.fake("strip", 'while [ $# -gt 2 ]; do shift; done; echo 12345 >"$1"')
+        self.fake("strip", 'while [ $# -gt 2 ]; do shift; done; test -f "$2" && echo 12345 >"$1"')
         run = self.run_script("compare-release-profiles.sh", "--profiles", "release\nrelease-cgu1",
-                              CARGO_TARGET_DIR=str(self.root))
+                              CARGO_TARGET_DIR=str(self.root), CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu")
         self.assertEqual(run.returncode, 0, run.stderr)
         rows = (self.root / "profile-comparison/results.tsv").read_text()
         for profile in ("release", "release-cgu1"):
             self.assertIn(f"{profile}\tbytes:broscribed\t1\t6\n", rows)
+
+    def test_profile_comparison_uses_msvc_build_wrapper_and_target_directory(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        script = shutil.copy2(SCRIPTS / "compare-release-profiles.sh", scripts)
+        shutil.copy2(SCRIPTS / "common.sh", scripts)
+        self.fake("rustc", 'printf "host: x86_64-pc-windows-msvc\\r\\n"')
+        self.fake("uname", "echo MINGW64_NT")
+        wrapper = scripts / "build-target.sh"
+        wrapper.write_text(
+            '#!/bin/sh\n[ "$1 $2 $3 $4 $5" = "x86_64-pc-windows-msvc build --locked --profile release" ] || exit 1\n'
+            'dir="$CARGO_TARGET_DIR/$1/$5"\nmkdir -p "$dir" && cd "$dir" || exit 1\n'
+            'for bin in broscribe broscribed broscribe-app broscribe-worker broscribe-transcribe '
+            'broscribe-update-runner; do echo exe > "$bin.exe"; done\n')
+        wrapper.chmod(0o755)
+        run = self.run_script(str(script), "--profiles", "release", "--runs", "1",
+                              "--", "sh", "-c", 'test -f "$BROSCRIBE_PROFILE_BIN/broscribe.exe"',
+                              CARGO_TARGET_DIR=str(self.root))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("release\tbytes:broscribed\t1\t4\n", (self.root / "profile-comparison/results.tsv").read_text())
 
     def test_rust_install_retries_and_links_with_rust_lld_only_on_windows(self):
         pin = re.search(r'channel = "(.+)"', (REPO / "rust-toolchain.toml").read_text())[1]

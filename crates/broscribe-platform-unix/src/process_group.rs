@@ -192,14 +192,16 @@ mod tests {
 
     #[test]
     fn descendants_die_with_the_group_after_the_leader_exits() {
-        let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("grandchild.pid");
-        // The leader starts a long-lived grandchild and exits at once.
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+        use std::process::Stdio;
+
+        // Only the grandchild writes the ready byte and holds stdout after
+        // the leader exits. Its pipe closes even if PID 1 never reaps it.
         let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            &format!("sleep 30 & echo $! > '{}'", marker.display()),
-        ]);
+        command
+            .args(["-c", "(printf R; exec sleep 30) &"])
+            .stdout(Stdio::piped());
         prepare_group(&mut command);
         let mut child = command.spawn().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
@@ -207,22 +209,24 @@ mod tests {
             assert!(Instant::now() < until, "leader did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let mut output = child.stdout.take().unwrap();
+        let mut byte = [0];
+        assert!(
+            crate::pipe::wait_readable(output.as_fd(), 10_000).unwrap(),
+            "grandchild did not start"
+        );
+        output.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"R");
         // Still unreaped: the group ID is ours to kill.
         kill_group(child.id()).unwrap();
         // Repeated containment is harmless while the group ID is reserved.
         kill_group(child.id()).unwrap();
         assert!(child.wait().unwrap().success());
-        let grandchild: libc::pid_t = std::fs::read_to_string(&marker)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only checks existence.
-        while unsafe { libc::kill(grandchild, 0) } == 0 {
-            assert!(Instant::now() < until, "grandchild survived its group");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(
+            crate::pipe::wait_readable(output.as_fd(), 10_000).unwrap(),
+            "grandchild survived its group"
+        );
+        assert_eq!(output.read(&mut byte).unwrap(), 0, "expected EOF");
     }
 
     #[cfg(target_os = "macos")]

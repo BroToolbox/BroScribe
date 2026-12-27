@@ -21,7 +21,7 @@ use broscribe_platform::ResourceUsage;
 use serde::{Deserialize, Serialize};
 
 use super::metrics::{HypIdentity, LabelledTurn};
-use super::{CandidateModels, Excerpt, candidate_profile, load_set};
+use super::{CandidateModels, Excerpt, SourceKey, candidate_profile, load_set};
 use crate::Env;
 use crate::audio::{
     CheckedFiles, TARGET_RATE, TrackSource, decode_16k, decode_meeting_track, meeting_tracks,
@@ -206,7 +206,7 @@ pub fn run_worker(
     }
 
     let people = ops::load_person_samples(env.lib, &model)?;
-    let people_with_voiceprints = people.for_meeting(&outside_meeting_id()).len();
+    let people_with_voiceprints = people.all().len();
     // Excerpts grouped by recording so each one is decoded once.
     let mut order: Vec<usize> = if opts.calibrate_only {
         Vec::new()
@@ -307,11 +307,10 @@ type DecodedTrack = (TrackSource, Vec<f32>);
 /// Last decoded recording, with independent track audio on its own clock.
 #[derive(Default)]
 struct AudioCache {
-    key: Option<String>,
+    key: Option<SourceKey>,
     tracks: Vec<DecodedTrack>,
-    /// Library meetings recorded from the same audio as an `audio_path`
-    /// excerpt: their samples are held out like the excerpt's own meeting.
-    same_audio: Vec<MeetingId>,
+    /// The source meeting, or library meetings matching an outside file's hash.
+    held_out: Vec<MeetingId>,
     decode_s: f64,
 }
 
@@ -326,10 +325,11 @@ impl AudioCache {
         if self.key.as_ref() != Some(&key) {
             self.key = None;
             self.tracks.clear();
-            self.same_audio.clear();
+            self.held_out.clear();
             let t = Instant::now();
             let mut checked = CheckedFiles::default();
             if let Some(record) = record {
+                self.held_out.push(record.id.clone());
                 for source in meeting_tracks(record) {
                     let samples =
                         decode_meeting_track(env.lib, env.decoders, record, &source, &mut checked)?;
@@ -337,7 +337,7 @@ impl AudioCache {
                 }
             } else if let Some(path) = &e.audio_path {
                 let (sha256, bytes) = checked.hash(path)?;
-                self.same_audio = meetings_with_audio(env.lib, &sha256)?;
+                self.held_out = meetings_with_audio(env.lib, &sha256)?;
                 let samples = decode_16k(env.decoders, path)?.samples;
                 // The meetings held out are those of the audio read.
                 checked.check(path, &sha256, bytes)?;
@@ -361,7 +361,7 @@ impl AudioCache {
             }
             self.key = Some(key);
         }
-        Ok((&self.tracks, &self.same_audio))
+        Ok((&self.tracks, &self.held_out))
     }
 }
 
@@ -381,7 +381,7 @@ fn meetings_with_audio(lib: &Library, sha256: &str) -> Result<Vec<MeetingId>> {
     Ok(out)
 }
 
-/// Stand-in ID for excerpts of audio files outside the library.
+/// Only for constructing the in-memory meeting. Never exclude samples by this ID.
 fn outside_meeting_id() -> MeetingId {
     MeetingId::parse("m-000000").expect("valid meeting ID")
 }
@@ -405,7 +405,7 @@ fn process_excerpt(
         .as_ref()
         .map(|id| env.lib.load_meeting(id))
         .transpose()?;
-    let (tracks, same_audio) = audio.get(env, e, record.as_ref())?;
+    let (tracks, held_out) = audio.get(env, e, record.as_ref())?;
     // Always replaced, so one excerpt's names never carry into the next.
     if models.asr.accepts_hotwords() {
         let terms = match &record {
@@ -491,12 +491,9 @@ fn process_excerpt(
     // Held out from every identity decision: this meeting and any meeting
     // recorded from the same audio, so no evaluation-derived sample (Me's
     // included) verifies or names a speaker.
-    let held_out: Vec<MeetingId> = std::iter::once(m.id.clone())
-        .chain(same_audio.iter().cloned())
-        .collect();
     let t = Instant::now();
     let analysis = analyze_decoded(
-        env, &inputs, &slices, models, &languages, setup, handling, &held_out,
+        env, &inputs, &slices, models, &languages, setup, handling, held_out,
     )?;
     // Analysis labels tracks `t<i>` by input; keep the meeting's track IDs
     // (roles and setup refer to them) and move times to the recording's clock.
@@ -550,9 +547,7 @@ fn process_excerpt(
     // two-track pass's decisions.
     // Benchmarks keep every independent roster prior, as shipped by default,
     // holding out `held_out` directly without cloning the voiceprint corpus.
-    crate::finish::resolve_identities_excluding(
-        &mut m, model, people, &held_out, thresholds, true,
-    )?;
+    crate::finish::resolve_identities_excluding(&mut m, model, people, held_out, thresholds, true)?;
     let processing_s = t.elapsed().as_secs_f64();
     let speakers = m
         .speakers

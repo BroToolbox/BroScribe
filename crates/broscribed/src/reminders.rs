@@ -936,19 +936,23 @@ mod tests {
         assert!(!long_recording_due(&status));
     }
 
+    fn zoom_reminder(event: &CalendarEvent) -> CalendarReminder {
+        CalendarReminder {
+            data_dir: "data".into(),
+            library: "library".into(),
+            event_id: event.recording_policy_id().unwrap(),
+            title: None,
+            app: Some("zoom".into()),
+            start: event.start,
+            expires_at: event.start + REMINDER_VALID,
+        }
+    }
+
     #[test]
     fn record_on_a_reminder_needs_the_same_occurrence_still_in_the_calendar() {
         let start = at(10, 0, 0);
         let current = event("synthetic-a", start, 30);
-        let reminder = CalendarReminder {
-            data_dir: "data".into(),
-            library: "library".into(),
-            event_id: current.recording_policy_id().unwrap(),
-            title: None,
-            app: Some("zoom".into()),
-            start,
-            expires_at: start + REMINDER_VALID,
-        };
+        let reminder = zoom_reminder(&current);
         assert!(
             current_occurrence(
                 &read(std::slice::from_ref(&current)),
@@ -994,15 +998,7 @@ mod tests {
             assert_eq!(posted, [1, 0, 0]);
         }
         // Its Record still finds the meeting once the other source lists it.
-        let reminder = CalendarReminder {
-            data_dir: "data".into(),
-            library: "library".into(),
-            event_id: mac.recording_policy_id().unwrap(),
-            title: None,
-            app: Some("zoom".into()),
-            start,
-            expires_at: start + REMINDER_VALID,
-        };
+        let reminder = zoom_reminder(&mac);
         assert!(current_occurrence(&read(&both), &reminder, at(10, 1, 0)).is_some());
         // The provider's own copies disagree: the Mac's event still reminds.
         let mut stale = google.clone();
@@ -1017,15 +1013,7 @@ mod tests {
     fn copies_disagreeing_on_the_app_or_times_neither_remind_nor_record() {
         let start = at(10, 0, 0);
         let zoom = event("synthetic-a", start, 30);
-        let reminder = CalendarReminder {
-            data_dir: "data".into(),
-            library: "library".into(),
-            event_id: zoom.recording_policy_id().unwrap(),
-            title: None,
-            app: Some("zoom".into()),
-            start,
-            expires_at: start + REMINDER_VALID,
-        };
+        let reminder = zoom_reminder(&zoom);
         let reminded = |events: &[CalendarEvent]| -> Vec<Option<String>> {
             due(&read(events), 5, at(9, 57, 0), &mut BTreeMap::new())
                 .iter()

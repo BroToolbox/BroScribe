@@ -612,13 +612,6 @@ pub(super) fn dismissable_meeting_in(
     Ok(meeting)
 }
 
-/// Grouping changes what every line and reference shows: generated content
-/// (enrichment, template results) made before no longer matches its
-/// speakers.
-fn mark_grouping_stale(meeting: &mut Meeting) {
-    meeting.set_generated_stale();
-}
-
 fn sorted(a: SpeakerId, b: SpeakerId) -> [SpeakerId; 2] {
     if a <= b { [a, b] } else { [b, a] }
 }
@@ -703,11 +696,14 @@ pub fn group_speakers(
     check_speaker_fence(&meeting, fence)?;
     let mut set: BTreeSet<SpeakerId> = BTreeSet::new();
     let mut joined: Vec<SpeakerGroup> = Vec::new();
+    let track = meeting
+        .speaker(kept)
+        .ok_or_else(|| super::speaker_not_found(meeting_id, kept))?
+        .track
+        .as_str();
     for id in std::iter::once(kept).chain(members.iter().copied()) {
-        if meeting.speaker(id).is_none() {
-            return Err(Error::NotFound(format!(
-                "speaker {id} in meeting {meeting_id}"
-            )));
+        if id != kept && meeting.speaker(id).is_none() {
+            return Err(super::speaker_not_found(meeting_id, id));
         }
         match group_of(&meeting, id) {
             Some(g) => {
@@ -740,10 +736,6 @@ pub fn group_speakers(
         });
     }
     let ids: Vec<SpeakerId> = set.iter().copied().collect();
-    let track = meeting
-        .speaker(kept)
-        .map(|s| s.track.clone())
-        .unwrap_or_default();
     if let Some(other) = ids
         .iter()
         .find(|id| meeting.speaker(**id).is_some_and(|s| s.track != track))
@@ -752,15 +744,24 @@ pub fn group_speakers(
             "{other} is on another track than {kept}; only speakers of one track can be merged"
         )));
     }
-    if meeting.paired_mic_track() == Some(track.as_str()) {
+    if meeting.paired_mic_track() == Some(track) {
         return Err(Error::InvalidInput(format!(
             "{kept} is on the microphone track, whose speakers the two-track analysis already \
              decided; it cannot be merged"
         )));
     }
     let proven = caption_proven(&lib, &meeting)?;
-    let user = origin == GroupOrigin::User || joined.iter().any(|g| g.origin == GroupOrigin::User);
-    let not_same: Vec<[SpeakerId; 2]> = if user {
+    let origin = joined
+        .iter()
+        .fold(origin, |origin, group| match (origin, group.origin) {
+            (GroupOrigin::Auto { score }, GroupOrigin::Auto { score: other }) => {
+                GroupOrigin::Auto {
+                    score: score.min(other),
+                }
+            }
+            _ => GroupOrigin::User,
+        });
+    let not_same: Vec<[SpeakerId; 2]> = if origin == GroupOrigin::User {
         meeting
             .not_same
             .iter()
@@ -780,23 +781,6 @@ pub fn group_speakers(
         .collect();
     let all: Vec<usize> = (0..inputs.len()).collect();
     let new_kept = inputs[identity::kept_speaker(&inputs, &all).expect("two speakers")].id;
-    let origin = if user {
-        GroupOrigin::User
-    } else {
-        let score = joined
-            .iter()
-            .filter_map(|g| match g.origin {
-                GroupOrigin::Auto { score } => Some(score),
-                GroupOrigin::User => None,
-            })
-            .chain(match origin {
-                GroupOrigin::Auto { score } => Some(score),
-                GroupOrigin::User => None,
-            })
-            .reduce(f32::min)
-            .unwrap_or(0.0);
-        GroupOrigin::Auto { score }
-    };
     meeting
         .speaker_groups
         .retain(|g| !g.speakers().any(|s| set.contains(&s)));
@@ -814,7 +798,8 @@ pub fn group_speakers(
                 ch.after = super::SpeakerState::of(sp);
             }
         }
-        mark_grouping_stale(&mut meeting);
+        // Grouping changes the speakers shown in generated text and references.
+        meeting.set_generated_stale();
         crate::learning::request_for_publication(
             tx,
             model,
@@ -889,7 +874,7 @@ pub fn ungroup_speakers(
     tx.begin_transcript_merge(meeting_id)?;
     let result = (|| {
         let evidence = super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
-        mark_grouping_stale(&mut meeting);
+        meeting.set_generated_stale();
         let followup_warnings = super::publish_and_index(tx, index, &mut meeting)?;
         Ok(UngroupOutcome {
             meeting_id: meeting_id.clone(),
@@ -1268,7 +1253,7 @@ fn auto_group_meeting_inner(
                     ch.after = super::SpeakerState::of(sp);
                 }
             }
-            mark_grouping_stale(&mut full);
+            full.set_generated_stale();
             full.updated_at = crate::schema::now();
             // Capture the canonical transcript revision and sync weak samples
             // under this meeting's merge receipt before `publish_meeting_edit`:

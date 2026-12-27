@@ -685,11 +685,10 @@ impl Store {
 
     /// Before BroScribe writes `bytes` as ledger `file`: an obligation the
     /// restored original met goes; otherwise these contents join it.
-    /// Whether the obligation still stands.
-    fn note_repair_write(&self, file: &Path, bytes: &[u8]) -> Result<bool> {
+    fn note_repair_write(&self, file: &Path, bytes: &[u8]) -> Result<()> {
         let marker = repair_file(file);
         if !crate::cleanup::present(&marker)? {
-            return Ok(false);
+            return Ok(());
         }
         // inspected: an unreadable obligation is started again, never dropped
         let (mut repair, readable) = match fsutil::read_json::<Repair>(&marker) {
@@ -698,12 +697,11 @@ impl Store {
         };
         if !readable || !self.restored(file, &repair) {
             repair.written.push(crate::schema::sha256_hex(bytes));
-            fsutil::write_json_atomic(&marker, &repair)?;
-            return Ok(true);
+            return fsutil::write_json_atomic(&marker, &repair);
         }
         match fs::remove_file(&marker) {
-            Ok(()) => Ok(false),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io_at(&marker, e)),
         }
     }
@@ -868,7 +866,7 @@ impl Store {
         let mut bytes = serde_json::to_vec_pretty(ledger)
             .map_err(|e| Error::Internal(format!("serialising {}: {e}", file.display())))?;
         bytes.push(b'\n');
-        let _ = self.note_repair_write(&file, &bytes)?;
+        self.note_repair_write(&file, &bytes)?;
         fsutil::write_atomic(&file, &bytes)
     }
 
@@ -1414,8 +1412,7 @@ pub fn mark_of(path: &Path, kind: Kind) -> Result<Mark> {
     }
 }
 
-/// The mark of the regular file at `path`.
-pub fn file_mark(path: &Path) -> Result<Mark> {
+fn open_file_for_mark(path: &Path) -> Result<fs::File> {
     let meta = fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
     if !meta.is_file() {
         return Err(Error::InvalidInput(format!(
@@ -1423,7 +1420,12 @@ pub fn file_mark(path: &Path) -> Result<Mark> {
             path.display()
         )));
     }
-    let mut file = fs::File::open(path).map_err(|e| Error::io_at(path, e))?;
+    fs::File::open(path).map_err(|e| Error::io_at(path, e))
+}
+
+/// The mark of the regular file at `path`.
+pub fn file_mark(path: &Path) -> Result<Mark> {
+    let mut file = open_file_for_mark(path)?;
     opened_file_mark(path, &mut file)
 }
 
@@ -1664,14 +1666,7 @@ pub fn full_bytes_mark(bytes: &[u8]) -> Mark {
 
 /// Full-content mark of the regular file at `path`.
 pub fn full_file_mark(path: &Path) -> Result<Mark> {
-    let meta = fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
-    if !meta.is_file() {
-        return Err(Error::InvalidInput(format!(
-            "{} is not an ordinary file",
-            path.display()
-        )));
-    }
-    let mut file = fs::File::open(path).map_err(|e| Error::io_at(path, e))?;
+    let mut file = open_file_for_mark(path)?;
     full_opened_file_mark(path, &mut file)
 }
 

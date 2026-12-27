@@ -948,28 +948,20 @@ custom = true
         // without exposing URL paths, while keeping ProviderEntry::name stable.
         let gw_a = "openai-http-000000aaaaaa";
         let gw_b = "openai-http-000000bbbbbb";
-        cfg.providers.insert(
-            gw_a.into(),
-            broscribe_core::config::ProviderConfig {
-                custom: true,
-                base_url: Some("https://gateway.example/team-a/v1".into()),
-                model: Some("m".into()),
-                ..Default::default()
-            },
-        );
-        cfg.providers.insert(
-            gw_b.into(),
-            broscribe_core::config::ProviderConfig {
-                custom: true,
-                base_url: Some("https://gateway.example/team-b/v1".into()),
-                model: Some("m".into()),
-                ..Default::default()
-            },
-        );
+        for (id, team) in [(gw_a, "team-a"), (gw_b, "team-b")] {
+            cfg.providers.insert(
+                id.into(),
+                broscribe_core::config::ProviderConfig {
+                    custom: true,
+                    base_url: Some(format!("https://gateway.example/{team}/v1")),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+            );
+        }
         let reg_gw = ProviderRegistry::load_with_config(dir.path(), &cfg).unwrap();
         let label_a = reg_gw.display_name(&cfg, gw_a);
         let label_b = reg_gw.display_name(&cfg, gw_b);
-        assert_ne!(label_a, label_b);
         assert!(label_a.starts_with("#aaaaaa · "), "{label_a}");
         assert!(label_b.starts_with("#bbbbbb · "), "{label_b}");
         assert!(!label_a.contains("team-a") && !label_b.contains("team-b"));
@@ -999,7 +991,6 @@ custom = true
         let wide_label_b = reg_wide.display_name(&cfg, wide_b);
         assert!(wide_label_a.starts_with("#1aaaaaa · "), "{wide_label_a}");
         assert!(wide_label_b.starts_with("#2aaaaaa · "), "{wide_label_b}");
-        assert_ne!(&wide_label_a[..20], &wide_label_b[..20]);
 
         // Full 12-hex widening when only the most significant hex digit differs.
         let top_a = "openai-http-100000cccccc";

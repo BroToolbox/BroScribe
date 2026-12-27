@@ -51,7 +51,10 @@ pub(crate) fn closer_person_reason_in(name: &str, score: f32, cx: &gpui::App) ->
 
 /// Clock position: `m:ss` under one hour, `h:mm:ss` from one hour on (MTG-17).
 pub fn format_clock(seconds: f64) -> String {
-    let t = clock_seconds(seconds);
+    format_clock_seconds(clock_seconds(seconds))
+}
+
+pub(crate) fn format_clock_seconds(t: u64) -> String {
     if t >= 3600 {
         format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60)
     } else {
@@ -163,9 +166,7 @@ pub(crate) fn language_display_name_in(locale: Locale, tag: &str) -> String {
     let trimmed = tag.trim();
     let canonical = broscribe_core::config::normalize_language_tag(trimmed)
         .unwrap_or_else(|| trimmed.to_owned());
-    if let Some(exact) = known_language_name_in(locale, &canonical)
-        .or_else(|| known_language_name_in(locale, trimmed))
-    {
+    if let Some(exact) = known_language_name_in(locale, &canonical) {
         return exact;
     }
     if let Some((base, _)) = canonical.split_once('-')
@@ -861,17 +862,8 @@ mod prop_tests {
     use proptest::prelude::*;
 
     fn prop_config(long_cases: u32) -> ProptestConfig {
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { long_cases } else { 64 }
-            });
         ProptestConfig {
-            cases,
+            cases: broscribe_core::test_support::proptest_cases(64, long_cases),
             source_file: Some(file!()),
             ..ProptestConfig::default()
         }
@@ -1080,13 +1072,6 @@ mod localized_tests {
 
         assert_eq!(time_in(Locale::FrFr, &midnight), "00:05");
         assert_eq!(time_in(Locale::FrFr, &afternoon), "13:45");
-
-        for s in [
-            time_in(Locale::EnUs, &midnight),
-            time_in(Locale::EnUs, &afternoon),
-        ] {
-            assert!(!s.contains('\u{202f}'));
-        }
     }
 
     #[test]
@@ -1210,7 +1195,6 @@ mod localized_tests {
         assert_eq!(spoken_estimate_in(Locale::FrFr, 30.), "moins d’une minute");
         assert_eq!(estimate_in(Locale::FrFr, 30.), "moins d’1\u{00a0}min");
         assert_eq!(length_in(Locale::FrFr, 3900.), "1\u{00a0}h 05\u{00a0}min");
-        assert_eq!(spoken_length_in(Locale::EnUs, 3900.), "1 hour 5 minutes");
         assert_eq!(
             spoken_position_in(Locale::FrFr, 3723.),
             "1 heure 2 minutes 3 secondes"

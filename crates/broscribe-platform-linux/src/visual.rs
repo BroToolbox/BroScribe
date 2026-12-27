@@ -40,12 +40,10 @@ const MAX_CAPTURE_DIM: u16 = 4096;
 
 #[derive(Default)]
 struct OcrCache {
-    /// Modification time of `.verified` when `engine` or `load_failed` was
-    /// recorded, so installing, replacing, or removing the model invalidates
-    /// the cached engine immediately without retrying corrupt files every poll.
+    /// Modification time of `.verified` at the last load attempt. An absent
+    /// engine at this time caches a failure until the marker changes.
     marker_mtime: Option<SystemTime>,
     engine: Option<OcrEngine>,
-    load_failed: bool,
 }
 
 /// Linux [`VisualTileReader`] over composited X11 `GetImage` + optional local
@@ -90,9 +88,6 @@ impl LinuxVisualTileReader {
         if guard.marker_mtime != Some(mtime) {
             guard.marker_mtime = Some(mtime);
             guard.engine = load_ocr_engine(&det_path, &rec_path);
-            guard.load_failed = guard.engine.is_none();
-        } else if guard.load_failed {
-            return None;
         }
         let engine = guard.engine.as_ref()?;
         recognize_name_ocrs(engine, rgba, width, height)
@@ -360,9 +355,7 @@ fn extract_channel(pixel: u32, mask: u32) -> u8 {
     if max_val == 255 {
         raw as u8
     } else {
-        (u64::from(raw) * 255)
-            .checked_div(u64::from(max_val))
-            .unwrap_or(0) as u8
+        (u64::from(raw) * 255 / u64::from(max_val)) as u8
     }
 }
 
@@ -457,11 +450,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extract_channel_decodes_bgrx_and_rgbx_masks() {
-        let px = 0x00AA_C8FDu32;
-        assert_eq!(extract_channel(px, 0x00FF_0000), 0xAA);
-        assert_eq!(extract_channel(px, 0x0000_FF00), 0xC8);
-        assert_eq!(extract_channel(px, 0x0000_00FF), 0xFD);
+    fn extract_channel_handles_missing_and_non_eight_bit_masks() {
+        assert_eq!(extract_channel(u32::MAX, 0), 0);
+        assert_eq!(extract_channel(0x0200, 0x03e0), 131);
+        assert_eq!(extract_channel(u32::MAX, u32::MAX), 255);
     }
 
     #[test]

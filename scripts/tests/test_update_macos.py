@@ -554,6 +554,10 @@ class UpdateTests(unittest.TestCase):
         malformed = [(0, "not json"), (0, json.dumps({"ok": True})),
                      (0, json.dumps({"ok": True, "checks": [{"check": "config", "ok": True}]})),
                      (0, report("config")[1].replace('"ok": false', '"ok": true', 1)), (1, report()[1])]
+        for state in ([], {}):
+            invalid = json.loads(report()[1])
+            invalid["checks"][0]["state"] = state
+            malformed.append((0, json.dumps(invalid)))
         for case in malformed:
             with self.subTest(baseline=case):
                 self.system.doctor_reports = {10: case}
@@ -707,6 +711,24 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("instance claim", err)
         self.assert_untouched()
         self.assertEqual(pid.read_text(), "4242\n")
+
+    def test_offline_startup_stays_reserved_during_doctor_until_rollback(self):
+        self.system.agent.update(installed=False, running=False)
+        self.system.doctor_reports = {12: report("config")}
+        lock_path = self.system.data_dir / "daemon-start.lock"
+
+        def try_start(build):
+            if build == 12:
+                with lock_path.open("a") as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        self.system.hooks["doctor"] = try_start
+        code, err = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertIn("rolled back", err)
+        self.assertEqual(bundle_build(self.installed), 10)
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_unregistered_agent_failed_second_rename_restores_the_original(self):
         # No agent to hold an admission: the installed app moves aside, then

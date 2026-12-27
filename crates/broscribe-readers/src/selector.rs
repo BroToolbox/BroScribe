@@ -212,8 +212,8 @@ impl Selector {
                 break;
             }
             if chars[i] == '>' {
-                if steps.is_empty() {
-                    return Err(invalid(source, "starts with '>'"));
+                if steps.is_empty() || pending == Combinator::Child {
+                    return Err(invalid(source, "missing step before '>'"));
                 }
                 pending = Combinator::Child;
                 i += 1;
@@ -330,10 +330,7 @@ impl Selector {
     /// Whether the last node of `path` matches, given its ancestors (path
     /// from the outermost considered ancestor to the node).
     fn matches_path(&self, path: &[&AxNode]) -> bool {
-        match path.len() {
-            0 => false,
-            n => self.match_from(self.steps.len() - 1, path, n - 1),
-        }
+        self.match_from(self.steps.len() - 1, path, path.len() - 1)
     }
 
     fn match_from(&self, si: usize, path: &[&AxNode], pi: usize) -> bool {
@@ -402,6 +399,19 @@ impl Selector {
         let mut path = Vec::new();
         self.visit(root, &mut path, &mut |_| std::ops::ControlFlow::Break(()))
             .is_break()
+    }
+
+    /// Keep the application ancestor for selectors anchored at the root,
+    /// skipping only the top-level windows tracked separately by the rule.
+    pub(crate) fn any_outside_windows(&self, root: &AxNode) -> bool {
+        let mut path = vec![root];
+        self.matches_path(&path)
+            || root.children.iter().any(|child| {
+                child.role != "AXWindow"
+                    && self
+                        .visit(child, &mut path, &mut |_| std::ops::ControlFlow::Break(()))
+                        .is_break()
+            })
     }
 
     /// The roles this selector names (`*` steps name none).
@@ -608,6 +618,8 @@ mod tests {
             "",
             "> AXGroup",
             "AXGroup >",
+            "AXWindow >> AXButton",
+            "AXWindow > > AXButton",
             "AXGroup[foo=\"x\"]",
             "AXGroup[title=x]",
             "AXGroup[title=\"x\"",
@@ -628,31 +640,14 @@ mod tests {
 
     #[test]
     fn select_nth_within_matches_select_within_across_indices() {
-        let tree = AxNode {
-            role: "AXGroup".into(),
-            children: vec![
-                AxNode {
-                    role: "AXStaticText".into(),
-                    value: Some("first".into()),
-                    ..Default::default()
-                },
-                AxNode {
-                    role: "AXGroup".into(),
-                    children: vec![AxNode {
-                        role: "AXStaticText".into(),
-                        value: Some("second".into()),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                AxNode {
-                    role: "AXStaticText".into(),
-                    value: Some("third".into()),
-                    ..Default::default()
-                },
+        let tree = with(
+            n("AXGroup"),
+            vec![
+                text("first"),
+                with(n("AXGroup"), vec![text("second")]),
+                text("third"),
             ],
-            ..Default::default()
-        };
+        );
         let s = Selector::parse("AXStaticText").unwrap();
         let all = s.select_within(&tree);
         assert_eq!(all.len(), 3);

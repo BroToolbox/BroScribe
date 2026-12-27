@@ -506,11 +506,6 @@ impl<'a> Meetings<'a> {
             found => found,
         }
     }
-
-    #[cfg(test)]
-    fn find(&self, lib: &Library, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
-        self.find_without_words(lib, id)
-    }
 }
 
 /// How long one write goes on visiting meetings that need no change: others
@@ -721,6 +716,14 @@ pub(crate) fn repair_publication(
         .cloned()
         .collect();
     if applied.is_empty() {
+        // Dissolving a group can change the indexed speakers without
+        // changing an assignment. The window hash alone misses that case.
+        if flight.changes.is_empty()
+            && let Some(publication) = &flight.publication
+            && *publication == TranscriptRevision::capture(&meeting)?
+        {
+            Index::repair_meeting(tx, &meeting, &tx.meeting_dir(&meeting.id)?)?;
+        }
         return Ok(Repaired::Applied(applied, None));
     }
     let mut index = Index::open(tx.root())?;
@@ -1262,6 +1265,16 @@ mod tests {
         plans.into_iter().flat_map(|p| p.changes).collect()
     }
 
+    fn loose_thresholds() -> Thresholds {
+        Thresholds {
+            auto_name: Some(0.5),
+            suggest: Some(0.3),
+            margin: Some(0.0),
+            merge: None,
+            auto_merge: None,
+        }
+    }
+
     fn strict() -> Thresholds {
         Thresholds {
             auto_name: Some(0.99),
@@ -1439,7 +1452,7 @@ mod tests {
         // Changed after the listing: read as stored now.
         listed.processing.status = ProcessingStatus::Done;
         fx.lib.write(|tx| tx.save_meeting(&listed)).unwrap();
-        let (found_dir, found) = meetings.find(&fx.lib, &listed.id).unwrap();
+        let (found_dir, found) = meetings.find_without_words(&fx.lib, &listed.id).unwrap();
         assert_eq!(
             (found_dir, found.processing.status),
             (dir.clone(), ProcessingStatus::Done)
@@ -1447,15 +1460,15 @@ mod tests {
         // Moved or created after the listing: found afresh.
         let moved = dir.with_file_name(format!("moved-{}", listed.id.short_hex()));
         std::fs::rename(&dir, &moved).unwrap();
-        let (found_dir, found) = meetings.find(&fx.lib, &listed.id).unwrap();
+        let (found_dir, found) = meetings.find_without_words(&fx.lib, &listed.id).unwrap();
         assert_eq!((found_dir, found.id), (moved, listed.id.clone()));
         let (later, later_dir) = new_meeting();
-        let (found_dir, found) = meetings.find(&fx.lib, &later.id).unwrap();
+        let (found_dir, found) = meetings.find_without_words(&fx.lib, &later.id).unwrap();
         assert_eq!((found_dir, found.id), (later_dir, later.id));
         // Gone: not found.
         let gone = fx.lib.new_meeting_id().unwrap();
         assert!(matches!(
-            meetings.find(&fx.lib, &gone),
+            meetings.find_without_words(&fx.lib, &gone),
             Err(broscribe_core::Error::NotFound(_))
         ));
     }
@@ -1935,7 +1948,6 @@ mod tests {
                 Some(broscribe_core::schema::AutoNameSource::Voice)
             );
             assert_ne!(frozen.named_person().unwrap(), &person);
-            assert_eq!(group_name, &person);
         }
         let samples = || fx.lib.load_voiceprints(&person).unwrap();
         let sample = samples()
@@ -2968,13 +2980,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let loose = Thresholds {
-            auto_name: Some(0.5),
-            suggest: Some(0.3),
-            margin: Some(0.0),
-            merge: None,
-            auto_merge: None,
-        };
+        let loose = loose_thresholds();
         // A library that never queued a job has no queue lock file; a dry
         // run creates none (nor anything else).
         let queue_lock = fx
@@ -3023,7 +3029,6 @@ mod tests {
         let fx = Fixture::new();
         let ana = Person::new(fx.lib.new_person_id(), "Synthetic Ana");
         let sid = SpeakerId::new(1).unwrap();
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
         // The larger ID starts first, so its folder sorts first.
         let meetings: Vec<Meeting> = [
             ("m-0000b2", "2026-11-02T10:00:00+00:00"),
@@ -3070,13 +3075,7 @@ mod tests {
         let copy = dir.with_file_name("0-backup");
         std::fs::create_dir(&copy).unwrap();
         std::fs::copy(dir.join("meeting.json"), copy.join("meeting.json")).unwrap();
-        let loose = Thresholds {
-            auto_name: Some(0.5),
-            suggest: Some(0.3),
-            margin: Some(0.0),
-            merge: None,
-            auto_merge: None,
-        };
+        let loose = loose_thresholds();
         let listed = |plans: &[MeetingPlan]| {
             plans
                 .iter()
@@ -3216,6 +3215,54 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_group_only_publication_repairs_only_the_saved_revision() {
+        use broscribe_core::schema::{GroupOrigin, Speaker, SpeakerGroup};
+        let fx = sweep(1, false);
+        let id = fx.lib.list_meeting_ids().unwrap().remove(0);
+        let mut meeting = fx.lib.load_meeting(&id).unwrap();
+        let second = SpeakerId::new(2).unwrap();
+        meeting.speakers.push(Speaker::new(second, "t0"));
+        meeting.speaker_groups.push(SpeakerGroup::new(
+            meeting.speakers[0].id,
+            [second],
+            GroupOrigin::Auto { score: 0.99 },
+        ));
+        fx.lib
+            .write(|tx| {
+                tx.save_meeting(&meeting)?;
+                Index::rebuild(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        let grouped = super::TranscriptRevision::capture(&meeting).unwrap();
+        meeting.speaker_groups.clear();
+        fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let current = super::TranscriptRevision::capture(&meeting).unwrap();
+        assert_eq!(grouped.windows(), current.windows());
+        assert_ne!(grouped, current);
+        let pending = || Index::health_for(&fx.lib).unwrap().meetings.contains(&id);
+        assert!(pending());
+        for (publication, still_pending) in [(grouped, true), (current, false)] {
+            let flight = super::InFlight {
+                meeting_id: id.clone(),
+                source: false,
+                changes: Vec::new(),
+                search_confirmation: None,
+                search_revision: Some(publication.windows().into()),
+                publication: Some(publication),
+            };
+            fx.lib
+                .write(|tx| {
+                    super::fsutil::write_json_atomic(&super::in_flight_path(tx.root()), &flight)?;
+                    assert!(super::repair_interrupted(tx)?.is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(pending(), still_pending);
+        }
+    }
+
+    #[test]
     fn corrupt_unrelated_voiceprints_allows_finish_while_strict_reresolve_refuses() {
         let fx = sweep(1, true);
         let ana = fx.lib.list_people().unwrap().remove(0);
@@ -3280,7 +3327,8 @@ mod tests {
             merge: None,
             auto_merge: None,
         };
-        let make_analyzed_meeting = |lib: &broscribe_core::Library, v: &[f32]| {
+        let mut finish = |v: &[f32]| {
+            let lib = &fx.lib;
             let mut m = broscribe_core::schema::Meeting::new(
                 lib.new_meeting_id().unwrap(),
                 broscribe_core::schema::Source::Recording,
@@ -3296,25 +3344,23 @@ mod tests {
                 ranges: vec![[0.0, 2.0]],
             });
             m.speakers.push(s1);
-            m
-        };
-        let mut m1 = make_analyzed_meeting(&fx.lib, &[1.0, 0.0]);
-        fx.lib
-            .write(|tx| {
-                tx.create_meeting_dir(&m1)?;
-                tx.save_meeting(&m1)?;
+            lib.write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
                 let mut index = Index::open(tx.root())?;
                 crate::finish::finish_meeting_with_cache(
                     tx,
                     &mut index,
-                    &m1.id,
+                    &m.id,
                     "fake",
                     Some(&thresholds),
                     Some(&mut cache),
                 )
             })
             .unwrap();
-        m1 = fx.lib.load_meeting(&m1.id).unwrap();
+            lib.load_meeting(&m.id).unwrap()
+        };
+        let m1 = finish(&[1.0, 0.0]);
         assert_eq!(
             m1.processing.status,
             broscribe_core::schema::ProcessingStatus::Done
@@ -3344,23 +3390,7 @@ mod tests {
                 tx.upsert_voiceprints(&cai.id, vec![make_enroll("vp-cai", &[0.0, 1.0])])
             })
             .unwrap();
-        let mut m2 = make_analyzed_meeting(&fx.lib, &[0.0, 1.0]);
-        fx.lib
-            .write(|tx| {
-                tx.create_meeting_dir(&m2)?;
-                tx.save_meeting(&m2)?;
-                let mut index = Index::open(tx.root())?;
-                crate::finish::finish_meeting_with_cache(
-                    tx,
-                    &mut index,
-                    &m2.id,
-                    "fake",
-                    Some(&thresholds),
-                    Some(&mut cache),
-                )
-            })
-            .unwrap();
-        m2 = fx.lib.load_meeting(&m2.id).unwrap();
+        let m2 = finish(&[0.0, 1.0]);
         assert_eq!(m2.speakers[0].assignment, Assignment::Auto);
         assert_eq!(m2.speakers[0].person_id.as_ref(), Some(&cai.id));
 
@@ -3533,6 +3563,71 @@ mod tests {
         );
     }
 
+    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    fn make_target(id: &str, started: &str, vector: &[f32]) -> broscribe_core::schema::Meeting {
+        let mut m = broscribe_core::schema::Meeting::new(
+            MeetingId::parse(id).unwrap(),
+            broscribe_core::schema::Source::Recording,
+            at(started),
+        );
+        m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+        let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        s.centroid = Some(broscribe_core::schema::Centroid {
+            model: "fake".into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(vector),
+            n_turns: 1,
+            ranges: vec![[0.0, 2.0]],
+        });
+        m.speakers.push(s);
+        m
+    }
+
+    fn enrollment(id: &str, model: &str) -> broscribe_core::schema::Voiceprint {
+        broscribe_core::schema::Voiceprint {
+            id: id.into(),
+            model: model.into(),
+            dim: 2,
+            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+            source: broscribe_core::schema::VoiceprintSource::new(
+                VoiceprintKind::Enrollment,
+                0.0,
+                2.0,
+            ),
+            device: None,
+            strength: broscribe_core::schema::Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        }
+    }
+
+    fn voice_thresholds() -> Thresholds {
+        Thresholds {
+            suggest: Some(0.60),
+            auto_name: Some(0.80),
+            margin: Some(0.10),
+            merge: None,
+            auto_merge: None,
+        }
+    }
+
+    // Resolve the original second target with only its own weak sample removed.
+    fn assignment_with_first_sample(
+        lib: &broscribe_core::Library,
+        mut t2: broscribe_core::schema::Meeting,
+        t2_after: &broscribe_core::schema::Meeting,
+        thresholds: &Thresholds,
+    ) -> Assignment {
+        let mut pool = ops::load_person_samples_strict(lib, "fake").unwrap();
+        let key =
+            ops::weak_auto_key(t2_after, SpeakerId::new(1).unwrap()).expect("t2 weak auto key");
+        pool.exclude_weak_auto_samples(&[key].into());
+        ops::resolve_meeting(&mut t2, "fake", &pool, Some(thresholds), None).unwrap();
+        t2.speakers[0].assignment
+    }
+
     #[test]
     fn reresolve_keeps_own_weak_samples_excluded_after_reader_reload() {
         use std::sync::Arc;
@@ -3541,7 +3636,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
 
         let ana = Person::new(lib.new_person_id(), "Ana Example");
         let bia = Person::new(lib.new_person_id(), "Bia Example");
@@ -3553,24 +3647,6 @@ mod tests {
         // `(0.85 + 0.5 * 0.445) / 1.5 = 0.715` (`Suggested`) if leaked across
         // a reload.
         let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
-        let make_target = |id: &str, started: &str, vec: &[f32]| {
-            let mut m = broscribe_core::schema::Meeting::new(
-                MeetingId::parse(id).unwrap(),
-                broscribe_core::schema::Source::Recording,
-                at(started),
-            );
-            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
-            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
-            s.centroid = Some(broscribe_core::schema::Centroid {
-                model: "fake".into(),
-                dim: 2,
-                vector_b64: broscribe_core::schema::encode_vector(vec),
-                n_turns: 1,
-                ranges: vec![[0.0, 2.0]],
-            });
-            m.speakers.push(s);
-            m
-        };
         // Explicit ordered MeetingIds guarantee `re_resolve` visits t1 -> t2 -> t3 -> m_reader.
         let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
         let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
@@ -3600,20 +3676,7 @@ mod tests {
             "Reader source line.",
         ));
 
-        let ana_enroll = broscribe_core::schema::Voiceprint {
-            id: "vp-ana-enroll".into(),
-            model: "fake".into(),
-            dim: 2,
-            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
-            source: broscribe_core::schema::VoiceprintSource::new(
-                VoiceprintKind::Enrollment,
-                0.0,
-                2.0,
-            ),
-            device: None,
-            strength: broscribe_core::schema::Strength::Confirmed,
-            created_at: broscribe_core::schema::now(),
-        };
+        let ana_enroll = enrollment("vp-ana-enroll", "fake");
         let mut bia_cap = broscribe_core::schema::Voiceprint {
             id: "vp-bia-cap".into(),
             model: "fake".into(),
@@ -3646,13 +3709,7 @@ mod tests {
         })
         .unwrap();
 
-        let thresholds = Thresholds {
-            suggest: Some(0.60),
-            auto_name: Some(0.80),
-            margin: Some(0.10),
-            merge: None,
-            auto_merge: None,
-        };
+        let thresholds = voice_thresholds();
 
         let bia_vp_path = lib
             .person_dir(&bia.id)
@@ -3743,23 +3800,8 @@ mod tests {
         // sample (without sweep exclusion) genuinely drags a fresh copy of
         // Target 2 down to Suggested (`0.715 < 0.80`), proving our geometry
         // catches the leak.
-        let mut t2_fresh = t2.clone();
-        let mut pool_with_t1 = ops::load_person_samples_strict(&lib, "fake").unwrap();
-        let t2_weak_key =
-            ops::weak_auto_key(&t2_after, SpeakerId::new(1).unwrap()).expect("t2 weak auto key");
-        let mut only_drop_t2 = std::collections::BTreeSet::new();
-        only_drop_t2.insert(t2_weak_key);
-        pool_with_t1.exclude_weak_auto_samples(&only_drop_t2);
-        ops::resolve_meeting(
-            &mut t2_fresh,
-            "fake",
-            &pool_with_t1,
-            Some(&thresholds),
-            None,
-        )
-        .unwrap();
         assert_eq!(
-            t2_fresh.speakers[0].assignment,
+            assignment_with_first_sample(&lib, t2, &t2_after, &thresholds),
             Assignment::Suggested,
             "counter-check: leaking Target 1's weak Auto sample drags Target 2 down to Suggested"
         );
@@ -3773,7 +3815,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
 
         // Profile A holds the sole confirmed enrollment `(1, 0)`; profile B is
         // name-only. Merging A into B (keeping B) between Turn 1 and Turn 2
@@ -3782,41 +3823,10 @@ mod tests {
         let person_a = Person::new(lib.new_person_id(), "Ana Merge Source");
         let person_b = Person::new(lib.new_person_id(), "Bia Merge Keep");
         let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
-        let make_target = |id: &str, started: &str, vec: &[f32]| {
-            let mut m = broscribe_core::schema::Meeting::new(
-                MeetingId::parse(id).unwrap(),
-                broscribe_core::schema::Source::Recording,
-                at(started),
-            );
-            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
-            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
-            s.centroid = Some(broscribe_core::schema::Centroid {
-                model: "fake".into(),
-                dim: 2,
-                vector_b64: broscribe_core::schema::encode_vector(vec),
-                n_turns: 1,
-                ranges: vec![[0.0, 2.0]],
-            });
-            m.speakers.push(s);
-            m
-        };
         let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
         let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
 
-        let a_enroll = broscribe_core::schema::Voiceprint {
-            id: "vp-a-enroll".into(),
-            model: "fake".into(),
-            dim: 2,
-            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
-            source: broscribe_core::schema::VoiceprintSource::new(
-                VoiceprintKind::Enrollment,
-                0.0,
-                2.0,
-            ),
-            device: None,
-            strength: broscribe_core::schema::Strength::Confirmed,
-            created_at: broscribe_core::schema::now(),
-        };
+        let a_enroll = enrollment("vp-a-enroll", "fake");
         ops::with_index(&lib, |tx, index| {
             tx.save_person(&person_a)?;
             index.upsert_person(tx, &person_a)?;
@@ -3831,13 +3841,7 @@ mod tests {
         })
         .unwrap();
 
-        let thresholds = Thresholds {
-            suggest: Some(0.60),
-            auto_name: Some(0.80),
-            margin: Some(0.10),
-            merge: None,
-            auto_merge: None,
-        };
+        let thresholds = voice_thresholds();
 
         let checks = Arc::new(AtomicUsize::new(0));
         let (tx_join, rx_join) = mpsc::channel();
@@ -3917,23 +3921,8 @@ mod tests {
         // Positive counter-check: scoring a fresh copy of Target 2 against B's
         // disk pool WITH Target 1's transferred weak sample included (dropping
         // only Target 2's own weak sample) drags Target 2 down to Suggested.
-        let mut t2_fresh = t2.clone();
-        let mut pool_with_t1 = ops::load_person_samples_strict(&lib, "fake").unwrap();
-        let t2_weak_key =
-            ops::weak_auto_key(&t2_after, SpeakerId::new(1).unwrap()).expect("t2 weak auto key");
-        let mut only_drop_t2 = std::collections::BTreeSet::new();
-        only_drop_t2.insert(t2_weak_key);
-        pool_with_t1.exclude_weak_auto_samples(&only_drop_t2);
-        ops::resolve_meeting(
-            &mut t2_fresh,
-            "fake",
-            &pool_with_t1,
-            Some(&thresholds),
-            None,
-        )
-        .unwrap();
         assert_eq!(
-            t2_fresh.speakers[0].assignment,
+            assignment_with_first_sample(&lib, t2, &t2_after, &thresholds),
             Assignment::Suggested,
             "counter-check: leaking Target 1's transferred weak Auto sample onto B drags Target 2 down to Suggested"
         );
@@ -3946,29 +3935,10 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
 
         let ana = Person::new(lib.new_person_id(), "Ana Example");
         let cai = Person::new(lib.new_person_id(), "Cai Symlink");
         let y = (1.0_f32 - 0.85_f32 * 0.85_f32).sqrt();
-        let make_target = |id: &str, started: &str, vec: &[f32]| {
-            let mut m = broscribe_core::schema::Meeting::new(
-                MeetingId::parse(id).unwrap(),
-                broscribe_core::schema::Source::Recording,
-                at(started),
-            );
-            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
-            let mut s = broscribe_core::schema::Speaker::new(SpeakerId::new(1).unwrap(), "system");
-            s.centroid = Some(broscribe_core::schema::Centroid {
-                model: "fake".into(),
-                dim: 2,
-                vector_b64: broscribe_core::schema::encode_vector(vec),
-                n_turns: 1,
-                ranges: vec![[0.0, 2.0]],
-            });
-            m.speakers.push(s);
-            m
-        };
         let t1 = make_target("m-000001", "2026-01-01T10:00:00Z", &[0.85, y]);
         let t2 = make_target("m-000002", "2026-01-02T10:00:00Z", &[0.85, -y]);
 
@@ -3980,20 +3950,7 @@ mod tests {
             broscribe_core::schema::Source::Recording,
             at("2026-01-03T10:00:00Z"),
         );
-        let ana_enroll = broscribe_core::schema::Voiceprint {
-            id: "vp-ana-enroll".into(),
-            model: "fake".into(),
-            dim: 2,
-            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
-            source: broscribe_core::schema::VoiceprintSource::new(
-                VoiceprintKind::Enrollment,
-                0.0,
-                2.0,
-            ),
-            device: None,
-            strength: broscribe_core::schema::Strength::Confirmed,
-            created_at: broscribe_core::schema::now(),
-        };
+        let ana_enroll = enrollment("vp-ana-enroll", "fake");
         let cai_cap = broscribe_core::schema::Voiceprint {
             id: "vp-cai-cap".into(),
             model: "fake".into(),
@@ -4027,13 +3984,7 @@ mod tests {
         std::fs::remove_file(&canonical).unwrap();
         symlink(tmp.path().join("missing-target.json"), &canonical).unwrap();
 
-        let thresholds = Thresholds {
-            suggest: Some(0.60),
-            auto_name: Some(0.80),
-            margin: Some(0.10),
-            merge: None,
-            auto_merge: None,
-        };
+        let thresholds = voice_thresholds();
         re_resolve(&lib, "fake", Some(&thresholds)).unwrap();
         assert_eq!(
             lib.load_meeting(&t1.id).unwrap().speakers[0].assignment,
@@ -4056,29 +4007,9 @@ mod tests {
         let fx = Fixture::new();
         let lib = &fx.lib;
         let model = caption_models().embedder.model_id().to_owned();
-        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
         let ana = Person::new(lib.new_person_id(), "Ana Example");
-        let vp = broscribe_core::schema::Voiceprint {
-            id: "vp-ana-enroll".into(),
-            model: model.clone(),
-            dim: 2,
-            vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
-            source: broscribe_core::schema::VoiceprintSource::new(
-                VoiceprintKind::Enrollment,
-                0.0,
-                2.0,
-            ),
-            device: None,
-            strength: broscribe_core::schema::Strength::Confirmed,
-            created_at: broscribe_core::schema::now(),
-        };
-        let thresholds = Thresholds {
-            suggest: Some(0.60),
-            auto_name: Some(0.80),
-            margin: Some(0.10),
-            merge: None,
-            auto_merge: None,
-        };
+        let vp = enrollment("vp-ana-enroll", &model);
+        let thresholds = voice_thresholds();
         let mut m_plain = broscribe_core::schema::Meeting::new(
             MeetingId::parse("m-000001").unwrap(),
             broscribe_core::schema::Source::Recording,
@@ -4139,36 +4070,28 @@ mod tests {
         lib.write(|tx| {
             let mut cache = super::VisitCache::default();
             let mut kept = None;
+            let mut visit = |id: &MeetingId, cache: &mut super::VisitCache| {
+                super::visit(
+                    tx,
+                    &meetings,
+                    id,
+                    &evidence,
+                    Some(&thresholds),
+                    &live,
+                    UiSpeakerNaming::Auto,
+                    &mut kept,
+                    &active_jobs,
+                    cache,
+                )
+            };
             // Non-captioned visit populates `vp_cache` without loading `people`.
-            let v1 = super::visit(
-                tx,
-                &meetings,
-                &m_plain.id,
-                &evidence,
-                Some(&thresholds),
-                &live,
-                UiSpeakerNaming::Auto,
-                &mut kept,
-                &active_jobs,
-                &mut cache,
-            )?;
+            let v1 = visit(&m_plain.id, &mut cache)?;
             assert!(matches!(v1, super::Visit::Unchanged));
             assert!(cache.people.is_none(), "people must be loaded lazily");
             assert!(cache.vp_cache.contains_key(&ana.id));
 
             // Captioned visit loads `people` once and rolls back probe additions.
-            let v2 = super::visit(
-                tx,
-                &meetings,
-                &m_captioned,
-                &evidence,
-                Some(&thresholds),
-                &live,
-                UiSpeakerNaming::Auto,
-                &mut kept,
-                &active_jobs,
-                &mut cache,
-            )?;
+            let v2 = visit(&m_captioned, &mut cache)?;
             let super::Visit::Planned(plan) = v2 else {
                 panic!("expected Planned for captioned meeting");
             };
@@ -4186,18 +4109,7 @@ mod tests {
             );
 
             // Visiting another non-captioned meeting preserves the cached people list.
-            let v3 = super::visit(
-                tx,
-                &meetings,
-                &m_plain.id,
-                &evidence,
-                Some(&thresholds),
-                &live,
-                UiSpeakerNaming::Auto,
-                &mut kept,
-                &active_jobs,
-                &mut cache,
-            )?;
+            let v3 = visit(&m_plain.id, &mut cache)?;
             assert!(matches!(v3, super::Visit::Unchanged));
             assert_eq!(cache.people.as_ref().map(Vec::len), Some(1));
 

@@ -6,8 +6,7 @@ use broscribe_core::config::{Config, ReadingSize};
 use broscribe_core::index::{ActionItem, ActionQuery, Index};
 use broscribe_core::schema::{Meeting, Person, Segment, Source as MeetingSource, StatusSource};
 use broscribe_core::{Library, PersonId, ops};
-use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
-use broscribe_platform::resolve_paths;
+use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
 use gpui::component::Root;
 use gpui::component::searchable_list::SearchableListItem as _;
 use gpui::{App, AppContext as _, Focusable as _, TestAppContext, VisualTestContext, px, size};
@@ -19,17 +18,10 @@ use crate::views::setup::SetupDeps;
 
 // A key pressed and released: buttons act on the release.
 fn press(visual: &mut VisualTestContext, key: &'static str) {
-    let keystroke = gpui::Keystroke::parse(key).unwrap();
-    visual.simulate_event(gpui::KeyDownEvent {
-        keystroke: keystroke.clone(),
-        is_held: false,
-        prefer_character_input: false,
-    });
-    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    crate::ui::transient_editors::check::press(visual, key);
     visual.run_until_parked();
 }
 
-#[cfg(test)]
 #[gpui::test]
 fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -156,7 +148,6 @@ fn space_reveals_an_externally_reordered_action_before_toggling_it(cx: &mut Test
 /// The date filter's calendar is a kit popover: at both sizes Tab reveals
 /// its presets, calendar and Clear, and Escape closes it back to its
 /// button.
-#[cfg(test)]
 #[gpui::test]
 fn actions_date_filter_popover_tab_reveals_and_escape_returns(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -200,7 +191,6 @@ fn actions_date_filter_popover_tab_reveals_and_escape_returns(cx: &mut TestAppCo
 /// named). It is a button named for what it filters and what it holds;
 /// the keyboard opens its calendar and picks a preset range, which filters
 /// the list.
-#[cfg(test)]
 #[gpui::test]
 fn actions_date_filter_is_named_and_works_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -240,7 +230,6 @@ fn actions_date_filter_is_named_and_works_from_the_keyboard(cx: &mut TestAppCont
 /// has moved its selected row out of view, Tab back to the list shows that
 /// row again, at both sizes, so Enter and Space never act out of view. The
 /// text size change in between keeps focus in the active tab.
-#[cfg(test)]
 #[gpui::test]
 fn r14_action_list_is_a_tab_stop_that_shows_its_selection(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -764,10 +753,6 @@ fn only_current_timestamps_inside_a_line_open_a_segment() {
     assert_eq!(source.place(&lib), None, "timestamp in a gap");
 }
 
-fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity<AppState> {
-    state_with_cli(cx, dir, lib, dir.join("no-such-cli"))
-}
-
 fn state_with_fake_cli(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
@@ -782,7 +767,7 @@ fn state_with_fake_cli(
     let state = cx.new(|cx| {
         AppState::new(
             crate::test_support::app_init_fake(
-                resolve_paths(&FakePaths::new(dir)).unwrap(),
+                crate::test_support::test_paths(dir),
                 config,
                 lib,
                 handler,
@@ -794,12 +779,8 @@ fn state_with_fake_cli(
     state
 }
 
-fn state_with_cli(
-    cx: &mut TestAppContext,
-    dir: &std::path::Path,
-    lib: Library,
-    cli: std::path::PathBuf,
-) -> Entity<AppState> {
+fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity<AppState> {
+    let cli = dir.join("no-such-cli");
     let mut config = Config::default();
     config
         .setup
@@ -807,12 +788,7 @@ fn state_with_cli(
         .push(crate::views::setup::ASSISTANT_DONE.into());
     let state = cx.new(|cx| {
         AppState::new(
-            crate::test_support::app_init(
-                resolve_paths(&FakePaths::new(dir)).unwrap(),
-                config,
-                lib,
-                cli,
-            ),
+            crate::test_support::app_init(crate::test_support::test_paths(dir), config, lib, cli),
             cx,
         )
     });
@@ -1012,6 +988,20 @@ fn the_empty_page_names_who_receives_automatic_summaries(cx: &mut TestAppContext
     }
 }
 
+fn picker_input_center(window: &Window, picker: &str) -> gpui::Point<gpui::Pixels> {
+    gpui::base::test_support::snapshots(window)
+        .into_iter()
+        .find(|node| {
+            node.path()
+                .last()
+                .is_some_and(|id| id.to_string() == "input")
+                && node.path().iter().any(|id| id.to_string() == picker)
+        })
+        .unwrap_or_else(|| panic!("missing input in {picker}"))
+        .bounds()
+        .center()
+}
+
 #[gpui::test]
 fn owner_filter_can_select_by_alias_after_a_words_filter(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1029,22 +1019,7 @@ fn owner_filter_can_select_by_alias_after_a_words_filter(cx: &mut TestAppContext
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     crate::ui::kit::dialog_gate::draw(visual);
-    let trigger = visual.update(|window, _| {
-        gpui::base::test_support::snapshots(window)
-            .into_iter()
-            .find(|node| {
-                node.path()
-                    .last()
-                    .is_some_and(|id| id.to_string() == "input")
-                    && node
-                        .path()
-                        .iter()
-                        .any(|id| id.to_string() == "actions-owner-filter")
-            })
-            .expect("owner filter trigger")
-            .bounds()
-            .center()
-    });
+    let trigger = visual.update(|window, _| picker_input_center(window, "actions-owner-filter"));
     visual.simulate_click(trigger, gpui::Modifiers::none());
     crate::ui::kit::dialog_gate::draw(visual);
     visual.simulate_input("nav");
@@ -1209,7 +1184,6 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn r21_neon_actions_find_focuses_the_words_filter(cx: &mut TestAppContext) {
-    use gpui::Focusable as _;
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
     seed(&lib, 2);
@@ -1237,6 +1211,14 @@ fn r21_neon_actions_find_focuses_the_words_filter(cx: &mut TestAppContext) {
     });
 }
 
+fn compass_status(lib: &Library, meeting: &MeetingId) -> ActionStatus {
+    items(lib)
+        .into_iter()
+        .find(|item| item.meeting_id.as_ref() == Some(meeting) && item.action_id == "action-1")
+        .expect("seeded compass action")
+        .status
+}
+
 #[gpui::test]
 fn r21_neon_actions_undo_shortcut_reverses_the_last_status_edit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1254,19 +1236,12 @@ fn r21_neon_actions_undo_shortcut_reverses_the_last_status_edit(cx: &mut TestApp
             .focus(window, cx);
         draw_and_read(window, cx);
     });
-    let status = || {
-        items(&lib)
-            .into_iter()
-            .find(|item| item.meeting_id.as_ref() == Some(&first))
-            .unwrap()
-            .status
-    };
     visual.simulate_keystrokes("home space");
     visual.run_until_parked();
-    assert_eq!(status(), ActionStatus::Done);
+    assert_eq!(compass_status(&lib, &first), ActionStatus::Done);
     visual.simulate_keystrokes("secondary-z");
     visual.run_until_parked();
-    assert_eq!(status(), ActionStatus::Open);
+    assert_eq!(compass_status(&lib, &first), ActionStatus::Open);
 }
 
 #[gpui::test]
@@ -1309,33 +1284,26 @@ fn r21_neon_actions_edit_menu_is_bound_to_the_shown_edit(cx: &mut TestAppContext
                 .expect("Edit menu must show the pending action item undo")
         })
     };
-    let status = || {
-        items(&lib)
-            .into_iter()
-            .find(|item| item.meeting_id.as_ref() == Some(&first))
-            .unwrap()
-            .status
-    };
 
     focus_list(visual);
     visual.simulate_keystrokes("home space");
     visual.run_until_parked();
-    assert_eq!(status(), ActionStatus::Done);
+    assert_eq!(compass_status(&lib, &first), ActionStatus::Done);
     let retired = command(visual);
     let undo = command(visual);
     visual.update(|window, cx| window.dispatch_action(undo, cx));
     visual.run_until_parked();
-    assert_eq!(status(), ActionStatus::Open);
+    assert_eq!(compass_status(&lib, &first), ActionStatus::Open);
 
     focus_list(visual);
     visual.simulate_keystrokes("home space");
     visual.run_until_parked();
-    assert_eq!(status(), ActionStatus::Done);
+    assert_eq!(compass_status(&lib, &first), ActionStatus::Done);
     let _current = command(visual);
     visual.update(|window, cx| window.dispatch_action(retired, cx));
     visual.run_until_parked();
     assert_eq!(
-        status(),
+        compass_status(&lib, &first),
         ActionStatus::Done,
         "an older menu cannot undo the newer edit"
     );
@@ -1394,56 +1362,41 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
     let lib_root = lib.root().to_path_buf();
     let app = state(cx, dir.path(), lib);
     cx.update(crate::ui::theme::init);
-    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let (_, visual) = cx.add_window_view({
-        let slot = slot.clone();
-        let app = app.clone();
-        move |window, cx| {
-            let main = cx.new(|cx| {
-                MainWindow::new(
-                    app,
-                    SetupDeps {
-                        mic: Arc::new(FakeMicCapture::new(16_000)),
-                        system: Arc::new(FakeSystemInfo::default()),
-                    },
-                    window,
-                    cx,
-                )
+    let (main, visual) = crate::ui::u56_tests::mount_root(&app, cx);
+    visual.run_until_parked();
+
+    let open_first = |visual: &mut VisualTestContext| {
+        app.update(visual, |_, cx| {
+            cx.emit(AppEvent::OpenLinkedActions {
+                meeting: Some(first.clone()),
+                owner: None,
             });
-            *slot.borrow_mut() = Some(main.clone());
-            Root::new(main, window, cx)
-        }
-    });
-    let main = slot.borrow_mut().take().unwrap();
-    visual.run_until_parked();
-
-    // First arrive at Actions linked to meeting `first`.
-    app.update(visual, |_, cx| {
-        cx.emit(AppEvent::OpenLinkedActions {
-            meeting: Some(first.clone()),
-            owner: None,
         });
-    });
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        assert_eq!(app.read(cx).route(), &Route::Actions);
-        let tree = draw_and_read(window, cx);
-        assert_eq!(
-            tree.read(tree.find("action-item-text-0")),
-            ("Label", "Calibrate compass")
-        );
-    });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(app.read(cx).route(), &Route::Actions);
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("action-item-text-0")),
+                ("Label", "Calibrate compass")
+            );
+        });
+    };
+    let search = |visual: &mut VisualTestContext| {
+        app.update(visual, |state, cx| {
+            state.navigate(
+                Route::Search {
+                    query: "sextant".into(),
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+    };
 
-    // Go to global Search with words matching only `second`.
-    app.update(visual, |state, cx| {
-        state.navigate(
-            Route::Search {
-                query: "sextant".into(),
-            },
-            cx,
-        );
-    });
-    visual.run_until_parked();
+    // Only the second meeting matches these Search words.
+    open_first(visual);
+    search(visual);
 
     // Ordinary navigation back to Actions (without clicking "All action items")
     // must keep the existing Actions meeting filter instead of copying Search words.
@@ -1461,15 +1414,7 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
 
     // Return to Search and click the explicit "All action items" link:
     // prior meeting filter must clear so `second`'s match is shown.
-    app.update(visual, |state, cx| {
-        state.navigate(
-            Route::Search {
-                query: "sextant".into(),
-            },
-            cx,
-        );
-    });
-    visual.run_until_parked();
+    search(visual);
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert_eq!(
@@ -1500,29 +1445,8 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
     // On a failed read when arriving from Search's "All action items", previous
     // Actions rows from `first` must be cleared immediately rather than shown under
     // the new search words.
-    app.update(visual, |_, cx| {
-        cx.emit(AppEvent::OpenLinkedActions {
-            meeting: Some(first.clone()),
-            owner: None,
-        });
-    });
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        let tree = draw_and_read(window, cx);
-        assert_eq!(
-            tree.read(tree.find("action-item-text-0")),
-            ("Label", "Calibrate compass")
-        );
-    });
-    app.update(visual, |state, cx| {
-        state.navigate(
-            Route::Search {
-                query: "sextant".into(),
-            },
-            cx,
-        );
-    });
-    visual.run_until_parked();
+    open_first(visual);
+    search(visual);
     std::fs::remove_dir_all(lib_root.join(".index")).unwrap();
     crate::ui::kit::dialog_gate::click(visual, "search-all-action-items", gpui::Role::Button);
     visual.run_until_parked();
@@ -1541,7 +1465,6 @@ fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestApp
 /// reached only their controls: from the last drawn row it left the list,
 /// so the actions below the fold could not be marked done from the
 /// keyboard. Tab and Shift+Tab now walk every row.
-#[cfg(test)]
 fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext, reading: ReadingSize) {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
@@ -1616,20 +1539,7 @@ fn meeting_action_opens_a_focused_form_and_saves_the_preset_and_selected_person(
     let trigger = visual.update(|window, cx| {
         let editor = view.read(cx).editor.as_ref().unwrap();
         assert_eq!(editor.text.read(cx).value().as_str(), "Review the map");
-        gpui::base::test_support::snapshots(window)
-            .into_iter()
-            .find(|node| {
-                node.path()
-                    .last()
-                    .is_some_and(|id| id.to_string() == "input")
-                    && node
-                        .path()
-                        .iter()
-                        .any(|id| id.to_string() == "action-edit-owner")
-            })
-            .unwrap()
-            .bounds()
-            .center()
+        picker_input_center(window, "action-edit-owner")
     });
     visual.simulate_click(trigger, gpui::Modifiers::none());
     draw(visual);
@@ -1735,13 +1645,25 @@ fn an_action_from_a_line_is_filled_in_and_opens_that_line_again(cx: &mut TestApp
     assert_eq!(tab(visual), crate::views::meeting::MeetingTab::Transcript);
     // Going elsewhere first wins over the answer.
     app.update(visual, |s, cx| {
-        s.open_source(source, cx);
+        s.open_source(source.clone(), cx);
         s.navigate(Route::Today, cx);
     });
     visual.run_until_parked();
     assert_eq!(
         app.read_with(visual, |s, _| s.route().clone()),
         Route::Today
+    );
+    // Returning to Actions before the read finishes is a different visit.
+    app.update(visual, |s, cx| {
+        s.navigate(Route::Actions, cx);
+        s.open_source(source, cx);
+        s.navigate(Route::Today, cx);
+        s.navigate(Route::Actions, cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_with(visual, |s, _| s.route().clone()),
+        Route::Actions
     );
 }
 
@@ -2546,7 +2468,6 @@ fn a_profile_cannot_complete_an_action_reassigned_to_someone_else(cx: &mut TestA
 
 #[gpui::test]
 fn actions_opened_from_a_meeting_never_show_the_rows_of_the_one_before(cx: &mut TestAppContext) {
-    use crate::state::AppEvent;
     use crate::ui::kit::dialog_gate::click;
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().join("lib")).unwrap();
@@ -2664,17 +2585,7 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
         assert_eq!(tree.read(status).1, "Copied 1 action item.");
     });
 
-    // While a debounced filter read is still pending, Copy list is disabled and
-    // refuses to overwrite a distinct clipboard sentinel with stale rows.
-    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
-        "SENTINEL_PRIOR_CLIPBOARD".into(),
-    ));
-    view.update(visual, |view, cx| {
-        view.filters.words = "unmatched-pending-token".into();
-        view.filter_changed(true, cx);
-    });
-    visual.update(|window, cx| {
-        window.draw(cx).clear(cx);
+    let assert_copy_disabled = |window: &Window, reason: &str| {
         let copy_snap = gpui::base::test_support::snapshots(window)
             .into_iter()
             .find(|n| {
@@ -2686,8 +2597,26 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
         assert_eq!(
             copy_snap.disabled(),
             Some(true),
-            "Copy list must be disabled while a filter read is pending"
+            "Copy list must be disabled {reason}"
         );
+    };
+
+    // While a debounced filter read is still pending, Copy list is disabled and
+    // refuses to overwrite a distinct clipboard sentinel with stale rows.
+    visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "SENTINEL_PRIOR_CLIPBOARD".into(),
+    ));
+    view.update(visual, |view, cx| {
+        view.filters.words = "unmatched-pending-token".into();
+        view.filter_changed(true, cx);
+    });
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.all("actions-copy-status").is_empty(),
+            "filter change clears stale copy notice"
+        );
+        assert_copy_disabled(window, "while a filter read is pending");
     });
     view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
     assert_eq!(
@@ -2706,18 +2635,10 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
         .read_from_clipboard()
         .and_then(|item| item.text())
         .unwrap();
-    assert!(
-        both_actions.contains("- [ ] Calibrate compass"),
-        "{both_actions}"
-    );
-    assert!(
-        both_actions.contains("- [x] Calibrate compass"),
-        "{both_actions}"
-    );
-    assert!(both_actions.contains("Synthetic trial"), "{both_actions}");
-    assert!(
-        both_actions.contains("Synthetic rehearsal"),
-        "{both_actions}"
+    assert_eq!(
+        both_actions,
+        "- [ ] Calibrate compass (Rivo Example, Due Jan 1, 2000) — Synthetic trial\n\
+         - [x] Calibrate compass (Rivo Example, Due Jan 1, 2000) — Synthetic rehearsal"
     );
 
     // Click the real Decisions tab: previous Actions copy notice clears via the
@@ -2736,10 +2657,7 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert!(
-            !tree
-                .nodes
-                .iter()
-                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
+            tree.all("actions-copy-status").is_empty(),
             "clicking Decisions tab must clear previous Actions copy notice"
         );
     });
@@ -2750,14 +2668,19 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
         .read_from_clipboard()
         .and_then(|item| item.text())
         .unwrap();
-    assert!(
-        copied_decisions.contains("Synthetic trial"),
-        "{copied_decisions}"
-    );
-    assert!(
-        copied_decisions.contains("- Use compass"),
-        "{copied_decisions}"
-    );
+    let mut groups = copied_decisions.split("\n\n");
+    for title in ["Synthetic trial", "Synthetic rehearsal"] {
+        let (heading, decision) = groups
+            .next()
+            .and_then(|group| group.split_once('\n'))
+            .expect("a meeting heading followed by its decision");
+        assert!(
+            heading.starts_with(&format!("{title} (")) && heading.ends_with(')'),
+            "{copied_decisions}"
+        );
+        assert_eq!(decision, "- Use compass (Rivo Example)");
+    }
+    assert_eq!(groups.next(), None);
     assert!(
         !copied_decisions.contains("PRIVATE_SAVED_NOTE_DO_NOT_COPY"),
         "{copied_decisions}"
@@ -2778,10 +2701,7 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert!(
-            !tree
-                .nodes
-                .iter()
-                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
+            tree.all("actions-copy-status").is_empty(),
             "switching back to Actions via + New action must clear Decisions copy notice"
         );
     });
@@ -2797,14 +2717,8 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     });
     visual.run_until_parked();
     visual.update(|window, cx| {
-        let tree = draw_and_read(window, cx);
-        assert!(
-            !tree
-                .nodes
-                .iter()
-                .any(|n| n.element_id.as_deref() == Some("actions-copy-status")),
-            "filter change clears stale copy notice"
-        );
+        window.draw(cx).clear(cx);
+        assert_copy_disabled(window, "when the filter matches no actions");
     });
     let before = visual.read_from_clipboard().and_then(|item| item.text());
     let copy_bounds = visual.debug_bounds("actions-copy-list").unwrap();
@@ -2837,19 +2751,7 @@ fn f27_copy_list_copies_visible_actions_and_decisions_with_meeting_titles_and_st
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         tree.find("actions-read-error");
-        let copy_snap = gpui::base::test_support::snapshots(window)
-            .into_iter()
-            .find(|n| {
-                n.path()
-                    .last()
-                    .is_some_and(|part| part.to_string() == "actions-copy-list")
-            })
-            .expect("Copy list button snapshot on failed read");
-        assert_eq!(
-            copy_snap.disabled(),
-            Some(true),
-            "Copy list must be disabled after a failed filter read"
-        );
+        assert_copy_disabled(window, "after a failed filter read");
     });
     view.update_in(visual, |view, window, cx| view.copy_list(window, cx));
     assert_eq!(

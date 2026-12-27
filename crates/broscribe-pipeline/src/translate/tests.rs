@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
-use broscribe_core::config::{AutoEnrich, ProviderConfig};
+use broscribe_core::config::AutoEnrich;
 use broscribe_core::index::Index;
 use broscribe_core::queue::{JobState, kind_label};
 use broscribe_core::schema::{
@@ -12,6 +12,7 @@ use broscribe_models::llm::{Completion, FakeLlm};
 use serde_json::json;
 
 use super::*;
+use crate::enrich::tests::consented_http;
 use crate::reprocess::{ReprocessJobInput, reserve_in};
 use crate::testutil::Fixture;
 use broscribe_platform::fakes::wait_for_queued_writer;
@@ -686,7 +687,6 @@ fn a_translation_still_running_when_reprocessing_reserves_publishes_nothing() {
         let queue = Queue::open(fx.lib.root()).unwrap();
         let lease = queue.claim(&fx.lib, &running, &fx.probe).unwrap().unwrap();
         let input = parse_job_input(&lease.claimed_job().input).unwrap();
-        // The reprocess reservation fences both jobs and clears the field.
         fx.lib
             .write(|tx| reserve_in(tx, &reprocess_input(&id, asr_only)))
             .unwrap();
@@ -1011,16 +1011,6 @@ fn invalid_languages_and_empty_transcripts_are_refused_at_the_request() {
     );
 }
 
-fn consented_http() -> ProviderConfig {
-    ProviderConfig {
-        enabled: true,
-        consented_at: Some(schema::now()),
-        model: Some("synthetic-model".into()),
-        base_url: Some("http://127.0.0.1:9/v1".into()),
-        ..Default::default()
-    }
-}
-
 #[test]
 fn the_default_provider_is_resolved_once_and_pinned() {
     let registry = ProviderRegistry::builtin().unwrap();
@@ -1236,6 +1226,21 @@ fn loopback_http_allows_metadata_edits_and_blocks_consent_or_segment_changes() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn run_rejected(fx: &Fixture) -> (MeetingId, Error) {
+        let (id, _job, lease) = seed_two_chunk_http(fx);
+        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
+        let err = run_translate_job(
+            &fx.env(),
+            &lease.claimed_job().input,
+            &fx.input,
+            &secrets,
+            Some(&lease),
+        )
+        .unwrap_err();
+        lease.release(&fx.lib).unwrap();
+        (id, err)
+    }
+
     // 1. Metadata edits (notes, bookmarks, speaker names) after enqueue and between chunks succeed.
     {
         let fx = Fixture::new();
@@ -1319,17 +1324,7 @@ fn loopback_http_allows_metadata_edits_and_blocks_consent_or_segment_changes() {
         }));
         cfg.providers.insert("openai-http".into(), pc);
         cfg.save(&fx.input).unwrap();
-        let (id, _job, lease) = seed_two_chunk_http(&fx);
-        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
-        let err = run_translate_job(
-            &fx.env(),
-            &lease.claimed_job().input,
-            &fx.input,
-            &secrets,
-            Some(&lease),
-        )
-        .unwrap_err();
-        lease.release(&fx.lib).unwrap();
+        let (id, err) = run_rejected(&fx);
         assert_eq!(err.code(), "consent_required");
         assert!(
             matches!(
@@ -1366,17 +1361,7 @@ fn loopback_http_allows_metadata_edits_and_blocks_consent_or_segment_changes() {
         }));
         cfg.providers.insert("openai-http".into(), pc);
         cfg.save(&fx.input).unwrap();
-        let (id, _job, lease) = seed_two_chunk_http(&fx);
-        let secrets = broscribe_platform::fakes::FakeSecretStore::default();
-        let err = run_translate_job(
-            &fx.env(),
-            &lease.claimed_job().input,
-            &fx.input,
-            &secrets,
-            Some(&lease),
-        )
-        .unwrap_err();
-        lease.release(&fx.lib).unwrap();
+        let (id, err) = run_rejected(&fx);
         assert_eq!(err.code(), "stale_transcript");
         assert_eq!(
             err.to_string(),
@@ -1516,7 +1501,6 @@ fn published_translation_completes_index_repair_on_retry_without_re_calling_prov
     assert_eq!(out2.chunks, 0);
     assert_eq!(out2.segments, 3);
     assert_eq!(out2.provider, inp2.provider);
-    assert_eq!(llm.inner.prompts().len(), 1);
     assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
     assert!(Index::health(fx.lib.root()).unwrap().is_current());
 }

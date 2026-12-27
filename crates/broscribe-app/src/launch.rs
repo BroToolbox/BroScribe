@@ -19,8 +19,6 @@ use broscribe_core::config::Config;
 use broscribe_core::lock::{AppInstanceLock, LockGuard};
 use broscribe_core::maintenance::{Mode, ModeLease};
 use broscribe_platform::paths::{ENV_DATA_DIR, resolve_paths_from};
-#[cfg(test)]
-use broscribe_platform::resolve_paths;
 use broscribe_platform::shell::{DockCommand, HANDOFF_TIMEOUT};
 use broscribe_platform::{
     AgentServiceStatus, AppPaths, Autostart, HandoffListener, HandoffReceiver, HandoffRequest,
@@ -454,7 +452,7 @@ impl std::fmt::Display for StartupFailure {
 /// Admits startup before instance handoff, settings, library or CLI checks.
 /// A maintenance result owns only control metadata and its process lease.
 pub fn prepare(args: &Args, paths: &dyn AppPaths) -> std::result::Result<Prepared, StartupFailure> {
-    prepare_with_cli(args, paths, jobs::locate_cli())
+    prepare_with_cli(args, paths, jobs::locate_cli(), |key| std::env::var_os(key))
 }
 
 /// [`prepare`] with the CLI location already resolved (`located`).
@@ -462,6 +460,7 @@ fn prepare_with_cli(
     args: &Args,
     paths: &dyn AppPaths,
     located: std::io::Result<PathBuf>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> std::result::Result<Prepared, StartupFailure> {
     let claims = paths.profile_claims();
     let mut paths = resolve_paths_from(paths, |key| {
@@ -470,7 +469,7 @@ fn prepare_with_cli(
         {
             return Some(profile.clone().into_os_string());
         }
-        std::env::var_os(key)
+        env(key)
     })
     .map_err(|_| StartupFailure::new(StartupStage::Paths, None))?;
     let admission = Arc::new(
@@ -1043,9 +1042,9 @@ mod tests {
             ),
             (
                 AgentStartStatus::Outdated {
-                    agent_protocol: Some(6),
+                    agent_protocol: Some(broscribe_ipc::PROTOCOL_VERSION + 1),
                 },
-                "BroScribe Agent is older than this app. Reinstall it to continue.",
+                "BroScribe Agent is incompatible with this app. Reinstall it to match this version.",
                 Some(Reinstall),
                 true,
             ),
@@ -1378,7 +1377,7 @@ mod tests {
 
         use broscribe_platform::ActivationPolicy::Regular;
         use broscribe_platform::fakes::{
-            ActivationCall, FakeActivation, FakeMicCapture, FakePaths, FakeSystemInfo,
+            ActivationCall, FakeActivation, FakeMicCapture, FakeSystemInfo,
         };
         use gpui::AppContext as _;
 
@@ -1391,7 +1390,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
                     dir.path().join("no-such-cli"),
@@ -1511,7 +1510,7 @@ mod tests {
         use broscribe_core::maintenance::{Mode, ModeChange};
         let dir = tempfile::tempdir().unwrap();
         let paths = broscribe_platform::fakes::FakePaths::new(dir.path());
-        let resolved = resolve_paths(&paths).unwrap();
+        let resolved = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&resolved.data_dir).unwrap();
         let config = Config::path(&resolved.data_dir);
         let corrupt = b"library = [unterminated\n";
@@ -1526,6 +1525,7 @@ mod tests {
             &args_with_library(Some(library.clone())),
             &paths,
             Err(std::io::ErrorKind::NotFound.into()),
+            |_| None,
         )
         .expect("maintenance does not require valid settings or a CLI");
         assert!(matches!(&prepared, Prepared::Maintenance { .. }));
@@ -1547,12 +1547,15 @@ mod tests {
     fn invalid_settings_stop_the_launch_without_touching_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let paths = broscribe_platform::fakes::FakePaths::new(dir.path());
-        let data_dir = resolve_paths(&paths).unwrap().data_dir;
+        let data_dir = crate::test_support::test_paths(dir.path()).data_dir;
         std::fs::create_dir_all(&data_dir).unwrap();
         let config = Config::path(&data_dir);
         std::fs::write(&config, "library = [unterminated\n").unwrap();
         let args = args_with_library(None);
-        let failure = match normal_state(prepare(&args, &paths), &args) {
+        let failure = match normal_state(
+            prepare_with_cli(&args, &paths, jobs::locate_cli(), |_| None),
+            &args,
+        ) {
             Err(failure) => failure,
             Ok(_) => panic!("an unreadable config must stop the launch"),
         };
@@ -1582,7 +1585,10 @@ mod tests {
         let library = dir.path().join("library-is-a-file");
         std::fs::write(&library, b"synthetic").unwrap();
         let args = args_with_library(Some(library.clone()));
-        let failure = match normal_state(prepare(&args, &paths), &args) {
+        let failure = match normal_state(
+            prepare_with_cli(&args, &paths, jobs::locate_cli(), |_| None),
+            &args,
+        ) {
             Err(failure) => failure,
             Ok(_) => panic!("a library that cannot be opened must stop the launch"),
         };
@@ -1617,23 +1623,31 @@ mod tests {
             unusable
         };
         for cli in unusable {
-            let failure =
-                match normal_state(prepare_with_cli(&args, &paths, Ok(cli.clone())), &args) {
-                    Err(failure) => failure,
-                    Ok(_) => panic!("an unusable CLI must stop the launch: {}", cli.display()),
-                };
+            let failure = match normal_state(
+                prepare_with_cli(&args, &paths, Ok(cli.clone()), |_| None),
+                &args,
+            ) {
+                Err(failure) => failure,
+                Ok(_) => panic!("an unusable CLI must stop the launch: {}", cli.display()),
+            };
             assert_eq!(failure.stage, StartupStage::Cli);
             assert_eq!(failure.path.as_deref(), Some(cli.as_path()));
         }
         let unlocated = normal_state(
-            prepare_with_cli(&args, &paths, Err(std::io::ErrorKind::NotFound.into())),
+            prepare_with_cli(
+                &args,
+                &paths,
+                Err(std::io::ErrorKind::NotFound.into()),
+                |_| None,
+            ),
             &args,
         );
         assert!(matches!(unlocated, Err(f) if f.stage == StartupStage::Cli && f.path.is_none()));
 
         let runnable = write_cli(&install.join("broscribe"), "", "");
-        let Prepared::Normal(normal) = prepare_with_cli(&args, &paths, Ok(runnable.clone()))
-            .expect("a runnable CLI admits normal startup")
+        let Prepared::Normal(normal) =
+            prepare_with_cli(&args, &paths, Ok(runnable.clone()), |_| None)
+                .expect("a runnable CLI admits normal startup")
         else {
             panic!("expected normal startup")
         };
@@ -1645,11 +1659,11 @@ mod tests {
 
     mod agent_start {
         use crate::test_support::{cli_result_json, cli_result_raw};
+        use broscribe_platform::fakes::FakeAutostart;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use broscribe_ipc::Event;
-        use broscribe_platform::fakes::FakePaths;
         use gpui::{AppContext as _, TestAppContext};
 
         use super::*;
@@ -1666,7 +1680,7 @@ mod tests {
             let state = cx.new(|cx| {
                 AppState::new(
                     crate::test_support::app_init_fake(
-                        resolve_paths(&FakePaths::new(dir)).unwrap(),
+                        crate::test_support::test_paths(dir),
                         Config::default(),
                         Library::open(dir.join("lib")).unwrap(),
                         move |request, _| {
@@ -1776,22 +1790,10 @@ mod tests {
             });
         }
 
-        #[gpui::test]
-        fn stale_probe_and_running_endpoint_never_grant_local_fallback(cx: &mut TestAppContext) {
-            use broscribe_platform::fakes::FakeAutostart;
-
-            let dir = tempfile::tempdir().unwrap();
-            let state = cx.new(|cx| {
-                AppState::new(
-                    crate::test_support::app_init(
-                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                        Config::default(),
-                        Library::open(dir.path().join("lib")).unwrap(),
-                        dir.path().join("no-cli"),
-                    ),
-                    cx,
-                )
-            });
+        fn fallback_starter(
+            cx: &mut TestAppContext,
+            state: &Entity<AppState>,
+        ) -> (Entity<AgentStarter>, Arc<FakeAutostart>, Arc<AtomicBool>) {
             let daemon = cx.update(|cx| {
                 DaemonClient::detached(
                     crate::test_support::FakeTransport::unreachable(
@@ -1804,18 +1806,32 @@ mod tests {
             state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
             let service = Arc::new(FakeAutostart::default());
             *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
-            let endpoint_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let endpoint_running = Arc::new(AtomicBool::new(false));
             let probe_flag = endpoint_running.clone();
             let starter = cx.new(|cx| {
-                let mut starter = AgentStarter::with_autostart(
-                    state.clone(),
-                    daemon.clone(),
-                    Some(service.clone()),
-                    cx,
-                );
+                let mut starter =
+                    AgentStarter::with_autostart(state.clone(), daemon, Some(service.clone()), cx);
                 starter.set_endpoint_probe(move |_| probe_flag.load(Ordering::SeqCst));
                 starter
             });
+            (starter, service, endpoint_running)
+        }
+
+        #[gpui::test]
+        fn stale_probe_and_running_endpoint_never_grant_local_fallback(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let state = cx.new(|cx| {
+                AppState::new(
+                    crate::test_support::app_init(
+                        crate::test_support::test_paths(dir.path()),
+                        Config::default(),
+                        Library::open(dir.path().join("lib")).unwrap(),
+                        dir.path().join("no-cli"),
+                    ),
+                    cx,
+                )
+            });
+            let (starter, _service, endpoint_running) = fallback_starter(cx, &state);
 
             // 1. A probe started before install must be ignored once install begins.
             let (release_probe, probe_gate) = futures::channel::oneshot::channel();
@@ -1845,7 +1861,6 @@ mod tests {
         #[gpui::test]
         fn activation_suspends_stale_grant_and_supersedes_inflight_probes(cx: &mut TestAppContext) {
             use broscribe_core::queue::Queue;
-            use broscribe_platform::fakes::FakeAutostart;
 
             let dir = tempfile::tempdir().unwrap();
             let library = Library::open(dir.path().join("lib")).unwrap();
@@ -1862,7 +1877,7 @@ mod tests {
             let state = cx.new(|cx| {
                 let mut state = AppState::new(
                     crate::test_support::app_init(
-                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        crate::test_support::test_paths(dir.path()),
                         Config::default(),
                         library,
                         dir.path().join("no-cli"),
@@ -1876,30 +1891,7 @@ mod tests {
                 });
                 state
             });
-            let daemon = cx.update(|cx| {
-                DaemonClient::detached(
-                    crate::test_support::FakeTransport::unreachable(
-                        crate::daemon::AGENT_UNREACHABLE,
-                        "offline",
-                    ),
-                    cx,
-                )
-            });
-            state.update(cx, |s, cx| s.attach_daemon(daemon.clone(), cx));
-            let service = Arc::new(FakeAutostart::default());
-            *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::NotInstalled);
-            let endpoint_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let probe_flag = endpoint_running.clone();
-            let starter = cx.new(|cx| {
-                let mut starter = AgentStarter::with_autostart(
-                    state.clone(),
-                    daemon.clone(),
-                    Some(service.clone()),
-                    cx,
-                );
-                starter.set_endpoint_probe(move |_| probe_flag.load(Ordering::SeqCst));
-                starter
-            });
+            let (starter, service, _endpoint_running) = fallback_starter(cx, &state);
 
             // Start with an already-granted fallback (previous activation saw no agent).
             starter.update(cx, |a, cx| a.refresh_service(cx));
@@ -1963,8 +1955,6 @@ mod tests {
         fn failed_agent_start_reprobes_ownership_while_keeping_failure_status(
             cx: &mut TestAppContext,
         ) {
-            use broscribe_platform::fakes::FakeAutostart;
-
             let dir = tempfile::tempdir().unwrap();
             let service = Arc::new(FakeAutostart::default());
             *service.agent_status.lock().unwrap() = Some(AgentServiceStatus::Stopped);
@@ -1972,7 +1962,7 @@ mod tests {
             let state = cx.new(|cx| {
                 AppState::new(
                     crate::test_support::app_init_fake(
-                        resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                        crate::test_support::test_paths(dir.path()),
                         Config::default(),
                         Library::open(dir.path().join("lib")).unwrap(),
                         move |request, _| {

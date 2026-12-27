@@ -149,12 +149,13 @@ fn find_window(pid: u32, queries: &[VisualTileQuery]) -> Option<(HWND, AxRect)> 
         pid,
         windows: Vec::new(),
     };
-    let _ = unsafe {
+    unsafe {
         EnumWindows(
             Some(collect_window),
             LPARAM((&mut state as *mut EnumState) as isize),
         )
-    };
+    }
+    .ok()?;
     select_unambiguous_window(state.windows, queries)
 }
 
@@ -187,18 +188,12 @@ impl WindowImage {
 impl Drop for WindowImage {
     fn drop(&mut self) {
         unsafe {
-            if !self.prev.is_invalid() && !self.mem_dc.0.is_null() {
+            if !self.prev.is_invalid() {
                 let _ = SelectObject(self.mem_dc, self.prev);
             }
-            if !self.bitmap.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
-            if !self.mem_dc.0.is_null() {
-                let _ = DeleteDC(self.mem_dc);
-            }
-            if !self.screen_dc.0.is_null() {
-                let _ = ReleaseDC(None, self.screen_dc);
-            }
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
         }
     }
 }

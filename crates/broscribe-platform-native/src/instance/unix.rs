@@ -1,11 +1,11 @@
 //! Unix half: a socket beside the agent's, in its private folder.
 
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use broscribe_platform::shell::{HANDOFF_MAX_LINE, answer_request_with_ack};
 use broscribe_platform::{HandoffListener, HandoffSender};
 use broscribe_platform_unix::{
     PeerCredentials, SocketLocation, check_private_dir, ensure_private_dir,
+    instance::BoundSocket,
     stream::{wait_readable, wait_readable_or_wake, wait_writable},
     verify_same_user,
 };
@@ -75,8 +76,7 @@ pub(super) fn listen(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let listener = UnixListener::bind(&socket.path)?;
-    fs::set_permissions(&socket.path, Permissions::from_mode(0o600))?;
+    let (listener, socket) = BoundSocket::bind(socket)?;
     listener.set_nonblocking(true)?;
     let (wake_rx, wake_tx) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
@@ -108,7 +108,7 @@ pub(super) fn listen(
             );
         })?;
     Ok(Box::new(UnixHandoffListener {
-        socket: socket.path,
+        _socket: socket,
         stopping,
         wake_tx: Some(wake_tx),
         exited,
@@ -196,10 +196,10 @@ pub(super) fn is_absent(error: &io::Error) -> bool {
 }
 
 struct UnixHandoffListener {
-    socket: PathBuf,
+    _socket: BoundSocket,
     stopping: Arc<AtomicBool>,
     /// Closing this write end wakes `poll(2)` on `wake_rx` infallibly even if
-    /// `self.socket` was unlinked or replaced on disk.
+    /// the socket was unlinked or replaced on disk.
     wake_tx: Option<UnixStream>,
     exited: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -231,7 +231,6 @@ impl Drop for UnixHandoffListener {
         {
             let _ = thread.join();
         }
-        let _ = fs::remove_file(&self.socket);
     }
 }
 

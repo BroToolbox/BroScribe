@@ -15,7 +15,8 @@ For each problem it suggests a `cargo update --precise` version only when that
 version is old enough, not yanked, a release (unless the locked version is a
 prerelease itself), and satisfies every requirement the dependents in the lock
 file place on the crate: the index requirements of locked registry dependents
-and the manifests of the workspace members. Otherwise it says why none exists.
+and the manifests of workspace members and local patches. Otherwise it says
+why none exists.
 
 Usage:
   scripts/check-publish-age.py [Cargo.lock] [--min-age-days 3]
@@ -260,7 +261,6 @@ class Index:
 
     def _download_via_urllib(self, url: str, name: str) -> str:
         req = Request(url, headers={"User-Agent": USER_AGENT})
-        last_error: str | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 with urlopen(req, timeout=30) as response:
@@ -280,14 +280,12 @@ class Index:
                     time.sleep(min(2.0 ** attempt, 8.0))
                     continue
                 raise CheckError(last_error) from None
-        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
     def _download(self, name: str) -> str:
         if any(os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
             return self._download_via_urllib(f"{self.base_url}/{index_path(name)}", name)
         path = f"{self._base_path}/{index_path(name)}"
         headers = {"User-Agent": USER_AGENT, "Connection": "keep-alive"}
-        last_error: str | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 conn = self._connection()
@@ -318,12 +316,10 @@ class Index:
                 time.sleep(delay)
                 continue
             raise CheckError(f"index.crates.io returned HTTP {status} for {name}")
-        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
-    def versions(self, name: str) -> list[dict]:
-        local = self.directory / index_path(name) if self.directory else None
+    def _index_text(self, name: str, local: Path | None) -> str:
         if self.offline:
-            if not local.is_file():
+            if local is None or not local.is_file():
                 raise CheckError(f"offline: no index file for {name} at {local}")
             text = local.read_text(encoding="utf-8")
         else:
@@ -341,6 +337,14 @@ class Index:
                     except OSError:
                         pass
                     raise
+        return text
+
+    def versions(self, name: str) -> list[dict]:
+        local = self.directory / index_path(name) if self.directory else None
+        try:
+            text = self._index_text(name, local)
+        except (OSError, UnicodeDecodeError) as error:
+            raise CheckError(f"index file {local or name}: {error}") from None
         try:
             return [json.loads(line) for line in text.splitlines() if line.strip()]
         except json.JSONDecodeError as error:
@@ -366,7 +370,8 @@ def lock_dependency_target(spec: str, versions_by_name: dict) -> tuple[str, str]
     return (name, versions[0]) if len(versions) == 1 else None
 
 
-def workspace_manifests(root: Path, workspace_toml: dict) -> list[Path]:
+def local_manifests(root: Path, workspace_toml: dict) -> list[Path]:
+    """Workspace members and reviewed local patches, including excluded crates."""
     workspace = workspace_toml.get("workspace", {})
     excluded = {
         Path(p).resolve()
@@ -379,7 +384,20 @@ def workspace_manifests(root: Path, workspace_toml: dict) -> list[Path]:
             member_dir = Path(match).resolve()
             if member_dir not in excluded:
                 manifests.append(member_dir / "Cargo.toml")
+    for spec in workspace_toml.get("patch", {}).get("crates-io", {}).values():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            patch_dir = (root / spec["path"]).resolve()
+            manifest = patch_dir / "Cargo.toml"
+            if (patch_dir / "UPSTREAM.toml").is_file() and manifest not in manifests:
+                manifests.append(manifest)
     return manifests
+
+
+def read_manifest(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise CheckError(f"{path}: {error}") from None
 
 
 def allowed_local_packages(root: Path) -> set[str] | None:
@@ -387,44 +405,26 @@ def allowed_local_packages(root: Path) -> set[str] | None:
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return None
-    try:
-        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise CheckError(f"{manifest}: {error}") from None
+    workspace_toml = read_manifest(manifest)
     allowed: set[str] = set()
-    for path in workspace_manifests(root, workspace_toml):
+    for path in local_manifests(root, workspace_toml):
         if not path.is_file():
             continue
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as error:
-            raise CheckError(f"{path}: {error}") from None
+        data = read_manifest(path)
         if name := data.get("package", {}).get("name"):
             allowed.add(name)
-    for key, spec in workspace_toml.get("patch", {}).get("crates-io", {}).items():
-        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
-            patch_dir = (root / spec["path"]).resolve()
-            if (patch_dir / "UPSTREAM.toml").is_file() and (patch_dir / "Cargo.toml").is_file():
-                try:
-                    data = tomllib.loads((patch_dir / "Cargo.toml").read_text(encoding="utf-8"))
-                except (OSError, tomllib.TOMLDecodeError) as error:
-                    raise CheckError(f"{patch_dir / 'Cargo.toml'}: {error}") from None
-                allowed.add(data.get("package", {}).get("name", key))
     return allowed
 
 
 def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
-    """Requirements the workspace manifests place on each crate: name -> [(member, req)]."""
+    """Requirements local manifests place on each crate: name -> [(member, req)]."""
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return {}
-    try:
-        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise CheckError(f"{manifest}: {error}") from None
+    workspace_toml = read_manifest(manifest)
     workspace = workspace_toml.get("workspace", {})
     shared = workspace.get("dependencies", {})
-    manifests = workspace_manifests(root, workspace_toml)
+    manifests = local_manifests(root, workspace_toml)
     out: dict[str, list[tuple[str, str]]] = {}
 
     def add(member: str, key: str, spec) -> None:
@@ -439,10 +439,7 @@ def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
     for path in manifests:
         if not path.is_file():
             continue
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as error:
-            raise CheckError(f"{path}: {error}") from None
+        data = read_manifest(path)
         member = data.get("package", {}).get("name", str(path.parent))
         tables = [data] + list(data.get("target", {}).values())
         for table in tables:
@@ -543,7 +540,10 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise CheckError(f"cannot read {lockfile}: {error}") from None
     packages = lock.get("package", [])
-    cutoff = now - timedelta(days=min_age_days)
+    try:
+        cutoff = now - timedelta(days=min_age_days)
+    except (ValueError, OverflowError):
+        raise CheckError("--min-age-days must be finite and yield a valid cutoff date") from None
     root = lockfile.resolve().parent
     local_allowed = allowed_local_packages(root)
 

@@ -481,15 +481,7 @@ pub(crate) fn permissions(shared: &Shared, request: Option<&str>) -> Result<Valu
     if changed {
         shared.publish_state();
     }
-    let status = |permission| match permission {
-        broscribe_ipc::CapturePermission::Granted => "granted",
-        broscribe_ipc::CapturePermission::Denied => "denied",
-        broscribe_ipc::CapturePermission::NotDetermined => "not_determined",
-        broscribe_ipc::CapturePermission::Restricted => "restricted",
-        broscribe_ipc::CapturePermission::Unsupported => "unsupported",
-        broscribe_ipc::CapturePermission::Unknown => "unknown",
-    };
-    Ok(json!({"microphone":status(access.microphone),"system_audio":status(access.system_audio)}))
+    Ok(json!(access))
 }
 
 pub(crate) fn capture_access(shared: &Shared) -> broscribe_ipc::CaptureAccess {

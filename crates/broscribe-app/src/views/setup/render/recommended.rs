@@ -345,22 +345,19 @@ impl SetupAssistant {
 
     /// Optional local OCR model download on Linux X11 inside Setup → Meeting apps.
     fn render_linux_ocr_setup(&self, cx: &mut Context<Self>) -> Div {
-        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
         let state = self.state.read(cx);
         let catalog = state.model_catalog().read(cx);
         let downloads = state.model_downloads().read(cx);
-        let row = catalog
-            .list()
-            .rows
-            .iter()
-            .find(|r| r.id == LINUX_OCR_MODEL_ID);
-        let installed = row.is_some_and(ModelRow::installed);
-        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
+        let DownloadModel {
+            installed,
+            bytes: size,
+            partial_bytes: cached,
+            ..
+        } = DownloadModel::linux_ocr(catalog.list());
         let bytes = crate::ui::format::bytes_in(crate::i18n::locale(cx), size);
         let x11_available = broscribe_platform_native::NativePlatform::window_titles_available();
         let running = downloads.running();
         let ocr_running = downloads.is_linux_ocr() && running;
-        let cached = row.map_or(0, |row| row.partial_bytes);
         let low_disk = self.low_disk(size, cached);
         let mut section = kit::stack()
             .items_start()
@@ -411,7 +408,7 @@ impl SetupAssistant {
                             i18n::fmt(Key::SetupStepsOcrButton, &[("bytes", &bytes)], cx)
                         })
                         .outline()
-                        .disabled(self.busy || running || catalog.has_action_in_flight())
+                        .disabled(self.busy || catalog.is_busy(cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.download_linux_ocr(cx);
                         })),

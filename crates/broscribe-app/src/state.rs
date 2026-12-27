@@ -62,6 +62,11 @@ struct SamplesCache {
     load: PeopleSamplesLoad,
 }
 
+enum JobMeetingTitle {
+    Loading(u64),
+    Loaded(String),
+}
+
 /// A mounted meeting view and its window ([`AppState::meeting_view_shown`]).
 struct ShownMeeting {
     token: u64,
@@ -504,6 +509,12 @@ pub(crate) struct ReviewReader {
 }
 
 impl ReviewReader {
+    fn advance(self: &Arc<Self>, generation: &mut u64) -> (u64, Arc<Self>) {
+        *generation += 1;
+        self.generation.store(*generation, Ordering::Release);
+        (*generation, Arc::clone(self))
+    }
+
     pub(crate) fn run<T>(&self, generation: u64, read: impl FnOnce() -> T) -> Option<T> {
         let _gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
         (self.generation.load(Ordering::Acquire) == generation).then(read)
@@ -722,7 +733,8 @@ pub struct AppState {
     meetings_revision: u64,
     people_revision: u64,
     jobs: JobsStatus,
-    job_meeting_titles: HashMap<MeetingId, Option<String>>,
+    job_meeting_titles: HashMap<MeetingId, JobMeetingTitle>,
+    job_title_batch: u64,
     dismissed_job_failures: HashMap<String, HashSet<String>>,
     dismissed_failures_revision: u64,
     dismissed_failure_watermark: HashMap<String, u64>,
@@ -929,6 +941,7 @@ impl AppState {
             people_revision: 0,
             jobs: JobsStatus::with_failure_seq(failure_seq),
             job_meeting_titles: HashMap::new(),
+            job_title_batch: 0,
             dismissed_job_failures: Default::default(),
             dismissed_failures_revision: 0,
             dismissed_failure_watermark: Default::default(),
@@ -1079,15 +1092,10 @@ impl AppState {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Task<std::result::Result<Config, ConfigReloadError>> {
-        self.config_reload_gen = self.config_reload_gen.wrapping_add(1);
-        let target_gen = self.config_reload_gen;
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.config_reload_waiters.push((target_gen, tx));
-        if self.config_reload_in_flight {
-            self.config_reload_again = true;
-        } else {
-            self.spawn_config_reload(cx);
-        }
+        let (tx, rx) = oneshot::channel();
+        self.schedule_config_reload(cx);
+        self.config_reload_waiters
+            .push((self.config_reload_gen, tx));
         cx.spawn(async move |_, _| {
             rx.await
                 .unwrap_or_else(|_| Err(ConfigReloadError::cancelled()))
@@ -1388,9 +1396,10 @@ impl AppState {
     }
 
     pub(crate) fn job_meeting_title(&self, id: &MeetingId) -> Option<&str> {
-        self.job_meeting_titles
-            .get(id)
-            .and_then(|title| title.as_deref())
+        match self.job_meeting_titles.get(id)? {
+            JobMeetingTitle::Loaded(title) => Some(title),
+            JobMeetingTitle::Loading(_) => None,
+        }
     }
 
     pub(crate) fn shown_job_failure(&self, include_daemon: bool) -> Option<&jobs::FailedJob> {
@@ -1594,6 +1603,22 @@ impl AppState {
         changed
     }
 
+    fn prune_dismissed_failures(&mut self, job_id: &str, current: Option<&str>) -> bool {
+        let Some(dismissed) = self.dismissed_job_failures.get_mut(job_id) else {
+            return false;
+        };
+        let before = dismissed.len();
+        dismissed.retain(|attempt| Some(attempt.as_str()) == current);
+        let changed = dismissed.len() != before;
+        if changed {
+            self.dismissed_failures_revision = self.dismissed_failures_revision.wrapping_add(1);
+        }
+        if dismissed.is_empty() {
+            self.dismissed_job_failures.remove(job_id);
+        }
+        changed
+    }
+
     /// Case (b) disk-authoritative queue snapshot reconciliation.
     /// Mutates ONLY `AppState` fields (never calls `cx.notify()`, never touches
     /// `self.activity`); returns whether visible state changed so the caller
@@ -1685,18 +1710,7 @@ impl AppState {
                             Some(read_start_seq),
                             false,
                         );
-                        if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
-                            let before = dismissed.len();
-                            dismissed.retain(|t| Some(t.as_str()) == new_attempt);
-                            if dismissed.len() != before {
-                                self.dismissed_failures_revision =
-                                    self.dismissed_failures_revision.wrapping_add(1);
-                                changed = true;
-                            }
-                            if dismissed.is_empty() {
-                                self.dismissed_job_failures.remove(&job_id);
-                            }
-                        }
+                        changed |= self.prune_dismissed_failures(&job_id, new_attempt);
                         if !new_attempt.is_some_and(|att| self.job_failure_dismissed(&job_id, att))
                             && self.dismissed_failure_watermark.remove(&job_id).is_some()
                         {
@@ -1707,57 +1721,39 @@ impl AppState {
             } else if let Some(sup_opt) = snapshot.suppressed_failures.get(&job_id) {
                 // Branch 2: `snapshot.suppressed_failures` explicitly contains `job_id`.
                 if let Some(sup_tok) = sup_opt.as_deref() {
-                    if !self.jobs.is_retired_failure_attempt(&job_id, sup_tok) {
-                        let has_older = self
-                            .dismissed_job_failures
-                            .get(&job_id)
-                            .is_some_and(|set| set.iter().any(|t| t != sup_tok))
-                            || feed_sup.is_some_and(|t| t != sup_tok)
-                            || cached_q.is_some_and(|t| t != sup_tok)
-                            || pending_dis.is_some_and(|t| t != sup_tok)
-                            || self.jobs.recent_failures.iter().any(|f| {
-                                f.job_id == job_id
-                                    && f.seq <= read_start_seq
-                                    && (f.untokened
-                                        || f.failure_attempt.as_deref() != Some(sup_tok))
-                            });
-                        if has_older {
-                            changed |= self.retire_superseded_failure_history(
-                                &job_id,
-                                feed_sup,
-                                cached_q,
-                                pending_dis,
-                                Some(sup_tok),
-                                Some(read_start_seq),
-                                true,
-                            );
-                        }
-                        if let Some(dismissed) = self.dismissed_job_failures.get_mut(&job_id) {
-                            let before = dismissed.len();
-                            dismissed.retain(|t| t == sup_tok);
-                            if dismissed.len() != before {
-                                self.dismissed_failures_revision =
-                                    self.dismissed_failures_revision.wrapping_add(1);
-                                changed = true;
-                            }
-                            if dismissed.is_empty() {
-                                self.dismissed_job_failures.remove(&job_id);
-                            }
-                        }
-                        let latest = self.jobs.latest_failure_seq();
-                        let wm = self.dismissed_failure_watermark.entry(job_id).or_insert(0);
-                        if latest > *wm {
-                            *wm = latest;
-                            changed = true;
-                        }
+                    if self.jobs.is_retired_failure_attempt(&job_id, sup_tok) {
+                        continue;
                     }
-                } else {
-                    let latest = self.jobs.latest_failure_seq();
-                    let wm = self.dismissed_failure_watermark.entry(job_id).or_insert(0);
-                    if latest > *wm {
-                        *wm = latest;
-                        changed = true;
+                    let has_older = self
+                        .dismissed_job_failures
+                        .get(&job_id)
+                        .is_some_and(|set| set.iter().any(|t| t != sup_tok))
+                        || feed_sup.is_some_and(|t| t != sup_tok)
+                        || cached_q.is_some_and(|t| t != sup_tok)
+                        || pending_dis.is_some_and(|t| t != sup_tok)
+                        || self.jobs.recent_failures.iter().any(|f| {
+                            f.job_id == job_id
+                                && f.seq <= read_start_seq
+                                && (f.untokened || f.failure_attempt.as_deref() != Some(sup_tok))
+                        });
+                    if has_older {
+                        changed |= self.retire_superseded_failure_history(
+                            &job_id,
+                            feed_sup,
+                            cached_q,
+                            pending_dis,
+                            Some(sup_tok),
+                            Some(read_start_seq),
+                            true,
+                        );
                     }
+                    changed |= self.prune_dismissed_failures(&job_id, Some(sup_tok));
+                }
+                let latest = self.jobs.latest_failure_seq();
+                let wm = self.dismissed_failure_watermark.entry(job_id).or_insert(0);
+                if latest > *wm {
+                    *wm = latest;
+                    changed = true;
                 }
             } else {
                 // Branch 3: `job_id` is absent from both `snapshot.items` and
@@ -1827,36 +1823,24 @@ impl AppState {
         {
             return;
         }
-        let (loaded, loading, found_name, has_error) = {
-            let catalog = self.model_catalog.read(cx);
-            let found = catalog
+        let catalog = self.model_catalog.read(cx);
+        if !self.model_display_names.stale && catalog.loaded() && !catalog.loading() {
+            let found_name = catalog
                 .list()
                 .rows
                 .iter()
                 .find(|row| row.id == model_id)
                 .and_then(|row| row.display_name.as_deref())
                 .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned);
-            (
-                catalog.loaded(),
-                catalog.loading(),
-                found,
-                catalog.error().is_some(),
-            )
-        };
-        if !self.model_display_names.stale && loaded && !loading {
+                .filter(|name| !name.is_empty());
             if let Some(name) = found_name {
-                let prev = self
-                    .model_display_names
+                self.model_display_names
                     .names
-                    .insert(model_id.to_owned(), name.clone());
-                if prev.as_deref() != Some(name.as_str()) {
-                    self.model_display_names.revision =
-                        self.model_display_names.revision.wrapping_add(1);
-                    cx.notify();
-                }
-            } else if !has_error || !self.model_display_names.names.contains_key(model_id) {
+                    .insert(model_id.to_owned(), name.to_owned());
+                self.model_display_names.revision =
+                    self.model_display_names.revision.wrapping_add(1);
+                cx.notify();
+            } else {
                 self.model_display_names.record_failed(model_id.to_owned());
             }
             return;
@@ -1933,8 +1917,13 @@ impl AppState {
         if missing.is_empty() {
             return;
         }
-        self.job_meeting_titles
-            .extend(missing.iter().map(|id| (id.clone(), None)));
+        self.job_title_batch = self.job_title_batch.wrapping_add(1);
+        let batch = self.job_title_batch;
+        self.job_meeting_titles.extend(
+            missing
+                .iter()
+                .map(|id| (id.clone(), JobMeetingTitle::Loading(batch))),
+        );
         let library = self.library.clone();
         let task = self.cli.spawn(cx.background_executor(), async move {
             let lookup = library.meeting_lookup_tolerant().ok();
@@ -1954,11 +1943,19 @@ impl AppState {
             let titles = task.await;
             let _ = this.update(cx, |state, cx| {
                 for (id, title) in titles {
-                    if let Some(entry) = state.job_meeting_titles.get_mut(&id)
-                        && *entry != title
-                    {
-                        *entry = title;
+                    // A rename or a new job may already have scheduled a fresh read.
+                    let entry = state.job_meeting_titles.get(&id);
+                    if !matches!(entry, Some(JobMeetingTitle::Loading(current)) if *current == batch) {
+                        continue;
+                    }
+                    if let Some(title) = title {
+                        state
+                            .job_meeting_titles
+                            .insert(id, JobMeetingTitle::Loaded(title));
                         cx.notify();
+                    } else {
+                        // Failed reads should be retried on the next resolution.
+                        state.job_meeting_titles.remove(&id);
                     }
                 }
             });
@@ -2944,13 +2941,13 @@ impl AppState {
     /// Opens the meeting an action or decision comes from, at its line or
     /// time, unless the user goes elsewhere while that is looked up.
     pub(crate) fn open_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        let (from, library) = (self.route().clone(), self.library().clone());
+        let (visit, library) = (self.route_visit(), self.library().clone());
         let job = cx.background_spawn(async move { (source.place(&library), source) });
         cx.spawn(async move |this, cx| {
             let (place, source) = job.await;
             let id = source.meeting().clone();
             let _ = this.update(cx, |this, cx| {
-                if *this.route() != from {
+                if this.route_visit() != visit {
                     return;
                 }
                 match place {
@@ -3429,13 +3426,7 @@ impl AppState {
     }
 
     fn next_review_read(&mut self) -> (u64, Arc<ReviewReader>) {
-        self.review.generation += 1;
-        let generation = self.review.generation;
-        self.review
-            .reader
-            .generation
-            .store(generation, Ordering::Release);
-        (generation, Arc::clone(&self.review.reader))
+        self.review.reader.advance(&mut self.review.generation)
     }
 
     pub(crate) fn review_read_request(&self) -> u64 {
@@ -3530,13 +3521,7 @@ impl AppState {
     }
 
     fn next_meetings_read(&mut self) -> (u64, Arc<ReviewReader>) {
-        self.meetings.generation += 1;
-        let generation = self.meetings.generation;
-        self.meetings
-            .reader
-            .generation
-            .store(generation, Ordering::Release);
-        (generation, Arc::clone(&self.meetings.reader))
+        self.meetings.reader.advance(&mut self.meetings.generation)
     }
 
     /// Reads the indexed meeting count; hides the count (`None`) if the index
@@ -3658,6 +3643,8 @@ impl AppState {
         }
         if changes.affects_meetings() {
             self.meetings_revision += 1;
+            self.job_meeting_titles.clear();
+            self.resolve_job_meetings(cx);
             self.rerun_search_if_visible(cx);
             self.refresh_meetings_count(cx);
         }
@@ -3682,6 +3669,8 @@ impl AppState {
         self.check_index_upgrade(cx);
         self.refresh_activity(cx);
         self.meetings_revision += 1;
+        self.job_meeting_titles.clear();
+        self.resolve_job_meetings(cx);
         self.people_revision += 1;
         self.rerun_search_if_visible(cx);
         self.refresh_review_count(cx);
@@ -3755,10 +3744,6 @@ impl AppState {
             self.worker.request_rerun();
             return;
         }
-        self.start_worker_if_pending(cx);
-    }
-
-    fn start_worker_if_pending(&mut self, cx: &mut Context<Self>) {
         self.check_queue(true, cx);
     }
 
@@ -4219,8 +4204,6 @@ fn needs_setup_import_discard(lib: &Library) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::{Entity, TestAppContext};
 
     use super::*;
@@ -4228,7 +4211,7 @@ mod tests {
 
     fn new_state(cx: &mut TestAppContext, dir: &Path) -> Entity<AppState> {
         let library = Library::open(dir.join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -4630,6 +4613,33 @@ mod tests {
             let titles = [1, 2, 3].map(|n| s.job_meeting_title(&id(n)));
             assert_eq!(titles, [Some("Synthetic plan"), Some(""), None]);
         });
+        lib.write(|tx| {
+            tx.update_meeting(&id(1), |meeting| {
+                meeting.title = Some("Renamed plan".into());
+                Ok(())
+            })?;
+            let recovered = Meeting::new(id(3), Source::Import, schema::now());
+            tx.create_meeting_dir(&recovered)?;
+            tx.save_meeting(&recovered)?;
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |s, cx| s.resolve_job_meetings(cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(s.job_meeting_title(&id(3)), Some("")));
+        state.update(cx, |s, cx| {
+            s.library_changed(
+                &Changes {
+                    index: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.job_meeting_title(&id(1)), Some("Renamed plan"))
+        });
     }
 
     #[gpui::test]
@@ -4679,7 +4689,7 @@ mod tests {
         let launches: Rc<RefCell<Vec<Vec<OsString>>>> = Rc::default();
         let count = || launches.borrow().len();
         let library = Library::open(dir.path().join("lib")).unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data = paths.data_dir.clone();
         let config = Config::default();
         let model = config.profile.speaker_embedding.clone();
@@ -4827,7 +4837,6 @@ mod tests {
         use std::cell::Cell;
 
         use broscribe_core::queue::{JobState, Queue};
-        use broscribe_core::schema;
         use broscribe_platform::fakes::FakeProcessProbe;
         use chrono::TimeDelta;
 
@@ -4836,7 +4845,7 @@ mod tests {
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    crate::test_support::test_paths(dir.path()),
                     Config::default(),
                     library,
                     dir.path().join("broscribe"),
@@ -4876,7 +4885,7 @@ mod tests {
         assert_eq!((failed.state, failed.attempts), (JobState::Failed, 1));
         let retry_at = failed.updated_at + TimeDelta::from_std(jobs::retry_delay(1)).unwrap();
         // The app's wall clock follows the test executor's fake time.
-        let start = schema::now();
+        let start = failed.updated_at;
         let elapsed = Rc::new(Cell::new(0_i64));
         state.update(cx, |s, _| {
             let elapsed = elapsed.clone();
@@ -5098,7 +5107,7 @@ license = "MIT"
         let dir = tempfile::tempdir().unwrap();
         let list_calls = Arc::new(AtomicUsize::new(0));
         let calls_for_cli = Arc::clone(&list_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let mut init = crate::test_support::app_init(
@@ -5144,14 +5153,15 @@ license = "MIT"
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
     }
 
-    #[gpui::test]
-    fn hidden_text_search_defers_off_route_and_reruns_on_enter_meetings(cx: &mut TestAppContext) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    fn indexed_search_fixture() -> (
+        tempfile::TempDir,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AppStateInit,
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let search_calls = Arc::new(AtomicUsize::new(0));
+        let search_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_cli = Arc::clone(&search_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         std::fs::create_dir_all(&paths.data_dir).unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
         let meeting = broscribe_core::schema::Meeting::new(
@@ -5177,6 +5187,12 @@ license = "MIT"
             }
             Ok(serde_json::json!({ "results": [], "next_cursor": null }))
         });
+        (dir, search_calls, init)
+    }
+
+    #[gpui::test]
+    fn hidden_text_search_defers_off_route_and_reruns_on_enter_meetings(cx: &mut TestAppContext) {
+        let (_dir, search_calls, init) = indexed_search_fixture();
         let state = cx.new(|cx| AppState::new(init, cx));
 
         // Start a text search on Meetings.
@@ -5304,7 +5320,7 @@ license = "MIT"
 
         let run_case = |cx: &mut TestAppContext, setup: &dyn Fn(&Library)| -> usize {
             let dir = tempfile::tempdir().unwrap();
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             let lib = Library::open(dir.path().join("lib")).unwrap();
             setup(&lib);
             let calls = Arc::new(AtomicUsize::new(0));
@@ -5605,6 +5621,7 @@ license = "MIT"
     ) {
         use std::cell::RefCell;
 
+        #[cfg(debug_assertions)]
         use broscribe_core::library::{reset_read_counters, scan_meeting_folders_count};
         use broscribe_core::queue::{ENRICH_KIND, JOB_JSON, JobState, Queue, REVOKED};
 
@@ -5646,9 +5663,11 @@ license = "MIT"
             log.text()
         );
         // Subsequent check does zero meeting scans because the watch ended.
+        #[cfg(debug_assertions)]
         reset_read_counters();
         state.update(cx, |s, cx| s.check_generations(cx));
         cx.run_until_parked();
+        #[cfg(debug_assertions)]
         assert_eq!(scan_meeting_folders_count(), 0);
 
         // 2. Revoked failed job (before folder cleanup) also ends silently without failure notice.
@@ -5721,7 +5740,7 @@ license = "MIT"
         let unmounted_state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(unmounted_dir.path())).unwrap(),
+                    crate::test_support::test_paths(unmounted_dir.path()),
                     Config::default(),
                     unmounted_lib,
                     unmounted_dir.path().join("no-cli"),
@@ -5754,39 +5773,9 @@ license = "MIT"
     fn closed_main_window_pauses_meetings_searches_and_reopen_refreshes_once(
         cx: &mut TestAppContext,
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
 
-        let dir = tempfile::tempdir().unwrap();
-        let search_calls = Arc::new(AtomicUsize::new(0));
-        let calls_for_cli = Arc::clone(&search_calls);
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
-        std::fs::create_dir_all(&paths.data_dir).unwrap();
-        let library = Library::open(dir.path().join("lib")).unwrap();
-        let meeting = broscribe_core::schema::Meeting::new(
-            library.new_meeting_id().unwrap(),
-            broscribe_core::schema::Source::Import,
-            broscribe_core::schema::now(),
-        );
-        broscribe_core::ops::with_index(&library, |tx, index| {
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            index.upsert_meeting(tx, &meeting)
-        })
-        .unwrap();
-        let mut init = crate::test_support::app_init(
-            paths,
-            Config::default(),
-            library,
-            dir.path().join("broscribe"),
-        );
-        init.cli = crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
-            if req.full_joined().contains("search") {
-                calls_for_cli.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(serde_json::json!({ "results": [], "next_cursor": null }))
-        });
+        let (_dir, search_calls, init) = indexed_search_fixture();
         cx.update(crate::ui::theme::init);
         let state = cx.new(|cx| AppState::new(init, cx));
         let deps = crate::views::setup::SetupDeps {

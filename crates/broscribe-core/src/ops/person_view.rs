@@ -71,7 +71,7 @@ pub fn person_view(lib: &Library, index: &Index, id: &PersonId) -> Result<Person
     let state = person_state(lib, id)?;
     // Confirmed before weak for each model and kind.
     let mut counts: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
-    for v in lib.load_voiceprints(id)?.embeddings {
+    for v in lib.load_own_voiceprints(id)?.embeddings {
         *counts
             .entry((
                 v.model,

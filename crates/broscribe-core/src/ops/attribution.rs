@@ -262,6 +262,16 @@ pub(super) fn require_speaker_assignments(meeting: &Meeting) -> Result<()> {
     Ok(())
 }
 
+// Keep ties in insertion order: the last matching correction wins.
+fn sort_corrections(kept: &mut [UtterancePerson]) {
+    kept.sort_by(|a, b| {
+        a.start
+            .total_cmp(&b.start)
+            .then(a.track.cmp(&b.track))
+            .then(a.end.total_cmp(&b.end))
+    });
+}
+
 /// Attributes the segments `fingerprints` name to the person `person_ref`
 /// names (ID, e-mail or name, as [`super::name_speaker`]; a new name creates
 /// the person), or removes their line corrections with `None`. Queues
@@ -319,7 +329,7 @@ pub fn set_utterance_people(
     let before = meeting.utterance_people.clone();
     let at = schema::now();
     let mut kept: Vec<UtterancePerson> = Vec::with_capacity(before.len() + targets.len());
-    let mut unchanged = Vec::new();
+    let mut unchanged = BTreeSet::new();
     // Live-preview decisions this explicit edit settles: the user's choice
     // now stands (the line becomes theirs, or goes), and none of them may
     // ever add it back.
@@ -333,7 +343,7 @@ pub fn set_utterance_people(
         if let Some(decision) = e.live_decision {
             overridden.insert(decision);
         }
-        if person.as_ref() == Some(&e.person_id) && !unchanged.contains(&k) {
+        if person.as_ref() == Some(&e.person_id) && unchanged.insert(k) {
             // A repeated decision with eligible audio needs its own time
             // so Undo invalidates the extraction without removing the name.
             let renew = tx.review_edit.is_some()
@@ -348,7 +358,6 @@ pub fn set_utterance_people(
                 )
                 .next()
                 .is_some();
-            unchanged.push(k);
             kept.push(UtterancePerson {
                 at: if renew { at } else { e.at },
                 live_decision: None,
@@ -375,11 +384,9 @@ pub fn set_utterance_people(
     }
     if let Some(person) = &person {
         for f in fingerprints {
-            let k = f.key();
-            if unchanged.contains(&k) {
+            if !unchanged.insert(f.key()) {
                 continue;
             }
-            unchanged.push(k);
             kept.push(UtterancePerson {
                 track: f.track.clone(),
                 start: f.start,
@@ -391,12 +398,7 @@ pub fn set_utterance_people(
             });
         }
     }
-    kept.sort_by(|a, b| {
-        a.start
-            .total_cmp(&b.start)
-            .then(a.track.cmp(&b.track))
-            .then(a.end.total_cmp(&b.end))
-    });
+    sort_corrections(&mut kept);
     let changed = kept != before || overrides_changed;
     meeting.utterance_people = kept;
     tx.begin_transcript_merge(meeting_id)?;
@@ -912,12 +914,7 @@ pub fn reapply_utterance_people(meeting: &mut Meeting) -> Vec<String> {
             )),
         }
     }
-    kept.sort_by(|a, b| {
-        a.start
-            .total_cmp(&b.start)
-            .then(a.track.cmp(&b.track))
-            .then(a.end.total_cmp(&b.end))
-    });
+    sort_corrections(&mut kept);
     meeting.utterance_people = kept;
     notes
 }
@@ -1046,8 +1043,13 @@ pub(super) fn person_label(labels: &mut BTreeMap<String, PersonId>, person: &Per
         .filter_map(|label| label.strip_prefix('P')?.parse::<u32>().ok())
         .max()
         .unwrap_or(0)
-        + 1;
-    let label = format!("P{next}");
+        .checked_add(1)
+        .unwrap_or(1);
+    // At u32::MAX, reuse a gap without overwriting an existing label.
+    let label = (u64::from(next)..)
+        .map(|n| format!("P{n}"))
+        .find(|label| !labels.contains_key(label))
+        .expect("a finite label map has a free number");
     labels.insert(label.clone(), person.clone());
     label
 }

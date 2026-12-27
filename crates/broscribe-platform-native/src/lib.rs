@@ -67,6 +67,19 @@ impl NativePlatform {
         }
     }
 
+    pub fn decoder_chain() -> DecoderChain {
+        imp::decoder_chain()
+    }
+
+    /// The agent provides remote calendar authority on every platform and
+    /// live opt-in/grant generations on macOS over its private endpoint.
+    /// This process never calls EventKit for these checks.
+    pub fn calendar_authority(data_dir: &std::path::Path) -> Box<dyn CalendarAuthority> {
+        Box::new(calendar::HelperCalendarAuthority::new(ipc::Endpoint::new(
+            data_dir,
+        )))
+    }
+
     pub fn system_settings() -> impl SystemSettingsOpener {
         NativeSystemSettings
     }
@@ -89,6 +102,23 @@ impl NativePlatform {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+impl NativePlatform {
+    pub fn library_watcher() -> Box<dyn LibraryWatcher> {
+        Box::new(watcher::NotifyLibraryWatcher)
+    }
+
+    /// The system calendar is a macOS feature.
+    pub fn system_calendar() -> Box<dyn SystemCalendar> {
+        Box::new(broscribe_platform::UnsupportedSystemCalendar)
+    }
+
+    /// AccessKit announces live regions through UIA on Windows and AT-SPI on Linux.
+    pub fn announcer() -> std::sync::Arc<dyn broscribe_platform::Announcer> {
+        std::sync::Arc::new(broscribe_platform::NoopAnnouncer)
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl NativePlatform {
     pub fn diagnostic_policy() -> broscribe_platform::about::DiagnosticPolicy {
@@ -105,10 +135,6 @@ impl NativePlatform {
 
     pub fn process_probe() -> Box<dyn ProcessProbe> {
         Box::new(imp::MacProcessProbe)
-    }
-
-    pub fn decoder_chain() -> DecoderChain {
-        imp::decoder_chain()
     }
 
     pub fn mic_capture() -> Box<dyn MicCapture> {
@@ -205,14 +231,6 @@ impl NativePlatform {
         Box::new(imp::MacSystemCalendar)
     }
 
-    /// The agent's live calendar opt-in/grant generations over its
-    /// private endpoint; never EventKit in this process.
-    pub fn calendar_authority(data_dir: &std::path::Path) -> Box<dyn CalendarAuthority> {
-        Box::new(calendar::HelperCalendarAuthority::new(ipc::Endpoint::new(
-            data_dir,
-        )))
-    }
-
     pub fn autostart(executable: std::path::PathBuf) -> Box<dyn broscribe_platform::Autostart> {
         Box::new(imp::MacAutostart::new(executable))
     }
@@ -255,9 +273,6 @@ impl NativePlatform {
     pub fn process_probe() -> Box<dyn ProcessProbe> {
         Box::new(imp::WinProcessProbe)
     }
-    pub fn decoder_chain() -> DecoderChain {
-        imp::decoder_chain()
-    }
     pub fn mic_capture() -> Box<dyn MicCapture> {
         Box::new(imp::WinMicCapture)
     }
@@ -294,9 +309,6 @@ impl NativePlatform {
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(imp::audio_player())
     }
-    pub fn library_watcher() -> Box<dyn LibraryWatcher> {
-        Box::new(watcher::NotifyLibraryWatcher)
-    }
     pub fn system_info() -> Box<dyn SystemInfo> {
         Box::new(imp::WinSystemInfo)
     }
@@ -329,23 +341,8 @@ impl NativePlatform {
     pub fn notifier(profile: Option<&std::path::Path>) -> Box<dyn broscribe_platform::Notifier> {
         Box::new(imp::WinNotifier::new(profile))
     }
-    /// The system calendar is a macOS feature.
-    pub fn system_calendar() -> Box<dyn SystemCalendar> {
-        Box::new(broscribe_platform::UnsupportedSystemCalendar)
-    }
-    /// Remote calendar authorities live in the agent on every platform.
-    pub fn calendar_authority(data_dir: &std::path::Path) -> Box<dyn CalendarAuthority> {
-        Box::new(calendar::HelperCalendarAuthority::new(ipc::Endpoint::new(
-            data_dir,
-        )))
-    }
     pub fn process_tree_control() -> std::sync::Arc<dyn broscribe_platform::ProcessTreeControl> {
         std::sync::Arc::new(imp::WinProcessTreeControl)
-    }
-
-    /// Windows announces live regions natively through AccessKit/UIA.
-    pub fn announcer() -> std::sync::Arc<dyn broscribe_platform::Announcer> {
-        std::sync::Arc::new(broscribe_platform::NoopAnnouncer)
     }
 
     /// A Windows contrast theme (ACC-32).
@@ -369,9 +366,6 @@ impl NativePlatform {
     }
     pub fn process_probe() -> Box<dyn ProcessProbe> {
         Box::new(imp::LinuxProcessProbe)
-    }
-    pub fn decoder_chain() -> DecoderChain {
-        imp::decoder_chain()
     }
     pub fn mic_capture() -> Box<dyn MicCapture> {
         Box::new(imp::LinuxMicCapture)
@@ -410,9 +404,6 @@ impl NativePlatform {
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(broscribe_platform::ffmpeg_player::FfplayPlayer::locate())
     }
-    pub fn library_watcher() -> Box<dyn LibraryWatcher> {
-        Box::new(watcher::NotifyLibraryWatcher)
-    }
     pub fn system_info() -> Box<dyn SystemInfo> {
         Box::new(imp::LinuxSystemInfo)
     }
@@ -445,20 +436,6 @@ impl NativePlatform {
     pub fn notifier(_profile: Option<&std::path::Path>) -> Box<dyn broscribe_platform::Notifier> {
         Box::new(imp::LinuxNotifier)
     }
-    /// The system calendar is a macOS feature.
-    pub fn system_calendar() -> Box<dyn SystemCalendar> {
-        Box::new(broscribe_platform::UnsupportedSystemCalendar)
-    }
-    pub fn calendar_authority(data_dir: &std::path::Path) -> Box<dyn CalendarAuthority> {
-        Box::new(calendar::HelperCalendarAuthority::new(ipc::Endpoint::new(
-            data_dir,
-        )))
-    }
-
-    /// Linux announces live regions natively through AccessKit/AT-SPI.
-    pub fn announcer() -> std::sync::Arc<dyn broscribe_platform::Announcer> {
-        std::sync::Arc::new(broscribe_platform::NoopAnnouncer)
-    }
 
     /// The XDG Settings portal's contrast setting (ACC-32).
     pub fn display_accessibility() -> std::sync::Arc<dyn broscribe_platform::DisplayAccessibility> {
@@ -474,8 +451,6 @@ impl NativePlatform {
         return Box::new(imp::WinGlobalHotkeyMonitor);
         #[cfg(target_os = "linux")]
         return Box::new(imp::LinuxGlobalHotkeyMonitor);
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        Box::new(broscribe_platform::UnsupportedGlobalHotkeyMonitor)
     }
 
     /// Dictation chimes on the default sound output.
@@ -490,8 +465,6 @@ impl NativePlatform {
         return Box::new(imp::WinDictationOutput);
         #[cfg(target_os = "linux")]
         return Box::new(imp::LinuxDictationOutput::default());
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        Box::new(broscribe_platform::UnsupportedDictationOutput)
     }
 
     pub fn system_audio_muter() -> Box<dyn broscribe_platform::SystemAudioMuter> {
@@ -501,8 +474,6 @@ impl NativePlatform {
         return Box::new(imp::WinSystemAudioMuter);
         #[cfg(target_os = "linux")]
         return Box::new(imp::LinuxSystemAudioMuter);
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        Box::new(broscribe_platform::UnsupportedSystemAudioMuter)
     }
 
     /// AccessKit's AT-SPI adapter exposes only numeric Value interfaces.
@@ -638,6 +609,37 @@ impl NativePlatform {
         imp::LinuxAppUiReader::dispatch_events().await;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         std::future::pending::<()>().await;
+    }
+}
+
+/// Shared primitives for the app handoff and daemon listeners.
+#[cfg(windows)]
+mod named_pipe {
+    use std::io;
+
+    use broscribe_platform_windows::PipeSecurity;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+
+    pub(super) fn create(
+        name: &str,
+        security: &mut PipeSecurity,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .access_inbound(true)
+            .access_outbound(true)
+            .pipe_mode(PipeMode::Byte);
+        // SAFETY: `security` holds a valid SECURITY_ATTRIBUTES (current-user
+        // DACL) that outlives this call.
+        unsafe { options.create_with_security_attributes_raw(name, security.as_ptr()) }
+    }
+
+    /// ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND means nobody listens.
+    pub(super) fn is_absent(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || matches!(error.raw_os_error(), Some(2 | 3))
     }
 }
 
@@ -800,11 +802,12 @@ mod tests {
             StatusIconPlace::SystemTray | StatusIconPlace::NoTrayHost
         ));
         {
-            let _fake = FakeStatusIconPlace::new(StatusIconPlace::NoTrayHost);
-            assert_eq!(
-                NativePlatform::status_icon_place(),
-                StatusIconPlace::NoTrayHost
-            );
+            let place = match native {
+                StatusIconPlace::NoTrayHost => StatusIconPlace::MenuBar,
+                _ => StatusIconPlace::NoTrayHost,
+            };
+            let _fake = FakeStatusIconPlace::new(place);
+            assert_eq!(NativePlatform::status_icon_place(), place);
         }
         assert_eq!(NativePlatform::status_icon_place(), native);
     }

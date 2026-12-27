@@ -10,8 +10,6 @@ from gi.repository import GLib
 
 
 def walk(node, depth=0):
-    if node is None:
-        return
     yield node, depth
     for child in node:
         if child is not None:
@@ -52,7 +50,14 @@ def activate(node):
         return False
     for index in range(actions.nActions):
         if actions.getName(index).lower() in {"click", "press", "activate"}:
-            return actions.doAction(index)
+            # Delivery is uncertain even if the target vanishes mid-call.
+            # Only the lookup may be retried, never the action itself.
+            try:
+                if not actions.doAction(index):
+                    sys.exit("click: action failed")
+            except GLib.Error as error:
+                sys.exit(f"click: {error}")
+            return True
     return False
 
 
@@ -86,20 +91,19 @@ while True:
             occurrence += 1
             if occurrence != args.occurrence:
                 continue
+            entry = describe(node, depth)
             if args.action == "click" and not activate(node):
                 continue
             if args.action == "locate":
-                print(json.dumps(dict(describe(node, depth), **extents(node))))
-                sys.exit(0)
-            if args.action != "dump":
-                print(json.dumps(describe(node, depth)))
-                sys.exit(0)
+                entry.update(extents(node))
+            print(json.dumps(entry))
+            sys.exit(0)
     except GLib.Error as error:
         # A redraw can retire a node between walking the tree and reading it.
         # Some AT-SPI lookups report just the retired object's path. Retry
         # those reads within the same deadline, never replay a click.
         message = str(error)
-        stale_path = args.action != "click" and re.fullmatch(
+        stale_path = re.fullmatch(
             r"atspi_error: /org/a11y/atspi/accessible/\d+/\d+ \(1\)", message
         )
         if not stale_path and "Unknown object" not in message and "The application no longer exists" not in message:

@@ -553,7 +553,7 @@ fn session_command(
                     restore,
                     fence,
                 } => {
-                    let outcome = super::write::apply_transcript_text_spec(
+                    let outcome = ops::apply_transcript_text_edits(
                         tx,
                         index,
                         &meeting,
@@ -863,6 +863,26 @@ mod tests {
         schema::{Meeting, ProcessingStatus, Source, Speaker},
     };
 
+    fn cli_session<'a>(
+        lib: &'a Library,
+        config: &'a Config,
+    ) -> impl FnMut(serde_json::Value) -> Result<()> + 'a {
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        move |request| {
+            session_command(
+                lib,
+                config,
+                serde_json::from_value(request).unwrap(),
+                &mut undo,
+                &mut redo,
+                CLI_UNDO_LIMIT,
+                || Ok(()),
+            )?;
+            Ok(())
+        }
+    }
+
     #[test]
     fn undo_history_evicts_at_the_cli_and_mcp_limits() {
         for limit in [CLI_UNDO_LIMIT, MCP_UNDO_LIMIT] {
@@ -957,18 +977,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let (mut undo, mut redos) = (Vec::new(), Vec::new());
-            let mut apply = |request| {
-                session_command(
-                    &lib,
-                    &config,
-                    serde_json::from_value(request).unwrap(),
-                    &mut undo,
-                    &mut redos,
-                    CLI_UNDO_LIMIT,
-                    || Ok(()),
-                )
-            };
+            let mut apply = cli_session(&lib, &config);
             let rename = json!({"action":"rename", "meeting":a.id, "title":"Updated"});
             let (edit, stale) = if bookmark {
                 let mark = json!({"action":"bookmark", "meeting":b.id, "at_s":1});
@@ -1087,20 +1096,7 @@ mod tests {
             tx.save_meeting(&meeting)
         })
         .unwrap();
-        let mut undo = Vec::new();
-        let mut redo = Vec::new();
-        let mut apply = |request| {
-            session_command(
-                &lib,
-                &config,
-                serde_json::from_value(request).unwrap(),
-                &mut undo,
-                &mut redo,
-                CLI_UNDO_LIMIT,
-                || Ok(()),
-            )
-            .unwrap()
-        };
+        let mut apply = cli_session(&lib, &config);
         let changes = [
             json!({"action":"rename","meeting":id,"title":"Synthetic corrected title"}),
             json!({"action":"tags","meeting":id,"add":["synthetic-tag"]}),
@@ -1110,7 +1106,7 @@ mod tests {
             json!({"action":"speaker_review","meeting":id,"speaker":"S1","dismiss":true}),
         ];
         for change in &changes {
-            apply(change.clone());
+            apply(change.clone()).unwrap();
         }
         let expected = lib.load_meeting(&id).unwrap();
         assert_eq!(expected.title.as_deref(), Some("Synthetic corrected title"));
@@ -1119,7 +1115,7 @@ mod tests {
             broscribe_core::schema::ActionStatus::Done
         );
         for _ in &changes {
-            apply(json!({"action":"undo"}));
+            apply(json!({"action":"undo"})).unwrap();
         }
         let undone = lib.load_meeting(&id).unwrap();
         assert_eq!(undone.title, meeting.title);
@@ -1130,7 +1126,7 @@ mod tests {
             meeting.enrichment.unwrap().actions
         );
         for _ in &changes {
-            apply(json!({"action":"redo"}));
+            apply(json!({"action":"redo"})).unwrap();
         }
         let redone = lib.load_meeting(&id).unwrap();
         assert_eq!(redone.title, expected.title);
@@ -1221,20 +1217,7 @@ mod tests {
         })
         .unwrap();
 
-        let mut undo = Vec::new();
-        let mut redo = Vec::new();
-        let mut apply = |request: serde_json::Value| {
-            session_command(
-                &lib,
-                &config,
-                serde_json::from_value(request).unwrap(),
-                &mut undo,
-                &mut redo,
-                CLI_UNDO_LIMIT,
-                || Ok(()),
-            )
-            .unwrap()
-        };
+        let mut apply = cli_session(&lib, &config);
 
         // 1. Keep sample -> reopen sample -> undo -> redo.
         let checks = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
@@ -1246,7 +1229,8 @@ mod tests {
         apply(json!({
             "action": "keep_sample",
             "decision": outlier.decision(),
-        }));
+        }))
+        .unwrap();
         assert_eq!(
             ops::identity_checks(&lib, Some(&person.id), &config)
                 .unwrap()
@@ -1258,14 +1242,15 @@ mod tests {
             "action": "reopen_sample",
             "person": person.id,
             "sample_id": "vp-session-enroll",
-        }));
+        }))
+        .unwrap();
         assert!(
             ops::identity_checks(&lib, Some(&person.id), &config)
                 .unwrap()
                 .kept_sample_outliers
                 .is_empty()
         );
-        apply(json!({"action": "undo"}));
+        apply(json!({"action": "undo"})).unwrap();
         assert_eq!(
             ops::identity_checks(&lib, Some(&person.id), &config)
                 .unwrap()
@@ -1273,7 +1258,7 @@ mod tests {
                 .len(),
             1
         );
-        apply(json!({"action": "redo"}));
+        apply(json!({"action": "redo"})).unwrap();
         assert!(
             ops::identity_checks(&lib, Some(&person.id), &config)
                 .unwrap()
@@ -1286,7 +1271,8 @@ mod tests {
             "action": "remove_sample",
             "person": person.id,
             "sample_id": "vp-session-enroll",
-        }));
+        }))
+        .unwrap();
         assert!(
             !lib.load_voiceprints(&person.id)
                 .unwrap()
@@ -1294,7 +1280,7 @@ mod tests {
                 .iter()
                 .any(|e| e.id == "vp-session-enroll")
         );
-        apply(json!({"action": "undo"}));
+        apply(json!({"action": "undo"})).unwrap();
         assert!(
             lib.load_voiceprints(&person.id)
                 .unwrap()
@@ -1302,7 +1288,7 @@ mod tests {
                 .iter()
                 .any(|e| e.id == "vp-session-enroll")
         );
-        apply(json!({"action": "redo"}));
+        apply(json!({"action": "redo"})).unwrap();
         assert!(
             !lib.load_voiceprints(&person.id)
                 .unwrap()
@@ -1322,7 +1308,8 @@ mod tests {
             "person": person.id,
             "fence": fence,
             "revision": rev,
-        }));
+        }))
+        .unwrap();
         assert_eq!(
             lib.load_meeting(&mid_outlier)
                 .unwrap()
@@ -1331,7 +1318,7 @@ mod tests {
                 .assignment,
             Assignment::None
         );
-        apply(json!({"action": "undo"}));
+        apply(json!({"action": "undo"})).unwrap();
         assert_eq!(
             lib.load_meeting(&mid_outlier)
                 .unwrap()
@@ -1347,7 +1334,7 @@ mod tests {
                 .iter()
                 .any(|e| e.source.meeting_id.as_ref() == Some(&mid_outlier))
         );
-        apply(json!({"action": "redo"}));
+        apply(json!({"action": "redo"})).unwrap();
         assert_eq!(
             lib.load_meeting(&mid_outlier)
                 .unwrap()

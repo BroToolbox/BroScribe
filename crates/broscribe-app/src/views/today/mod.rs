@@ -155,7 +155,6 @@ impl Capture {
         agent: &AgentStartStatus,
         authorized: bool,
         pending_recordings: Option<&[crate::views::activity::PendingRecordingRow]>,
-        local_worker_job_running: bool,
         locale: Locale,
     ) -> Self {
         use SavingPhase as Phase;
@@ -193,7 +192,7 @@ impl Capture {
                 .iter()
                 .map(|issue| (issue.session_id.as_str(), issue))
                 .collect();
-            let job_running = model.job_running || (authorized && local_worker_job_running);
+            let job_running = model.job_running;
             let capture_active = model.recording.is_some();
             let mut covered_sessions: HashSet<&str> = HashSet::new();
             let mut rows: Vec<_> = model
@@ -403,6 +402,12 @@ impl Surface {
     }
 }
 
+struct AgendaButton {
+    focus: FocusHandle,
+    /// Kept out of the element ID because a Join link can contain a password.
+    link: Option<String>,
+}
+
 pub(crate) struct TodayView {
     state: Entity<AppState>,
     daemon: Option<Entity<DaemonClient>>,
@@ -411,7 +416,6 @@ pub(crate) struct TodayView {
     updates: Entity<UpdateNotices>,
     capture: Capture,
     today_activity: crate::views::activity::TodayActivitySnapshot,
-    local_worker_job_running: bool,
     update: UpdateMenu,
     review_count: Option<usize>,
     review_error: Option<crate::state::ReviewFailure>,
@@ -430,11 +434,12 @@ pub(crate) struct TodayView {
     policy_target: Option<String>,
     next_focus: FocusHandle,
     /// Each Join and guest button by what it opens, so focus never passes to another.
-    agenda_focus: HashMap<String, FocusHandle>,
+    agenda_focus: HashMap<String, AgendaButton>,
     /// The answer to `last_time_for`: the read of the library, and the known guests of how many.
     last_time: Option<broscribe_core::index::SharedMeeting>,
     last_time_for: Option<(usize, (BTreeSet<PersonId>, usize))>,
     last_time_read: Option<Task<()>>,
+    join_attempt: u64,
     /// The Join button whose link the browser could not open.
     join_failed: Option<String>,
     policy_feedback: Option<(String, Feedback)>,
@@ -458,7 +463,6 @@ impl TodayView {
         let notifications = state.read(cx).notifications();
         let updates = UpdateNotices::global(cx);
         let today_activity = crate::views::activity::today_activity_snapshot(state.read(cx), cx);
-        let local_worker_job_running = Self::local_worker_running(state.read(cx));
         let mut subscriptions = vec![
             // Recompute the localized cached saving rows from the same
             // snapshots. A language change never polls or writes the agenda.
@@ -470,7 +474,6 @@ impl TodayView {
                 view.sync_activity(cx);
             }),
             cx.observe(&state, |view: &mut Self, _, cx| {
-                view.sync_local_worker(cx);
                 view.sync_activity(cx);
                 view.sync_library(false, cx);
             }),
@@ -518,7 +521,6 @@ impl TodayView {
             updates,
             capture: Capture::default(),
             today_activity,
-            local_worker_job_running,
             update: UpdateMenu::default(),
             review_count: None,
             review_error: None,
@@ -540,6 +542,7 @@ impl TodayView {
             last_time: None,
             last_time_for: None,
             last_time_read: None,
+            join_attempt: 0,
             join_failed: None,
             policy_feedback: None,
             policy_opener,
@@ -570,6 +573,7 @@ impl TodayView {
                 self.policy_popover.dismiss(window, cx);
             }
             self.policy_target = None;
+            self.join_attempt += 1;
             self.join_failed = None;
             if matches!(self.policy_feedback, Some((_, Feedback::AgentFailed(..)))) {
                 self.policy_feedback = None;
@@ -579,10 +583,8 @@ impl TodayView {
             self.calendar_read = None;
             return;
         }
-        self.sync_local_worker(cx);
         self.sync_activity(cx);
         self.sync_library(true, cx);
-        self.sync_capture(cx);
         self.sync_grace(cx);
         self.refresh_calendar(cx);
         self.calendar_tick = Some(cx.spawn(async move |view, cx| {
@@ -636,22 +638,6 @@ impl TodayView {
         ))
     }
 
-    fn local_worker_running(state: &AppState) -> bool {
-        state
-            .jobs()
-            .active
-            .iter()
-            .any(|job| job.source == crate::jobs::JobSource::LocalWorker)
-    }
-
-    fn sync_local_worker(&mut self, cx: &mut Context<Self>) {
-        let running = Self::local_worker_running(self.state.read(cx));
-        if self.local_worker_job_running != running {
-            self.local_worker_job_running = running;
-            self.sync_capture(cx);
-        }
-    }
-
     fn sync_activity(&mut self, cx: &mut Context<Self>) {
         if !self.active {
             return;
@@ -685,14 +671,7 @@ impl TodayView {
             .daemon
             .as_ref()
             .map_or_else(Capture::default, |daemon| {
-                Capture::read(
-                    daemon.read(cx),
-                    agent,
-                    authorized,
-                    pending,
-                    self.local_worker_job_running,
-                    locale,
-                )
+                Capture::read(daemon.read(cx), agent, authorized, pending, locale)
             });
         let reconnected = capture.connected && !self.capture.connected;
         if !capture.connected && self.capture.connected {
@@ -985,17 +964,27 @@ impl TodayView {
     /// Opens an agenda link in the browser, off the UI thread. A link can hold the meeting's
     /// password and a launcher's error can quote it, so neither is shown or logged.
     fn join(&mut self, button: String, link: String, cx: &mut Context<Self>) {
-        cx.notify();
         // The meeting can leave the calendar after this button was drawn.
+        let (Some(target), Calendar::Current(calendar)) =
+            (self.agenda_focus.get(&button), &self.calendar)
+        else {
+            return;
+        };
         let now = self.state.read(cx).now();
-        if !matches!(&self.calendar, Calendar::Current(calendar) if calendar
-            .events
-            .iter()
-            .any(|event| event.end > now && event.join_link() == Some(&*link)))
+        if !self.active
+            || target.link.as_deref() != Some(link.as_str())
+            || !calendar
+                .events
+                .iter()
+                .any(|event| event.end > now && event.join_link() == Some(link.as_str()))
         {
             return;
         }
+        let focus = target.focus.clone();
+        self.join_attempt += 1;
+        let attempt = self.join_attempt;
         self.join_failed = None;
+        cx.notify();
         let browser = self.state.read(cx).browser();
         let opened = cx.background_spawn(async move { browser.map(|b| b.open(&link)) });
         cx.spawn(async move |view, cx| {
@@ -1003,11 +992,18 @@ impl TodayView {
                 Some(Ok(())) => return,
                 failed => failed.and_then(Result::err),
             };
-            let code = error.as_ref().map(|error| error.code());
-            tracing::warn!(code, "a meeting link could not be opened");
             let _ = view.update(cx, |view, cx| {
-                view.join_failed = Some(button);
-                cx.notify();
+                if view.join_attempt == attempt
+                    && view
+                        .agenda_focus
+                        .get(&button)
+                        .is_some_and(|target| target.focus == focus)
+                {
+                    let code = error.as_ref().map(|error| error.code());
+                    tracing::warn!(code, "a meeting link could not be opened");
+                    view.join_failed = Some(button);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1095,7 +1091,6 @@ impl TodayView {
                     &AgentStartStatus::Idle,
                     authorized,
                     pending,
-                    self.local_worker_job_running,
                     i18n::locale(cx),
                 );
                 if !capture.saved_session_actions
@@ -1152,7 +1147,6 @@ impl TodayView {
             &AgentStartStatus::Idle,
             authorized,
             None,
-            self.local_worker_job_running,
             i18n::locale(cx),
         );
         if capture.saved_session_actions

@@ -200,7 +200,7 @@ pub(crate) async fn serve_connection(daemon: Daemon, connection: Connection) -> 
     tokio::pin!(requests);
     tokio::select! {
         biased;
-        result = read_requests(read, send) => {
+        result = read_requests_from(read, send) => {
             client.disconnect().await;
             // Finish an admitted RPC so its outcome remains available for
             // reconciliation, even when the peer no longer needs the answer.
@@ -225,13 +225,6 @@ impl LineReader for ConnectionReader {
     ) -> impl std::future::Future<Output = io::Result<Option<String>>> + Send {
         ConnectionReader::read_line(self)
     }
-}
-
-async fn read_requests(
-    read: ConnectionReader,
-    send: tokio::sync::mpsc::Sender<String>,
-) -> io::Result<()> {
-    read_requests_from(read, send).await
 }
 
 async fn read_requests_from<R: LineReader>(

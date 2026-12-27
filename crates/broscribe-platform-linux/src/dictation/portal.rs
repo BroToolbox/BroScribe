@@ -615,13 +615,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Phase {
-        CreateSession,
-        BindShortcuts,
-    }
-
-    async fn assert_interruptible(phase: Phase, stop: bool) {
+    async fn assert_interruptible(stop: bool) {
         let (send, mut commands) = async_mpsc::unbounded();
         let (shutdown, mut stopped) = oneshot::channel();
         let subscription = Subscription {
@@ -630,7 +624,6 @@ mod tests {
             shutdown: Some(shutdown),
             stopped: Arc::new(AtomicBool::new(false)),
         };
-        let current = Cell::new(None);
         let released = Cell::new(false);
         struct Guard<'a>(&'a Cell<bool>);
         impl Drop for Guard<'_> {
@@ -640,17 +633,11 @@ mod tests {
         }
         let work = async {
             let _guard = Guard(&released);
-            current.set(Some(Phase::CreateSession));
-            if phase == Phase::CreateSession {
-                pending::<()>().await;
-            }
-            current.set(Some(Phase::BindShortcuts));
             pending::<()>().await;
         };
         let future = interruptible(work, &mut commands, &mut stopped);
         futures::pin_mut!(future);
         assert!(futures::poll!(&mut future).is_pending());
-        assert_eq!(current.get(), Some(phase));
         if stop {
             drop(subscription);
             assert!(matches!(
@@ -674,19 +661,13 @@ mod tests {
     }
 
     #[test]
-    fn create_session_can_be_superseded_or_stopped_while_pending() {
-        futures::executor::block_on(async {
-            assert_interruptible(Phase::CreateSession, false).await;
-            assert_interruptible(Phase::CreateSession, true).await;
-        });
+    fn rebinding_drops_pending_work() {
+        futures::executor::block_on(assert_interruptible(false));
     }
 
     #[test]
-    fn bind_shortcuts_can_be_superseded_or_stopped_while_pending() {
-        futures::executor::block_on(async {
-            assert_interruptible(Phase::BindShortcuts, false).await;
-            assert_interruptible(Phase::BindShortcuts, true).await;
-        });
+    fn stopping_drops_pending_work() {
+        futures::executor::block_on(assert_interruptible(true));
     }
 }
 

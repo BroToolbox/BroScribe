@@ -286,10 +286,8 @@ impl ImportSheet {
     }
 
     pub(super) fn runs_changed(&mut self, cx: &mut Context<Self>) {
-        if let Flow::Result {
-            action: ResultAction::Saving(id),
-            ..
-        } = self.flow
+        if let Flow::Result { action, .. } = &mut self.flow
+            && let ResultAction::Saving(id) = *action
         {
             let run = self.runs.read(cx).runs.iter().find(|r| r.id == id);
             let failure = match run.map(|r| &r.status) {
@@ -307,9 +305,7 @@ impl ImportSheet {
                 None => Key::ImportSaveCancelled,
                 _ => Key::ImportSaveError,
             };
-            if let Flow::Result { action, .. } = &mut self.flow {
-                *action = ResultAction::Handling;
-            }
+            *action = ResultAction::Handling;
             self.message(kit::StatusKind::Failed, failure, cx);
         } else if matches!(self.flow, Flow::Submitted(_)) {
             cx.notify();
@@ -386,17 +382,13 @@ impl ImportSheet {
         let Flow::Result { find, .. } = &mut self.flow else {
             return;
         };
+        let Some(index) = find.index else { return };
         let len = find.hits.len();
-        if len == 0 {
-            return;
-        }
-        let index = match (find.index, next) {
-            (Some(index), true) => (index + 1) % len,
-            (Some(index), false) => (index + len - 1) % len,
-            (None, true) => 0,
-            (None, false) => len - 1,
-        };
-        find.index = Some(index);
+        find.index = Some(if next {
+            (index + 1) % len
+        } else {
+            (index + len - 1) % len
+        });
         self.reveal_result_find();
         cx.notify();
     }

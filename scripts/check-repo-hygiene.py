@@ -67,11 +67,11 @@ def main() -> int:
             check=True,
             capture_output=True,
         ).stdout
+        paths = [entry.decode("utf-8", errors="surrogateescape") for entry in out.split(b"\0") if entry]
+        problems = check_files(REPO, paths)
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"check-repo-hygiene: {error}", file=sys.stderr)
         return 2
-    paths = [entry.decode("utf-8", errors="surrogateescape") for entry in out.split(b"\0") if entry]
-    problems = check_files(REPO, paths)
     if problems:
         for problem in problems:
             print(f"check-repo-hygiene: {problem}", file=sys.stderr)

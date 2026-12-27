@@ -148,6 +148,29 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: ReadersCmd) -> Result<()> {
     }
 }
 
+fn target_pid(
+    pid: Option<u32>,
+    app: Option<&str>,
+    monitor: &dyn MicUsageMonitor,
+    inspector: &dyn WindowInspector,
+) -> Result<u32> {
+    match (pid, app) {
+        (Some(pid), _) => Ok(pid),
+        (None, Some(app)) => {
+            // Either source may be unavailable (no titles on Wayland, no
+            // microphone users): the other one still identifies the app.
+            let users = monitor.mic_users().unwrap_or_default();
+            let windows = inspector.windows().unwrap_or_default();
+            broscribe_readers::dump::find_pid(app, &users, &windows).ok_or_else(|| {
+                Error::NotFound(format!(
+                    "no running process for {app:?}; pass --pid to choose one"
+                ))
+            })
+        }
+        (None, None) => Err(Error::InvalidInput("pass --app or --pid".into())),
+    }
+}
+
 fn probe(
     reader: &dyn AppUiReader,
     visual: &dyn VisualTileReader,
@@ -166,19 +189,7 @@ fn probe(
             "--interval-ms must be at least 100".into(),
         ));
     }
-    let pid = match (args.pid, args.app.as_deref()) {
-        (Some(pid), _) => pid,
-        (None, Some(app)) => {
-            let users = monitor.mic_users().unwrap_or_default();
-            let windows = inspector.windows().unwrap_or_default();
-            broscribe_readers::dump::find_pid(app, &users, &windows).ok_or_else(|| {
-                Error::NotFound(format!(
-                    "no running process for {app:?}; pass --pid to choose one"
-                ))
-            })?
-        }
-        (None, None) => return Err(Error::InvalidInput("pass --app or --pid".into())),
-    };
+    let pid = target_pid(args.pid, args.app.as_deref(), monitor, inspector)?;
     let rules = broscribe_readers::builtin_rules()?;
     let rule = if let Some(rule_id) = args.rule.as_deref() {
         rules
@@ -215,21 +226,7 @@ fn dump(
     inspector: &dyn WindowInspector,
     args: &DumpArgs,
 ) -> Result<(Value, Option<String>)> {
-    let pid = match (args.pid, args.app.as_deref()) {
-        (Some(pid), _) => pid,
-        (None, Some(app)) => {
-            // Either source may be unavailable (no titles on Wayland, no
-            // microphone users): the other one still identifies the app.
-            let users = monitor.mic_users().unwrap_or_default();
-            let windows = inspector.windows().unwrap_or_default();
-            broscribe_readers::dump::find_pid(app, &users, &windows).ok_or_else(|| {
-                Error::NotFound(format!(
-                    "no running process for {app:?}; pass --pid to choose one"
-                ))
-            })?
-        }
-        (None, None) => return Err(Error::InvalidInput("pass --app or --pid".into())),
-    };
+    let pid = target_pid(args.pid, args.app.as_deref(), monitor, inspector)?;
     if !reader.is_trusted() {
         return Err(Error::Unsupported(
             "Accessibility permission is not granted; grant it in the app's setup assistant or the system's accessibility settings".into(),

@@ -48,8 +48,6 @@ fn plain_text(text: &str) -> Option<&str> {
 /// A file name that a plain path reads exactly as a verbatim one does.
 fn safe_part(part: &str) -> bool {
     !part.is_empty()
-        && part != "."
-        && part != ".."
         && part.encode_utf16().count() <= MAX_NAME
         && !part.ends_with(['.', ' '])
         && !part

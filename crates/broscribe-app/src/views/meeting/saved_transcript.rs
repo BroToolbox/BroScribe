@@ -34,6 +34,26 @@ gpui::actions!(
     ]
 );
 
+pub(crate) fn transcript_find_buttons(
+    id: &'static str,
+    disabled: bool,
+    cx: &App,
+) -> [(bool, Button); 2] {
+    [
+        (false, Key::MeetingTranscriptPrevious, IconName::ChevronUp),
+        (true, Key::MeetingTranscriptNext, IconName::ChevronDown),
+    ]
+    .map(|(next, label, icon)| {
+        let button = Button::new((id, usize::from(next)))
+            .label(i18n::t(label, cx))
+            .icon(icon)
+            .ghost()
+            .small();
+        let reason = i18n::t(Key::MeetingTranscriptNoMatchesReason, cx);
+        (next, kit::disable_with_reason(button, disabled, reason, cx))
+    })
+}
+
 struct EditableLine {
     line: TranscriptLine,
     indices: Vec<usize>,
@@ -63,6 +83,8 @@ pub(super) struct TextEdit {
 pub(super) struct SplitEdit {
     pub(super) slots: Vec<ops::LineWordSlot>,
     pub(super) split_index: usize,
+    /// Includes IDs held by generated text. Only rescan on open or reload.
+    pub(super) next_speaker: Option<u32>,
     /// `None` creates a new voice; `Some(id)` moves the second part to `id`.
     pub(super) target_speaker: Option<SpeakerId>,
 }
@@ -249,15 +271,11 @@ pub(super) fn unfinished(followup_warnings: &[&str]) -> Option<Key> {
     }
 }
 
+/// The editor opens only for lines with at least two words. Keep both halves nonempty.
 fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
-    if slots.len() < 2 {
-        return 1;
-    }
     // If the line spans multiple segments, prefer the first segment boundary.
     let first_seg = slots[0].segment_id;
-    if let Some(pos) = slots.iter().position(|slot| slot.segment_id != first_seg)
-        && pos >= 1
-    {
+    if let Some(pos) = slots.iter().position(|slot| slot.segment_id != first_seg) {
         return pos;
     }
     // Otherwise prefer the word right after an internal sentence break.
@@ -266,7 +284,7 @@ fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
             return idx + 1;
         }
     }
-    (slots.len() / 2).max(1)
+    slots.len() / 2
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,6 +450,10 @@ pub(super) fn markers(meeting: &Meeting) -> Vec<Marker> {
 }
 
 impl Marker {
+    fn key(&self) -> (u64, bool, Option<&str>) {
+        (self.at.to_bits(), self.is_note(), self.text.as_deref())
+    }
+
     pub(super) fn is_note(&self) -> bool {
         self.kind == Key::MeetingLineNote
     }
@@ -753,6 +775,30 @@ impl MeetingView {
         let old_keys: Vec<Option<(bool, usize)>> =
             old_entries.iter().map(|&entry| key(entry, old)).collect();
         let old_markers = std::mem::replace(&mut self.timeline, markers);
+        // A marker has no persisted ID. Match identical markers in their
+        // original order, reserving fresh keys for newly inserted ones.
+        let mut previous = HashMap::new();
+        for (ix, marker) in old_markers.iter().enumerate().rev() {
+            previous
+                .entry(marker.key())
+                .or_insert_with(Vec::new)
+                .push(ix);
+        }
+        let marker_keys: Vec<_> = self
+            .timeline
+            .iter()
+            .enumerate()
+            .map(|(ix, marker)| {
+                previous
+                    .get_mut(&marker.key())
+                    .and_then(Vec::pop)
+                    .unwrap_or(old_markers.len() + ix)
+            })
+            .collect();
+        let new_key = |entry| match entry {
+            Entry::Marker(ix) => Some((true, marker_keys[ix])),
+            Entry::Line(_) => key(entry, lines),
+        };
         let mut saved = old_entries
             .iter()
             .copied()
@@ -783,7 +829,7 @@ impl MeetingView {
             .transcript_entries
             .iter()
             .map(|&entry| {
-                if let Some(handle) = key(entry, lines).and_then(|key| saved.remove(&key)) {
+                if let Some(handle) = new_key(entry).and_then(|key| saved.remove(&key)) {
                     handle
                 } else {
                     all_reused = false;
@@ -794,7 +840,7 @@ impl MeetingView {
         let index_of = |row_key| {
             self.transcript_entries
                 .iter()
-                .position(|&entry| key(entry, lines) == Some(row_key))
+                .position(|&entry| new_key(entry) == Some(row_key))
         };
         let start = self.transcript_item(0);
         let same_shape = all_reused
@@ -802,7 +848,7 @@ impl MeetingView {
             && old_keys
                 .iter()
                 .zip(&self.transcript_entries)
-                .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == key(new_entry, lines));
+                .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == new_key(new_entry));
         let mut invalidated = false;
         if same_shape {
             // Only remeasure rows whose content or marker actually changed
@@ -1614,12 +1660,14 @@ impl MeetingView {
         if slots.len() < 2 {
             return;
         }
+        let next_speaker = ops::max_referenced_speaker_number(&data.meeting).checked_add(1);
         self.open_line_edit(ix, editable, window, cx, |_, form_focus, _, window, cx| {
             form_focus.focus(window, cx);
             let split_index = default_split_index(&slots);
             LineEditKind::Split(SplitEdit {
                 slots,
                 split_index,
+                next_speaker,
                 target_speaker: None,
             })
         });
@@ -1629,9 +1677,6 @@ impl MeetingView {
         let Some(edit) = self.line_edit.as_mut().and_then(LineEdit::split_mut) else {
             return;
         };
-        if edit.slots.len() < 2 {
-            return;
-        }
         let clamped = index.clamp(1, edit.slots.len() - 1);
         if edit.split_index != clamped {
             edit.split_index = clamped;
@@ -1698,27 +1743,21 @@ impl MeetingView {
     }
 
     fn toggle_split_preview(&mut self, first_part: bool, cx: &mut Context<Self>) {
-        let Some((start, end)) =
-            self.line_edit
-                .as_ref()
-                .and_then(LineEdit::split)
-                .and_then(|edit| {
-                    if edit.split_index == 0 || edit.split_index >= edit.slots.len() {
-                        return None;
-                    }
-                    if first_part {
-                        Some((edit.slots[0].start, edit.slots[edit.split_index - 1].end))
-                    } else {
-                        Some((edit.slots[edit.split_index].start, edit.slots.last()?.end))
-                    }
-                })
-        else {
+        let Some(edit) = self.line_edit.as_ref().and_then(LineEdit::split) else {
             return;
         };
-        let key = if first_part {
-            SPLIT_PREVIEW_FIRST_KEY
+        let (key, start, end) = if first_part {
+            (
+                SPLIT_PREVIEW_FIRST_KEY,
+                edit.slots[0].start,
+                edit.slots[edit.split_index - 1].end,
+            )
         } else {
-            SPLIT_PREVIEW_SECOND_KEY
+            (
+                SPLIT_PREVIEW_SECOND_KEY,
+                edit.slots[edit.split_index].start,
+                edit.slots[edit.slots.len() - 1].end,
+            )
         };
         self.toggle_line_preview(key, start, end, cx);
     }
@@ -1734,13 +1773,13 @@ impl MeetingView {
         let Some(split) = edit.split() else {
             return;
         };
-        if split.slots.len() < 2 {
+        if split.target_speaker.is_none() && split.next_speaker.is_none() {
             return;
         }
         let edit_generation = edit.generation;
         let segment_ids = edit.segment_ids.clone();
         let fingerprints = edit.fingerprints.clone();
-        let split_index = split.split_index.clamp(1, split.slots.len() - 1);
+        let split_index = split.split_index;
         let target_speaker = split.target_speaker;
         let fence = edit.fence.clone();
         let id = self.meeting_id.clone();
@@ -1779,15 +1818,13 @@ impl MeetingView {
             },
             move |view, result, window, cx| match result {
                 Ok((outcome, edit_receipt, vector_err)) => {
-                    let closed_same = view
+                    let current = view
                         .line_edit
                         .as_ref()
-                        .is_some_and(|e| e.split().is_some() && e.generation == edit_generation);
-                    let had_focus = view
-                        .line_edit
-                        .as_ref()
-                        .filter(|e| e.split().is_some() && e.generation == edit_generation)
-                        .is_some_and(|e| e.form_focus.contains_focused(window, cx));
+                        .filter(|e| e.split().is_some() && e.generation == edit_generation);
+                    let closed_same = current.is_some();
+                    let had_focus =
+                        current.is_some_and(|e| e.form_focus.contains_focused(window, cx));
                     if closed_same {
                         view.finish_line_edit(false, window, cx);
                     }
@@ -1949,18 +1986,7 @@ impl MeetingView {
         can_play: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let split_at = split
-            .slots
-            .get(split.split_index)
-            .map_or(line.start, |slot| slot.start);
-        let next_speaker_num = data
-            .meeting
-            .speakers
-            .iter()
-            .map(|s| s.id.number())
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let split_at = split.slots[split.split_index].start;
         let line_track = line
             .segment_ids
             .first()
@@ -1968,17 +1994,20 @@ impl MeetingView {
             .and_then(|&idx| data.meeting.segments.get(idx))
             .map(|seg| seg.track.as_str())
             .unwrap_or("");
-        let mut speaker_options = vec![OptionItem::new(
-            "",
-            i18n::fmt(
-                Key::MeetingVoiceNew,
-                &[(
-                    "voice",
-                    &crate::ui::format::voice_number_in(i18n::locale(cx), next_speaker_num),
-                )],
-                cx,
-            ),
-        )];
+        let mut speaker_options = Vec::new();
+        if let Some(next_speaker_num) = split.next_speaker {
+            speaker_options.push(OptionItem::new(
+                "",
+                i18n::fmt(
+                    Key::MeetingVoiceNew,
+                    &[(
+                        "voice",
+                        &crate::ui::format::voice_number_in(i18n::locale(cx), next_speaker_num),
+                    )],
+                    cx,
+                ),
+            ));
+        }
         for row in &data.speakers {
             let same_track = data
                 .meeting
@@ -2201,7 +2230,8 @@ impl MeetingView {
                         button(
                             ("split-confirm", ix),
                             i18n::t(Key::MeetingLineSplitLine, cx),
-                            self.busy.is_none(),
+                            self.busy.is_none()
+                                && (split.target_speaker.is_some() || split.next_speaker.is_some()),
                             cx,
                             |this, window, cx| this.submit_transcript_split_edit(window, cx),
                         )
@@ -2267,38 +2297,32 @@ impl MeetingView {
         if item >= list.item_count() {
             return;
         }
-        let viewport = list.viewport_bounds();
-        if viewport.size.height <= gpui::Pixels::ZERO {
+        let anchor_at_top = || {
             self.place_transcript().scroll_to(gpui::ListOffset {
                 item_ix: item,
                 offset_in_item: gpui::Pixels::ZERO,
             });
+        };
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= gpui::Pixels::ZERO {
+            anchor_at_top();
             return;
         }
         let top = list.logical_scroll_top();
         if item < top.item_ix {
-            self.place_transcript().scroll_to(gpui::ListOffset {
-                item_ix: item,
-                offset_in_item: gpui::Pixels::ZERO,
-            });
+            anchor_at_top();
             return;
         }
         if item == top.item_ix {
             if top.offset_in_item > gpui::Pixels::ZERO {
-                self.place_transcript().scroll_to(gpui::ListOffset {
-                    item_ix: item,
-                    offset_in_item: gpui::Pixels::ZERO,
-                });
+                anchor_at_top();
             }
             return;
         }
         let Some(bounds) = list.bounds_for_item(item) else {
             // Unmeasured row below the current scroll top: top-anchor directly
             // rather than trusting estimated heights across intervening rows.
-            self.place_transcript().scroll_to(gpui::ListOffset {
-                item_ix: item,
-                offset_in_item: gpui::Pixels::ZERO,
-            });
+            anchor_at_top();
             return;
         };
         let pad = kit::RING_OUTSET;
@@ -2309,10 +2333,7 @@ impl MeetingView {
             return;
         }
         if bounds.size.height >= usable_height || bounds.top() < viewport.top() {
-            self.place_transcript().scroll_to(gpui::ListOffset {
-                item_ix: item,
-                offset_in_item: gpui::Pixels::ZERO,
-            });
+            anchor_at_top();
             return;
         }
         // `scroll_to_reveal_item` walks backward by `viewport.size.height` from
@@ -2336,10 +2357,7 @@ impl MeetingView {
         if window_measured {
             self.place_transcript().scroll_to_reveal_item(item);
         } else {
-            self.place_transcript().scroll_to(gpui::ListOffset {
-                item_ix: item,
-                offset_in_item: gpui::Pixels::ZERO,
-            });
+            anchor_at_top();
         }
     }
 
@@ -3323,8 +3341,6 @@ impl MeetingView {
                         {
                             i18n::t_in(locale, Key::MeetingVoiceUnknown).to_owned()
                         } else {
-                            // The core can still supply a speaker's person ID on an
-                            // uncorrected overlap. Only its explicit name is safe.
                             let name = if turn.overlapping_speech
                                 && turn.name == transcript::OVERLAP_LABEL
                             {
@@ -3535,34 +3551,12 @@ impl MeetingView {
                     ),
                 )
                 .children(
-                    [
-                        (
-                            false,
-                            i18n::t_in(locale, Key::MeetingTranscriptPrevious),
-                            IconName::ChevronUp,
-                        ),
-                        (
-                            true,
-                            i18n::t_in(locale, Key::MeetingTranscriptNext),
-                            IconName::ChevronDown,
-                        ),
-                    ]
-                    .map(|(next, label, icon)| {
-                        Button::new(("find-transcript-step", usize::from(next)))
-                            .label(label)
-                            .icon(icon)
-                            .ghost()
-                            .small()
-                            .map(|button| {
-                                kit::disable_with_reason(
-                                    button,
-                                    self.find_hits.is_empty(),
-                                    i18n::t_in(locale, Key::MeetingTranscriptNoMatchesReason),
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.step_find(next, cx)))
-                    }),
+                    transcript_find_buttons("find-transcript-step", self.find_hits.is_empty(), cx)
+                        .map(|(next, button)| {
+                            button.on_click(
+                                cx.listener(move |this, _, _, cx| this.step_find(next, cx)),
+                            )
+                        }),
                 )
                 .child(
                     Button::new("find-transcript-close")
@@ -3704,7 +3698,6 @@ impl MeetingView {
     pub(super) fn open_transcript_menu(
         &mut self,
         ix: usize,
-        keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3790,7 +3783,6 @@ impl MeetingView {
                 })
             };
         let focus = self.transcript_rows[row].clone();
-        let _ = keyboard;
         // Named for its line, as the design's line menu is.
         let locale = i18n::locale(cx);
         let name = i18n::fmt(Key::MeetingLineMenu, &[("time", &format_clock(start))], cx);
@@ -4878,7 +4870,7 @@ impl MeetingView {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, _, window, cx| {
-                this.open_transcript_menu(ix, false, window, cx);
+                this.open_transcript_menu(ix, window, cx);
                 cx.stop_propagation();
             }),
         )
@@ -4888,7 +4880,7 @@ impl MeetingView {
                 if event.modifiers.control
                     && NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs
                 {
-                    this.open_transcript_menu(ix, false, window, cx);
+                    this.open_transcript_menu(ix, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -5237,7 +5229,7 @@ impl MeetingView {
             }))
             .on_action(cx.listener(|this, _: &kit::OpenRowMenu, window, cx| {
                 if let Some(ix) = this.focused_transcript_row(window) {
-                    this.open_transcript_menu(ix, true, window, cx);
+                    this.open_transcript_menu(ix, window, cx);
                 } else {
                     cx.propagate();
                 }
@@ -5364,7 +5356,6 @@ fn find_style(cx: &App) -> HighlightStyle {
     }
 }
 
-/// The playing word: the selection tint, underlined.
 fn highlight_style(background: gpui::Hsla) -> HighlightStyle {
     HighlightStyle {
         background_color: Some(background),

@@ -139,6 +139,17 @@ pub struct MeetingRow<'a> {
     pub list_focused: bool,
 }
 
+impl MeetingRow<'_> {
+    fn facts_text(&self) -> String {
+        self.facts
+            .iter()
+            .copied()
+            .filter(|fact| !fact.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 /// The design-system meeting row: title and facts, with the flag above a
 /// small participant stack. Use inside a named list box. Its focus handle
 /// can also be used for the containing list's arrow navigation. Ring it
@@ -152,14 +163,7 @@ pub fn meeting_row<V: 'static>(
     activate: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Stateful<Div> {
     let title = SharedString::from(row.title.to_owned());
-    let facts = row
-        .facts
-        .iter()
-        .copied()
-        .filter(|fact| !fact.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let mut description = facts.clone();
+    let mut description = row.facts_text();
     for detail in row
         .flag
         .map(|(_, words)| SharedString::from(words.to_owned()))
@@ -205,13 +209,7 @@ pub enum MeetingRowLayout {
 /// The title, facts, flag and avatars without an interaction wrapper. This
 /// lets a virtual list keep its own keyboard focus and row menu.
 pub fn meeting_row_content(row: &MeetingRow<'_>, layout: MeetingRowLayout, cx: &App) -> Div {
-    let facts = row
-        .facts
-        .iter()
-        .copied()
-        .filter(|fact| !fact.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let facts = row.facts_text();
     let metadata = if row.selected {
         brand(cx).selected_foreground
     } else {

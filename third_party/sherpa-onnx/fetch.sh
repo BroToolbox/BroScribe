@@ -111,7 +111,6 @@ if [[ ! -f "$ARCHIVE" ]]; then
       exit 1
     fi
     connect_timeout=$(( remaining < 30 ? remaining : 30 ))
-    rc=0
     if curl --fail --location --silent --show-error \
       --proto '=https' --proto-redir '=https' --tlsv1.2 \
       --connect-timeout "$connect_timeout" --max-time "$remaining" --max-filesize "$SIZE" \

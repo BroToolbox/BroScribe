@@ -93,7 +93,7 @@ class CiCacheTests(unittest.TestCase):
             tp_build = prof / "build/whisper-rs-sys-fedcba9876543210"
             tp_build.mkdir()
 
-            removed = ci_cache.prune_target_dir(target, repo_root=REPO)
+            removed, _ = ci_cache.prune_target_dir_with_stats(target, repo_root=REPO)
             self.assertGreaterEqual(len(removed), 10)
             self.assertFalse((target / "notices").exists())
             self.assertFalse((target / "linux-features.txt").exists())
@@ -114,8 +114,8 @@ class CiCacheTests(unittest.TestCase):
             self.assertTrue(tp_build.exists())
 
             # Re-running on already pruned or missing dir is a no-op.
-            self.assertEqual([], ci_cache.prune_target_dir(target, repo_root=REPO))
-            self.assertEqual([], ci_cache.prune_target_dir(Path(tmp) / "missing", repo_root=REPO))
+            self.assertEqual([], ci_cache.prune_target_dir_with_stats(target, repo_root=REPO)[0])
+            self.assertEqual([], ci_cache.prune_target_dir_with_stats(Path(tmp) / "missing", repo_root=REPO)[0])
 
     def test_prune_target_dir_handles_cargo_1_100_build_layout_and_native_intermediates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -207,7 +207,7 @@ class CiCacheTests(unittest.TestCase):
             self.assertTrue(sqlite_lib.exists())
 
             # Idempotent on second run.
-            self.assertEqual([], ci_cache.prune_target_dir(target, repo_root=REPO))
+            self.assertEqual([], ci_cache.prune_target_dir_with_stats(target, repo_root=REPO)[0])
 
     def test_stage_and_unpack_registry_round_trip_and_cold_miss(self):
         with tempfile.TemporaryDirectory() as tmp:

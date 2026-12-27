@@ -123,10 +123,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
                 flags
             )?;
         }
-        if let Some(cursor) = &next {
-            writeln!(out, "More: run again with --cursor {cursor}")?;
-        }
-        Ok(())
+        super::read::write_next_page(out, next)
     })
 }
 

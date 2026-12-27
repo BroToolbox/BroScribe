@@ -77,9 +77,10 @@ impl WindowInspector for LinuxWindowInspector {
             .map_err(|e| crate::platform_error("reading X11 windows", e))?;
         // Pipeline all per-window property queries across windows (2 RTTs total
         // instead of 4×N serial RTTs), preserving original client-list order.
-        let win_ids: Vec<u32> = list.value32().into_iter().flatten().collect();
-        let pid_cookies: Vec<_> = win_ids
+        let pid_cookies: Vec<_> = list
+            .value32()
             .into_iter()
+            .flatten()
             .filter_map(|window| {
                 connection
                     .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)

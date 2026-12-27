@@ -475,39 +475,74 @@ impl MeetingView {
 #[cfg(test)]
 mod tests {
     use crate::ui::kit;
-    use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
+    use broscribe_core::queue::{Queue, TRANSLATE_KIND, translate_job_key};
+    use broscribe_core::schema::{
+        Meeting, Segment, TranscriptTranslation, TranslatedSegment, sha256_hex,
+    };
+    use broscribe_core::{Library, MeetingId};
 
-    #[gpui::test]
-    fn translation_failure_after_queueing_releases_the_retry_control(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::i18n::Key;
-        use broscribe_core::queue::{Queue, TRANSLATE_KIND, translate_job_key};
-        use broscribe_platform::fakes::FakeProcessProbe;
-        let (meeting, visual, _, lib, synthetic, _dir) =
-            super::super::tests::open_edited_rooted(cx, |_, _| {});
+    fn make_translation(
+        m: &Meeting,
+        lang: &str,
+        text_for: impl Fn(&Segment) -> String,
+    ) -> TranscriptTranslation {
+        TranscriptTranslation {
+            target_lang: lang.into(),
+            provider: "fixture".into(),
+            destination: None,
+            model: None,
+            translated_at: broscribe_core::schema::now(),
+            source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+            segments: m
+                .segments
+                .iter()
+                .map(|s| TranslatedSegment {
+                    segment_id: s.id,
+                    track: s.track.clone(),
+                    start: s.start,
+                    end: s.end,
+                    source_text_sha256: sha256_hex(s.text.as_bytes()),
+                    text: text_for(s),
+                })
+                .collect(),
+        }
+    }
+
+    fn queue_french_translation(lib: &Library, meeting: &MeetingId) -> (Queue, super::Receipt) {
         let queue = Queue::open(lib.root()).unwrap();
-        let key = translate_job_key(&synthetic.meeting, "fr");
+        let key = translate_job_key(meeting, "fr");
         let job_id = lib
             .write(|tx| {
                 queue.restart_finished(
                     tx,
                     TRANSLATE_KIND,
                     &key,
-                    serde_json::json!({"meeting_id":synthetic.meeting,"lang":"fr"}),
+                    serde_json::json!({"meeting_id": meeting, "lang": "fr"}),
                 )
             })
             .unwrap();
         let run = queue.get(&job_id).unwrap().generation_run;
+        (queue, super::Receipt { job_id, run })
+    }
+
+    #[gpui::test]
+    fn translation_failure_after_queueing_releases_the_retry_control(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::i18n::Key;
+        use broscribe_platform::fakes::FakeProcessProbe;
+        let (meeting, visual, _, lib, synthetic, _dir) =
+            super::super::tests::open_edited_rooted(cx, |_, _| {});
+        let (queue, receipt) = queue_french_translation(&lib, &synthetic.meeting);
         queue
-            .claim(&lib, &job_id, &FakeProcessProbe::new(4242))
+            .claim(&lib, &receipt.job_id, &FakeProcessProbe::new(4242))
             .unwrap()
             .unwrap()
             .fail_terminal(&lib, "Synthetic refusal")
             .unwrap();
         meeting.update_in(visual, |view, window, cx| {
             view.select_translation("fr", window, cx);
-            view.follow_translation(super::Receipt { job_id, run }, window, cx);
+            view.follow_translation(receipt, window, cx);
             view.select_translation("", window, cx);
             assert_eq!(view.translation.outcome(), None);
             view.select_translation("fr", window, cx);
@@ -534,26 +569,7 @@ mod tests {
             super::super::tests::open_edited_rooted(cx, |m, _| {
                 m.translations.insert(
                     "fr".into(),
-                    TranscriptTranslation {
-                        target_lang: "fr".into(),
-                        provider: "fixture".into(),
-                        destination: None,
-                        model: None,
-                        translated_at: broscribe_core::schema::now(),
-                        source_fingerprint: broscribe_core::translation::source_fingerprint(m),
-                        segments: m
-                            .segments
-                            .iter()
-                            .map(|s| TranslatedSegment {
-                                segment_id: s.id,
-                                track: s.track.clone(),
-                                start: s.start,
-                                end: s.end,
-                                source_text_sha256: sha256_hex(s.text.as_bytes()),
-                                text: format!("Traduction {}", s.id),
-                            })
-                            .collect(),
-                    },
+                    make_translation(m, "fr", |s| format!("Traduction {}", s.id)),
                 );
             });
         kit::dialog_gate::draw(visual);
@@ -628,40 +644,15 @@ mod tests {
     fn translated_find_uses_cached_folds_handles_accents_fallbacks_language_switch_and_reloads(
         cx: &mut gpui::TestAppContext,
     ) {
-        let make_translation = |m: &broscribe_core::schema::Meeting,
-                                lang: &str,
-                                text_for: &dyn Fn(&broscribe_core::schema::Segment) -> String|
-         -> TranscriptTranslation {
-            TranscriptTranslation {
-                target_lang: lang.into(),
-                provider: "fixture".into(),
-                destination: None,
-                model: None,
-                translated_at: broscribe_core::schema::now(),
-                source_fingerprint: broscribe_core::translation::source_fingerprint(m),
-                segments: m
-                    .segments
-                    .iter()
-                    .map(|s| TranslatedSegment {
-                        segment_id: s.id,
-                        track: s.track.clone(),
-                        start: s.start,
-                        end: s.end,
-                        source_text_sha256: sha256_hex(s.text.as_bytes()),
-                        text: text_for(s),
-                    })
-                    .collect(),
-            }
-        };
         let (meeting, visual, _app, lib, synthetic, _dir) =
             super::super::tests::open_edited_rooted(cx, |m, _| {
                 m.segments[0].text = "First original line".into();
                 m.segments[1].text = "Second original line".into();
-                let fr = make_translation(m, "fr", &|s| match s.id {
+                let fr = make_translation(m, "fr", |s| match s.id {
                     id if id == m.segments[0].id => "Café résumé initial".into(),
                     _ => format!("Autre ligne {}", s.id),
                 });
-                let es = make_translation(m, "es", &|s| match s.id {
+                let es = make_translation(m, "es", |s| match s.id {
                     id if id == m.segments[0].id => "Señor canción único".into(),
                     _ => format!("Otra línea {}", s.id),
                 });
@@ -725,7 +716,7 @@ mod tests {
 
         // 4) Reloading with a refreshed French translation replaces cached hits and clears stale.
         let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
-        let fr_new = make_translation(&updated, "fr", &|s| match s.id {
+        let fr_new = make_translation(&updated, "fr", |s| match s.id {
             id if id == updated.segments[0].id => "Nouveau résumé brillant".into(),
             _ => format!("Autre ligne {}", s.id),
         });
@@ -747,24 +738,13 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::i18n::Key;
-        use broscribe_core::queue::{JobState, Queue, TRANSLATE_KIND, translate_job_key};
+        use broscribe_core::queue::JobState;
         use broscribe_platform::fakes::FakeProcessProbe;
 
         let (meeting, visual, _, lib, synthetic, _dir) =
             super::super::tests::open_edited_rooted(cx, |_, _| {});
-        let queue = Queue::open(lib.root()).unwrap();
-        let key = translate_job_key(&synthetic.meeting, "fr");
-        let job_id = lib
-            .write(|tx| {
-                queue.restart_finished(
-                    tx,
-                    TRANSLATE_KIND,
-                    &key,
-                    serde_json::json!({"meeting_id": synthetic.meeting, "lang": "fr"}),
-                )
-            })
-            .unwrap();
-        let run = queue.get(&job_id).unwrap().generation_run;
+        let (queue, receipt) = queue_french_translation(&lib, &synthetic.meeting);
+        let job_id = receipt.job_id.clone();
 
         // First attempt fails transiently and releases its lease: job stays claimable_state
         // even while waiting out a future not_before backoff.
@@ -792,14 +772,7 @@ mod tests {
 
         meeting.update_in(visual, |view, window, cx| {
             view.select_translation("fr", window, cx);
-            view.follow_translation(
-                super::Receipt {
-                    job_id: job_id.clone(),
-                    run,
-                },
-                window,
-                cx,
-            );
+            view.follow_translation(receipt, window, cx);
         });
         visual.run_until_parked();
         visual
@@ -821,26 +794,7 @@ mod tests {
         let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
         updated.translations.insert(
             "fr".into(),
-            TranscriptTranslation {
-                target_lang: "fr".into(),
-                provider: "fixture".into(),
-                destination: None,
-                model: None,
-                translated_at: broscribe_core::schema::now(),
-                source_fingerprint: broscribe_core::translation::source_fingerprint(&updated),
-                segments: updated
-                    .segments
-                    .iter()
-                    .map(|s| TranslatedSegment {
-                        segment_id: s.id,
-                        track: s.track.clone(),
-                        start: s.start,
-                        end: s.end,
-                        source_text_sha256: sha256_hex(s.text.as_bytes()),
-                        text: format!("Réessai {}", s.id),
-                    })
-                    .collect(),
-            },
+            make_translation(&updated, "fr", |s| format!("Réessai {}", s.id)),
         );
         lib.write(|tx| tx.save_meeting(&updated)).unwrap();
         queue
@@ -964,26 +918,7 @@ mod tests {
         let mut updated = lib.load_meeting(&synthetic.meeting).unwrap();
         updated.translations.insert(
             "fr".into(),
-            TranscriptTranslation {
-                target_lang: "fr".into(),
-                provider: "fixture".into(),
-                destination: None,
-                model: None,
-                translated_at: broscribe_core::schema::now(),
-                source_fingerprint: broscribe_core::translation::source_fingerprint(&updated),
-                segments: updated
-                    .segments
-                    .iter()
-                    .map(|s| TranslatedSegment {
-                        segment_id: s.id,
-                        track: s.track.clone(),
-                        start: s.start,
-                        end: s.end,
-                        source_text_sha256: sha256_hex(s.text.as_bytes()),
-                        text: "Court.".into(),
-                    })
-                    .collect(),
-            },
+            make_translation(&updated, "fr", |_| "Court.".into()),
         );
         lib.write(|tx| tx.save_meeting(&updated)).unwrap();
         meeting.update_in(visual, |view, w, cx| view.reload(w, cx));

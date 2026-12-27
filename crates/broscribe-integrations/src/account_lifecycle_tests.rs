@@ -56,6 +56,28 @@ fn enable_optional(h: &Accounts, account: MicrosoftAccount) -> MicrosoftAccount 
 }
 
 #[test]
+fn a_removed_account_no_longer_reports_its_previous_access_block() {
+    let h = Accounts::new();
+    let a = h.add("a");
+    h.age_refresh(&a.account);
+    *h.cloud.oauth_error.lock().unwrap() =
+        Some(json!({"error":"invalid_grant","error_codes":[53003]}));
+    assert_eq!(
+        h.service.keep_account_alive(&a.account).unwrap_err().code(),
+        "conditional_access_blocked"
+    );
+    h.service.remove_account(&a.account, a.generation).unwrap();
+    let from = Utc::now();
+    assert_eq!(
+        h.service
+            .sync_account(&a.account, from, from + Delta::days(1))
+            .unwrap_err()
+            .code(),
+        "account_not_found"
+    );
+}
+
+#[test]
 fn removed_identity_adds_a_fresh_handle_and_never_revives_old_secret_or_authority() {
     let h = Accounts::new();
     *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
@@ -215,19 +237,7 @@ fn failed_fresh_add_after_removal_recovers_its_version_without_resurrecting_tomb
     h.service
         .remove_account(&old.account, old.generation)
         .unwrap();
-    let store = Arc::new(FailingSetStore {
-        inner: h.secrets.clone(),
-        fail_after_write: AtomicBool::new(true),
-        registry: account_dir(h.tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json"),
-    });
-    let service = facade(
-        h.tmp.path(),
-        IntegrationId::MicrosoftGraph,
-        &h.server,
-        store,
-        Arc::new(CallbackBrowser::default()),
-        Arc::new(|_| {}),
-    );
+    let service = failing_set_facade(&h);
     assert!(
         service
             .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
@@ -240,13 +250,38 @@ fn failed_fresh_add_after_removal_recovers_its_version_without_resurrecting_tomb
     assert_ne!(added.account, old.account);
 }
 
-#[test]
-fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_access() {
+fn three_selected_routes() -> (Accounts, MicrosoftAccount) {
     let h = Accounts::new();
     *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    let a = enable_optional(&h, a);
+    let a = enable_optional(&h, h.add("a"));
     let a = h.select(&a, &[own(), shared(), group()]);
+    (h, a)
+}
+
+fn assert_only_own_available(read: &AccountCalendarSync) {
+    assert_eq!(read.outcome, AccountSyncOutcome::Partial);
+    let denied = |target| CalendarTargetResult {
+        target,
+        outcome: CalendarTargetOutcome::Denied {
+            code: "insufficient_grant".into(),
+        },
+    };
+    assert_eq!(
+        read.targets,
+        [
+            CalendarTargetResult {
+                target: own(),
+                outcome: CalendarTargetOutcome::Available { event_count: 1 },
+            },
+            denied(shared()),
+            denied(group()),
+        ]
+    );
+}
+
+#[test]
+fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_access() {
+    let (h, a) = three_selected_routes();
     h.sync(&a.account);
     let person = h
         .service
@@ -335,17 +370,8 @@ fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_
     assert!(!committed.load(Ordering::SeqCst));
     assert_eq!(h.server.requests.lock().unwrap().len(), before);
     let read = h.sync(&a.account);
-    assert_eq!(read.outcome, AccountSyncOutcome::Partial);
+    assert_only_own_available(&read);
     assert_eq!(read.cache.events.len(), 1);
-    assert!(matches!(
-        read.targets[0].outcome,
-        CalendarTargetOutcome::Available { .. }
-    ));
-    assert!(
-        read.targets[1..]
-            .iter()
-            .all(|result| matches!(result.outcome, CalendarTargetOutcome::Denied { .. }))
-    );
     assert!(
         !h.server.requests.lock().unwrap()[before..]
             .iter()
@@ -410,25 +436,12 @@ fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_
 
 #[test]
 fn expiry_sync_admits_reduced_base_token_instead_of_classifying_own_calendar_denied() {
-    let h = Accounts::new();
-    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    let a = enable_optional(&h, a);
-    let a = h.select(&a, &[own(), shared(), group()]);
+    let (h, a) = three_selected_routes();
     h.sync(&a.account);
     h.expire(&a.account);
     *h.cloud.grants.lock().unwrap() = BASE_ONLY.into();
     let result = h.sync(&a.account);
-    assert_eq!(result.outcome, AccountSyncOutcome::Partial);
-    assert!(matches!(
-        result.targets[0].outcome,
-        CalendarTargetOutcome::Available { event_count: 1 }
-    ));
-    assert!(
-        result.targets[1..]
-            .iter()
-            .all(|target| matches!(target.outcome, CalendarTargetOutcome::Denied { .. }))
-    );
+    assert_only_own_available(&result);
     assert_eq!(
         h.service
             .cached_account_calendar(&a.account)
@@ -441,11 +454,7 @@ fn expiry_sync_admits_reduced_base_token_instead_of_classifying_own_calendar_den
 
 #[test]
 fn optional_refresh_rejection_requires_explicit_base_reconnect_without_hidden_scope_fallback() {
-    let h = Accounts::new();
-    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    let a = enable_optional(&h, a);
-    let a = h.select(&a, &[own(), shared(), group()]);
+    let (h, a) = three_selected_routes();
     h.sync(&a.account);
     let b = h.add("b");
     let b = h.select(&b, &[own()]);
@@ -555,6 +564,24 @@ fn missing_base_refresh_grant_is_an_account_failure_and_never_publishes_own_targ
     assert_eq!(credentials(&h, &a.account), prior_credentials);
 }
 
+fn directory_facade(h: &Accounts, directory: GraphDirectory) -> Integrations {
+    let mut config = IntegrationsConfig::load(h.tmp.path()).unwrap();
+    config
+        .integration
+        .get_mut("microsoft-graph")
+        .unwrap()
+        .directory = directory;
+    Integrations::new(
+        h.tmp.path(),
+        authoritative(h.tmp.path(), config),
+        h.secrets.clone(),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    )
+    .unwrap()
+    .with_endpoints(IntegrationId::MicrosoftGraph, h.server.endpoints())
+}
+
 #[test]
 fn directory_regrant_is_explicit_staged_and_configuration_off_never_silently_enables_it() {
     let h = Accounts::new();
@@ -622,21 +649,7 @@ fn directory_regrant_is_explicit_staged_and_configuration_off_never_silently_ena
             .is_empty()
     );
     let before = h.server.requests.lock().unwrap().len();
-    let mut config = IntegrationsConfig::load(h.tmp.path()).unwrap();
-    config
-        .integration
-        .get_mut("microsoft-graph")
-        .unwrap()
-        .directory = GraphDirectory::None;
-    let service = Integrations::new(
-        h.tmp.path(),
-        authoritative(h.tmp.path(), config),
-        h.secrets.clone(),
-        Arc::new(CallbackBrowser::default()),
-        Arc::new(|_| {}),
-    )
-    .unwrap()
-    .with_endpoints(IntegrationId::MicrosoftGraph, h.server.endpoints());
+    let service = directory_facade(&h, GraphDirectory::None);
     assert_eq!(
         service
             .grant_account_permission(
@@ -805,8 +818,7 @@ fn concurrent_accounts() -> Accounts {
     }
 }
 
-#[test]
-fn base_reconnect_fences_old_inflight_read_preserves_selection_and_leaves_other_tenant_unchanged() {
+fn concurrent_shared_account() -> (Accounts, MicrosoftAccount) {
     let h = concurrent_accounts();
     *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
     let a = h.add("a");
@@ -820,6 +832,12 @@ fn base_reconnect_fences_old_inflight_read_preserves_selection_and_leaves_other_
             &LoginAttemptId::generate(),
         )
         .unwrap();
+    (h, a)
+}
+
+#[test]
+fn base_reconnect_fences_old_inflight_read_preserves_selection_and_leaves_other_tenant_unchanged() {
+    let (h, a) = concurrent_shared_account();
     let a = h.select(&a, &[own(), shared()]);
     h.sync(&a.account);
     let b = h.add("b");
@@ -880,19 +898,7 @@ fn base_reconnect_fences_old_inflight_read_preserves_selection_and_leaves_other_
 
 #[test]
 fn reduced_refresh_cannot_publish_an_optional_response_started_under_old_permissions() {
-    let h = concurrent_accounts();
-    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    *h.cloud.grants.lock().unwrap() = format!("{BASE_GRANTS} Calendars.Read.Shared");
-    let a = h
-        .service
-        .grant_account_permission(
-            &a.account,
-            a.generation,
-            AccountPermission::SharedCalendars,
-            &LoginAttemptId::generate(),
-        )
-        .unwrap();
+    let (h, a) = concurrent_shared_account();
     let a = h.select(&a, &[shared(), own()]);
     h.sync(&a.account);
     let base = h
@@ -945,21 +951,7 @@ fn explicit_directory_regrant_uses_configured_people_scope_without_basic_directo
         .service
         .reconnect_account(&a.account, a.generation, &LoginAttemptId::generate())
         .unwrap();
-    let mut config = IntegrationsConfig::load(h.tmp.path()).unwrap();
-    config
-        .integration
-        .get_mut("microsoft-graph")
-        .unwrap()
-        .directory = GraphDirectory::PeopleRead;
-    let service = Integrations::new(
-        h.tmp.path(),
-        authoritative(h.tmp.path(), config),
-        h.secrets.clone(),
-        Arc::new(CallbackBrowser::default()),
-        Arc::new(|_| {}),
-    )
-    .unwrap()
-    .with_endpoints(IntegrationId::MicrosoftGraph, h.server.endpoints());
+    let service = directory_facade(&h, GraphDirectory::PeopleRead);
     *h.cloud.grants.lock().unwrap() = "Calendars.Read User.Read People.Read".into();
     let before = h.server.requests.lock().unwrap().len();
     let granted = service
@@ -1072,11 +1064,7 @@ fn reduced_refresh_fences_a_group_catalog_fetched_under_the_old_grant() {
 
 #[test]
 fn removing_one_route_keeps_the_others_and_route_reads_report_retained_copies() {
-    let h = Accounts::new();
-    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    let a = enable_optional(&h, a);
-    let a = h.select(&a, &[own(), shared(), group()]);
+    let (h, a) = three_selected_routes();
     let read = h.sync(&a.account);
     assert_eq!(read.outcome, AccountSyncOutcome::Available);
     assert_eq!(read.event_count, 3);
@@ -1173,6 +1161,44 @@ fn removing_one_route_keeps_the_others_and_route_reads_report_retained_copies() 
         "invalid_calendar_target"
     );
     assert_eq!(current(&h, &a.account), removed);
+}
+
+#[test]
+fn removals_report_remaining_capability_and_a_missing_copy() {
+    let (h, a) = three_selected_routes();
+    h.cloud
+        .denied
+        .lock()
+        .unwrap()
+        .push("/api/me/calendars/shared-copy/calendarView".into());
+    let read = h.sync(&a.account);
+    assert_eq!(read.outcome, AccountSyncOutcome::Partial);
+    assert_eq!(read.event_count, 2);
+    let remove = |account: &MicrosoftAccount, target: &CalendarTarget| {
+        h.service
+            .remove_calendar_target(
+                &account.account,
+                account.generation,
+                account.selection_generation,
+                target,
+            )
+            .unwrap()
+    };
+    let available = remove(&current(&h, &a.account), &shared());
+    assert_eq!(available.account.calendar, Capability::Available);
+    assert_eq!(current(&h, &a.account), available.account);
+
+    std::fs::remove_file(account_files(&h, &a.account).join(CALENDAR_FILE)).unwrap();
+    let missing = remove(&available.account, &group());
+    assert_eq!(missing.copy_error.unwrap().code, "io");
+    assert_eq!(missing.account.selected_calendars, [own()]);
+    assert_eq!(missing.account.route_reads[0].copy, RouteCopy::Empty);
+    assert_eq!(missing.account.route_reads[0].cached_events, 0);
+    assert_eq!(current(&h, &a.account), missing.account);
+
+    let empty = remove(&missing.account, &own());
+    assert!(empty.copy_error.is_none());
+    assert_eq!(empty.account.calendar, Capability::NotRequested);
 }
 
 #[test]
@@ -1289,11 +1315,7 @@ fn a_removal_whose_copy_cannot_be_carried_over_is_still_reported_as_committed() 
 
 #[test]
 fn a_narrowing_refresh_stops_claiming_copies_of_the_routes_it_withdrew() {
-    let h = Accounts::new();
-    *h.cloud.events.lock().unwrap() = vec![Accounts::event()];
-    let a = h.add("a");
-    let a = enable_optional(&h, a);
-    let a = h.select(&a, &[own(), shared(), group()]);
+    let (h, a) = three_selected_routes();
     assert!(
         h.sync(&a.account)
             .routes
@@ -1310,7 +1332,7 @@ fn a_narrowing_refresh_stops_claiming_copies_of_the_routes_it_withdrew() {
             assert_eq!(route.cached_events, 1);
             assert!(route.last_success.is_some());
         } else {
-            assert_eq!(route.copy, RouteCopy::Empty, "{route:?}");
+            assert_eq!(route.copy, RouteCopy::Empty);
             assert_eq!(route.cached_events, 0);
             assert!(route.last_success.is_none());
         }

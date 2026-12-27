@@ -34,11 +34,14 @@ use objc2_core_foundation::{
 
 /// Seconds an unresponsive app may block one observer or switch call.
 const MESSAGING_TIMEOUT_S: f32 = 1.0;
+
+struct BooleanAttribute(&'static str);
+
 /// Chromium's switch for building the web accessibility tree without a
 /// screen reader (Chromium-based browsers, Electron).
-const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
+const MANUAL_ACCESSIBILITY: BooleanAttribute = BooleanAttribute("AXManualAccessibility");
 /// Enhanced UI accessibility switch (e.g. Teams desktop web content).
-const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
+const ENHANCED_USER_INTERFACE: BooleanAttribute = BooleanAttribute("AXEnhancedUserInterface");
 
 /// Attributes read per element, in one `AXUIElementCopyMultipleAttributeValues`
 /// call (indices used by [`Walk::node`]).
@@ -311,9 +314,6 @@ fn class_list(value: Option<&CFType>) -> Vec<String> {
     };
     // SAFETY: every AXDOMClassList CFArray holds CF objects.
     let array: &CFArray<CFType> = unsafe { array.cast_unchecked() };
-    if array.is_empty() {
-        return Vec::new();
-    }
     array
         .iter()
         .filter_map(|c| c.downcast_ref::<CFString>().map(|s| s.to_string()))
@@ -368,6 +368,21 @@ impl Walk<'_> {
             self.incomplete.read_failed = true;
         }
         let role = text(at(0).as_deref()).unwrap_or_default();
+        let document = if role == "AXWebArea" {
+            let url = document_url(at(9).as_deref());
+            let context = DocumentContext::new(url, self.identity(element), hidden.unwrap_or(true));
+            if !self.scope.permits(context.url()) {
+                // Keep only the identity, even when the rule requests document text.
+                return Ok(AxNode {
+                    role,
+                    document: Some(context),
+                    ..AxNode::default()
+                });
+            }
+            Some(context)
+        } else {
+            None
+        };
         let read_value = role != "AXWebArea" || self.scope.policy().document_text;
         let mut node = AxNode {
             role,
@@ -382,7 +397,7 @@ impl Walk<'_> {
             identifier: text(at(5).as_deref()).or_else(|| text(at(6).as_deref())),
             classes: class_list(at(7).as_deref()),
             frame: ax_frame(at(11).as_deref(), at(12).as_deref()),
-            document: None,
+            document,
             children: Vec::new(),
         };
         if node.role.is_empty() {
@@ -405,22 +420,10 @@ impl Walk<'_> {
         } else {
             hidden
         };
-        // Top-level windows carry their element identity (window-closed
-        // call ends); web documents their URL and element identity.
+        // Top-level windows carry their element identity for window-closed call ends.
         if node.role == "AXWindow" && depth == 1 {
             let id = self.identity(element);
             node.document = Some(DocumentContext::new(None, id, hidden.unwrap_or(true)));
-        }
-        if node.role == "AXWebArea" {
-            let id = self.identity(element);
-            let url = document_url(at(9).as_deref());
-            let context = DocumentContext::new(url, id, hidden.unwrap_or(true));
-            let permitted = self.scope.permits(context.url());
-            node.document = Some(context);
-            if !permitted {
-                // Another origin: identity only, nothing inside is read.
-                return Ok(node);
-            }
         }
         let children_slot = at(8);
         let children_arr = match children_array(children_slot.as_deref()) {
@@ -689,46 +692,43 @@ impl AppUiReader for MacAppUiReader {
     }
 
     fn manual_accessibility(&self, pid: u32) -> Result<Option<bool>> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        match copy_attribute(&app, MANUAL_ACCESSIBILITY) {
-            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
-            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
-            Err(e) => Err(ax_error("AXManualAccessibility", pid, e)),
-        }
+        MANUAL_ACCESSIBILITY.get(pid)
     }
 
     fn set_manual_accessibility(&self, pid: u32, enabled: bool) -> Result<()> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        let name = CFString::from_str(MANUAL_ACCESSIBILITY);
-        let value: &CFType = CFBoolean::new(enabled);
-        // SAFETY: Chromium documents a CFBoolean value for this attribute.
-        let err = unsafe { app.set_attribute_value(&name, value) };
-        if err == AXError::Success {
-            Ok(())
-        } else {
-            Err(ax_error("AXManualAccessibility", pid, err))
-        }
+        MANUAL_ACCESSIBILITY.set(pid, enabled)
     }
 
     fn enhanced_user_interface(&self, pid: u32) -> Result<Option<bool>> {
-        let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        match copy_attribute(&app, ENHANCED_USER_INTERFACE) {
-            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
-            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
-            Err(e) => Err(ax_error("AXEnhancedUserInterface", pid, e)),
-        }
+        ENHANCED_USER_INTERFACE.get(pid)
     }
 
     fn set_enhanced_user_interface(&self, pid: u32, enabled: bool) -> Result<()> {
+        ENHANCED_USER_INTERFACE.set(pid, enabled)
+    }
+}
+
+impl BooleanAttribute {
+    fn get(&self, pid: u32) -> Result<Option<bool>> {
         let app = application(pid, MESSAGING_TIMEOUT_S)?;
-        let name = CFString::from_str(ENHANCED_USER_INTERFACE);
+        match copy_attribute(&app, self.0) {
+            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
+            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
+            Err(e) => Err(ax_error(self.0, pid, e)),
+        }
+    }
+
+    fn set(&self, pid: u32, enabled: bool) -> Result<()> {
+        let app = application(pid, MESSAGING_TIMEOUT_S)?;
+        let name = CFString::from_str(self.0);
         let value: &CFType = CFBoolean::new(enabled);
-        // SAFETY: macOS documents a CFBoolean value for AXEnhancedUserInterface.
+        // SAFETY: Chromium documents AXManualAccessibility and macOS documents
+        // AXEnhancedUserInterface as accepting CFBoolean values.
         let err = unsafe { app.set_attribute_value(&name, value) };
         if err == AXError::Success {
             Ok(())
         } else {
-            Err(ax_error("AXEnhancedUserInterface", pid, err))
+            Err(ax_error(self.0, pid, err))
         }
     }
 }
@@ -1118,6 +1118,9 @@ mod tests {
                 .element()
                 .is_some()
         );
+        let other_with_text = walk(&scope(&["https://other.example"], true));
+        assert_eq!(document(&other_with_text).value, None);
+        assert!(document(&other_with_text).children.is_empty());
         let with_text = walk(&scope(&[], true));
         assert_eq!(
             document(&with_text).value.as_deref(),

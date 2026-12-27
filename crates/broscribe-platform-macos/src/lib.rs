@@ -122,17 +122,7 @@ pub struct MacProcessProbe;
 
 impl ProcessProbe for MacProcessProbe {
     fn is_alive(&self, pid: u32) -> bool {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        if pid <= 0 {
-            return false;
-        }
-        // SAFETY: signal 0 performs only the existence and permission checks.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        broscribe_platform_unix::process_is_alive(pid)
     }
 
     fn current_pid(&self) -> u32 {
@@ -150,6 +140,54 @@ pub fn decoder_chain() -> DecoderChain {
         Box::new(SymphoniaDecoder::new()),
         Box::new(FfmpegDecoder::locate()),
     ])
+}
+
+#[cfg(test)]
+mod test_audio {
+    use std::path::Path;
+
+    /// 16-bit PCM WAV with `channels` interleaved channels.
+    pub(crate) fn write_wav(path: &Path, rate: u32, channels: u16, interleaved: &[i16]) {
+        let data = (interleaved.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        for sample in interleaved {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    pub(crate) fn energy(samples: &[f32], frequency: f64, rate: f64) -> f64 {
+        let (mut real, mut imaginary) = (0.0, 0.0);
+        for (index, sample) in samples.iter().enumerate() {
+            let phase = std::f64::consts::TAU * frequency * index as f64 / rate;
+            real += f64::from(*sample) * phase.cos();
+            imaginary += f64::from(*sample) * phase.sin();
+        }
+        real * real + imaginary * imaginary
+    }
+
+    /// Mono 440 Hz tone with a peak in signed 16-bit PCM units.
+    pub(crate) fn write_tone_wav(path: &Path, seconds: u32, rate: u32, peak: f64) {
+        let samples: Vec<_> = (0..rate * seconds)
+            .map(|frame| {
+                let phase = f64::from(frame) * 440.0 * std::f64::consts::TAU / f64::from(rate);
+                (phase.sin() * peak) as i16
+            })
+            .collect();
+        write_wav(path, rate, 1, &samples);
+    }
 }
 
 #[cfg(test)]

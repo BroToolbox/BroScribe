@@ -11,7 +11,7 @@ use broscribe_core::{Error, Result};
 use broscribe_pipeline::Env;
 use broscribe_pipeline::import::{discard_abandoned_setup_imports, discard_session_imports};
 use broscribe_pipeline::worker::{
-    WORKER_KINDS, WorkerEvent, WorkerEventKind, WorkerOptions, WorkerSummary, runnable, work_queue,
+    WORKER_KINDS, WorkerEvent, WorkerEventKind, WorkerOptions, runnable, work_queue,
 };
 use serde_json::{Value, json};
 
@@ -166,18 +166,9 @@ pub(super) fn work(ctx: &mut Ctx<'_>, json_progress: bool, once: bool) -> Result
     ) {
         ctx.note(format!("note: search vectors not updated: {e}"));
     }
-    finish(ctx, &summary, json_progress, pipe_broken)
-}
-
-/// The `--json` summary, unless progress lines already used stdout.
-fn finish(
-    ctx: &mut Ctx<'_>,
-    summary: &WorkerSummary,
-    json_progress: bool,
-    pipe_broken: bool,
-) -> Result<()> {
-    if ctx.json && !json_progress && !pipe_broken {
-        ctx.emit(to_value(summary)?, |_| Ok(()))?;
+    // The `--json` summary, unless progress lines already used stdout.
+    if ctx.json && !json_progress {
+        ctx.emit_json(to_value(&summary)?)?;
     }
     Ok(())
 }

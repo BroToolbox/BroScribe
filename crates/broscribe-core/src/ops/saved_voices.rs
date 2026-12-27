@@ -1,7 +1,10 @@
 //! Checks saved voice samples against what their meetings say now. A sample
 //! from an earlier version, or from before a line was corrected, can hold
 //! someone else's speech or a long pause. Reads files, never audio.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use serde::Serialize;
 
@@ -57,6 +60,10 @@ pub struct SavedVoice {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SavedVoices {
     pub samples: Vec<SavedVoice>,
+    /// Profiles behind the totals, including those with only clean comparisons.
+    /// Used to invalidate the running app's snapshot after a merge or forget.
+    #[serde(skip)]
+    pub contributors: BTreeSet<PersonId>,
     /// Samples compared with their meeting, those without a doubt included.
     pub checked: usize,
     /// Meetings of samples that are there but cannot be read.
@@ -111,6 +118,9 @@ pub fn check_saved_voices_while(
         go_on()?;
         match load(lib, &id, model) {
             Ok((profile, prints)) => {
+                if !prints.is_empty() {
+                    out.contributors.insert(id);
+                }
                 for print in prints {
                     let slot = by_meeting.entry(print.source.meeting_id.clone());
                     slot.or_default().push((people.len(), print));
@@ -118,7 +128,10 @@ pub fn check_saved_voices_while(
                 people.push(profile);
             }
             Err(error) if person.is_some() => return Err(error),
-            Err(_) => out.unreadable_profiles += 1,
+            Err(_) => {
+                out.contributors.insert(id);
+                out.unreadable_profiles += 1;
+            }
         }
     }
     if by_meeting.is_empty() {

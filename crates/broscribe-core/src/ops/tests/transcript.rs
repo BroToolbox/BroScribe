@@ -624,6 +624,238 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
     );
 }
 
+fn shared_span(named: &[u32]) -> (TempDir, Library, Meeting) {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.speakers[0].clean_speech = vec![[0.0, 2.0]];
+    m.segments = vec![
+        at(1, "t0", Some(1), 0.0, "Alpha"),
+        at(2, "t0", Some(1), 0.0, "Bravo"),
+    ];
+    let (tmp, lib) = setup(vec![(Person::new(pid(BIA), BIA_NAME), vec![])], vec![m]);
+    let m = attribute(&lib, named, Some(BIA)).unwrap();
+    (tmp, lib, m)
+}
+
+#[test]
+fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
+    let (_tmp, lib, m) = shared_span(&[1]);
+    let edit = |i: usize, text: &str| SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[i]),
+        text: text.into(),
+    };
+    let apply = |edits: &[SegmentTextEdit]| {
+        with_index(&lib, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, edits, None, None)
+        })
+    };
+    for edits in [
+        vec![edit(0, "Bravo")],
+        vec![edit(0, "Charlie"), edit(1, "Charlie")],
+    ] {
+        assert_eq!(apply(&edits).unwrap_err().code(), "invalid_input");
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+    }
+    apply(&[edit(0, "Bravo"), edit(1, "Charlie")]).unwrap();
+    let saved = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(saved.segments[0].text, "Bravo");
+    assert_eq!(saved.segments[1].text, "Charlie");
+    let names = effective_attribution(&saved);
+    assert_eq!(names[0].line_person(), Some(&pid(BIA)));
+    assert_eq!(names[1].line_person(), None);
+}
+
+fn edit_segment(lib: &Library, m: &Meeting, i: usize, text: &str) -> Result<ReviewEdit> {
+    let change = SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[i]),
+        text: text.into(),
+    };
+    let (_, edit) = with_index(lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, &[change], None, None)
+        })
+    })?;
+    Ok(edit.expect("a changed segment records history"))
+}
+
+#[test]
+fn spelling_edits_refuse_indistinguishable_segments() {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.segments = vec![seg(1, 1, 0.0, "Same"), seg(2, 1, 0.0, "Same")];
+    m.segments[1].original_text = Some("Original".into());
+    let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+    assert!(matches!(
+        edit_segment(&lib, &m, 1, "Second"),
+        Err(Error::InvalidInput(_))
+    ));
+    let fp = segment_fingerprint(&m.segments[1]);
+    let restore = with_index(&lib, |tx, index| {
+        restore_transcript_text(tx, index, &m.id, &[fp], None, None)
+    });
+    assert!(matches!(restore, Err(Error::InvalidInput(_))));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+}
+
+fn three_sentences(named: &[u32]) -> (TempDir, Library, Meeting) {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.segments = vec![
+        seg(1, 1, 0.0, "Alpha"),
+        seg(2, 1, 2.0, "Bravo"),
+        seg(3, 1, 4.0, "Charlie"),
+    ];
+    let (tmp, lib) = setup(vec![(Person::new(pid(BIA), BIA_NAME), vec![])], vec![m]);
+    let m = attribute(&lib, named, Some(BIA)).unwrap();
+    (tmp, lib, m)
+}
+
+#[test]
+fn clearing_the_middle_sentence_does_not_split_a_named_line() {
+    let (_tmp, lib, m) = three_sentences(&[1, 2, 3]);
+    edit_segment(&lib, &m, 1, "").unwrap();
+    let mut first = edit_segment(&lib, &m, 0, "").unwrap();
+    first.replay(&lib, false).unwrap();
+    first.replay(&lib, true).unwrap();
+    let saved = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(saved.segments[0].text, "");
+    assert_eq!(saved.segments[2].text, "Charlie");
+    assert_eq!(
+        effective_attribution(&saved)[2].line_person(),
+        Some(&pid(BIA))
+    );
+}
+
+#[test]
+fn silent_other_turn_cannot_carry_a_deleted_sentence() {
+    let mut m = meeting(MA, 1, vec![spk(1, None), spk(2, None)]);
+    m.segments = vec![
+        seg(1, 1, 0.0, "Alpha"),
+        seg(2, 2, 2.0, " "),
+        seg(3, 1, 4.0, "Charlie"),
+    ];
+    let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+    assert!(matches!(
+        edit_segment(&lib, &m, 0, ""),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+}
+
+#[test]
+fn history_cannot_empty_a_line_after_its_remaining_words_were_edited_away() {
+    for redo in [false, true] {
+        let (_tmp, lib, m) = three_sentences(&[3]);
+        let mut history = edit_segment(&lib, &m, 0, "").unwrap();
+        if redo {
+            history.replay(&lib, false).unwrap();
+        } else {
+            let cleared = lib.load_meeting(&m.id).unwrap();
+            history = edit_segment(&lib, &cleared, 0, "Alpha").unwrap();
+        }
+        edit_segment(&lib, &m, 1, "").unwrap();
+        let before = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            history.replay(&lib, redo).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, before.segments);
+    }
+}
+
+#[test]
+fn spelling_history_refuses_a_name_collision_after_an_independent_edit() {
+    for redo in [false, true] {
+        let (_tmp, lib, m) = shared_span(&[1]);
+        let mut history = edit_segment(&lib, &m, 0, "Charlie").unwrap();
+        if redo {
+            history.replay(&lib, false).unwrap();
+        }
+        edit_segment(&lib, &m, 1, if redo { "Charlie" } else { "Alpha" }).unwrap();
+        let before = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            history.replay(&lib, redo).unwrap_err().code(),
+            "identity_edit_changed"
+        );
+        let after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.segments, before.segments);
+        assert_eq!(after.utterance_people, before.utterance_people);
+    }
+}
+
+#[test]
+fn history_moves_each_kept_sample_with_its_segment_at_a_shared_span() {
+    let person = pid(BIA);
+    let (_tmp, lib, m) = shared_span(&[1, 2]);
+    assert_eq!(m.utterance_people[0].at, m.utterance_people[1].at);
+    let samples = |meeting: &Meeting| {
+        let mut prints = Vec::new();
+        let mut kept = identity_checks::Kept::new();
+        for (i, segment) in meeting.segments.iter().enumerate() {
+            let mut print = new_voiceprint(
+                &person,
+                MODEL,
+                meeting,
+                &basis(i),
+                0.0,
+                2.0,
+                VoiceprintKind::Confirmation,
+                Strength::Confirmed,
+            );
+            print.source.line = Some(segment_fingerprint(segment));
+            print.id = print.source.id_for(
+                &person,
+                MODEL,
+                schema::VoiceprintOrigin::of_meeting(meeting),
+            );
+            kept.extend([identity_checks::saved_voice_entry(&print, &i.to_string())]);
+            prints.push(print);
+        }
+        (prints, kept)
+    };
+    let (prints, kept) = samples(&m);
+    lib.write(|tx| {
+        tx.upsert_voiceprints(&person, prints)?;
+        identity_checks::write_kept(tx, &person, &kept)
+    })
+    .unwrap();
+    let mut edits = ["Bravo", ""]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| SegmentTextEdit {
+            fingerprint: segment_fingerprint(&m.segments[i]),
+            text: text.into(),
+        })
+        .collect::<Vec<_>>();
+    let apply = |edits: &[SegmentTextEdit]| {
+        with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                edit_transcript_text(tx, index, &m.id, edits, None, None)
+            })
+        })
+    };
+    let before = lib.load_voiceprints(&person).unwrap().embeddings;
+    assert!(matches!(apply(&edits), Err(Error::InvalidInput(_))));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+    assert_eq!(lib.load_voiceprints(&person).unwrap().embeddings, before);
+    assert_eq!(identity_checks::read_kept(&lib, &person).unwrap(), kept);
+
+    edits[1].text = "Charlie".into();
+    let (_, edit) = apply(&edits).unwrap();
+    let mut edit = edit.unwrap();
+    for redo in [false, true] {
+        edit.replay(&lib, redo).unwrap();
+        let saved = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(saved.segments[0].text, if redo { "Bravo" } else { "Alpha" });
+        let (expected, kept) = samples(&saved);
+        let actual = lib.load_voiceprints(&person).unwrap().embeddings;
+        assert_eq!(actual.len(), 2);
+        for print in expected {
+            let found = actual.iter().find(|p| p.id == print.id).unwrap();
+            assert_eq!(found.vector_b64, print.vector_b64);
+            assert_eq!(found.source.line, print.source.line);
+        }
+        assert_eq!(identity_checks::read_kept(&lib, &person).unwrap(), kept);
+    }
+}
+
 #[test]
 fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     use crate::SpeakerId;
@@ -666,6 +898,10 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     );
 
     // Every mutation planner must reject the ambiguous duplicate segment ID.
+    assert_dup_err(
+        plan_meeting_replacement(&m, "Alpha", "Delta", true),
+        "plan_meeting_replacement",
+    );
     assert!(
         plan_line_text_edits(&m, &[7, 8], "Charlie tail").is_err(),
         "plan_line_text_edits must reject ambiguous duplicate segment ID 7"

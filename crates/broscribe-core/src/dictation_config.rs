@@ -396,9 +396,6 @@ fn normalize_chord(chord: &str) -> Option<String> {
         }
         parts.push(part);
     }
-    if parts.is_empty() {
-        return None;
-    }
     parts.sort_unstable();
     Some(parts.join("+"))
 }
@@ -537,10 +534,7 @@ mod tests {
         assert!(config.save(dir.path()).is_err());
         assert_eq!(Config::load(dir.path()).unwrap().dictation.history_max, 10);
 
-        let custom_toml = dir.path().join("legacy-nondefault.toml");
-        std::fs::write(&custom_toml, "hotwords = [\"BroScribe\"]\n").unwrap();
-        let legacy: Config =
-            toml::from_str(&std::fs::read_to_string(&custom_toml).unwrap()).unwrap();
+        let legacy: Config = toml::from_str("hotwords = [\"BroScribe\"]\n").unwrap();
         assert_eq!(legacy.hotwords, ["BroScribe"]);
         assert_eq!(legacy.dictation, DictationConfig::default());
     }

@@ -1412,7 +1412,7 @@ pub const CAPTURE_METADATA: [&str; 6] = [
 #[derive(Default)]
 struct CaptureWalk {
     left: Vec<(PathBuf, Left)>,
-    eligible: Vec<(PathBuf, crate::ledger::Mark)>,
+    eligible: Vec<(PathBuf, crate::ledger::Mark, Stamp)>,
 }
 
 impl CaptureWalk {
@@ -1576,7 +1576,7 @@ impl CaptureWalk {
                     .as_ref()
                     == Some(mark) =>
             {
-                self.eligible.push((path.to_owned(), mark.clone()));
+                self.eligible.push((path.to_owned(), mark.clone(), version));
                 return Ok(Some(Contents {
                     version,
                     value: Content::File(mark.clone()),
@@ -1587,6 +1587,11 @@ impl CaptureWalk {
         self.left.push((path.to_owned(), why));
         Ok(None)
     }
+}
+
+struct ExpectedFile<'a> {
+    mark: &'a crate::ledger::Mark,
+    version: Option<Stamp>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1859,7 +1864,15 @@ impl Removal {
         path: &Path,
         expected: &crate::ledger::Mark,
     ) -> bool {
-        self.add_in(root, path, How::File, Some(expected))
+        self.add_in(
+            root,
+            path,
+            How::File,
+            Some(ExpectedFile {
+                mark: expected,
+                version: None,
+            }),
+        )
     }
 
     /// Bind confirmation to the resolved ledger. Migration may persist its
@@ -1991,8 +2004,18 @@ impl Removal {
         for (path, why) in walk.left {
             self.leave(path, why);
         }
-        for (path, mark) in walk.eligible {
-            self.marked_file_in(root, &path, &mark);
+        // A partial plan takes a fresh snapshot of each chunk. It must still be
+        // the file verified against the manifest, even if its bytes are identical.
+        for (path, mark, version) in walk.eligible {
+            self.add_in(
+                root,
+                &path,
+                How::File,
+                Some(ExpectedFile {
+                    mark: &mark,
+                    version: Some(version),
+                }),
+            );
         }
         self.leave(dir, Left::NotEmpty);
     }
@@ -2006,7 +2029,7 @@ impl Removal {
         root: &Path,
         path: &Path,
         how: How,
-        expected: Option<&crate::ledger::Mark>,
+        expected: Option<ExpectedFile<'_>>,
     ) -> bool {
         let store = match StoreRoot::open(root) {
             Ok(Some(store)) => store,
@@ -2051,9 +2074,7 @@ impl Removal {
                 return;
             }
         };
-        let how = if found.is_dir() && want == Some(How::EmptyFolder) {
-            How::EmptyFolder
-        } else if found.is_dir() {
+        let how = if found.is_dir() {
             How::Folder
         } else if found.is_file() || found.is_symlink() {
             How::File
@@ -2074,7 +2095,7 @@ impl Removal {
         checked: &Path,
         how: How,
         store: Option<StoreRoot>,
-        expected: Option<&crate::ledger::Mark>,
+        expected: Option<ExpectedFile<'_>>,
     ) -> bool {
         let inspect = || {
             let location = if store.is_some() {
@@ -2099,7 +2120,9 @@ impl Removal {
                 &parent,
                 &location,
                 how == How::EmptyFolder,
-                expected.is_some_and(crate::ledger::Mark::is_full_file),
+                expected
+                    .as_ref()
+                    .is_some_and(|file| file.mark.is_full_file()),
             ) {
                 Ok(contents) => contents,
                 Err(error) => {
@@ -2141,7 +2164,11 @@ impl Removal {
         };
         if let Some(expected) = expected {
             match &contents.value {
-                Content::File(actual) if actual == expected => {}
+                Content::File(actual)
+                    if actual == expected.mark
+                        && expected
+                            .version
+                            .is_none_or(|version| contents.version == version) => {}
                 _ => {
                     self.leave(path, Left::Changed);
                     return false;
@@ -2259,8 +2286,7 @@ impl Removal {
                 Err(e) => self.failed(&e, &dir),
             }
         }
-        self.items.sort_by_key(|item| order(&item.path));
-        self.record_after = Some(self.items.partition_point(|item| order(&item.path) == 0));
+        self.order_by(order);
     }
 
     /// The entry a commit of this plan records: `None` when it is proven.
@@ -3184,6 +3210,12 @@ impl StoreRoot {
     /// store and returns its live `(`[`FileIdentity`]`, byte_len)` (`Ok(None)`
     /// when absent).
     pub(crate) fn regular_file_info(&self, path: &Path) -> Result<Option<(FileIdentity, u64)>> {
+        Ok(self
+            .regular_file_entry(path)?
+            .map(|(_, _, version)| (version.identity(), version.len())))
+    }
+
+    fn regular_file_entry(&self, path: &Path) -> Result<Option<(Dir, std::ffi::OsString, Stamp)>> {
         let checked = match self.recheck(path, fs::Metadata::is_file) {
             Ok(Some(path)) => path,
             Ok(None) => return Ok(None),
@@ -3203,7 +3235,7 @@ impl StoreRoot {
         if links > 1 {
             return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
         }
-        Ok(Some((version.identity(), version.len())))
+        Ok(Some((parent, name.to_os_string(), version)))
     }
 
     /// Reads a regular, non-symlink, single-link file inside this store without
@@ -3269,25 +3301,9 @@ impl StoreRoot {
         expected: Option<FileIdentity>,
         require_empty: bool,
     ) -> Result<Option<PinnedRemoval>> {
-        let checked = match self.recheck(path, fs::Metadata::is_file) {
-            Ok(Some(path)) => path,
-            Ok(None) => return Ok(None),
-            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        let Some((parent, name, version)) = self.regular_file_entry(path)? else {
+            return Ok(None);
         };
-        let parent = Dir::open(checked.parent().expect("contained parent"))
-            .map_err(|e| Error::io_at(path, e))?;
-        let name = checked.file_name().expect("contained leaf").to_os_string();
-        let (version, links) = match parent.entry_with_links(&name) {
-            Ok(info) => info,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(Error::io_at(path, error)),
-        };
-        if version.kind != Kind::File {
-            return Err(super::unproven(path, Doubt::NotRegular.words()));
-        }
-        if links > 1 {
-            return Err(super::unproven(path, Doubt::OwnerUnknown.words()));
-        }
         if require_empty && version.len() != 0 {
             return Err(super::unproven(path, "rollback journal is not empty"));
         }
@@ -3986,15 +4002,13 @@ pub fn put_pending_batch(tx: &WriteTx<'_>, entries: &[PendingEntry]) -> Result<V
                 continue;
             }
             list[idx] = entry.clone();
-            dirty = true;
-            results.push(entry);
         } else {
             let idx = list.len();
             active_idx.insert(entry.target.clone(), idx);
             list.push(entry.clone());
-            dirty = true;
-            results.push(entry);
         }
+        dirty = true;
+        results.push(entry);
     }
     if dirty {
         write_pending(tx.root(), list)?;

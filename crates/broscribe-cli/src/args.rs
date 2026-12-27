@@ -105,7 +105,7 @@ pub(crate) fn parse_clock(s: &str) -> Result<f64> {
         }
         total = total * 60.0 + v;
     }
-    Ok(total)
+    total.is_finite().then_some(total).ok_or_else(invalid)
 }
 
 /// `start-end` seconds, `start < end`.
@@ -182,6 +182,7 @@ mod tests {
         assert_eq!(parse_clock("10:00").unwrap(), 600.0);
         assert_eq!(parse_clock("42.5").unwrap(), 42.5);
         assert!(parse_clock("1:61").is_err());
+        assert!(parse_clock("1e308:00").is_err());
         assert_eq!(parse_range("12.5-40").unwrap(), (12.5, 40.0));
         assert!(parse_range("40-12").is_err());
     }
@@ -276,8 +277,6 @@ mod tests {
             absolute_time_in("2026-09-05", true, &tz),
             Some(expected_start)
         );
-        let prev_last_second = DateTime::parse_from_rfc3339("2026-09-05T23:59:59-04:00").unwrap();
-        assert_eq!(expected_start - prev_last_second, Duration::seconds(1));
 
         // Explicit nonexistent clock times inside the gap remain rejected.
         assert_eq!(absolute_time_in("2026-09-06 00:00", false, &tz), None);

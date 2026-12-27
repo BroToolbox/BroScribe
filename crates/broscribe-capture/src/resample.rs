@@ -590,6 +590,7 @@ const MAX_RESERVE_16K_SAMPLES: usize = 2 * 3600 * TARGET_RATE as usize;
 /// Streams decoded or captured mono audio through [`Resampler`] to 16 kHz
 /// (pass-through when already 16 kHz). Shared by media decoding and live
 /// dictation capture.
+#[derive(Default)]
 pub struct Resample16k {
     rate: Option<u32>,
     resampler: Option<Resampler>,
@@ -606,25 +607,9 @@ pub struct Resample16k {
     out: Vec<f32>,
 }
 
-impl Default for Resample16k {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Resample16k {
     pub fn new() -> Self {
-        Self {
-            rate: None,
-            resampler: None,
-            scratch: Vec::new(),
-            received: 0,
-            prior_emitted_s: 0.0,
-            segment_out_base: 0,
-            discarded: 0,
-            max_out_samples: None,
-            out: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Caps emitted 16 kHz output to at most `max` samples; samples beyond the
@@ -681,10 +666,6 @@ impl Resample16k {
             }
             if let Some(max) = self.max_out_samples {
                 let room = max.saturating_sub(self.out.len());
-                if room == 0 {
-                    hit_cap = true;
-                    break;
-                }
                 self.out.extend_from_slice(&self.scratch[..n.min(room)]);
                 if self.out.len() >= max {
                     hit_cap = true;

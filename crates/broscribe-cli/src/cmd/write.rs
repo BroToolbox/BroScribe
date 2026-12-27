@@ -9,7 +9,7 @@ use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::live_identity::{self, LiveReviewMeeting};
 use broscribe_core::ops::{self, SpeakerState};
-use broscribe_core::publication::TranscriptRevision;
+use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::render::{NameStyle, PeopleLookup, format_hms};
 use broscribe_core::schema::{Assignment, GroupOrigin, RecordingState};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
@@ -190,6 +190,9 @@ pub(super) fn tag(ctx: &mut Ctx<'_>, meeting: &str, changes: &[String]) -> Resul
 #[serde(deny_unknown_fields)]
 struct FingerprintsStdin {
     fingerprints: Vec<FingerprintIn>,
+    /// The meeting editor requests only this line's undo values.
+    #[serde(default)]
+    history: bool,
     #[serde(default)]
     person: Option<String>,
     #[serde(default)]
@@ -203,6 +206,23 @@ struct FingerprintIn {
     start: f64,
     end: f64,
     text_sha256: String,
+}
+
+fn segment_fingerprint(
+    meeting: &broscribe_core::schema::Meeting,
+    segment: u32,
+) -> Result<ops::SegmentFingerprint> {
+    meeting
+        .segments
+        .iter()
+        .find(|s| s.id == segment)
+        .map(ops::segment_fingerprint)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "segment {segment} is not in {}; the transcript changed; reload",
+                meeting.id
+            ))
+        })
 }
 
 /// `transcript attribute <meeting> (--segment <id>… (--person <p> | --clear)
@@ -223,7 +243,7 @@ pub(super) fn attribute(
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let id = meeting_id(meeting)?;
-    let (given, person, fence) = if fingerprints_stdin {
+    let (given, person, fence, history) = if fingerprints_stdin {
         let input: FingerprintsStdin = ctx.input_json("transcript attribute")?;
         let person = match (input.person, clear) {
             (Some(_), true) => {
@@ -248,14 +268,14 @@ pub(super) fn attribute(
                 text_sha256: f.text_sha256,
             })
             .collect();
-        (Some(fingerprints), person, input.fence)
+        (Some(fingerprints), person, input.fence, input.history)
     } else {
-        (None, person.filter(|_| !clear), None)
+        (None, person.filter(|_| !clear), None, false)
     };
     let mut wanted = segments.to_vec();
     wanted.sort_unstable();
     wanted.dedup();
-    let (updated, fingerprints, changed, publication) = ops::with_index_checked(
+    let (updated, fingerprints, changed, publication, history) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
@@ -267,18 +287,7 @@ pub(super) fn attribute(
                 Some(f) => f.clone(),
                 None => wanted
                     .iter()
-                    .map(|seg| {
-                        before
-                            .segments
-                            .iter()
-                            .find(|s| s.id == *seg)
-                            .map(ops::segment_fingerprint)
-                            .ok_or_else(|| {
-                                Error::InvalidInput(format!(
-                                    "segment {seg} is not in {id}; the transcript changed; reload"
-                                ))
-                            })
-                    })
+                    .map(|&seg| segment_fingerprint(&before, seg))
                     .collect::<Result<Vec<_>>>()?,
             };
             let updated = ops::set_utterance_people(
@@ -291,7 +300,17 @@ pub(super) fn attribute(
             )?;
             let changed = updated != before;
             let publication = TranscriptRevision::capture(&updated)?;
-            Ok((updated, fingerprints, changed, publication))
+            let history = history.then(|| {
+                [&before, &updated].map(|meeting| {
+                    meeting
+                        .utterance_people
+                        .iter()
+                        .filter(|line| fingerprints.contains(&ops::SegmentFingerprint::from(*line)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            Ok((updated, fingerprints, changed, publication, history))
         },
     )?;
     if changed {
@@ -317,25 +336,24 @@ pub(super) fn attribute(
         let people = lib.people_lookup_for_ids([p]).ok()?;
         people.display_name(p).map(str::to_owned)
     });
-    let list = ids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    ctx.emit(
-        json!({ "meeting_id": id, "segments": ids, "person_id": person_id }),
-        |out| match (&person_id, &name) {
+    let mut reply = json!({ "meeting_id": id, "segments": ids, "person_id": person_id });
+    if let Some(history) = history {
+        reply["history"] = to_value(&history)?;
+    }
+    ctx.emit(reply, |out| {
+        let segments = list(&ids);
+        match (&person_id, &name) {
             (Some(p), name) => writeln!(
                 out,
-                "{id}: segment(s) {list} now attributed to {}",
+                "{id}: segment(s) {segments} now attributed to {}",
                 name.as_deref().unwrap_or(p.as_str())
             ),
             (None, _) => writeln!(
                 out,
-                "{id}: segment(s) {list} show their speaker's name again"
+                "{id}: segment(s) {segments} show their speaker's name again"
             ),
-        },
-    )
+        }
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -347,18 +365,6 @@ struct EditTranscriptSpecStdin {
     restore: Vec<ops::SegmentFingerprint>,
     #[serde(default)]
     fence: Option<ops::SpeakerFence>,
-}
-
-pub(super) fn apply_transcript_text_spec(
-    tx: &mut broscribe_core::WriteTx<'_>,
-    index: &mut broscribe_core::index::Index,
-    id: &broscribe_core::MeetingId,
-    edits: &[ops::SegmentTextEdit],
-    restore: &[ops::SegmentFingerprint],
-    fence: Option<&ops::SpeakerFence>,
-    model: Option<&str>,
-) -> Result<ops::EditTextOutcome> {
-    ops::apply_transcript_text_edits(tx, index, id, edits, restore, fence, model)
 }
 
 /// `transcript edit <meeting> (--segment <id> (--text-stdin | --restore) | --spec-stdin)`:
@@ -377,11 +383,7 @@ pub(super) fn edit_transcript(
     let model = config.profile.speaker_embedding.clone();
 
     enum Request {
-        Spec {
-            edits: Vec<ops::SegmentTextEdit>,
-            restore: Vec<ops::SegmentFingerprint>,
-            fence: Option<ops::SpeakerFence>,
-        },
+        Spec(EditTranscriptSpecStdin),
         SegmentText(u32, String),
         SegmentRestore(u32),
     }
@@ -393,21 +395,11 @@ pub(super) fn edit_transcript(
                 "give at least one entry in `edits` or `restore`".into(),
             ));
         }
-        Request::Spec {
-            edits: spec.edits,
-            restore: spec.restore,
-            fence: spec.fence,
-        }
+        Request::Spec(spec)
     } else if text_stdin {
         let seg_id = segment
             .ok_or_else(|| Error::InvalidInput("give --segment with --text-stdin".into()))?;
         let bytes = ctx.input_bytes("transcript text", ops::MAX_SEGMENT_TEXT_BYTES as u64)?;
-        if bytes.len() > ops::MAX_SEGMENT_TEXT_BYTES {
-            return Err(Error::InvalidInput(format!(
-                "Transcript text is too long (at most {} bytes).",
-                ops::MAX_SEGMENT_TEXT_BYTES
-            )));
-        }
         let raw = String::from_utf8(bytes)
             .map_err(|_| Error::InvalidInput("Transcript text must be valid UTF-8.".into()))?;
         let text = ops::validate_transcript_text(&raw)?;
@@ -424,56 +416,34 @@ pub(super) fn edit_transcript(
 
     let is_restore = match &request {
         Request::SegmentRestore(_) => true,
-        Request::Spec { edits, restore, .. } => edits.is_empty() && !restore.is_empty(),
+        Request::Spec(spec) => spec.edits.is_empty() && !spec.restore.is_empty(),
         Request::SegmentText(_, _) => false,
     };
     let (mut outcome, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
-            let outcome = match &request {
-                Request::Spec {
-                    edits,
-                    restore,
-                    fence,
-                } => apply_transcript_text_spec(
+            let outcome = match request {
+                Request::Spec(spec) => ops::apply_transcript_text_edits(
                     tx,
                     index,
                     &id,
-                    edits,
-                    restore,
-                    fence.as_ref(),
+                    &spec.edits,
+                    &spec.restore,
+                    spec.fence.as_ref(),
                     Some(&model),
                 )?,
                 Request::SegmentText(seg_id, text) => {
                     let before = tx.load_meeting(&id)?;
-                    let seg = before
-                        .segments
-                        .iter()
-                        .find(|s| s.id == *seg_id)
-                        .ok_or_else(|| {
-                            Error::InvalidInput(format!(
-                                "segment {seg_id} is not in {id}; the transcript changed; reload"
-                            ))
-                        })?;
                     let edit = ops::SegmentTextEdit {
-                        fingerprint: ops::segment_fingerprint(seg),
-                        text: text.clone(),
+                        fingerprint: segment_fingerprint(&before, seg_id)?,
+                        text,
                     };
                     ops::edit_transcript_text(tx, index, &id, &[edit], None, Some(&model))?
                 }
                 Request::SegmentRestore(seg_id) => {
                     let before = tx.load_meeting(&id)?;
-                    let seg = before
-                        .segments
-                        .iter()
-                        .find(|s| s.id == *seg_id)
-                        .ok_or_else(|| {
-                            Error::InvalidInput(format!(
-                                "segment {seg_id} is not in {id}; the transcript changed; reload"
-                            ))
-                        })?;
-                    let fp = ops::segment_fingerprint(seg);
+                    let fp = segment_fingerprint(&before, seg_id)?;
                     ops::restore_transcript_text(tx, index, &id, &[fp], None, Some(&model))?
                 }
             };
@@ -488,21 +458,23 @@ pub(super) fn edit_transcript(
         transcript_followups(ctx, &lib, &config, &publication, "edit", warnings);
     }
 
-    let list = outcome
-        .segments
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut value = to_value(&outcome)?;
     value["restored"] = json!(is_restore);
     ctx.emit(value, |out| {
         if !outcome.changed {
             writeln!(out, "{id}: no transcript text changed")
         } else if is_restore {
-            writeln!(out, "{id}: restored original text for segment(s) {list}")
+            writeln!(
+                out,
+                "{id}: restored original text for segment(s) {}",
+                list(&outcome.segments)
+            )
         } else {
-            writeln!(out, "{id}: updated transcript text for segment(s) {list}")
+            writeln!(
+                out,
+                "{id}: updated transcript text for segment(s) {}",
+                list(&outcome.segments)
+            )
         }
     })
 }
@@ -705,15 +677,7 @@ pub(super) fn split_transcript(
                         Error::InvalidInput("give --at-word with --segment".into())
                     })?;
                     let before = tx.load_meeting(&id)?;
-                    let seg = before
-                        .segments
-                        .iter()
-                        .find(|s| s.id == seg_id)
-                        .ok_or_else(|| {
-                            Error::InvalidInput(format!(
-                                "segment {seg_id} is not in {id}; the transcript changed; reload"
-                            ))
-                        })?;
+                    let fingerprint = segment_fingerprint(&before, seg_id)?;
                     let mut trailing_fps = Vec::with_capacity(trailing.len());
                     for &tid in trailing {
                         let tseg = before
@@ -729,7 +693,7 @@ pub(super) fn split_transcript(
                     }
                     ops::SplitSegmentSpec {
                         split_segment: Some(ops::SegmentSplitPoint {
-                            fingerprint: ops::segment_fingerprint(seg),
+                            fingerprint,
                             word_index,
                             split_at_s: at_seconds,
                         }),
@@ -760,18 +724,13 @@ pub(super) fn split_transcript(
     let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
     let mut value = to_value(&outcome)?;
     value["agent_notified"] = json!(agent_notified);
-    let right_ids = outcome
-        .right_segment_ids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
     ctx.emit(value, |out| {
         writeln!(
             out,
-            "{id}: split at {} -> {} (segment(s) {right_ids})",
+            "{id}: split at {} -> {} (segment(s) {})",
             format_hms(outcome.split_at_s),
-            outcome.new_speaker
+            outcome.new_speaker,
+            list(&outcome.right_segment_ids)
         )
     })
 }
@@ -912,12 +871,7 @@ pub(super) fn merge_transcript(
             out,
             "{id}: merged lines into {} (segment(s) {})",
             outcome.speaker,
-            outcome
-                .moved_segment_ids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            list(&outcome.moved_segment_ids)
         )
     })
 }
@@ -1291,6 +1245,17 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
     let cli = ctx.cli_hint(Some(&config));
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
+    let after_correction =
+        |ctx: &mut Ctx<'_>, target: Option<&RetentionTarget>, separated: &[ops::Separation]| {
+            if let Some(target) = target {
+                let publications = std::slice::from_ref(target.revision());
+                if separated.is_empty() {
+                    super::retain_publications(ctx, &lib, publications);
+                } else {
+                    super::after_identity(ctx, &lib, &config, publications);
+                }
+            }
+        };
     match action {
         SpeakersCmd::Review {
             limit,
@@ -1643,14 +1608,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     thresholds.as_ref(),
                 )
             })?;
-            if let Some(target) = &outcome.retention {
-                let publications = std::slice::from_ref(target.revision());
-                if outcome.separated.is_empty() {
-                    super::retain_publications(ctx, &lib, publications);
-                } else {
-                    super::after_identity(ctx, &lib, &config, publications);
-                }
-            }
+            after_correction(ctx, outcome.retention.as_ref(), &outcome.separated);
             let _ = super::kick_agent(ctx);
             let shown = std::iter::once(&outcome.rejected).chain(&outcome.after.person_id);
             let people = lib.people_lookup_for_ids(shown.filter(|_| !ctx.json))?;
@@ -1690,14 +1648,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     thresholds.as_ref(),
                 )
             })?;
-            if let Some(target) = &outcome.retention {
-                let publications = std::slice::from_ref(target.revision());
-                if outcome.separated.is_empty() {
-                    super::retain_publications(ctx, &lib, publications);
-                } else {
-                    super::after_identity(ctx, &lib, &config, publications);
-                }
-            }
+            after_correction(ctx, outcome.retention.as_ref(), &outcome.separated);
             let agent_notified = super::kick_recheck(ctx);
             let people = lib.people_lookup_for_ids(
                 std::iter::once(&outcome.previous_person_id).chain(&outcome.after.person_id),
@@ -1742,8 +1693,6 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 .map(|s| speaker_id(s))
                 .collect::<Result<Vec<_>>>()?;
             let fence = read_fence(ctx, fence_stdin, "speakers merge")?;
-            let model = config.profile.speaker_embedding.clone();
-            let thresholds = config.thresholds(&model);
             let (outcome, publication) = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
                 let outcome = ops::group_speakers(
@@ -1859,10 +1808,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             }
             ctx.emit(
                 json!({"meeting_id": mid, "speaker_id": sid, "undone": undone}),
-                |out| {
-                    writeln!(out, "Undid the name given while recording.")?;
-                    Ok(())
-                },
+                |out| writeln!(out, "Undid the name given while recording."),
             )
         }
         SpeakersCmd::LiveDismiss {
@@ -2108,11 +2054,11 @@ pub(super) fn re_resolve(
         }
         let approvals: Vec<_> = plans.iter().map(|plan| &plan.approval).collect();
         let preview = super::maintenance_preview(&lib, "recheck", report, &(approvals, recovery))?;
-        Ok::<_, Error>((planned, preview))
+        Ok::<_, Error>((planned, preview, touched))
     };
     let mut retention_result = None;
     let (plans, config, preview_value) = if dry_run {
-        let (plans, preview) = preview(&config)?;
+        let (plans, preview, _) = preview(&config)?;
         (plans.meetings, config, Some(super::preview_value(preview)))
     } else {
         let mut retention = None;
@@ -2120,7 +2066,7 @@ pub(super) fn re_resolve(
             ctx.check_request_cancelled()?;
             let config = ctx.config()?;
             let (search, preview) = if let Some(expected) = expect_preview {
-                let (plans, shown) = preview(&config)?;
+                let (plans, shown, touched) = preview(&config)?;
                 let current = confirmation::admit(Some(expected), || Ok(shown))?;
                 let search = current.label["after_save"]["search_confirmation"]
                     .as_str()
@@ -2132,12 +2078,7 @@ pub(super) fn re_resolve(
                     .as_str()
                     .ok_or_else(confirmation::changed)?;
                 retention = Some(PublicationConfirmation {
-                    scope: plans
-                        .meetings
-                        .iter()
-                        .filter(|plan| plan.approval.is_some())
-                        .map(|plan| plan.meeting_id.clone())
-                        .collect(),
+                    scope: touched,
                     token: token.to_owned(),
                 });
                 (search.to_owned(), Some(plans))
@@ -2258,7 +2199,7 @@ fn kept_swap_message(requested: SpeakerId, kept: SpeakerId) -> String {
     )
 }
 
-fn list(ids: &[SpeakerId]) -> String {
+fn list(ids: &[impl ToString]) -> String {
     ids.iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
@@ -2717,28 +2658,45 @@ mod tests {
                 .unwrap();
         };
 
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let two_speakers = |id: &MeetingId, text: &str, rejected: Option<&PersonId>| {
+            let mut meeting =
+                Meeting::new(id.clone(), Source::Import, broscribe_core::schema::now());
+            meeting.processing.status = ProcessingStatus::Done;
+            let speaker = |id| {
+                let mut speaker = Speaker::new(id, "t0");
+                speaker.talk_s = 10.0;
+                speaker.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
+                speaker
+            };
+            let mut first = speaker(s1);
+            let mut second = speaker(s2);
+            if let Some(person) = rejected {
+                first.person_id = Some(person.clone());
+                first.assignment = Assignment::Auto;
+                second.rejected_person_ids.push(person.clone());
+            }
+            meeting.speakers = vec![first, second];
+            meeting.segments.push(Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 0.0,
+                end: 2.0,
+                text: text.into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            });
+            meeting
+        };
+
         // 1) Assignment-only repair: existing group `(S1, S2)` where S1 has an
         // Auto assignment to Ana that member S2 rejected. Neither `groups_added`
         // nor `speakers_after` changes, yet `after_identity` must still run!
         let repair_id = MeetingId::parse("m-00a101").unwrap();
-        let mut m_repair = Meeting::new(
-            repair_id.clone(),
-            Source::Import,
-            broscribe_core::schema::now(),
-        );
-        m_repair.processing.status = ProcessingStatus::Done;
-        let s1 = SpeakerId::new(1).unwrap();
-        let s2 = SpeakerId::new(2).unwrap();
-        let mut spk1 = Speaker::new(s1, "t0");
-        spk1.talk_s = 10.0;
-        spk1.person_id = Some(ana.id.clone());
-        spk1.assignment = Assignment::Auto;
-        spk1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        let mut spk2 = Speaker::new(s2, "t0");
-        spk2.talk_s = 10.0;
-        spk2.rejected_person_ids.push(ana.id.clone());
-        spk2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        m_repair.speakers = vec![spk1, spk2];
+        let mut m_repair = two_speakers(&repair_id, "hello", Some(&ana.id));
         m_repair.speaker_groups.push(SpeakerGroup {
             id: "G1".into(),
             kept: s1,
@@ -2746,45 +2704,11 @@ mod tests {
             origin: GroupOrigin::Auto { score: 0.95 },
             at: m_repair.created_at,
         });
-        m_repair.segments.push(Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(s1),
-            start: 0.0,
-            end: 2.0,
-            text: "hello".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
 
         // 2) Targeted partial fatal: m_partial groups cleanly before `m-ffffff`
         // fails with `not_found`; `after_identity` must still run for m_partial.
         let partial_id = MeetingId::parse("m-00a102").unwrap();
-        let mut m_partial = Meeting::new(
-            partial_id.clone(),
-            Source::Import,
-            broscribe_core::schema::now(),
-        );
-        m_partial.processing.status = ProcessingStatus::Done;
-        let mut ps1 = Speaker::new(s1, "t0");
-        ps1.talk_s = 10.0;
-        ps1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        let mut ps2 = Speaker::new(s2, "t0");
-        ps2.talk_s = 10.0;
-        ps2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        m_partial.speakers = vec![ps1, ps2];
-        m_partial.segments.push(Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(s1),
-            start: 0.0,
-            end: 2.0,
-            text: "world".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
+        let mut m_partial = two_speakers(&partial_id, "world", None);
 
         let (repair_dir, partial_dir) = lib
             .write(|tx| {
@@ -2856,33 +2780,7 @@ mod tests {
         // `follow_up_error` (never `skipped`), preserve `groups_added` in both
         // the row and aggregate total, and still trigger `after_identity`.
         let late_id = MeetingId::parse("m-00a103").unwrap();
-        let mut m_late = Meeting::new(
-            late_id.clone(),
-            Source::Import,
-            broscribe_core::schema::now(),
-        );
-        m_late.processing.status = ProcessingStatus::Done;
-        let mut ls1 = Speaker::new(s1, "t0");
-        ls1.talk_s = 10.0;
-        ls1.person_id = Some(ana.id.clone());
-        ls1.assignment = Assignment::Auto;
-        ls1.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        let mut ls2 = Speaker::new(s2, "t0");
-        ls2.talk_s = 10.0;
-        ls2.rejected_person_ids.push(ana.id.clone());
-        ls2.centroid = Some(Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 3));
-        m_late.speakers = vec![ls1, ls2];
-        m_late.segments.push(Segment {
-            id: 0,
-            track: "t0".into(),
-            speaker: Some(s1),
-            start: 0.0,
-            end: 2.0,
-            text: "late".into(),
-            original_text: None,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
+        let mut m_late = two_speakers(&late_id, "late", Some(&ana.id));
         let late_dir = lib
             .write(|tx| {
                 let d = tx.create_meeting_dir(&m_late)?;

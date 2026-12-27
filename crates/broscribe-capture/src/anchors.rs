@@ -81,9 +81,8 @@ pub fn placements(manifest: &SessionManifest, track: Track) -> Vec<Placement> {
     out
 }
 
-/// Indexed placements with prefix-max end times for exact `O(log N)`
-/// [`Self::journal_point`] queries even across arbitrarily long gaps or
-/// nested/overlapping intervals.
+/// Indexed placements with prefix-max end times to skip expired intervals
+/// during [`Self::journal_point`] queries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementIndex {
     placements: Vec<Placement>,

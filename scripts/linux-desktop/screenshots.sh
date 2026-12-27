@@ -17,8 +17,13 @@ set -euo pipefail
 command -v timeout > /dev/null || { echo "GNU timeout is required" >&2; exit 1; }
 harness="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$harness/../.." && pwd)"
-out="${1:?usage: $0 <out-dir> [<diagnostics-dir>]}"
-diagnostics="${2:-$out.diagnostics}"
+canonical_path() { python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1"; }
+out="$(canonical_path "${1:?usage: $0 <out-dir> [<diagnostics-dir>]}")"
+diagnostics="$(canonical_path "${2:-$out.diagnostics}")"
+if [[ "$diagnostics/" == "$out/"* ]]; then
+  echo "diagnostics must be outside the screenshot output directory" >&2
+  exit 1
+fi
 commit="${BROSCRIBE_SHOT_COMMIT:-$(git -C "$root" rev-parse HEAD)}"
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit: $commit" >&2; exit 1; }
 if [[ -e $out && -n "$(ls -A "$out")" ]]; then

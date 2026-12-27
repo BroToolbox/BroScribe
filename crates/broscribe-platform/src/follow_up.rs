@@ -348,6 +348,15 @@ mod tests {
         assert!(!cache.path().join(FOLLOW_UP_DIR).exists());
     }
 
+    fn make_stale(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60))
+            .unwrap();
+    }
+
     #[test]
     fn staging_removes_only_stale_drafts_and_keeps_fresh_empty_dirs() {
         let cache = tempfile::tempdir().unwrap();
@@ -360,13 +369,7 @@ mod tests {
         let other_dir = cache.path().join(FOLLOW_UP_DIR).join("custom");
         std::fs::create_dir(&other_dir).unwrap();
 
-        let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(day_ago)
-            .unwrap();
+        make_stale(&old);
         stage_mail_draft(cache.path(), &mail()).unwrap();
         assert!(!old.exists());
         assert!(fresh.exists());
@@ -384,13 +387,7 @@ mod tests {
         let external = tempfile::tempdir().unwrap();
         let victim = external.path().join(INVITE_FILENAME);
         std::fs::write(&victim, "external invite").unwrap();
-        let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&victim)
-            .unwrap()
-            .set_modified(day_ago)
-            .unwrap();
+        make_stale(&victim);
 
         let root = cache.path().join(FOLLOW_UP_DIR);
         std::fs::create_dir(&root).unwrap();
@@ -426,15 +423,8 @@ mod tests {
         std::fs::write(&fresh_tmp, "in-progress ics").unwrap();
         std::fs::write(&unrelated_tmp, "unrelated").unwrap();
 
-        let day_ago = SystemTime::now() - STAGED_LIFETIME - Duration::from_secs(60);
-        for target in [&stale_tmp, &unrelated_tmp] {
-            std::fs::File::options()
-                .write(true)
-                .open(target)
-                .unwrap()
-                .set_modified(day_ago)
-                .unwrap();
-        }
+        make_stale(&stale_tmp);
+        make_stale(&unrelated_tmp);
 
         stage_mail_draft(cache.path(), &mail()).unwrap();
         assert!(!stale_tmp.exists(), "stale interrupted draft temp is swept");

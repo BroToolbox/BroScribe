@@ -286,6 +286,10 @@ fn catalog_voice_scores_are_labelled_and_never_percentages() {
 }
 
 fn strip_placeholders(text: &str) -> String {
+    mask_placeholders(text, ' ')
+}
+
+fn mask_placeholders(text: &str, replacement: char) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -301,7 +305,7 @@ fn strip_placeholders(text: &str) -> String {
                         break;
                     }
                 }
-                out.push(' ');
+                out.push(replacement);
             }
             '}' => {
                 if chars.peek() == Some(&'}') {
@@ -413,12 +417,6 @@ fn catalog_en_us_uses_american_spelling_and_email() {
                 entry.key, entry.variant, entry.text
             ));
         }
-        if lower.contains("e.g.") {
-            findings.push(format!(
-                "{} ({}): contains 'e.g.': {:?}",
-                entry.key, entry.variant, entry.text
-            ));
-        }
         if let Some(retired) = retired_words(entry.text) {
             findings.push(format!(
                 "{} ({}): retired glossary phrase {retired:?}: {:?}",
@@ -428,7 +426,7 @@ fn catalog_en_us_uses_american_spelling_and_email() {
     }
     assert!(
         findings.is_empty(),
-        "en-US catalog entries must use American spelling, glossary terms, and no e.g.:\n{}",
+        "en-US catalog entries must use American spelling and glossary terms:\n{}",
         findings.join("\n")
     );
 }
@@ -484,7 +482,7 @@ fn catalog_universal_checks_across_all_locales() {
         }
         if lower.contains("e.g.") {
             findings.push(format!(
-                "{:?} {} ({}): contains 'e.g.'",
+                "{:?} {} ({}): contains 'e.g.': {text:?}",
                 entry.locale, entry.key, entry.variant
             ));
         }
@@ -543,33 +541,7 @@ fn fr_high_punctuation_error(text: &str) -> Option<String> {
         }
     }
 
-    let mut masked = String::with_capacity(cleaned.len());
-    let mut chars = cleaned.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' => {
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    masked.push('{');
-                    continue;
-                }
-                for inner in chars.by_ref() {
-                    if inner == '}' {
-                        break;
-                    }
-                }
-                masked.push('X');
-            }
-            '}' => {
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    masked.push('}');
-                }
-            }
-            _ => masked.push(ch),
-        }
-    }
-
+    let masked = mask_placeholders(&cleaned, 'X');
     let items: Vec<char> = masked.chars().collect();
     for (idx, &ch) in items.iter().enumerate() {
         let prev = idx.checked_sub(1).map(|i| items[i]);

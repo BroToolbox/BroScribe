@@ -25,7 +25,6 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_only_artifact_actions_pinned_by_full_sha(self):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
-        self.assertGreaterEqual(len(actions), 3)
         allowed = {"upload-artifact", "download-artifact", "attest-build-provenance"}
         seen = set()
         for action in actions:
@@ -182,7 +181,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('envelope=(--envelope)', publication)
         self.assertIn("gh release delete-asset", publication)
         self.assertIn("require_draft_state", publication)
-        self.assertIn("Downloaded staged digest mismatch", publication)
+        self.assertIn('scripts/release-assets.py verify "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME"', publication)
+        self.assertIn('scripts/release-assets.py verify "$RUNNER_TEMP/published-nightly-assets.json" nightly',
+                      self.jobs["publish_nightly"])
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
         self.assertLess(publication.index("release-metadata.py assets"), publication.index("gh release create"))
@@ -286,7 +287,9 @@ class ReleaseWorkflow(unittest.TestCase):
             ),
         )
         # Shared cross-OS registry cache: 1 lookup-only restore + 1 save in supply-chain + 4 job restores.
-        self.assertEqual(6, ci.count("enableCrossOsArchive: true"))
+        self.assertEqual(3, ci.count("enableCrossOsArchive: true"))
+        self.assertEqual(1, ci.count("with: &registry_cache"))
+        self.assertEqual(3, ci.count("with: *registry_cache"))
         self.assertIn("key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}", ci)
         self.assertIn("cargo-v2-", ci)
         self.assertNotIn("cargo-v1-", ci)
@@ -480,6 +483,15 @@ class ReleaseWorkflow(unittest.TestCase):
                     "st = json.loads(sf.read_text())\n"
                     "args = sys.argv[1:]\n"
                     "st.setdefault('calls', []).append(args)\n"
+                    "def listed_assets():\n"
+                    "    assets = []\n"
+                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
+                    "        raw = base64.b64decode(b64)\n"
+                    "        entry = {'name': name, 'size': len(raw)}\n"
+                    "        if not st.get('omit_digest'):\n"
+                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
+                    "        assets.append(entry)\n"
+                    "    return assets\n"
                     "if args and args[0] == 'api':\n"
                     "    mode = st.get('api_modes', []).pop(0) if st.get('api_modes') else None\n"
                     "    if mode == '500':\n"
@@ -503,25 +515,13 @@ class ReleaseWorkflow(unittest.TestCase):
                     "        sf.write_text(json.dumps(st))\n"
                     "        print('[[]]')\n"
                     "        sys.exit(0)\n"
-                    "    assets = []\n"
-                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
-                    "        raw = base64.b64decode(b64)\n"
-                    "        entry = {'name': name, 'size': len(raw)}\n"
-                    "        if not st.get('omit_digest'):\n"
-                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
-                    "        assets.append(entry)\n"
+                    "    assets = listed_assets()\n"
                     "    sf.write_text(json.dumps(st))\n"
                     "    print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': st.get('is_draft', True), 'assets': assets}]]))\n"
                     "    sys.exit(0)\n"
                     "cmd = args[1] if len(args) > 1 else ''\n"
                     "if cmd == 'view':\n"
-                    "    assets = []\n"
-                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
-                    "        raw = base64.b64decode(b64)\n"
-                    "        entry = {'name': name, 'size': len(raw)}\n"
-                    "        if not st.get('omit_digest'):\n"
-                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
-                    "        assets.append(entry)\n"
+                    "    assets = listed_assets()\n"
                     "    sf.write_text(json.dumps(st))\n"
                     "    print(json.dumps({'isDraft': st.get('is_draft', True), 'assets': assets}))\n"
                     "    sys.exit(0)\n"

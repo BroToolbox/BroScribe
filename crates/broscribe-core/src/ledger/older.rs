@@ -258,7 +258,8 @@ fn inventory_stamp(lib: &Library) -> Result<Option<String>> {
     if !unreadable.is_empty() {
         return Ok(None);
     }
-    buf.extend_from_slice(b"meetings:\0");
+    // Invalidate empty scans made before restored, unlisted audio was checked.
+    buf.extend_from_slice(b"meetings:v2\0");
     let mut last_month: Option<&Path> = None;
     for dir in &dirs {
         if let Some(month) = dir.parent()
@@ -274,6 +275,17 @@ fn inventory_stamp(lib: &Library) -> Result<Option<String>> {
         push_mtime(&mut buf, fs::metadata(dir).ok().as_ref());
     }
     Ok(Some(crate::schema::sha256_hex(&buf)))
+}
+
+// Migration records the meeting folder even when its audio is missing.
+// The folder can later regain that legacy recording without a ledger update.
+fn needs_folder_scan(ledger: &Ledger) -> bool {
+    ledger.only_jobs()
+        || (ledger.migrated
+            && !ledger
+                .entries
+                .iter()
+                .any(|entry| entry.kind == Kind::Recording))
 }
 
 fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
@@ -313,7 +325,7 @@ fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
                     handled_ledgers.insert(id);
                     continue;
                 };
-                if ledger.only_jobs() {
+                if needs_folder_scan(&ledger) {
                     continue;
                 }
                 handled_ledgers.insert(id.clone());
@@ -330,8 +342,7 @@ fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
         Err(error) => return Err(Error::io_at(&store.dir, error)),
     }
 
-    // Check any meeting folder without a non-job ledger (covers unmigrated
-    // libraries and pre-upgrade meetings restored after migration).
+    // Check folders without recording evidence from a current ledger.
     let mut counted_unledgered = HashSet::new();
     for dir in &dirs {
         if let Some(id) = lifecycle::meeting_id_of_folder(dir)
@@ -355,7 +366,7 @@ fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
         if meeting
             .recording
             .as_ref()
-            .is_none_or(|r| r.state != RecordingState::Available)
+            .is_none_or(|r| r.state == RecordingState::Deleted)
         {
             continue;
         }
@@ -371,7 +382,7 @@ fn count_older_recordings(lib: &Library) -> Result<OlderCount> {
             continue;
         }
         match store.read(&owner) {
-            Ok(Some(ledger)) if !ledger.only_jobs() => {
+            Ok(Some(ledger)) if !needs_folder_scan(&ledger) => {
                 if ledger
                     .entries
                     .iter()
@@ -495,8 +506,7 @@ mod tests {
         (id, audio)
     }
 
-    #[test]
-    fn r62_notice_shown_once_when_rule_set_and_dismissed_forever() {
+    fn notice_library(retention: Retention) -> (tempfile::TempDir, PathBuf, Library, Config) {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let lib = Library::open(tmp.path().join("library"))
@@ -504,8 +514,14 @@ mod tests {
             .with_cleanup_profile(&data);
         let mut config = Config::default();
         config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::KeepForever;
+        config.retention = retention;
         config.save(&data).unwrap();
+        (tmp, data, lib, config)
+    }
+
+    #[test]
+    fn r62_notice_shown_once_when_rule_set_and_dismissed_forever() {
+        let (_tmp, data, lib, mut config) = notice_library(Retention::KeepForever);
 
         for index in 0..10 {
             make_meeting(&lib, &format!("Current meeting {index}"), false);
@@ -606,17 +622,9 @@ mod tests {
 
     #[test]
     fn r62_notice_never_shown_without_older_recordings_and_omits_uncertain_count() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, _) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
 
         let (current, _) = make_meeting(&lib, "Current meeting", false);
         cleanup::reset_hash_reads();
@@ -669,15 +677,7 @@ mod tests {
 
     #[test]
     fn r65_restored_pre_upgrade_meeting_without_ledger_gets_notice() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteAfterDays { days: 30 };
-        config.save(&data).unwrap();
+        let (tmp, _, lib, _) = notice_library(Retention::DeleteAfterDays { days: 30 });
 
         let (_current, _) = make_meeting(&lib, "Current meeting", false);
         assert!(Store::library(lib.root()).dir.join(".migrated").is_file());
@@ -724,18 +724,38 @@ mod tests {
     }
 
     #[test]
-    fn r66_restored_audio_in_ledgered_folder_invalidates_empty_notice() {
+    fn notice_counts_audio_restored_after_migration_missed_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().into());
-        config.retention = Retention::DeleteImmediately {
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let (id, audio) = restore_meeting_without_ledger(&lib, "Legacy meeting");
+        let backup = tmp.path().join("backup.m4a");
+        fs::rename(&audio, &backup).unwrap();
+        lib.write(|_| Ok(())).unwrap();
+        let store = Store::library(lib.root());
+        let ledger = store.read(&Owner::Meeting(id)).unwrap().unwrap();
+        assert!(ledger.migrated && !ledger.only_jobs());
+        assert!(
+            !ledger
+                .entries
+                .iter()
+                .any(|entry| entry.kind == Kind::Recording)
+        );
+        assert_eq!(
+            count_older_recordings(&lib).unwrap(),
+            OlderCount::None { uncertain: false }
+        );
+
+        fs::rename(backup, audio).unwrap();
+        cleanup::reset_hash_reads();
+        assert_eq!(count_older_recordings(&lib).unwrap(), OlderCount::Exact(1));
+        assert_eq!(cleanup::hash_reads(), 0);
+    }
+
+    #[test]
+    fn r66_restored_audio_in_ledgered_folder_invalidates_empty_notice() {
+        let (tmp, _, lib, config) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
         let (_, audio) = make_meeting(&lib, "Restored audio", true);
         let backup = tmp.path().join("backup.m4a");
         fs::rename(&audio, &backup).unwrap();
@@ -752,17 +772,9 @@ mod tests {
 
     #[test]
     fn r65_clean_library_caches_zero_result_until_library_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, _) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
 
         for i in 0..10 {
             make_meeting(&lib, &format!("Current {i}"), false);
@@ -797,17 +809,9 @@ mod tests {
     fn r88_unreadable_dismissed_notice_receipt_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let lib = Library::open(tmp.path().join("library"))
-            .unwrap()
-            .with_cleanup_profile(&data);
-        let mut config = Config::default();
-        config.library = Some(lib.root().to_path_buf());
-        config.retention = Retention::DeleteImmediately {
+        let (_tmp, _, lib, config) = notice_library(Retention::DeleteImmediately {
             wait_until_named: false,
-        };
-        config.save(&data).unwrap();
+        });
         let (_older, _) = make_meeting(&lib, "Legacy meeting", true);
 
         use crate::queue::{IMPORT_KIND, Queue};

@@ -779,14 +779,7 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<EditTranscriptTextInput>,
     ) -> CallToolResult {
-        let mut edits = Vec::new();
-        let mut restore = Vec::new();
-        for entry in p.edits {
-            match entry.text {
-                Some(text) => edits.push(json!({ "fingerprint": entry.fingerprint, "text": text })),
-                None => restore.push(entry.fingerprint),
-            }
-        }
+        let (edits, restore) = partition_text_edits(p.edits);
         if edits.is_empty() && restore.is_empty() {
             return reply::<Value>(Err(Error::InvalidInput(
                 "supply at least one edit entry".into(),

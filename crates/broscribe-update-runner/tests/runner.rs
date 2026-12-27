@@ -84,6 +84,16 @@ struct World {
     probe: FakeProcessProbe,
 }
 
+fn confirm_admission(data_dir: &Path, fence: u64) {
+    let run = data_dir.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(
+        run.join("install-admission.json"),
+        json!({"last_fence": fence, "held": {"fence": fence, "durable": true}}).to_string(),
+    )
+    .unwrap();
+}
+
 impl World {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
@@ -108,6 +118,7 @@ impl World {
         let mut config = Config::load(&data_dir).unwrap();
         config.updates = settings.clone();
         config.save(&data_dir).unwrap();
+        confirm_admission(&data_dir, 7);
         let transport = FakeTransport::new();
         publish(&transport, &secrets, &label, 11);
         let agent = Arc::new(AgentService::default());
@@ -348,16 +359,12 @@ fn replay_after_first_rename_requires_the_durable_fence_and_restores_the_origina
     world.platform.set_fault(None);
     assert!(!world.root.exists());
     assert!(!listening(&dir).unwrap());
+    std::fs::remove_file(dir.join("run/install-admission.json")).unwrap();
     assert!(matches!(world.run(&handoff, &listening).outcome,
         RunnerOutcome::Failed { ref code, .. } if code == broscribe_updates::codes::ADMISSION_LOST));
     assert!(!world.root.exists());
     assert!(!listening(&dir).unwrap());
-    std::fs::create_dir_all(dir.join("run")).unwrap();
-    std::fs::write(
-        dir.join("run/install-admission.json"),
-        br#"{"last_fence":7,"held":{"fence":7,"durable":true}}"#,
-    )
-    .unwrap();
+    confirm_admission(&dir, handoff.fence);
     let saved = Handoff::load(&dir).unwrap().unwrap();
     assert_eq!(
         world.run(&saved, &listening).outcome,
@@ -372,14 +379,44 @@ fn replay_after_first_rename_requires_the_durable_fence_and_restores_the_origina
 }
 
 #[test]
+fn install_requires_the_same_durable_admission_before_and_after_stopping() {
+    let world = World::new();
+    world.stage();
+    let action = HandoffAction::Install {
+        expected: world.staged_expectation(),
+    };
+    let handoff = world.handoff(action.clone());
+    std::fs::remove_file(world.data_dir().join("run/install-admission.json")).unwrap();
+    let report = world.run(&handoff, &|_| Ok(false));
+    assert!(matches!(report.outcome,
+        RunnerOutcome::Failed { code, .. } if code == broscribe_updates::codes::ADMISSION_LOST));
+    assert_eq!(world.agent.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(world.installed(), identity(10));
+
+    confirm_admission(&world.data_dir(), handoff.fence);
+    let report = world.run(&world.handoff(action), &|dir| {
+        // The agent stopped, but a different admission now owns the profile.
+        confirm_admission(dir, handoff.fence + 1);
+        Ok(false)
+    });
+    assert!(matches!(report.outcome,
+        RunnerOutcome::Failed { code, .. } if code == broscribe_updates::codes::ADMISSION_LOST));
+    assert_eq!(world.agent.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(world.installed(), identity(10));
+    assert!(matches!(
+        world.updater().status().unwrap(),
+        UpdateStatus::Staged { .. }
+    ));
+}
+
+#[test]
 fn a_handed_off_install_replaces_after_exit_and_restarts_the_agent() {
     let world = World::new();
     world.stage();
     let handoff = world.handoff(HandoffAction::Install {
         expected: world.staged_expectation(),
     });
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let report = world.run(&handoff, &listening);
 
     assert_eq!(
@@ -480,8 +517,7 @@ fn a_handoff_for_another_update_installs_nothing() {
             ..world.staged_expectation()
         },
     });
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let report = world.run(&handoff, &listening);
     match &report.outcome {
         RunnerOutcome::Failed { code, .. } => assert_eq!(code, "update_changed"),
@@ -526,8 +562,7 @@ fn the_runner_waits_for_every_process_running_from_the_installation() {
         pid: 4_100,
         image: world.root.join("BroScribe.exe"),
     }]);
-    let agent = Arc::clone(&world.agent);
-    let listening = move |_: &Path| -> Listening { Ok(agent.listening.load(Ordering::SeqCst)) };
+    let listening = |_: &Path| -> Listening { Ok(world.agent.listening.load(Ordering::SeqCst)) };
     let expected = world.staged_expectation();
     let handoff = world.handoff(HandoffAction::Install {
         expected: expected.clone(),

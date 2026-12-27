@@ -1111,13 +1111,13 @@ fn http_transport_caps_decompressed_gzip_bombs_and_decompresses_valid_gzip() {
 
     let http = Http::new();
     let ok = http
-        .get(&format!("{}/valid-gzip", server.base), None, &[], &[], None)
+        .get(&format!("{}/valid-gzip", server.base), None, &[], None)
         .unwrap();
     assert_eq!(ok.status, 200);
     assert_eq!(ok.body, valid_json);
     assert_eq!(ok.etag.as_deref(), Some("\"gz-1\""));
 
-    let bomb_err = match http.get(&format!("{}/gzip-bomb", server.base), None, &[], &[], None) {
+    let bomb_err = match http.get(&format!("{}/gzip-bomb", server.base), None, &[], None) {
         Err(e) => e,
         Ok(r) => panic!("expected gzip bomb rejection, got HTTP {}", r.status),
     };
@@ -1560,22 +1560,26 @@ fn microsoft_oauth_refresh_408_is_transient_and_retried_without_reauth() {
             .status
     };
 
+    let refresh_count_since = |before: usize| {
+        server.requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|r| {
+                r.target == "/token"
+                    && r.form()
+                        .get("grant_type")
+                        .is_some_and(|g| g == "refresh_token")
+            })
+            .count()
+    };
+
     // 1. Single HTTP 408 on token refresh is retried once and succeeds.
     age_refresh();
     remaining_408.store(1, Ordering::SeqCst);
     let before = server.requests.lock().unwrap().len();
     ms.keep_account_alive(&account.account).unwrap();
-    let refresh_reqs = server.requests.lock().unwrap()[before..]
-        .iter()
-        .filter(|r| {
-            r.target == "/token"
-                && r.form()
-                    .get("grant_type")
-                    .is_some_and(|g| g == "refresh_token")
-        })
-        .count();
     assert_eq!(
-        refresh_reqs, 2,
+        refresh_count_since(before),
+        2,
         "HTTP 408 during refresh must be retried once"
     );
     assert_eq!(account_status(), AccountStatus::Active);
@@ -1586,17 +1590,9 @@ fn microsoft_oauth_refresh_408_is_transient_and_retried_without_reauth() {
     let before = server.requests.lock().unwrap().len();
     let err = ms.keep_account_alive(&account.account).unwrap_err();
     assert_eq!(err.code(), "transient");
-    let refresh_reqs = server.requests.lock().unwrap()[before..]
-        .iter()
-        .filter(|r| {
-            r.target == "/token"
-                && r.form()
-                    .get("grant_type")
-                    .is_some_and(|g| g == "refresh_token")
-        })
-        .count();
     assert_eq!(
-        refresh_reqs, 2,
+        refresh_count_since(before),
+        2,
         "persistent HTTP 408 must attempt refresh + 1 retry"
     );
     assert_eq!(

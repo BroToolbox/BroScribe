@@ -1,6 +1,16 @@
 use super::*;
 use broscribe_core::{ops, schema::Person};
 
+/// Block the tombstone write for "Fixture Person" using the expected on-disk key.
+pub(super) fn block_name_tombstone(lib: &Library) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"fixture person");
+    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let tombstone = lib.root().join(ops::FORGOTTEN_DIR).join(key);
+    std::fs::create_dir_all(&tombstone).unwrap();
+    tombstone
+}
+
 #[test]
 fn retry_recovers_name_keys_after_a_tombstone_write_fails() {
     let f = Fixture::new();
@@ -15,11 +25,7 @@ fn retry_recovers_name_keys_after_a_tombstone_write_fails() {
         "tombstone",
         serde_json::json!([{"person_key":"fixture person"}]),
     );
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(b"fixture person");
-    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let tombstone = lib.root().join(ops::FORGOTTEN_DIR).join(key);
-    std::fs::create_dir_all(&tombstone).unwrap();
+    let tombstone = block_name_tombstone(&lib);
 
     let (rc, fail) = json_fail(&f, &["people", "forget", id.as_str(), "--yes"]);
     assert_eq!(rc, 1, "{fail}");

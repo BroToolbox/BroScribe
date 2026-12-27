@@ -334,7 +334,9 @@ fn meeting_events(
         .filter_map(meeting)
         .collect();
     meetings.sort_by(|a, b| a.start_s.cmp(&b.start_s).then_with(|| a.id.cmp(&b.id)));
-    meetings.dedup_by(|a, b| a.id == b.id);
+    // Copies of a moved occurrence can have different actual starts.
+    let mut seen = HashSet::new();
+    meetings.retain(|event| seen.insert(event.id.clone()));
     meetings
 }
 
@@ -435,8 +437,9 @@ fn mailto_email(url: &str) -> Option<String> {
     let address = url[7..].split('?').next()?;
     let address = percent_decode(address)?;
     let address = address.trim();
-    let (local, domain) = address.rsplit_once('@')?;
+    let (local, domain) = address.split_once('@')?;
     let valid = !local.is_empty()
+        && !domain.contains('@')
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
@@ -1017,6 +1020,8 @@ mod tests {
         let mut list = person("x", false);
         list.url = Some("mailto:a@example.com,b@example.com".into());
         list.name = None;
+        let mut malformed = person("a%40b@example.org", false);
+        malformed.name = None;
         meeting.attendees = vec![
             person("me@example.com", true),
             lead,
@@ -1026,6 +1031,7 @@ mod tests {
             resource,
             absent,
             list,
+            malformed,
         ];
         let store = FakeStore::new(vec![calendar("work", CalendarKind::CalDav)], vec![meeting]);
         let found = selected_events(&store, FROM, TO, &ids(&["work"])).unwrap();
@@ -1089,10 +1095,11 @@ mod tests {
         let first = event("series", "work", FROM + HOUR);
         let mut moved = event("series", "work", FROM + 30 * HOUR);
         moved.occurrence_s = Some(FROM + 25 * HOUR);
-        let duplicate = first.clone();
+        let mut duplicate = event("series", "work", FROM + 31 * HOUR);
+        duplicate.occurrence_s = Some(first.start_s);
         let store = FakeStore::new(
             vec![calendar("work", CalendarKind::CalDav)],
-            vec![moved, first, duplicate],
+            vec![duplicate, moved, first],
         );
         let found = selected_events(&store, FROM, TO, &ids(&["work"])).unwrap();
         let ids: Vec<&str> = found.iter().map(|e| e.id.as_str()).collect();
@@ -1103,6 +1110,7 @@ mod tests {
                 format!("series@{}", FROM + 25 * HOUR)
             ]
         );
+        assert_eq!(found[0].start_s, FROM + HOUR);
         assert_eq!(found[1].start_s, FROM + 30 * HOUR);
     }
 

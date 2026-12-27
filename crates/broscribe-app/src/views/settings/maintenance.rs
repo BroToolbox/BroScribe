@@ -734,15 +734,7 @@ pub(super) fn agent_confirm_spec(
             Key::SettingsAgentConfirmStopChanges,
         )
     };
-    let mut spec = kit::ConfirmSpec::new(
-        kit::confirm_line("settings-operation-title", t_in(locale, title_key)),
-        "settings-operation-confirm",
-        "settings-operation-footer",
-        "settings-operation-cancel",
-        kit::confirm_line("settings-operation-accept", t_in(locale, action_key)),
-    );
-    spec.irreversible = false;
-    spec.primary_action = true;
+    let mut spec = confirmation(t_in(locale, title_key), t_in(locale, action_key), false);
     spec.changes.push(kit::confirm_line(
         "settings-agent-changes",
         t_in(locale, changes_key),
@@ -1417,14 +1409,40 @@ fn preview_spec_in(
 #[derive(Debug)]
 pub(super) enum CommandFeedback {
     Notice(StatusKind, Key),
+    UnreadableFolders { count: u64, jobs: bool },
     Failed(Failure),
     Report(Request, Rc<Value>),
 }
 
 impl CommandFeedback {
+    fn empty_retention(answer: &Value) -> Self {
+        let count = answer["unreadable"].as_u64().unwrap_or(0);
+        let jobs = answer["unreadable_jobs"].as_u64().unwrap_or(0) > 0;
+        if count > 0 {
+            Self::UnreadableFolders { count, jobs }
+        } else if jobs {
+            Self::Notice(StatusKind::Attention, Key::MaintenanceNothingDueUnreadable)
+        } else {
+            Self::Notice(StatusKind::Info, Key::MaintenanceNothingDue)
+        }
+    }
+
     pub(super) fn render_in(&self, locale: Locale, operation: Operation) -> Feedback {
         match self {
             Self::Notice(kind, key) => vec![(*kind, t_in(locale, *key).into())],
+            Self::UnreadableFolders { count, jobs } => {
+                let mut lines = vec![(
+                    StatusKind::Attention,
+                    plural_in(locale, PluralKey::RetentionUnreadableFolders, *count),
+                )];
+                if *jobs {
+                    lines.push((
+                        StatusKind::Attention,
+                        t_in(locale, Key::MaintenanceUnreadableJobs).into(),
+                    ));
+                }
+                lines
+            }
             Self::Failed(cause) => vec![(
                 StatusKind::Failed,
                 failure_text(operation.failed_in(locale), &cause.text_in(locale), ""),
@@ -1564,17 +1582,7 @@ impl SettingsView {
                 }
                 match preview_spec_in(&request, &answer, crate::i18n::locale(cx)) {
                     Ok(_) if operation == Retention && !retention_has_work(&answer) => {
-                        let feedback = if answer["unreadable_jobs"]
-                            .as_u64()
-                            .is_some_and(|count| count > 0)
-                        {
-                            CommandFeedback::Notice(
-                                StatusKind::Attention,
-                                Key::MaintenanceNothingDueUnreadable,
-                            )
-                        } else {
-                            CommandFeedback::Notice(StatusKind::Info, Key::MaintenanceNothingDue)
-                        };
+                        let feedback = CommandFeedback::empty_retention(&answer);
                         this.maintenance.feedback.insert(operation, feedback);
                     }
                     Ok(spec) => match confirmation_args(&request, &answer) {
@@ -1668,10 +1676,7 @@ impl SettingsView {
     ) {
         let operation = request.operation();
         if self.maintenance.is_busy(operation, cx)
-            || (matches!(
-                operation,
-                AgentStatus | AgentStart | AgentRestart | AgentStop
-            ) && self.maintenance.agent_busy(cx))
+            || (operation.is_agent() && self.maintenance.agent_busy(cx))
             || (matches!(operation, LibraryCheck | Repair | Rebuild)
                 && self.maintenance.library_busy(cx))
         {
@@ -1911,9 +1916,6 @@ impl SettingsView {
         reason: Failure,
         cx: &mut Context<Self>,
     ) {
-        if operation == AgentStatus {
-            self.maintenance.agent = None;
-        }
         self.maintenance
             .feedback
             .insert(operation, CommandFeedback::Failed(reason));
@@ -2028,6 +2030,7 @@ fn display_report(operation: Operation, value: &Value) -> Value {
                     &[
                         "status",
                         "code",
+                        "reason",
                         "message",
                         "person_id",
                         "person_name",
@@ -3053,6 +3056,7 @@ mod tests {
                     }
                 }
             });
+            let report = display_report(Repair, &report);
             for locale in Locale::ALL {
                 let (kind, words) = repair_feedback_in(locale, scope, &report).unwrap();
                 assert_eq!(kind, StatusKind::Attention);
@@ -3329,16 +3333,9 @@ mod tests {
         assert!(spec.changes[3].1.contains("Example Search"));
 
         let result = json!({ "agent_notified": false, "scopes": {
-            "deletions": { "finished": 0, "pending": 1 },
             "temps": { "removed": 4, "orphan_temp_files": 1 },
             "identity": { "samples_removed": 3, "rechecks_requested": 2 }
         }});
-        assert_eq!(
-            repair_feedback_in(Locale::EnUs, RepairScope::Deletions, &result)
-                .unwrap()
-                .0,
-            StatusKind::Done
-        );
         for scope in [RepairScope::Temps, RepairScope::Identity] {
             assert_eq!(
                 repair_feedback_in(Locale::EnUs, scope, &result).unwrap().0,
@@ -3390,6 +3387,26 @@ mod tests {
         assert!(lines[1].1.contains("1 library file could not be indexed"));
         assert_eq!(lines[2].0, StatusKind::Attention);
         assert!(lines[2].1.contains("1 of 3 missing vectors saved"));
+    }
+
+    #[test]
+    fn unreadable_folders_warn_even_when_there_is_no_retention_work() {
+        for jobs in [0, 1] {
+            let preview = json!({"unreadable": 2, "unreadable_jobs": jobs, "pending": []});
+            assert!(!retention_has_work(&preview));
+            let feedback = CommandFeedback::empty_retention(&preview);
+            for locale in Locale::ALL {
+                let lines = feedback.render_in(locale, Retention);
+                assert_eq!(lines.len(), 1 + jobs);
+                assert_eq!(
+                    lines[0],
+                    (
+                        StatusKind::Attention,
+                        plural_in(locale, PluralKey::RetentionUnreadableFolders, 2)
+                    )
+                );
+            }
+        }
     }
 
     #[test]
@@ -3906,7 +3923,12 @@ mod tests {
             move |req, _| {
                 let full = req.full_joined();
                 crate::test_support::append_log_line(&log, &full);
-                if full.contains("--dry-run") {
+                if req.joined() == "providers list" {
+                    Ok(json!({"providers": [{
+                        "id": "openai-http", "name": "Example Summary", "purpose": "llm",
+                        "runtime": "openai-compatible-http", "enabled": true, "consented": true
+                    }]}))
+                } else if full.contains("--dry-run") {
                     let bytes = std::fs::read(&preview_file).unwrap();
                     crate::test_support::cli_result_raw(0, &bytes)
                 } else {
@@ -3922,6 +3944,7 @@ mod tests {
         });
 
         let mut config = Config::default();
+        config.profile.llm = vec!["openai-http".into()];
         config.providers.insert(
             "openai-http".into(),
             broscribe_core::config::ProviderConfig {
@@ -3932,7 +3955,7 @@ mod tests {
         );
         let (_, view, visual) =
             super::super::tests::settings_root_window_with(cx, dir.path(), config, cli);
-        visual.simulate_resize(gpui::size(px(960.), px(1200.)));
+        visual.simulate_resize(gpui::size(px(960.), px(2400.)));
         view.update_in(visual, |view, window, cx| {
             view.set_page(SettingsPage::SummariesAndAi, window, cx);
         });
@@ -3950,24 +3973,6 @@ mod tests {
             .iter()
             .any(|arg| arg == "--missing-only")
         );
-        assert!(
-            Request::Summarise {
-                include_outdated: true
-            }
-            .preview_args()
-            .unwrap()
-            .iter()
-            .any(|arg| arg == "--include-outdated")
-        );
-        assert!(
-            !Request::Summarise {
-                include_outdated: true
-            }
-            .preview_args()
-            .unwrap()
-            .iter()
-            .any(|arg| arg == "--missing-only")
-        );
 
         // Toggle "Include outdated summaries" via the UI checkbox.
         let checkbox = visual
@@ -3979,12 +3984,7 @@ mod tests {
 
         // Request preview -> runs enrich --all --include-outdated --dry-run and
         // discloses library-wide scope, replacement count, and manual action edits.
-        view.update_in(visual, |view, window, cx| {
-            let include_outdated = view.maintenance.include_outdated_summaries;
-            view.request_maintenance(Request::Summarise { include_outdated }, window, cx);
-        });
-        visual.run_until_parked();
-        draw(visual);
+        click(visual, "settings-batch-summary", Role::Button);
         let (dialog_text, stays_text) = visual.update(|window, cx| {
             let tree = draw_and_read(window, cx);
             let stays = tree.read(tree.find("settings-summary-stays")).1.to_owned();
@@ -4013,27 +4013,23 @@ mod tests {
         // Confirm -> refreshes preview, then applies without --missing-only and with --expect-preview.
         click(visual, "settings-operation-accept", Role::Button);
         let commands = std::fs::read_to_string(&log).unwrap();
+        let has_arg = |line: &str, arg: &str| line.split_whitespace().any(|word| word == arg);
         let preview_lines: Vec<_> = commands
             .lines()
-            .filter(|line| line.contains("enrich") && line.contains("--dry-run"))
+            .filter(|line| has_arg(line, "enrich") && has_arg(line, "--dry-run"))
             .collect();
         let apply_lines: Vec<_> = commands
             .lines()
-            .filter(|line| line.contains("enrich") && line.contains("--yes"))
+            .filter(|line| has_arg(line, "enrich") && has_arg(line, "--yes"))
             .collect();
         assert_eq!(preview_lines.len(), 2, "{commands}");
-        assert!(
-            preview_lines
-                .iter()
-                .all(|l| l.contains("--include-outdated") && !l.contains("--missing-only")),
-            "{commands}"
-        );
         assert_eq!(apply_lines.len(), 1, "{commands}");
-        assert!(
-            apply_lines[0].contains("--include-outdated")
-                && !apply_lines[0].contains("--missing-only"),
-            "{commands}"
-        );
+        for line in preview_lines.iter().chain(&apply_lines) {
+            assert!(
+                has_arg(line, "--include-outdated") && !has_arg(line, "--missing-only"),
+                "{commands}"
+            );
+        }
         assert!(
             apply_lines[0].contains("--expect-preview outdated-token"),
             "{commands}"

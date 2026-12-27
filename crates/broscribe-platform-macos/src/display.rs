@@ -5,7 +5,6 @@
 
 use std::cell::Cell;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 use block2::RcBlock;
 use broscribe_platform::{DisplayAccessibility, DisplayPreferences, DisplaySubscription};
@@ -63,16 +62,7 @@ impl DisplayAccessibility for MacDisplayAccessibility {
     ) -> Option<Box<dyn DisplaySubscription>> {
         let _main_thread = MainThreadMarker::new()?;
         autoreleasepool(|_| {
-            let on_change = Arc::new(on_change);
-            let ws_cb = Arc::clone(&on_change);
-            let colors_cb = Arc::clone(&on_change);
-            let ws_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-                ws_cb();
-            });
-            let colors_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-                colors_cb();
-            });
-            let dist_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
                 on_change();
             });
             let main_queue = NSOperationQueue::mainQueue();
@@ -87,7 +77,7 @@ impl DisplayAccessibility for MacDisplayAccessibility {
                         Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                         None,
                         Some(&main_queue),
-                        &ws_block,
+                        &block,
                     )
             };
             let system_colors_observer = unsafe {
@@ -95,7 +85,7 @@ impl DisplayAccessibility for MacDisplayAccessibility {
                     Some(NSSystemColorsDidChangeNotification),
                     None,
                     Some(&main_queue),
-                    &colors_block,
+                    &block,
                 )
             };
             let distributed_observer = unsafe {
@@ -104,7 +94,7 @@ impl DisplayAccessibility for MacDisplayAccessibility {
                         Some(ns_string!("AppleColorPreferencesChangedNotification")),
                         None,
                         Some(&main_queue),
-                        &dist_block,
+                        &block,
                     )
             };
             Some(Box::new(MacDisplaySubscription {

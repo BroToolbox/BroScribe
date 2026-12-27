@@ -9,6 +9,20 @@ use crate::i18n::{self, Key};
 use super::render::{settings_card, settings_card_row, settings_section};
 use super::*;
 
+impl PermissionStatusBadge {
+    pub(super) fn tone_and_key(self) -> (kit::BadgeTone, Key) {
+        match self {
+            Self::Allowed => (kit::BadgeTone::Strong, Key::SettingsRecordingPermAllowed),
+            Self::NotAllowed => (
+                kit::BadgeTone::Attention,
+                Key::SettingsRecordingPermNotAllowed,
+            ),
+            Self::NotAsked => (kit::BadgeTone::Quiet, Key::SettingsRecordingPermNotAsked),
+            Self::Unknown => (kit::BadgeTone::Quiet, Key::SettingsRecordingPermUnknown),
+        }
+    }
+}
+
 impl SettingsView {
     pub(super) fn append_recording_pane(
         &self,
@@ -429,6 +443,18 @@ impl SettingsView {
 
     pub(super) fn render_meeting_apps(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = i18n::locale(cx);
+        let section = |body: Div, cx: &App| {
+            settings_section(
+                "recording-meeting-apps",
+                i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
+                Some((
+                    "recording-meeting-apps-help",
+                    i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp).into(),
+                )),
+                body,
+                cx,
+            )
+        };
         let failed = |cause: &CliError, cx: &Context<Self>| {
             kit::retry_line(
                 "meeting-apps-error",
@@ -450,30 +476,12 @@ impl SettingsView {
                         i18n::t_in(locale, Key::SettingsRecordingMeetingAppsLoading),
                         cx,
                     )));
-                return settings_section(
-                    "recording-meeting-apps",
-                    i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
-                    Some((
-                        "recording-meeting-apps-help",
-                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp).into(),
-                    )),
-                    card,
-                    cx,
-                );
+                return section(card, cx);
             }
             Some(Err(cause)) => {
                 let card =
                     settings_card(cx).child(settings_card_row(false, cx).child(failed(cause, cx)));
-                return settings_section(
-                    "recording-meeting-apps",
-                    i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
-                    Some((
-                        "recording-meeting-apps-help",
-                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp).into(),
-                    )),
-                    card,
-                    cx,
-                );
+                return section(card, cx);
             }
             Some(Ok(apps)) => apps,
         };
@@ -558,26 +566,7 @@ impl SettingsView {
             })
             .children(self.meeting_apps_error.as_ref().map(|e| failed(e, cx)))
             .when(!apps.is_empty(), |stack| stack.child(card));
-        kit::stack()
-            .flex_none()
-            .items_stretch()
-            .gap(kit::SPACE_2)
-            .child(
-                kit::stack()
-                    .items_stretch()
-                    .gap(kit::SPACE_HALF)
-                    .child(super::search::section_heading(
-                        "recording-meeting-apps",
-                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHeading),
-                        cx,
-                    ))
-                    .child(muted(
-                        "recording-meeting-apps-help",
-                        i18n::t_in(locale, Key::SettingsRecordingMeetingAppsHelp),
-                        cx,
-                    )),
-            )
-            .child(body)
+        section(body, cx)
     }
 
     pub(super) fn render_system_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -603,21 +592,7 @@ impl SettingsView {
                 spec.pane,
                 self.accessibility_trusted,
             );
-            let (tone, badge_key) = match status {
-                PermissionStatusBadge::Allowed => {
-                    (kit::BadgeTone::Strong, Key::SettingsRecordingPermAllowed)
-                }
-                PermissionStatusBadge::NotAllowed => (
-                    kit::BadgeTone::Attention,
-                    Key::SettingsRecordingPermNotAllowed,
-                ),
-                PermissionStatusBadge::NotAsked => {
-                    (kit::BadgeTone::Quiet, Key::SettingsRecordingPermNotAsked)
-                }
-                PermissionStatusBadge::Unknown => {
-                    (kit::BadgeTone::Quiet, Key::SettingsRecordingPermUnknown)
-                }
-            };
+            let (tone, badge_key) = status.tone_and_key();
             let open_key = match platform {
                 HostPlatform::MacOs => Key::SettingsRecordingOpenSystemSettings,
                 HostPlatform::Windows | HostPlatform::Linux => {
@@ -941,24 +916,7 @@ mod tests {
         });
         visual.run_until_parked();
 
-        visual.update(|window, cx| {
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert!(
-                tree.read(tree.find("settings-mic-error"))
-                    .1
-                    .starts_with(i18n::t_in(Locale::EnUs, Key::FeedbackSettingsListMics))
-            );
-            assert!(
-                tree.read(tree.find("settings-mic-result"))
-                    .1
-                    .starts_with(i18n::t_in(
-                        Locale::EnUs,
-                        Key::SettingsRecordingMicChangeFailed,
-                    ))
-            );
-        });
-
-        for locale in [Locale::PtBr, Locale::FrFr] {
+        for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
             visual.update(|window, cx| {
                 let _ = i18n::apply_locale(locale, cx);
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -987,26 +945,18 @@ mod tests {
                 this.mics.result = Some(MicResult::Pinned("Synthetic USB Mic".into()));
                 cx.notify();
             });
-            let _ = i18n::apply_locale(Locale::PtBr, cx);
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("settings-mic-result")).1,
-                i18n::fmt_in(
-                    Locale::PtBr,
-                    Key::SettingsRecordingMicPinned,
-                    &[("name", "Synthetic USB Mic")]
-                )
-            );
-            let _ = i18n::apply_locale(Locale::FrFr, cx);
-            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("settings-mic-result")).1,
-                i18n::fmt_in(
-                    Locale::FrFr,
-                    Key::SettingsRecordingMicPinned,
-                    &[("name", "Synthetic USB Mic")]
-                )
-            );
+            for locale in [Locale::PtBr, Locale::FrFr] {
+                let _ = i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("settings-mic-result")).1,
+                    i18n::fmt_in(
+                        locale,
+                        Key::SettingsRecordingMicPinned,
+                        &[("name", "Synthetic USB Mic")]
+                    )
+                );
+            }
             let _ = i18n::apply_locale(Locale::EnUs, cx);
         });
     }

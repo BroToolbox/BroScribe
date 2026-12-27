@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -289,7 +291,7 @@ impl SystemAudioCapture for FakeCapture {
             sample_rate: self.sample_rate,
             failure: None,
             sink: Some(sink),
-            stopped: Some(self.stopped.clone()),
+            stopped: self.stopped.clone(),
         }))
     }
 }
@@ -369,7 +371,7 @@ impl MicCapture for FakeMicCapture {
             sample_rate: self.sample_rate,
             failure: self.failure.clone(),
             sink,
-            stopped: Some(self.stopped.clone()),
+            stopped: self.stopped.clone(),
         }))
     }
 }
@@ -378,16 +380,7 @@ struct FakeCaptureSession {
     sample_rate: u32,
     failure: Option<String>,
     sink: Option<MicSink>,
-    stopped: Option<Arc<AtomicUsize>>,
-}
-
-impl FakeCaptureSession {
-    fn finish(&mut self) {
-        self.sink = None;
-        if let Some(stopped) = self.stopped.take() {
-            stopped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    stopped: Arc<AtomicUsize>,
 }
 
 impl CaptureSession for FakeCaptureSession {
@@ -397,15 +390,15 @@ impl CaptureSession for FakeCaptureSession {
     fn failure(&self) -> Option<String> {
         self.failure.clone()
     }
-    fn stop(mut self: Box<Self>) -> Result<()> {
-        self.finish();
+    fn stop(self: Box<Self>) -> Result<()> {
         Ok(())
     }
 }
 
 impl Drop for FakeCaptureSession {
     fn drop(&mut self) {
-        self.finish();
+        self.sink = None;
+        self.stopped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1283,15 +1276,7 @@ impl FakeNotifier {
     /// Simulate opening a notification whose original app process quit.
     pub fn act_on_retained(&self, id: &str, action: &str) -> bool {
         let callback = lock(&self.unmatched_action).clone();
-        if let Some(callback) = callback {
-            callback(crate::system::NotificationAction {
-                id: id.into(),
-                action: action.into(),
-            });
-            true
-        } else {
-            false
-        }
+        Self::dispatch(callback, id, action)
     }
 
     pub fn act(&self, id: &str, action: &str) -> bool {
@@ -1299,6 +1284,10 @@ impl FakeNotifier {
             post.pending = false;
             post.callback.clone()
         });
+        Self::dispatch(callback, id, action)
+    }
+
+    fn dispatch(callback: Option<NotificationCallback>, id: &str, action: &str) -> bool {
         if let Some(callback) = callback {
             callback(crate::system::NotificationAction {
                 id: id.into(),
@@ -2051,12 +2040,17 @@ pub fn dialog_button_order_override() -> Option<crate::DialogButtonOrder> {
 pub struct FakeDialogButtonOrder {
     order: crate::DialogButtonOrder,
     previous: Option<crate::DialogButtonOrder>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl FakeDialogButtonOrder {
     pub fn new(order: crate::DialogButtonOrder) -> Self {
         let previous = DIALOG_BUTTON_ORDER.with(|cell| cell.replace(Some(order)));
-        Self { order, previous }
+        Self {
+            order,
+            previous,
+            _thread_bound: PhantomData,
+        }
     }
 
     pub fn order(&self) -> crate::DialogButtonOrder {
@@ -2190,12 +2184,16 @@ pub fn status_icon_place_override() -> Option<crate::StatusIconPlace> {
 #[derive(Debug)]
 pub struct FakeStatusIconPlace {
     previous: Option<crate::StatusIconPlace>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl FakeStatusIconPlace {
     pub fn new(place: crate::StatusIconPlace) -> Self {
         let previous = STATUS_ICON_PLACE.with(|cell| cell.replace(Some(place)));
-        Self { previous }
+        Self {
+            previous,
+            _thread_bound: PhantomData,
+        }
     }
 }
 
@@ -2207,9 +2205,7 @@ impl Drop for FakeStatusIconPlace {
 
 #[derive(Default)]
 struct FakeChannelState {
-    /// The listening side's sender and the id of the listener that set it.
-    listener: Option<(u64, crate::HandoffSender)>,
-    next_listener: u64,
+    listener: Option<crate::HandoffSender>,
     sent: Vec<crate::HandoffRequest>,
     fail_sends: bool,
 }
@@ -2255,8 +2251,7 @@ impl FakeInstanceChannel {
         state.sent.push(request);
         let sender = state
             .listener
-            .as_ref()
-            .map(|(_, sender)| sender.clone())
+            .clone()
             .ok_or_else(|| Error::NotFound("no running BroScribe listens".into()))?;
         let (handoff, answered) = crate::Handoff::new(request);
         sender
@@ -2267,7 +2262,6 @@ impl FakeInstanceChannel {
 }
 
 struct FakeHandoffListener {
-    id: u64,
     state: Arc<Mutex<FakeChannelState>>,
 }
 
@@ -2275,14 +2269,7 @@ impl crate::HandoffListener for FakeHandoffListener {}
 
 impl Drop for FakeHandoffListener {
     fn drop(&mut self) {
-        let mut state = lock(&self.state);
-        if state
-            .listener
-            .as_ref()
-            .is_some_and(|(id, _)| *id == self.id)
-        {
-            state.listener = None;
-        }
+        lock(&self.state).listener = None;
     }
 }
 
@@ -2292,11 +2279,8 @@ impl crate::InstanceChannel for FakeInstanceChannel {
         if state.listener.is_some() {
             return Err(Error::AlreadyExists("another app listens here".into()));
         }
-        state.next_listener += 1;
-        let id = state.next_listener;
-        state.listener = Some((id, sender));
+        state.listener = Some(sender);
         Ok(Box::new(FakeHandoffListener {
-            id,
             state: self.state.clone(),
         }))
     }
@@ -2308,7 +2292,7 @@ impl crate::InstanceChannel for FakeInstanceChannel {
             if state.fail_sends {
                 return Err(Error::Unsupported("injected handoff failure".into()));
             }
-            state.listener.as_ref().map(|(_, sender)| sender.clone())
+            state.listener.clone()
         };
         let sender =
             sender.ok_or_else(|| Error::NotFound("no running BroScribe listens".into()))?;
@@ -2444,7 +2428,7 @@ impl FakeDeviceInfo {
 
     /// Replaces the device list (e.g. to simulate plugging in headphones).
     pub fn set(&self, devices: Vec<DeviceDetails>) {
-        *self.devices.lock().unwrap_or_else(|e| e.into_inner()) = devices;
+        *lock(&self.devices) = devices;
     }
 
     /// A device with the given role flags and otherwise plain values.
@@ -2473,28 +2457,18 @@ impl FakeDeviceInfo {
 
 impl DeviceInfo for FakeDeviceInfo {
     fn devices(&self) -> Result<Vec<DeviceDetails>> {
-        Ok(self
-            .devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone())
+        Ok(lock(&self.devices).clone())
     }
 
     fn permission_status(&self, permission: &str) -> Result<String> {
-        Ok(self
-            .permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        Ok(lock(&self.permissions)
             .get(permission)
             .cloned()
             .unwrap_or_else(|| "not_determined".into()))
     }
 
     fn request_permission(&self, permission: &str) -> Result<String> {
-        self.permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(permission.into(), "granted".into());
+        lock(&self.permissions).insert(permission.into(), "granted".into());
         Ok("granted".into())
     }
 }
@@ -2545,10 +2519,7 @@ impl AudioEncoder for FakeEncoder {
         }
         let doc = json!({ "sample_rate": settings.sample_rate, "tracks": json_tracks });
         std::fs::write(out, doc.to_string()).map_err(|e| Error::io_at(out, e))?;
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(encoded.iter().map(|t| t.title.clone()).collect());
+        lock(&self.calls).push(encoded.iter().map(|t| t.title.clone()).collect());
         Ok(encoded)
     }
 }
@@ -2656,14 +2627,11 @@ pub struct FakeProcessPriority {
 
 impl FakeProcessPriority {
     pub fn calls(&self) -> Vec<PriorityCall> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.calls).clone()
     }
 
     fn record(&self, call: PriorityCall) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(call);
+        lock(&self.calls).push(call);
     }
 }
 
@@ -2681,6 +2649,15 @@ impl ProcessPriority for FakeProcessPriority {
 
 #[cfg(test)]
 mod tests {
+    use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
+
+    struct NoHandle;
+    impl HasWindowHandle for NoHandle {
+        fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+            Err(HandleError::Unavailable)
+        }
+    }
+
     #[test]
     fn fake_hotkeys_follow_bindings_and_only_cancel_while_active() {
         use super::*;
@@ -2841,14 +2818,6 @@ mod tests {
         use crate::overlay::{
             DictationOverlayPlacement, OverlayCapability, OverlayRect, RecordingOverlay as _,
         };
-        use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-
-        struct NoHandle;
-        impl HasWindowHandle for NoHandle {
-            fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
-                Err(HandleError::Unavailable)
-            }
-        }
 
         let overlay = FakeRecordingOverlay::new(OverlayCapability::NonactivatingPanel);
         let notch = crate::NotchGeometry {
@@ -3306,14 +3275,6 @@ mod tests {
     #[test]
     fn fake_standard_overlay_records_presentations_and_can_fail() {
         use crate::overlay::{OverlayCapability, RecordingOverlay as _};
-        use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-
-        struct NoHandle;
-        impl HasWindowHandle for NoHandle {
-            fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
-                Err(HandleError::Unavailable)
-            }
-        }
 
         let overlay = FakeRecordingOverlay::new(OverlayCapability::Standard);
         assert!(overlay.present_standard(&NoHandle).is_ok());

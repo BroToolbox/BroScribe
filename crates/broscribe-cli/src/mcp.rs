@@ -127,7 +127,7 @@ pub(super) enum ServerRuntime {
 }
 
 impl ServerRuntime {
-    fn build_tokio(self) -> std::io::Result<tokio::runtime::Runtime> {
+    fn build_tokio() -> std::io::Result<tokio::runtime::Runtime> {
         // MCP speaks single-stream JSON-RPC over stdio and offloads blocking
         // library/SQLite work to the blocking pool; a current-thread async
         // runtime avoids spawning one idle worker thread per CPU core.
@@ -256,9 +256,8 @@ where
     let retention_hook = server.hooks.retention.clone();
     #[cfg(test)]
     let commands_closed_hook = server.hooks.commands_closed.clone();
-    let runtime = runtime_mode
-        .build_tokio()
-        .map_err(|e| Error::io("starting the MCP runtime", e))?;
+    let runtime =
+        ServerRuntime::build_tokio().map_err(|e| Error::io("starting the MCP runtime", e))?;
 
     // Every sender lives in the server, so both queues close when it stops.
     // Command jobs and the single retention worker borrow the same platform
@@ -928,11 +927,6 @@ struct VoiceMatchesParams {
     /// Max matches, 1–10 (default 3).
     #[serde(default)]
     limit: Option<u32>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct DuplicatesParams {
-    meeting_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1612,7 +1606,7 @@ impl Server {
     async fn speaker_duplicates(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(p): Parameters<DuplicatesParams>,
+        Parameters(p): Parameters<MeetingParams>,
     ) -> CallToolResult {
         reply(
             self.gated(&ctx, move |lib, config| {
@@ -1749,7 +1743,7 @@ impl Server {
                     .or_else(|| state.recording.map(|recording| recording.session_id))
                     .ok_or_else(|| {
                         Error::InvalidInput(
-                            "no active recording; name a stopped one with --session".into(),
+                            "no active recording. Supply session_id for a stopped recording".into(),
                         )
                     })?;
                 client
@@ -1819,10 +1813,10 @@ impl Server {
                     person_id: broscribe_core::PersonId::parse(&p.person_id)?,
                     revision: p.revision,
                 };
-                lib.write(|tx| {
-                    cancel.check()?;
-                    ops::keep_identification(tx, &decision, &config)
-                })?;
+                lib.write_checked(
+                    || cancel.check(),
+                    |tx| ops::keep_identification(tx, &decision, &config),
+                )?;
                 Ok(json!({"kept": decision}))
             })
             .await,
@@ -1837,17 +1831,19 @@ impl Server {
     ) -> CallToolResult {
         reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
-                let decision = lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
-                    let decision = ops::SampleOutlierDecision {
-                        person_id,
-                        sample_id: p.sample_id.clone(),
-                        revision: p.revision.clone(),
-                    };
-                    ops::keep_sample_outlier(tx, &decision, &config)?;
-                    Ok(decision)
-                })?;
+                let decision = lib.write_checked(
+                    || cancel.check(),
+                    |tx| {
+                        let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
+                        let decision = ops::SampleOutlierDecision {
+                            person_id,
+                            sample_id: p.sample_id,
+                            revision: p.revision,
+                        };
+                        ops::keep_sample_outlier(tx, &decision, &config)?;
+                        Ok(decision)
+                    },
+                )?;
                 Ok(json!({"kept": decision}))
             })
             .await,
@@ -2039,7 +2035,7 @@ impl Server {
                     || cancel.check(),
                     |tx| {
                         let queue = Queue::open(tx.root())?;
-                        if queue.get(&id).is_ok_and(|job| job.kind == TRANSLATE_KIND) {
+                        if queue.get(&id)?.kind == TRANSLATE_KIND {
                             return Err(broscribe_core::Error::InvalidInput(
                                 "translation jobs cannot be cancelled through MCP".into(),
                             ));
@@ -2188,9 +2184,14 @@ impl Server {
             self.gated_write(&ctx, move |lib, _, cancel| {
                 let id = meeting_id(&p.meeting_id)?;
                 let title = crate::query::checked_title(&p.title)?;
-                crate::cmd::lifecycle::set_title_checked(&lib, &data_dir, &id, &title, || {
-                    cancel.check()
-                })
+                crate::cmd::lifecycle::set_title_checked(
+                    &lib,
+                    &data_dir,
+                    &id,
+                    &title,
+                    false,
+                    || cancel.check(),
+                )
             })
             .await,
         )
@@ -2572,11 +2573,13 @@ impl Server {
         }
         let outcome = self
             .gated_write(ctx, move |lib, _, cancel| {
-                lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
-                    ops::remove_voice_sample(tx, &person_id, &p.sample_id)
-                })
+                lib.write_checked(
+                    || cancel.check(),
+                    |tx| {
+                        let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
+                        ops::remove_voice_sample(tx, &person_id, &p.sample_id)
+                    },
+                )
             })
             .await?;
         self.kick_agent().await;
@@ -2767,10 +2770,9 @@ impl Server {
                         ops::name_and_queue(tx, index, &meeting, speaker, &p.person, model)
                     },
                 )?;
-                let person_name = lib.load_person(&outcome.person_id)?.name;
                 let mut v = crate::to_value(&outcome)?;
                 v["meeting_id"] = meeting.as_str().into();
-                v["person_name"] = person_name.into();
+                v["person_name"] = outcome.person_name.into();
                 Ok((v, outcome.retention))
             })
             .await?;
@@ -3107,10 +3109,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 /// A tool result: the value as structured content, or a tool error.
 fn reply<T: Serialize>(result: Result<T>) -> CallToolResult {
-    match result.and_then(|v| crate::to_value(&v)) {
-        Ok(v) => CallToolResult::structured(v),
-        Err(e) => tool_error(&e),
-    }
+    reply_value(result.and_then(|v| crate::to_value(&v)))
 }
 
 /// A tool result already materialized as JSON: passes the `Value` directly to
@@ -3208,20 +3207,9 @@ async fn watch_served_tools(
         };
         let changed = {
             let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                None => {
-                    *guard = Some((raw, now));
-                    false
-                }
-                Some((_, prev)) if prev == &now => {
-                    *guard = Some((raw, now));
-                    false
-                }
-                Some(_) => {
-                    *guard = Some((raw, now));
-                    true
-                }
-            }
+            let changed = guard.as_ref().is_some_and(|(_, prev)| prev != &now);
+            *guard = Some((raw, now));
+            changed
         };
         if changed && peer.notify_tool_list_changed().await.is_err() {
             return;
@@ -3571,6 +3559,21 @@ struct CachedTranscript {
     inputs: Arc<TranscriptInputs>,
 }
 
+impl CachedTranscript {
+    fn is_current(&self, lib: &Library) -> bool {
+        lib.first_meeting_candidate_dir(&self.key.meeting_id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(self.meeting_dir.as_path())
+            && file_version_if_regular(&self.meeting_path) == Some(self.meeting_version)
+            && self
+                .person_versions
+                .iter()
+                .all(|(path, state)| person_file_state(path) == Some(*state))
+    }
+}
+
 static TRANSCRIPT_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::VecDeque<Arc<CachedTranscript>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
@@ -3621,17 +3624,7 @@ fn load_transcript_inputs(
         // Validate folder selection, meeting.json and referenced person.md files
         // outside the global cache mutex.
         if let Some(entry) = candidate {
-            let valid = lib
-                .first_meeting_candidate_dir(id)
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some(entry.meeting_dir.as_path())
-                && file_version_if_regular(&entry.meeting_path) == Some(entry.meeting_version)
-                && entry
-                    .person_versions
-                    .iter()
-                    .all(|(path, state)| person_file_state(path) == Some(*state));
+            let valid = entry.is_current(lib);
             let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if valid {
                 if let Some(pos) = cache.iter().position(|e| Arc::ptr_eq(e, &entry)) {
@@ -3689,31 +3682,23 @@ fn load_transcript_inputs(
     // `person.md` did not change during the read before caching.
     if let (Some((key, dir, meeting_path, meeting_version)), Some(person_versions)) =
         (cacheable, person_versions)
-        && lib
-            .first_meeting_candidate_dir(id)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(dir.as_path())
-        && file_version_if_regular(&meeting_path) == Some(meeting_version)
-        && person_versions
-            .iter()
-            .all(|(path, state)| person_file_state(path) == Some(*state))
     {
-        let entry = Arc::new(CachedTranscript {
-            key: key.clone(),
+        let entry = CachedTranscript {
+            key,
             meeting_dir: dir,
             meeting_path,
             meeting_version,
             person_versions,
             inputs: Arc::clone(&inputs),
-        });
-        let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|existing| existing.key != key);
-        if cache.len() >= TRANSCRIPT_CACHE_MAX {
-            cache.pop_back();
+        };
+        if entry.is_current(lib) {
+            let mut cache = TRANSCRIPT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|existing| existing.key != entry.key);
+            if cache.len() >= TRANSCRIPT_CACHE_MAX {
+                cache.pop_back();
+            }
+            cache.push_front(Arc::new(entry));
         }
-        cache.push_front(entry);
     }
     Ok(inputs)
 }
@@ -4095,6 +4080,10 @@ fn read_transcript_resource(lib: &Library, uri: &str) -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/raw_client.rs"]
+mod raw_client;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::mpsc as std_mpsc;
@@ -4104,10 +4093,8 @@ mod tests {
     use broscribe_core::schema::{
         Centroid, ProcessingStatus, Segment, Source, Speaker, Track, TrackRole,
     };
-    use tokio::io::{
-        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
-    };
 
+    use super::raw_client::RawClient;
     use super::*;
 
     /// How long a test waits for a barrier before failing (never a claim
@@ -4376,50 +4363,7 @@ mod tests {
         files
     }
 
-    /// A client speaking raw JSON-RPC (newline-delimited), so the test
-    /// controls request IDs and cancellations exactly.
-    struct RawClient {
-        writer: WriteHalf<DuplexStream>,
-        lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
-        /// Every message the server sent, in order.
-        seen: Vec<Value>,
-    }
-
     impl RawClient {
-        async fn connect(io: DuplexStream) -> Self {
-            let (reader, writer) = tokio::io::split(io);
-            let mut client = Self {
-                writer,
-                lines: BufReader::new(reader).lines(),
-                seen: Vec::new(),
-            };
-            client
-                .send(json!({
-                    "jsonrpc": "2.0",
-                    "id": 0,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": { "name": "synthetic-client", "version": "0.0.0" },
-                    },
-                }))
-                .await;
-            assert!(client.answer(0).await.get("result").is_some());
-            client
-                .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-                .await;
-            client
-        }
-
-        async fn send(&mut self, message: Value) {
-            self.writer
-                .write_all(format!("{message}\n").as_bytes())
-                .await
-                .unwrap();
-            self.writer.flush().await.unwrap();
-        }
-
         async fn call(&mut self, id: i64, tool: &str, arguments: Value) {
             self.send(json!({
                 "jsonrpc": "2.0",
@@ -4430,45 +4374,10 @@ mod tests {
             .await;
         }
 
-        async fn cancel(&mut self, id: i64) {
-            self.send(json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": { "requestId": id, "reason": "synthetic cancellation" },
-            }))
-            .await;
-        }
-
         /// Reads messages until a notification `method` arrives.
         async fn notification(&mut self, method: &str) -> Value {
-            loop {
-                let line = tokio::time::timeout(BARRIER, self.lines.next_line())
-                    .await
-                    .expect("the server notifies in time")
-                    .unwrap()
-                    .expect("the server is still connected");
-                let message: Value = serde_json::from_str(&line).unwrap();
-                self.seen.push(message.clone());
-                if message["method"] == method {
-                    return message;
-                }
-            }
-        }
-
-        /// Reads messages until the answer to request `id`.
-        async fn answer(&mut self, id: i64) -> Value {
-            loop {
-                let line = tokio::time::timeout(BARRIER, self.lines.next_line())
-                    .await
-                    .expect("the server answers in time")
-                    .unwrap()
-                    .expect("the server is still connected");
-                let message: Value = serde_json::from_str(&line).unwrap();
-                self.seen.push(message.clone());
-                if message["id"] == id && message.get("method").is_none() {
-                    return message;
-                }
-            }
+            self.until("the server notifies in time", |m| m["method"] == method)
+                .await
         }
 
         /// The structured result of a successful call `id`.
@@ -4507,7 +4416,9 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async move { script(RawClient::connect(client_io).await).await });
+                .block_on(
+                    async move { script(RawClient::connect(client_io, BARRIER).await).await },
+                );
         });
         let (reader, writer) = tokio::io::split(server_io);
         run(deps, server, requests, reader, writer, ServerRuntime::Test).unwrap();
@@ -4702,15 +4613,9 @@ mod tests {
         });
     }
 
-    /// A write cancelled after it passed its first cancellation check, while
-    /// another writer holds the library, changes nothing once the lock is
-    /// free. The server's own barrier proves the forget passed that check
-    /// before the client cancels; a later request on the same connection is
-    /// answered (a connection's messages are handled in order) before the
-    /// other writer lets go. The forget then ends `cancelled`: its lock wait
-    /// is far longer than the test, so this is the check under the lock,
-    /// never `library_busy`. The person, their voiceprints, the meeting and
-    /// the queue are unchanged, and the cancelled request is never answered.
+    /// Cancel each write after its first check. A later read on the same
+    /// connection verifies cancellation was processed before the writer
+    /// lets go. Even bootstrapping a missing index must wait for admission.
     #[test]
     fn a_write_cancelled_while_it_waits_for_the_library_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4735,6 +4640,8 @@ mod tests {
             assert!(named["learning"]["job_id"].is_string(), "{named}");
         });
         let before = library_files(&lib_dir);
+        let index = lib_dir.join(broscribe_core::paths::INDEX_DIR);
+        std::fs::remove_dir_all(&index).unwrap();
 
         let (held_tx, held) = std_mpsc::channel();
         let (release, release_rx) = std_mpsc::channel::<()>();
@@ -4742,7 +4649,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             Library::open_existing(&holder_lib)
                 .unwrap()
-                .write(|_| {
+                .admit(|| {
                     held_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(())
@@ -4755,6 +4662,7 @@ mod tests {
         let waiting = Library::open_existing(&lib_dir)
             .unwrap()
             .with_lock_wait(Duration::from_secs(3600));
+        let person = waiting.list_people().unwrap().remove(0).id;
         let (mut server, requests) = Server::new(&deps, waiting, data_dir);
         let (admitted_tx, admitted) = std_mpsc::channel();
         let (ended_tx, ended) = std_mpsc::channel();
@@ -4763,42 +4671,70 @@ mod tests {
             ended: Some(Arc::new(move |code| ended_tx.send(code).unwrap())),
             ..Hooks::default()
         };
-        let meeting = id.clone();
         serve_script(&deps, server, requests, move |mut c| async move {
-            c.call(
-                1,
-                "forget_person",
-                json!({ "person": "Ana Example", "confirm": true }),
-            )
-            .await;
-            admitted
-                .recv_timeout(BARRIER)
-                .expect("the forget passed its first cancellation check");
-            c.cancel(1).await;
-            let get = json!({ "meeting_id": meeting.as_str() });
-            c.call(2, "get_meeting", get.clone()).await;
-            c.ok(2).await;
+            let writes = [
+                (
+                    1,
+                    "forget_person",
+                    json!({"person": "Ana Example", "confirm": true}),
+                ),
+                (
+                    2,
+                    "keep_identification",
+                    json!({
+                        "meeting_id": id, "speaker_id": "S1", "person_id": person, "revision": "test"
+                    }),
+                ),
+                (
+                    3,
+                    "keep_sample_outlier",
+                    json!({
+                        "person": person, "sample_id": "vp-test", "revision": "test"
+                    }),
+                ),
+                (
+                    4,
+                    "remove_voice_sample",
+                    json!({
+                        "person": person, "sample_id": "vp-test", "confirm": true
+                    }),
+                ),
+            ];
+            for (request, tool, args) in &writes {
+                c.call(*request, tool, args.clone()).await;
+                admitted
+                    .recv_timeout(BARRIER)
+                    .expect("write passed its first check");
+                c.cancel(*request).await;
+            }
+            let get = json!({ "meeting_id": id });
+            c.call(5, "get_meeting", get.clone()).await;
+            c.ok(5).await;
             release.send(()).unwrap();
-            assert_eq!(
-                ended.recv_timeout(BARRIER).expect("the forget ended"),
-                Some(CANCELLED),
-                "refused under the lock"
-            );
-            c.call(3, "get_meeting", get).await;
-            c.ok(3).await;
+            for _ in &writes {
+                assert_eq!(
+                    ended.recv_timeout(BARRIER).expect("the write ended"),
+                    Some(CANCELLED),
+                    "refused under the lock"
+                );
+            }
+            c.call(6, "get_meeting", get).await;
+            c.ok(6).await;
             assert!(
                 !c.seen
                     .iter()
-                    .any(|m| m["id"] == 1 && m.get("method").is_none()),
+                    .any(|m| writes.iter().any(|(request, _, _)| m["id"] == *request)
+                        && m.get("method").is_none()),
                 "a cancelled request is never answered: {:?}",
                 c.seen
             );
         });
         holder.join().unwrap();
 
+        assert!(!index.exists(), "a cancelled write bootstrapped the index");
         assert!(
             library_files(&lib_dir) == before,
-            "the cancelled forget changed the library"
+            "a cancelled write changed the library"
         );
     }
 
@@ -5274,15 +5210,6 @@ mod tests {
                 "all registered tools must be listed"
             );
             // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
-            // Measured after compaction (preserving additionalProperties: false and ID source hints):
-            // 86,311 B before adding edit_transcript_text, split_transcript_line and their
-            // edit_meeting_session variants; ~89,700 B with those two tools included;
-            // 90,379 B tools/list (91,007 B handshake) after adding get_app_language and set_app_language;
-            // 92,552 B after adding try_setup's asr_only;
-            // 93,412 B tools/list (94,040 B handshake) after adding get_preferred_languages, set_preferred_languages and complete_setup_step(languages);
-            // 94,044 B tools/list (94,672 B handshake) after adding company/role fields and set_provider_model;
-            // 92,686 B tools/list (93,473 B handshake) after get_transcript's format and shorter descriptions.
-            // 94,298 B tools/list (95,085 B handshake) after search_summaries and set_meeting_date;
             // 94,573 B tools/list (95,360 B handshake) after search_summaries' `in`.
             assert!(
                 tools_bytes <= 95_000,
@@ -5550,6 +5477,34 @@ mod tests {
                 assert_eq!(bad["result"]["structuredContent"]["error"]["code"], code);
             }
         });
+    }
+
+    #[test]
+    fn cancel_generation_stops_when_the_job_kind_cannot_be_read() {
+        use broscribe_core::paths::{LOCK_FILE, QUEUE_DIR};
+        use broscribe_core::queue::{JobId, TRANSLATE_KIND};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let queue_lock = lib.root().join(QUEUE_DIR).join(LOCK_FILE);
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, tmp.path().join("data"));
+        serve_script(&deps, server, requests, move |mut c| async move {
+            let missing = JobId::for_key(TRANSLATE_KIND, "missing");
+            c.call(
+                1,
+                "cancel_generation",
+                json!({"job_id": missing, "run": "test"}),
+            )
+            .await;
+            let err = c.answer(1).await;
+            assert_eq!(
+                err["result"]["structuredContent"]["error"]["code"],
+                "not_found"
+            );
+        });
+        // A second read inside cancel_generation would take the queue lock.
+        assert!(!queue_lock.exists());
     }
 
     #[test]
@@ -5897,7 +5852,7 @@ mod tests {
             .await;
             let p0 = c.ok(1).await;
             assert_eq!(p0["utterances"].as_array().unwrap().len(), 1);
-            let orig_speaker = p0["utterances"][0]["speaker"].as_str().unwrap().to_string();
+            assert_eq!(p0["utterances"][0]["speaker"], "Initial Cache Person");
 
             // Page 1 hits the cache and returns the next segment cleanly.
             c.call(
@@ -5928,10 +5883,6 @@ mod tests {
             )
             .await;
             let after_rename = c.ok(3).await;
-            assert_ne!(
-                after_rename["utterances"][0]["speaker"].as_str().unwrap(),
-                orig_speaker
-            );
             assert_eq!(
                 after_rename["utterances"][0]["speaker"],
                 "Renamed Cache Person"
@@ -6167,9 +6118,50 @@ mod tests {
         });
     }
 
+    fn seed_text_vectors(
+        lib: &Library,
+        config: &Config,
+        data_dir: &Path,
+        embedder: &broscribe_models::text_embedding::FakeTextEmbedder,
+    ) -> (vectors::LocalTextModelKey, usize) {
+        use broscribe_core::index::VectorCache;
+        use broscribe_models::text_embedding::TextEmbedder as _;
+
+        let model_id = config.profile.text_embedding.as_str();
+        let model_dir = broscribe_models::ModelStore::new(data_dir)
+            .model_dir(model_id)
+            .unwrap();
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join(broscribe_models::store::VERIFIED_MARKER),
+            b"{}",
+        )
+        .unwrap();
+        let spec = vectors::resolve_local_text_model(config, data_dir).unwrap();
+        let ro = Index::open_readonly(lib.root()).unwrap();
+        let pending = ro.pending_windows(model_id, None).unwrap();
+        let count = pending.len();
+        let doc_vecs = embedder
+            .embed(&pending.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+            .unwrap();
+        let mut cache = VectorCache::open(lib.root()).unwrap();
+        lib.write(|tx| {
+            cache.insert_owned(
+                tx,
+                model_id,
+                pending
+                    .into_iter()
+                    .zip(doc_vecs)
+                    .map(|(p, v)| (p.text_sha256, v))
+                    .collect(),
+            )
+        })
+        .unwrap();
+        (spec.key, count)
+    }
+
     #[test]
     fn read_search_caches_fused_ranking_across_pages() {
-        use broscribe_core::index::VectorCache;
         use broscribe_models::text_embedding::{FakeTextEmbedder, TextEmbedder as _};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -6211,42 +6203,14 @@ mod tests {
         let model_id = "multilingual-e5-small";
         let mut config = Config::default();
         config.profile.text_embedding = model_id.into();
-        let model_dir = broscribe_models::ModelStore::new(&data_dir)
-            .model_dir(model_id)
-            .unwrap();
-        std::fs::create_dir_all(&model_dir).unwrap();
-        std::fs::write(
-            model_dir.join(broscribe_models::store::VERIFIED_MARKER),
-            b"{}",
-        )
-        .unwrap();
-        let spec = vectors::resolve_local_text_model(&config, &data_dir).unwrap();
         let embedder = FakeTextEmbedder::new(model_id, 8);
         let query_vec = embedder.embed_query("budget").unwrap();
-
-        let ro = Index::open_readonly(lib.root()).unwrap();
-        let pending = ro.pending_windows(model_id, None).unwrap();
-        assert_eq!(pending.len(), 3);
-        let doc_vecs = embedder
-            .embed(&pending.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
-            .unwrap();
-        let mut cache = VectorCache::open(lib.root()).unwrap();
-        lib.write(|tx| {
-            cache.insert_owned(
-                tx,
-                model_id,
-                pending
-                    .into_iter()
-                    .zip(doc_vecs)
-                    .map(|(p, v)| (p.text_sha256, v))
-                    .collect(),
-            )
-        })
-        .unwrap();
+        let (key, pending_count) = seed_text_vectors(&lib, &config, &data_dir, &embedder);
+        assert_eq!(pending_count, 3);
 
         let text_models = TextModelCache::default();
         *text_models.slot.lock().unwrap() = Some(CachedTextModel {
-            key: spec.key,
+            key,
             model: Arc::new(vectors::TextModel::Ready(Box::new(embedder))),
             last_used: std::time::Instant::now(),
         });
@@ -6314,7 +6278,6 @@ mod tests {
 
     #[test]
     fn command_jobs_reuse_servers_warm_text_model_cache() {
-        use broscribe_core::index::VectorCache;
         use broscribe_models::text_embedding::{FakeTextEmbedder, TextEmbedder};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6360,41 +6323,13 @@ mod tests {
         })
         .unwrap();
         let config = Config::load(&data_dir).unwrap();
-        let model_dir = broscribe_models::ModelStore::new(&data_dir)
-            .model_dir(model_id)
-            .unwrap();
-        std::fs::create_dir_all(&model_dir).unwrap();
-        std::fs::write(
-            model_dir.join(broscribe_models::store::VERIFIED_MARKER),
-            b"{}",
-        )
-        .unwrap();
-        let spec = vectors::resolve_local_text_model(&config, &data_dir).unwrap();
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let seed_embedder = FakeTextEmbedder::new(model_id, 8);
+        let (key, pending_count) = seed_text_vectors(&lib, &config, &data_dir, &seed_embedder);
+        assert!(pending_count > 0);
 
         let embed_calls = Arc::new(AtomicUsize::new(0));
         let query_calls = Arc::new(AtomicUsize::new(0));
-        let lib = Library::open_existing(&lib_dir).unwrap();
-        let ro = Index::open_readonly(lib.root()).unwrap();
-        let pending = ro.pending_windows(model_id, None).unwrap();
-        assert!(!pending.is_empty());
-        let seed_embedder = FakeTextEmbedder::new(model_id, 8);
-        let doc_vecs = seed_embedder
-            .embed(&pending.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
-            .unwrap();
-        let mut cache = VectorCache::open(lib.root()).unwrap();
-        lib.write(|tx| {
-            cache.insert_owned(
-                tx,
-                model_id,
-                pending
-                    .into_iter()
-                    .zip(doc_vecs)
-                    .map(|(p, v)| (p.text_sha256, v))
-                    .collect(),
-            )
-        })
-        .unwrap();
-
         let cached_model = Arc::new(vectors::TextModel::Ready(Box::new(CountingEmbedder {
             inner: FakeTextEmbedder::new(model_id, 8),
             embed_calls: Arc::clone(&embed_calls),
@@ -6404,7 +6339,7 @@ mod tests {
         let deps = deps(tmp.path());
         let (server, requests) = Server::new(&deps, lib.clone(), data_dir.clone());
         *server.text_models.slot.lock().unwrap() = Some(CachedTextModel {
-            key: spec.key.clone(),
+            key,
             model: Arc::clone(&cached_model),
             last_used: std::time::Instant::now(),
         });
@@ -6788,13 +6723,7 @@ mod tests {
                 }
             }
             while replies.len() < 2 {
-                let line = tokio::time::timeout(BARRIER, c.lines.next_line())
-                    .await
-                    .expect("the server answers in time")
-                    .unwrap()
-                    .expect("the server is still connected");
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                c.seen.push(msg.clone());
+                let msg = c.read_message("the server answers in time").await;
                 if msg.get("method").is_none()
                     && let Some(req_id) = msg["id"].as_i64()
                     && (req_id == 1 || req_id == 2)
@@ -6915,7 +6844,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async move {
-                    let mut c = RawClient::connect(client_io).await;
+                    let mut c = RawClient::connect(client_io, BARRIER).await;
                     c.call(
                         1,
                         "reject_speaker",

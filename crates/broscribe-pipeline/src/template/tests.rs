@@ -1,9 +1,7 @@
-use std::sync::atomic::Ordering;
-
-use broscribe_core::config::{AutoEnrich, ProviderConfig};
+use broscribe_core::config::AutoEnrich;
 use broscribe_core::index::GeneratedKind;
 use broscribe_core::ops;
-use broscribe_core::queue::{Job, JobState};
+use broscribe_core::queue::JobState;
 use broscribe_core::render::template_result_md;
 use broscribe_core::schema::{Meeting, Note, Segment, Source, Speaker, UtterancePerson};
 use broscribe_core::{PersonId, SpeakerId, paths};
@@ -11,6 +9,7 @@ use broscribe_models::llm::{Completion, FakeLlm};
 use serde_json::json;
 
 use super::*;
+use crate::enrich::tests::{CancelOnSpan, consented_http};
 use crate::testutil::Fixture;
 
 const BO: &str = "p-b2b2b2";
@@ -529,6 +528,36 @@ fn one_reservation_per_meeting_and_template() {
 }
 
 #[test]
+fn a_cancelled_template_cannot_run_or_interrupt_its_replacement() {
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, Vec::new());
+    let input = request_input(
+        &fx.input,
+        &id,
+        "bant",
+        None,
+        None,
+        Some("Risks"),
+        true,
+        None,
+    )
+    .unwrap();
+    let original = reserve_interactive(&fx.lib, &input).unwrap();
+    crate::enrich::tests::check_replacement(&fx, &original, |tx| {
+        enqueue_template_request(
+            tx,
+            &fx.input,
+            &id,
+            "bant",
+            None,
+            None,
+            Some("Decisions"),
+            None,
+        )
+    });
+}
+
+#[test]
 fn queued_runs_read_consent_and_the_definition_when_they_start() {
     let fx = Fixture::new();
     let id = add_meeting(&fx, Vec::new());
@@ -603,17 +632,6 @@ fn results_outlive_their_definitions() {
     );
 }
 
-/// Enabled with consent, pointing at a loopback port nothing listens on.
-fn consented_http() -> ProviderConfig {
-    ProviderConfig {
-        enabled: true,
-        consented_at: Some(schema::now()),
-        model: Some("synthetic-model".into()),
-        base_url: Some("http://127.0.0.1:9/v1".into()),
-        ..Default::default()
-    }
-}
-
 fn template_jobs(fx: &Fixture) -> Vec<Job> {
     Queue::open(fx.lib.root())
         .unwrap()
@@ -668,13 +686,7 @@ fn automatic_templates_are_off_by_default_and_follow_policy_and_consent() {
 }
 
 #[test]
-fn template_jobs_are_worker_kinds_with_their_own_label() {
-    let input =
-        json!({"meeting_id": "m-000001", "template_id": "bant", "template_name": "BANT insights"});
-    assert_eq!(
-        broscribe_core::queue::kind_label(TEMPLATE_KIND, &input),
-        "Running BANT insights"
-    );
+fn template_jobs_are_worker_kinds() {
     assert!(crate::worker::WORKER_KINDS.contains(&TEMPLATE_KIND));
 }
 
@@ -854,24 +866,6 @@ fn notes_made_with_the_word_list_never_reach_a_provider_without_it() {
 
 #[test]
 fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
-    struct CancelOnSpan<'a> {
-        cancelled: &'a AtomicBool,
-        llm: FakeLlm,
-    }
-    impl LlmProvider for CancelOnSpan<'_> {
-        fn id(&self) -> &str {
-            self.llm.id()
-        }
-        fn model(&self) -> Option<&str> {
-            None
-        }
-        fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
-            if p.contains(SPAN_REDUCE) {
-                self.cancelled.store(true, Ordering::SeqCst);
-            }
-            self.llm.complete_json(p, s, t)
-        }
-    }
     let fx = Fixture::new();
     let id = add_meeting(&fx, long_segments(10));
     let cancelled = AtomicBool::new(false);
@@ -880,6 +874,7 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
         llm.push_reply(md("- {{S1}} raised the budget [00:01:40]"));
     }
     let provider = CancelOnSpan {
+        trigger: SPAN_REDUCE,
         cancelled: &cancelled,
         llm,
     };

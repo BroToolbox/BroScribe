@@ -700,6 +700,19 @@ impl ReaderHost {
             events: Vec::new(),
             health: run.health.clone(),
         };
+        let sent_batch = |run: &mut Running, state, complete| {
+            run.last_sent_start_s = Some(job.elapsed_s);
+            run.last_sent_completed_s = Some(monotonic_completed_s);
+            run.last_sent_wall_ms = Some(completed_wall_ms);
+            run.last_sent_call = Some((state, complete));
+            run.last_sent_health = Some(run.health.clone());
+            base(run, state, complete)
+        };
+        if tree.is_err() {
+            run.health.scoped_documents = 0;
+            run.health.skipped_documents = 0;
+            run.health.visual_fallback_active = false;
+        }
         let tree = match tree {
             Ok(tree) => tree,
             Err(error) if is_ax_transient(&error) => {
@@ -711,12 +724,7 @@ impl ReaderHost {
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;
                 let closed = run.engine.close_intervals();
-                run.last_sent_start_s = Some(job.elapsed_s);
-                run.last_sent_completed_s = Some(monotonic_completed_s);
-                run.last_sent_wall_ms = Some(completed_wall_ms);
-                run.last_sent_call = Some((CallState::Unknown, false));
-                run.last_sent_health = Some(run.health.clone());
-                let mut batch = base(run, CallState::Unknown, false);
+                let mut batch = sent_batch(run, CallState::Unknown, false);
                 batch.events = closed;
                 return Polled::Batch(batch);
             }
@@ -813,12 +821,7 @@ impl ReaderHost {
         if !heartbeat_due && events.is_empty() && !call_changed && !health_changed {
             return Polled::Unchanged;
         }
-        run.last_sent_start_s = Some(job.elapsed_s);
-        run.last_sent_completed_s = Some(monotonic_completed_s);
-        run.last_sent_wall_ms = Some(completed_wall_ms);
-        run.last_sent_call = Some((state, complete));
-        run.last_sent_health = Some(run.health.clone());
-        let mut batch = base(run, state, complete);
+        let mut batch = sent_batch(run, state, complete);
         batch.events = events;
         Polled::Batch(batch)
     }

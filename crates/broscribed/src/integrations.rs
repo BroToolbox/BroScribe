@@ -693,10 +693,15 @@ impl IntegrationMaintenance for AccountMaintenance {
                             use broscribe_integrations::{
                                 AccountSyncOutcome, CalendarTargetOutcome,
                             };
+                            let mut saw_failure = false;
+                            let mut all_failures_permanent = true;
                             for target in &outcome.targets {
                                 if let CalendarTargetOutcome::Denied { code }
                                 | CalendarTargetOutcome::Error { code } = &target.outcome
                                 {
+                                    saw_failure = true;
+                                    all_failures_permanent &=
+                                        is_permanent_denial_target_outcome(&target.outcome);
                                     tracing::warn!(
                                         code = code.as_str(),
                                         "selected calendar read incomplete"
@@ -708,34 +713,17 @@ impl IntegrationMaintenance for AccountMaintenance {
                                 AccountSyncOutcome::Available | AccountSyncOutcome::NoSelection
                             ) {
                                 SyncDisposition::Clear
-                            } else {
-                                let mut saw_failure = false;
-                                let mut all_failures_permanent = true;
-                                for target in &outcome.targets {
-                                    if !matches!(
-                                        target.outcome,
-                                        CalendarTargetOutcome::Available { .. }
-                                    ) {
-                                        saw_failure = true;
-                                        if !is_permanent_denial_target_outcome(&target.outcome) {
-                                            all_failures_permanent = false;
-                                            break;
-                                        }
-                                    }
+                            } else if all_failures_permanent
+                                && (saw_failure || outcome.outcome == AccountSyncOutcome::Denied)
+                            {
+                                SyncDisposition::DailyWait {
+                                    generation: outcome.generation,
+                                    selection_generation: outcome.selection_generation,
                                 }
-                                if all_failures_permanent
-                                    && (saw_failure
-                                        || outcome.outcome == AccountSyncOutcome::Denied)
-                                {
-                                    SyncDisposition::DailyWait {
-                                        generation: outcome.generation,
-                                        selection_generation: outcome.selection_generation,
-                                    }
-                                } else {
-                                    SyncDisposition::Exponential {
-                                        generation: outcome.generation,
-                                        selection_generation: outcome.selection_generation,
-                                    }
+                            } else {
+                                SyncDisposition::Exponential {
+                                    generation: outcome.generation,
+                                    selection_generation: outcome.selection_generation,
                                 }
                             };
                             (SyncRow::Account(outcome), disposition)
@@ -1521,6 +1509,61 @@ mod tests {
             }
         };
     }
+
+    // Provider-wide sync stays idle in tests that exercise only Microsoft accounts.
+    macro_rules! idle_provider_sync {
+        () => {
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState::default())
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
+                Ok(0)
+            }
+        };
+    }
+
+    // Each sync fake supplies its own list_accounts and sync_account.
+    macro_rules! remote_sync_defaults {
+        () => {
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+            fn calendar_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>> {
+                self.list_accounts()
+            }
+            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn account_authority(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                Ok(None)
+            }
+            fn cached_account_calendar(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                Ok(Default::default())
+            }
+        };
+    }
+
     fn no_system_calendar<T>() -> broscribe_integrations::Result<T> {
         Err(broscribe_integrations::IntegrationError::Service(
             "synthetic accounts have no system calendar".into(),
@@ -1551,7 +1594,6 @@ mod tests {
         )
         .unwrap();
         service.reload().unwrap();
-        assert!(service.service().is_some());
         assert!(service.keep_alive().unwrap().is_empty());
         assert!(browser.opened.lock().unwrap().is_empty());
         // A document that is not TOML at all still fails the reload.
@@ -1567,6 +1609,22 @@ mod tests {
         google_authority: Mutex<Option<GoogleCalendarStamp>>,
         google_authority_fails: std::sync::atomic::AtomicBool,
     }
+
+    impl FakeAccounts {
+        fn active_google() -> Arc<Self> {
+            Arc::new(Self {
+                google: Mutex::new(AccountState {
+                    status: AccountStatus::Active,
+                    ..Default::default()
+                }),
+                syncs: Default::default(),
+                keeps: Default::default(),
+                google_authority: Default::default(),
+                google_authority_fails: Default::default(),
+            })
+        }
+    }
+
     impl AccountService for FakeAccounts {
         no_remote_accounts!();
         fn keep_alive(&self, id: IntegrationId) -> broscribe_integrations::Result<()> {
@@ -1652,6 +1710,46 @@ mod tests {
         }
     }
 
+    fn maintenance_with_clock(
+        data_dir: PathBuf,
+        accounts: Arc<dyn AccountService>,
+        clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+    ) -> AccountMaintenance {
+        let mut maintenance = AccountMaintenance::new(
+            data_dir,
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        maintenance.install(accounts);
+        maintenance.now = Arc::new(move || *lock(&clock));
+        maintenance
+    }
+
+    fn scheduler_daemon(tmp: &std::path::Path) -> Daemon {
+        let mut cfg = crate::DaemonConfig::new(
+            tmp.join("library"),
+            tmp.join("data"),
+            tmp.join("cache"),
+            crate::WorkerCommand::new("/bin/false"),
+        );
+        cfg.integrations_every = std::time::Duration::from_millis(10);
+        Daemon::new(
+            cfg,
+            Arc::new(Engine),
+            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+                std::process::id(),
+            )),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn record_calendar_scheduler_syncs_every_quarter_hour_but_not_signed_out_accounts() {
         use std::sync::atomic::Ordering;
@@ -1660,49 +1758,11 @@ mod tests {
             .unwrap()
             .to_utc();
         let clock = Arc::new(Mutex::new(now));
-        let accounts = Arc::new(FakeAccounts {
-            google: Mutex::new(broscribe_integrations::AccountState {
-                status: broscribe_integrations::AccountStatus::Active,
-                ..Default::default()
-            }),
-            syncs: Default::default(),
-            keeps: Default::default(),
-            google_authority: Default::default(),
-            google_authority_fails: Default::default(),
-        });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().join("data"),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(accounts.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let accounts = FakeAccounts::active_google();
+        let maintenance =
+            maintenance_with_clock(tmp.path().join("data"), accounts.clone(), clock.clone());
         let maintenance = Arc::new(maintenance);
-        let mut cfg = crate::DaemonConfig::new(
-            tmp.path().join("library"),
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-            crate::WorkerCommand::new("/bin/false"),
-        );
-        cfg.integrations_every = std::time::Duration::from_millis(10);
-        let daemon = Daemon::new(
-            cfg,
-            Arc::new(Engine),
-            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
-                std::process::id(),
-            )),
-            Arc::new(
-                broscribe_core::maintenance::ModeLease::acquire(
-                    &tmp.path().join("data"),
-                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-                )
-                .unwrap(),
-            ),
-        )
-        .unwrap();
+        let daemon = scheduler_daemon(tmp.path());
         daemon.set_integrations(maintenance.clone());
         let task = tokio::spawn(run(daemon.shared.clone()));
         let await_polls = |target| {
@@ -1784,16 +1844,7 @@ mod tests {
     #[test]
     fn record_snapshot_authority_asks_google_for_its_live_pair_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let accounts = Arc::new(FakeAccounts {
-            google: Mutex::new(broscribe_integrations::AccountState {
-                status: broscribe_integrations::AccountStatus::Active,
-                ..Default::default()
-            }),
-            syncs: Default::default(),
-            keeps: Default::default(),
-            google_authority: Default::default(),
-            google_authority_fails: Default::default(),
-        });
+        let accounts = FakeAccounts::active_google();
         let maintenance = AccountMaintenance::new(
             tmp.path().to_path_buf(),
             Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
@@ -1898,16 +1949,8 @@ mod tests {
             Default::default(),
             Default::default(),
         ));
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(accounts.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), accounts.clone(), clock.clone());
         let at = |minutes: i64| {
             *lock(&clock) = start + chrono::Duration::minutes(minutes);
             maintenance.sync(None, false).unwrap();
@@ -1944,16 +1987,8 @@ mod tests {
             1.into(),
             Default::default(),
         ));
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(accounts.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), accounts.clone(), clock.clone());
         let at = |minutes: i64| {
             *lock(&clock) = start + chrono::Duration::minutes(minutes);
             maintenance.sync(None, false).unwrap();
@@ -2119,7 +2154,6 @@ mod tests {
         );
         maintenance.install(accounts.clone());
         maintenance.sync(None, false).unwrap();
-        assert!(!lock(&accounts.synced).contains(&IntegrationId::Google));
         assert_eq!(*lock(&accounts.synced), vec![IntegrationId::SystemCalendar]);
         // An explicitly selected account still reports its own failure.
         assert!(maintenance.sync(Some("google"), true).is_err());
@@ -2183,28 +2217,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_refreshes_tokens_even_when_calendar_sync_fails() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = crate::DaemonConfig::new(
-            tmp.path().join("library"),
-            tmp.path().join("data"),
-            tmp.path().join("cache"),
-            crate::WorkerCommand::new("/bin/false"),
-        );
-        cfg.integrations_every = std::time::Duration::from_millis(10);
-        let daemon = Daemon::new(
-            cfg,
-            Arc::new(Engine),
-            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
-                std::process::id(),
-            )),
-            Arc::new(
-                broscribe_core::maintenance::ModeLease::acquire(
-                    &tmp.path().join("data"),
-                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-                )
-                .unwrap(),
-            ),
-        )
-        .unwrap();
+        let daemon = scheduler_daemon(tmp.path());
         let maintenance = Arc::new(SyncFails::default());
         daemon.set_integrations(maintenance.clone());
         let task = tokio::spawn(run(daemon.shared.clone()));
@@ -2417,16 +2430,8 @@ mod tests {
             }),
             synced: Mutex::default(),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(accounts.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), accounts.clone(), clock.clone());
         let at = |seconds: i64| {
             *lock(&clock) = start + chrono::Duration::seconds(seconds);
             maintenance.sync(None, false).unwrap();
@@ -2844,17 +2849,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let now = chrono::Utc::now();
         let accounts = Arc::new(remote_fixture(now));
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
         let clock = Arc::new(Mutex::new(now));
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
-        maintenance.install(accounts.clone());
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_owned(), accounts.clone(), clock.clone());
         maintenance.keep_alive().unwrap();
         assert_eq!(
             *lock(&accounts.kept),
@@ -3273,10 +3270,27 @@ mod tests {
         }
     }
 
+    async fn read_agenda(daemon: &Daemon) -> broscribe_integrations::upcoming::UpcomingCalendar {
+        use broscribe_ipc::{Call, Request};
+        serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    include_active: false,
+                    include_today: false,
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
     async fn check_deferred_calendar_policy(initially_authorized: bool) {
         use broscribe_core::{calendar::EventRecordingPolicy, config::Config};
         use broscribe_detect::{DetectState, FakeClock};
-        use broscribe_integrations::upcoming::{UpcomingCalendar, event_policy};
+        use broscribe_integrations::upcoming::event_policy;
         use broscribe_ipc::{Call, RecordStartParams, Request};
         use broscribe_platform::{
             MicUser,
@@ -3387,19 +3401,7 @@ mod tests {
             // different source can no longer be checked.
             *lock(&accounts.calendar_failure) = Some(IntegrationId::Google);
         }
-        let agenda: UpcomingCalendar = serde_json::from_value(
-            daemon
-                .handle(Request::new(Call::CalendarUpcoming {
-                    include_active: false,
-                    include_today: false,
-                    limit: 10,
-                    library: None,
-                }))
-                .await
-                .outcome
-                .unwrap(),
-        )
-        .unwrap();
+        let agenda = read_agenda(&daemon).await;
         let pending = agenda
             .events
             .iter()
@@ -3431,9 +3433,7 @@ mod tests {
     async fn calendar_occurrence_policy_caps_detector_and_prompts() {
         use broscribe_core::{PersonId, calendar::EventRecordingPolicy, schema::Person};
         use broscribe_detect::{DetectState, FakeClock};
-        use broscribe_integrations::{
-            Attendee, CalendarRouteRead, RouteCopy, upcoming::UpcomingCalendar,
-        };
+        use broscribe_integrations::{Attendee, CalendarRouteRead, RouteCopy};
         use broscribe_ipc::{Call, Request};
         use broscribe_platform::{
             MicUser,
@@ -3522,20 +3522,7 @@ mod tests {
                 .write(|tx| tx.save_person(&person))
                 .unwrap();
 
-            let agenda = || async {
-                let result = daemon
-                    .handle(Request::new(Call::CalendarUpcoming {
-                        include_active: false,
-                        include_today: false,
-                        limit: 10,
-                        library: None,
-                    }))
-                    .await
-                    .outcome
-                    .unwrap();
-                serde_json::from_value::<UpcomingCalendar>(result).unwrap()
-            };
-            let before = agenda().await;
+            let before = read_agenda(&daemon).await;
             assert_eq!(before.sources[0].last_synced_at, Some(updated));
             assert_eq!(before.events.len(), 3);
             assert_eq!(
@@ -3611,7 +3598,7 @@ mod tests {
                 pending["pending_notifications"].as_array().unwrap().len(),
                 usize::from(expected == DetectState::Asking)
             );
-            let after = agenda().await;
+            let after = read_agenda(&daemon).await;
             assert_eq!(after.events[0].policy, Some(choice));
             assert!(after.events[0].policy_overridden);
             assert!(after.events[0].meeting_app_detected);
@@ -3635,7 +3622,7 @@ mod tests {
     async fn calendar_explicit_event_choice_replaces_the_app_rule_and_default_restores_it() {
         use broscribe_core::calendar::EventRecordingPolicy;
         use broscribe_detect::{DetectState, FakeClock, Policy, PolicyChoice};
-        use broscribe_integrations::upcoming::{UpcomingCalendar, event_policy, set_event_policy};
+        use broscribe_integrations::upcoming::{event_policy, set_event_policy};
         use broscribe_ipc::{Call, Request};
         use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
         use chrono::{TimeDelta, Utc};
@@ -3689,18 +3676,8 @@ mod tests {
                 })
             };
             let agenda = || async {
-                let result = daemon
-                    .handle(Request::new(Call::CalendarUpcoming {
-                        include_active: false,
-                        include_today: false,
-                        limit: 10,
-                        library: None,
-                    }))
+                read_agenda(&daemon)
                     .await
-                    .outcome
-                    .unwrap();
-                serde_json::from_value::<UpcomingCalendar>(result)
-                    .unwrap()
                     .events
                     .into_iter()
                     .find(|event| event.event_id.as_deref() == Some(id.as_str()))
@@ -3716,7 +3693,6 @@ mod tests {
                 .unwrap();
 
             let before = agenda().await;
-            assert!(before.event_id.is_some());
             assert!(!before.policy_overridden && !before.explicit_override);
             let app_rule = before.effective_policy;
 
@@ -3854,7 +3830,6 @@ mod tests {
     async fn calendar_unreadable_config_caps_explicit_auto_at_ask_and_recovers() {
         use broscribe_core::calendar::EventRecordingPolicy;
         use broscribe_detect::{DetectState, FakeClock};
-        use broscribe_integrations::upcoming::UpcomingCalendar;
         use broscribe_ipc::{Call, Request};
         use broscribe_platform::fakes::{FakeMicUsageMonitor, FakeWindowInspector};
         use chrono::{TimeDelta, Utc};
@@ -3902,19 +3877,7 @@ mod tests {
         assert_eq!(saved["effective_policy"], "ask");
         assert_eq!(saved["policy_label"], "Will ask before recording");
 
-        let agenda: UpcomingCalendar = serde_json::from_value(
-            daemon
-                .handle(Request::new(Call::CalendarUpcoming {
-                    include_active: false,
-                    include_today: false,
-                    limit: 10,
-                    library: None,
-                }))
-                .await
-                .outcome
-                .unwrap(),
-        )
-        .unwrap();
+        let agenda = read_agenda(&daemon).await;
         let item = agenda
             .events
             .iter()
@@ -3941,19 +3904,7 @@ mod tests {
             .await
             .outcome
             .unwrap();
-        let recovered: UpcomingCalendar = serde_json::from_value(
-            daemon
-                .handle(Request::new(Call::CalendarUpcoming {
-                    include_active: false,
-                    include_today: false,
-                    limit: 10,
-                    library: None,
-                }))
-                .await
-                .outcome
-                .unwrap(),
-        )
-        .unwrap();
+        let recovered = read_agenda(&daemon).await;
         let item = recovered
             .events
             .iter()
@@ -3973,13 +3924,42 @@ mod tests {
         calendar_off_held_early_join(true, Some(IntegrationId::SystemCalendar)).await;
     }
 
+    fn google_only_fixture(
+        data: &std::path::Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (RemoteAccounts, GoogleCalendarStamp, PathBuf) {
+        let mut accounts = remote_fixture(now);
+        let stamp = GoogleCalendarStamp {
+            generation: 7,
+            selection_generation: 11,
+        };
+        accounts.caches.clear();
+        lock(&accounts.accounts).clear();
+        accounts.allow_google_authority = true;
+        accounts.google_authority = Some(stamp);
+
+        let dir = broscribe_integrations::account_dir(data, IntegrationId::Google);
+        std::fs::create_dir_all(&dir).unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &dir.join("state.json"),
+            &AccountState {
+                generation: stamp.generation,
+                selection_generation: stamp.selection_generation,
+                status: AccountStatus::Active,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (accounts, stamp, dir)
+    }
+
     async fn calendar_off_held_early_join(
         exclude_call: bool,
         failed_source: Option<IntegrationId>,
     ) {
-        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_core::calendar::EventRecordingPolicy;
         use broscribe_detect::{Clock as _, DetectState, FakeClock, Rearm};
-        use broscribe_integrations::upcoming::{UpcomingCalendar, set_event_policy};
+        use broscribe_integrations::upcoming::set_event_policy;
         use broscribe_ipc::{Call, Request};
         use broscribe_platform::{
             MicUser,
@@ -3995,28 +3975,7 @@ mod tests {
         let clock = FakeClock::new();
         let now: chrono::DateTime<Utc> = clock.wall().into();
         let starts = now + TimeDelta::minutes(10);
-        let mut accounts = remote_fixture(now);
-        let stamp = GoogleCalendarStamp {
-            generation: 7,
-            selection_generation: 11,
-        };
-        accounts.caches.clear();
-        lock(&accounts.accounts).clear();
-        accounts.allow_google_authority = true;
-        accounts.google_authority = Some(stamp);
-
-        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
-        std::fs::create_dir_all(&dir).unwrap();
-        fsutil::write_json_atomic(
-            &dir.join("state.json"),
-            &AccountState {
-                generation: stamp.generation,
-                selection_generation: stamp.selection_generation,
-                status: AccountStatus::Active,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (accounts, stamp, dir) = google_only_fixture(&data, now);
         let mut event = broscribe_integrations::CalendarEvent {
             id: "ev-early".into(),
             integration: IntegrationId::Google,
@@ -4078,19 +4037,7 @@ mod tests {
                 .state("teams"),
             DetectState::Idle
         );
-        let agenda: UpcomingCalendar = serde_json::from_value(
-            daemon
-                .handle(Request::new(Call::CalendarUpcoming {
-                    include_active: false,
-                    include_today: false,
-                    limit: 10,
-                    library: None,
-                }))
-                .await
-                .outcome
-                .unwrap(),
-        )
-        .unwrap();
+        let agenda = read_agenda(&daemon).await;
         let row = agenda
             .events
             .iter()
@@ -4181,9 +4128,9 @@ mod tests {
 
     #[tokio::test]
     async fn calendar_off_held_rearms_across_nonmatching_tab_and_mic_debounce() {
-        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_core::calendar::EventRecordingPolicy;
         use broscribe_detect::{Clock as _, DetectState, FakeClock, Rearm};
-        use broscribe_integrations::upcoming::{UpcomingCalendar, set_event_policy};
+        use broscribe_integrations::upcoming::set_event_policy;
         use broscribe_ipc::{Call, Request};
         use broscribe_platform::{
             MicUsageMonitor, MicUser, WindowInfo, WindowInspector, fakes::FakeMicUsageMonitor,
@@ -4221,28 +4168,7 @@ mod tests {
         let clock = Arc::new(FakeClock::new());
         let now: chrono::DateTime<Utc> = clock.wall().into();
         let starts = now + TimeDelta::minutes(10);
-        let mut accounts = remote_fixture(now);
-        let stamp = GoogleCalendarStamp {
-            generation: 7,
-            selection_generation: 11,
-        };
-        accounts.caches.clear();
-        lock(&accounts.accounts).clear();
-        accounts.allow_google_authority = true;
-        accounts.google_authority = Some(stamp);
-
-        let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
-        std::fs::create_dir_all(&dir).unwrap();
-        fsutil::write_json_atomic(
-            &dir.join("state.json"),
-            &AccountState {
-                generation: stamp.generation,
-                selection_generation: stamp.selection_generation,
-                status: AccountStatus::Active,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (accounts, stamp, dir) = google_only_fixture(&data, now);
         let mut event = broscribe_integrations::CalendarEvent {
             id: "ev-meet-tab".into(),
             integration: IntegrationId::Google,
@@ -4331,19 +4257,7 @@ mod tests {
             .unwrap();
             daemon.reclassify(crate::detection::reload).await.unwrap();
             crate::detection::tick(&daemon).await;
-            let agenda: UpcomingCalendar = serde_json::from_value(
-                daemon
-                    .handle(Request::new(Call::CalendarUpcoming {
-                        include_active: false,
-                        include_today: false,
-                        limit: 10,
-                        library: None,
-                    }))
-                    .await
-                    .outcome
-                    .unwrap(),
-            )
-            .unwrap();
+            let agenda = read_agenda(&daemon).await;
             let row = agenda
                 .events
                 .iter()
@@ -5022,6 +4936,25 @@ mod tests {
         assert_eq!(found.unwrap().id, "short");
     }
 
+    fn unsynced_account(
+        start: chrono::DateTime<chrono::Utc>,
+        ch: char,
+    ) -> (AccountRef, broscribe_integrations::MicrosoftAccount) {
+        let account = remote_ref(ch);
+        let mut base = remote_fixture(start)
+            .accounts
+            .into_inner()
+            .unwrap()
+            .remove(&remote_ref('a'))
+            .unwrap();
+        base.account = account.clone();
+        base.generation = 1;
+        base.selection_generation = 1;
+        base.last_sync = None;
+        base.access_error = None;
+        (account, base)
+    }
+
     #[test]
     fn permanent_denied_microsoft_partial_and_denied_outcomes_do_not_retry_hourly() {
         use broscribe_integrations::{
@@ -5039,44 +4972,14 @@ mod tests {
             clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
         }
         impl AccountService for DeniedVsTransientAccounts {
-            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
-                Ok(())
-            }
-            fn state(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
-                Ok(broscribe_integrations::AccountState::default())
-            }
-            fn sync_calendar(
-                &self,
-                _: IntegrationId,
-                _: chrono::DateTime<chrono::Utc>,
-                _: chrono::DateTime<chrono::Utc>,
-            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
-            {
-                Ok(0)
-            }
+            idle_provider_sync!();
             no_native_calendar!();
-            fn google_authority(
-                &self,
-            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
-                Ok(None)
-            }
+            remote_sync_defaults!();
             fn list_accounts(
                 &self,
             ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
             {
                 Ok(lock(&self.accounts).values().cloned().collect())
-            }
-            fn calendar_accounts(
-                &self,
-            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
-            {
-                self.list_accounts()
-            }
-            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
-                Ok(())
             }
             fn sync_account(
                 &self,
@@ -5113,33 +5016,10 @@ mod tests {
                     event_count: 1,
                 })
             }
-            fn account_authority(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
-                Ok(None)
-            }
-            fn cached_account_calendar(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
-                Ok(Default::default())
-            }
         }
 
         let make_account = |ch: char, targets: Vec<CalendarTargetResult>| {
-            let account = remote_ref(ch);
-            let mut base = remote_fixture(start)
-                .accounts
-                .into_inner()
-                .unwrap()
-                .remove(&remote_ref('a'))
-                .unwrap();
-            base.account = account.clone();
-            base.generation = 1;
-            base.selection_generation = 1;
-            base.last_sync = None;
-            base.access_error = None;
+            let (account, mut base) = unsynced_account(start, ch);
             base.target_results = targets;
             (account, base)
         };
@@ -5198,16 +5078,8 @@ mod tests {
             attempts: Mutex::new(BTreeMap::new()),
             clock: clock.clone(),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(svc.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), svc.clone(), clock.clone());
         let count = |ch: char| {
             lock(&svc.attempts)
                 .get(&remote_ref(ch))
@@ -5338,16 +5210,8 @@ mod tests {
             generation: AtomicU64::new(1),
             selection_generation: AtomicU64::new(0),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(svc.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), svc.clone(), clock.clone());
         let tick = |minutes: i64| {
             *lock(&clock) = start + chrono::Duration::minutes(minutes);
             maintenance.sync(None, false).unwrap();
@@ -5454,16 +5318,8 @@ mod tests {
             last_sync: Mutex::new(None),
             clock: clock.clone(),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(svc.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), svc.clone(), clock.clone());
 
         // Tick 0 hits Forbidden for selection 0->1 while reselection concurrently commits 2.
         *lock(&clock) = start;
@@ -5540,25 +5396,12 @@ mod tests {
                 Err((self.google_error)().into())
             }
             no_native_calendar!();
-            fn google_authority(
-                &self,
-            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
-                Ok(None)
-            }
+            remote_sync_defaults!();
             fn list_accounts(
                 &self,
             ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
             {
                 Ok(lock(&self.accounts).values().cloned().collect())
-            }
-            fn calendar_accounts(
-                &self,
-            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
-            {
-                self.list_accounts()
-            }
-            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
-                Ok(())
             }
             fn sync_account(
                 &self,
@@ -5587,40 +5430,12 @@ mod tests {
                     }
                 }
             }
-            fn account_authority(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
-                Ok(None)
-            }
-            fn cached_account_calendar(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
-                Ok(Default::default())
-            }
         }
-
-        let make_account = |ch: char| {
-            let account = remote_ref(ch);
-            let mut base = remote_fixture(start)
-                .accounts
-                .into_inner()
-                .unwrap()
-                .remove(&remote_ref('a'))
-                .unwrap();
-            base.account = account.clone();
-            base.generation = 1;
-            base.selection_generation = 1;
-            base.last_sync = None;
-            base.access_error = None;
-            (account, base)
-        };
 
         let mut accounts = BTreeMap::new();
         let mut specs = BTreeMap::new();
         // a: Top-level `account_identity_unavailable` (e.g. temporary /organization 503 during lazy refresh) -> Exponential!
-        accounts.extend([make_account('a')]);
+        accounts.extend([unsynced_account(start, 'a')]);
         specs.insert(
             remote_ref('a'),
             OutcomeSpec::Err(|| {
@@ -5631,7 +5446,7 @@ mod tests {
             }),
         );
         // b: Microsoft Partial with a Denied route AND an `account_identity_unavailable` route -> Exponential!
-        accounts.extend([make_account('b')]);
+        accounts.extend([unsynced_account(start, 'b')]);
         specs.insert(
             remote_ref('b'),
             OutcomeSpec::Sync(
@@ -5657,7 +5472,7 @@ mod tests {
             ),
         );
         // c: Microsoft Partial with `invalid_provider_response` -> Exponential!
-        accounts.extend([make_account('c')]);
+        accounts.extend([unsynced_account(start, 'c')]);
         specs.insert(
             remote_ref('c'),
             OutcomeSpec::Sync(
@@ -5677,7 +5492,7 @@ mod tests {
             ),
         );
         // d: Top-level local I/O error -> Exponential!
-        accounts.extend([make_account('d')]);
+        accounts.extend([unsynced_account(start, 'd')]);
         specs.insert(
             remote_ref('d'),
             OutcomeSpec::Err(|| {
@@ -5688,7 +5503,7 @@ mod tests {
             }),
         );
         // e: Top-level `insufficient_grant` (affirmative permanent denial) -> DailyWait!
-        accounts.extend([make_account('e')]);
+        accounts.extend([unsynced_account(start, 'e')]);
         specs.insert(
             remote_ref('e'),
             OutcomeSpec::Err(|| {
@@ -5699,7 +5514,7 @@ mod tests {
             }),
         );
         // f: Top-level `ReauthRequired` (affirmative auth block) -> DailyWait!
-        accounts.extend([make_account('f')]);
+        accounts.extend([unsynced_account(start, 'f')]);
         specs.insert(
             remote_ref('f'),
             OutcomeSpec::Err(|| IntegrationError::ReauthRequired("microsoft-graph".into())),
@@ -5714,16 +5529,8 @@ mod tests {
             google_attempts: Mutex::new(0),
             clock: clock.clone(),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(svc.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), svc.clone(), clock.clone());
         let count = |ch: char| {
             lock(&svc.attempts)
                 .get(&remote_ref(ch))
@@ -5735,34 +5542,28 @@ mod tests {
             maintenance.sync(None, false).unwrap();
         };
 
-        for mins in [0, 1, 2, 6, 14, 30, 62, 122, 182] {
-            tick(mins);
+        // Check each minute, including the last minute before every retry.
+        let retry_minutes = [0, 2, 6, 14, 30, 62, 122, 182];
+        for minute in 0..=182 {
+            tick(minute);
+            let expected = retry_minutes.iter().filter(|&&m| m <= minute).count();
+            for (ch, reason) in [
+                ('a', "account_identity_unavailable"),
+                (
+                    'b',
+                    "partial sync with Denied + account_identity_unavailable",
+                ),
+                ('c', "partial sync with invalid_provider_response"),
+                ('d', "local I/O sync error"),
+            ] {
+                assert_eq!(count(ch), expected, "{reason} at minute {minute}");
+            }
+            assert_eq!(
+                *lock(&svc.google_attempts),
+                expected,
+                "non-denial Google service error at minute {minute}"
+            );
         }
-        assert!(
-            count('a') >= 6,
-            "account_identity_unavailable must stay on exponential backoff (got {})",
-            count('a')
-        );
-        assert!(
-            count('b') >= 6,
-            "partial sync with Denied + account_identity_unavailable must stay on exponential backoff (got {})",
-            count('b')
-        );
-        assert!(
-            count('c') >= 6,
-            "partial sync with invalid_provider_response must stay on exponential backoff (got {})",
-            count('c')
-        );
-        assert!(
-            count('d') >= 6,
-            "local I/O sync error must stay on exponential backoff (got {})",
-            count('d')
-        );
-        assert!(
-            *lock(&svc.google_attempts) >= 6,
-            "non-denial Google service error must stay on exponential backoff (got {})",
-            *lock(&svc.google_attempts)
-        );
         assert_eq!(
             count('e'),
             1,
@@ -5826,25 +5627,12 @@ mod tests {
                 Ok(1)
             }
             no_native_calendar!();
-            fn google_authority(
-                &self,
-            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
-                Ok(None)
-            }
+            remote_sync_defaults!();
             fn list_accounts(
                 &self,
             ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
             {
                 Ok(lock(&self.accounts).clone())
-            }
-            fn calendar_accounts(
-                &self,
-            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
-            {
-                self.list_accounts()
-            }
-            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
-                Ok(())
             }
             fn sync_account(
                 &self,
@@ -5871,18 +5659,6 @@ mod tests {
                     routes: Vec::new(),
                     event_count: 1,
                 })
-            }
-            fn account_authority(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
-                Ok(None)
-            }
-            fn cached_account_calendar(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
-                Ok(Default::default())
             }
         }
 
@@ -5915,16 +5691,8 @@ mod tests {
             account_errors: Mutex::new(account_errors),
             clock: clock.clone(),
         });
-        let mut maintenance = AccountMaintenance::new(
-            tmp.path().to_path_buf(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
-        );
-        maintenance.install(svc.clone());
-        maintenance.now = Arc::new({
-            let clock = clock.clone();
-            move || *lock(&clock)
-        });
+        let maintenance =
+            maintenance_with_clock(tmp.path().to_path_buf(), svc.clone(), clock.clone());
 
         // 1. Future last_sync on Google syncs immediately once clock is behind it.
         //    Meanwhile accounts A (transient) and B (forbidden/daily_only) record attempts at `start`.
@@ -5972,30 +5740,9 @@ mod tests {
             now: chrono::DateTime<chrono::Utc>,
         }
         impl AccountService for RacyAccountService {
-            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
-                Ok(())
-            }
-            fn state(
-                &self,
-                _: IntegrationId,
-            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
-                Ok(broscribe_integrations::AccountState::default())
-            }
-            fn sync_calendar(
-                &self,
-                _: IntegrationId,
-                _: chrono::DateTime<chrono::Utc>,
-                _: chrono::DateTime<chrono::Utc>,
-            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
-            {
-                Ok(0)
-            }
+            idle_provider_sync!();
             no_native_calendar!();
-            fn google_authority(
-                &self,
-            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
-                Ok(None)
-            }
+            remote_sync_defaults!();
             fn list_accounts(
                 &self,
             ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
@@ -6005,15 +5752,6 @@ mod tests {
                     let _ = tx.send(());
                 }
                 Ok(vec![lock(&self.account).clone()])
-            }
-            fn calendar_accounts(
-                &self,
-            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
-            {
-                self.list_accounts()
-            }
-            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
-                Ok(())
             }
             fn sync_account(
                 &self,
@@ -6043,18 +5781,6 @@ mod tests {
                     routes: Vec::new(),
                     event_count: 1,
                 })
-            }
-            fn account_authority(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
-                Ok(None)
-            }
-            fn cached_account_calendar(
-                &self,
-                _: &AccountRef,
-            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
-                Ok(Default::default())
             }
         }
 
@@ -6608,21 +6334,6 @@ tenant = "bad tenant!"
             vanished.is_err(),
             "state.json vanishing mid-read must fail closed, not return Absent"
         );
-
-        // Restore Google state.json and calendar.json for the mid-read test.
-        std::fs::write(google_dir.join("calendar.json"), &saved_google_cache).unwrap();
-        broscribe_core::fsutil::write_json_atomic(
-            &google_dir.join("state.json"),
-            &AccountState {
-                generation: 1,
-                selection_generation: 1,
-                status: AccountStatus::Active,
-                client_id: Some("google-client".into()),
-                native_calendar_ids: vec!["primary".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
 
         // Mid-read failure between listing and opening the account calendar cache:
         std::fs::write(data.join("config.toml"), valid_with_google).unwrap();

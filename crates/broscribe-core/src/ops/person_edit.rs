@@ -616,8 +616,9 @@ fn validate_email(email: &str) -> Result<&str> {
         && !e
             .chars()
             .any(|c| c.is_whitespace() || names::is_name_control(c))
-        && e.split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+        && e.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
     if ok {
         Ok(e)
     } else {
@@ -807,11 +808,7 @@ fn write_history(lib: &Library, id: &PersonId, history: &UndoHistory) -> Result<
     if history.entries.is_empty() {
         return remove_if_present(&path);
     }
-    let history = UndoHistory {
-        schema_version: UNDO_SCHEMA_VERSION,
-        entries: history.entries.clone(),
-    };
-    let bytes = serde_json::to_vec(&history)
+    let bytes = serde_json::to_vec(history)
         .map_err(|e| Error::Internal(format!("cannot encode the undo history: {e}")))?;
     fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))
 }

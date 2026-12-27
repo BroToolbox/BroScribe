@@ -41,7 +41,6 @@ pub(super) struct ActionPreview {
     pub items: Vec<ActionItem>,
     pub total: usize,
     pub today: Vec<ActionItem>,
-    pub due_count: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -313,15 +312,7 @@ impl LibraryRows {
         let action_error = actions.is_none();
         let (review, speakers_to_check) = if include_review {
             ops::review_work(lib, config)
-                .map(|work| {
-                    let count = work
-                        .queue
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.needs_name())
-                        .count();
-                    (review_needs(work, &names), count)
-                })
+                .map(|work| review_needs(work, &names))
                 .unwrap_or_default()
         } else {
             Default::default()
@@ -392,7 +383,6 @@ fn read_actions(index: &Index, people: &[Person]) -> Result<ActionPreview> {
     Ok(ActionPreview {
         total,
         items,
-        due_count: today.len(),
         today,
     })
 }
@@ -405,7 +395,8 @@ pub(super) enum Invitee {
     Unknown,
 }
 
-fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {
+fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> (Vec<ReviewNeed>, usize) {
+    let mut speakers_to_check = 0;
     let mut rows = Vec::new();
     let mut conflicts = 0;
     let mut voices = BTreeMap::<MeetingId, (&Option<String>, usize)>::new();
@@ -426,6 +417,7 @@ fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {
             });
         }
         if entry.needs_name() {
+            speakers_to_check += 1;
             voices
                 .entry(item.meeting_id.clone())
                 .or_insert((&item.meeting_title, 0))
@@ -465,7 +457,7 @@ fn review_needs(work: ops::ReviewWork, names: &ReviewNames) -> Vec<ReviewNeed> {
             meetings: duplicate.meeting_count,
         });
     }
-    rows
+    (rows, speakers_to_check)
 }
 
 pub(super) fn attendee_hue(id: Option<&PersonId>) -> u8 {

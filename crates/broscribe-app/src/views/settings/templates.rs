@@ -3,7 +3,7 @@
 //! The editor sends instructions on stdin and keeps each draft bound to the
 //! version it opened, including when a save is refused or returns late.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 
 use crate::ui::kit::Checkbox;
@@ -114,14 +114,24 @@ const FALLBACK_TEMPLATE_ID: &str = "template";
 /// A free ID for a copy of `id`: `<id>-copy`, `<id>-copy-2`, … within the
 /// 40-character limit.
 pub fn duplicate_id(id: &str, taken: &[String]) -> String {
-    let stem: String = id.chars().take(30).collect();
-    let mut candidate = format!("{stem}-copy");
-    let mut n = 2;
-    while taken.contains(&candidate) {
-        candidate = format!("{stem}-copy-{n}");
+    let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
+    let mut n = 1usize;
+    loop {
+        let suffix = if n == 1 {
+            "-copy".to_owned()
+        } else {
+            format!("-copy-{n}")
+        };
+        let mut candidate: String = id
+            .chars()
+            .take(templates::ID_MAX_CHARS - suffix.len())
+            .collect();
+        candidate.push_str(&suffix);
+        if !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
         n += 1;
     }
-    candidate
 }
 
 // ---- Settings → Templates ----
@@ -193,6 +203,10 @@ enum Feedback {
 }
 
 impl Feedback {
+    fn is_deletion(&self) -> bool {
+        matches!(self, Self::Named(Key::SettingsTemplatesDeleteDone, _, None))
+    }
+
     fn text_in(&self, locale: Locale) -> String {
         match self {
             Self::Label(key) => i18n::t_in(locale, *key).into(),
@@ -354,6 +368,11 @@ impl TemplatesSettings {
                 if this.load_generation != generation {
                     return;
                 }
+                if let Ok(templates) = &list {
+                    this.row_status.retain(|id, (_, message)| {
+                        !message.is_deletion() || !templates.iter().any(|t| &t.id == id)
+                    });
+                }
                 this.templates = Some(list);
                 cx.notify();
             })
@@ -483,6 +502,10 @@ impl TemplatesSettings {
         if self.template(&id).is_none() {
             return id;
         }
+        self.copy_id(&id)
+    }
+
+    fn copy_id(&self, stem: &str) -> String {
         let taken = self
             .templates
             .iter()
@@ -490,7 +513,7 @@ impl TemplatesSettings {
             .flatten()
             .map(|template| template.id.clone())
             .collect::<Vec<_>>();
-        duplicate_id(&id, &taken)
+        duplicate_id(stem, &taken)
     }
 
     fn mount_editor(
@@ -702,19 +725,12 @@ impl TemplatesSettings {
         let Some(t) = self.template(id).cloned() else {
             return;
         };
-        let taken: Vec<String> = self
-            .templates
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|t| t.id.clone())
-            .collect();
         let locale = i18n::locale(cx);
         self.open_editor(
             None,
             None,
             (
-                duplicate_id(&t.id, &taken),
+                self.copy_id(&t.id),
                 i18n::fmt_in(
                     locale,
                     Key::SettingsTemplatesCopyNameSuffix,
@@ -1494,13 +1510,6 @@ impl Render for TemplatesSettings {
             Some(Ok(list)) => list,
         };
         let mut card = settings_card(cx);
-        if list.is_empty() {
-            card = card.child(settings_card_row(false, cx).child(muted(
-                "templates-settings-empty",
-                i18n::t_in(locale, Key::SettingsTemplatesNone),
-                cx,
-            )));
-        }
         for (ix, t) in list.iter().enumerate() {
             let name = display_name_in(locale, t);
             let description = display_description_in(locale, t);
@@ -1756,7 +1765,7 @@ impl Render for TemplatesSettings {
                                 Feedback::Named(Key::SettingsTemplatesSummaryCleared, _, None) => {
                                     summary_default.is_none()
                                 }
-                                _ => true,
+                                _ => !message.is_deletion(),
                             })
                             .map(|(kind, message)| {
                                 kit::status_line(
@@ -1772,10 +1781,7 @@ impl Render for TemplatesSettings {
         el = el.child(card);
         let finished_deletions = self.row_status.iter().filter(|(id, (kind, message))| {
             *kind == StatusKind::Done
-                && matches!(
-                    message,
-                    Feedback::Named(Key::SettingsTemplatesDeleteDone, _, None)
-                )
+                && message.is_deletion()
                 && !list.iter().any(|template| &template.id == *id)
         });
         el.children(finished_deletions.map(|(id, (kind, words))| {
@@ -1797,6 +1803,16 @@ mod tests {
     use super::*;
     use crate::views::person_picker::fixtures;
     use crate::views::template_catalog::test_support::{fake_cli, log};
+    #[test]
+    fn duplicate_id_reserves_room_for_the_entire_numbered_suffix() {
+        let stem = "x".repeat(30);
+        let mut taken = vec![format!("{stem}-copy")];
+        taken.extend((2..10_000).map(|n| format!("{stem}-copy-{n}")));
+        let id = duplicate_id(&stem, &taken);
+        templates::validate_id(&id).unwrap();
+        assert_eq!(id, format!("{}-copy-10000", "x".repeat(29)));
+    }
+
     #[test]
     fn helpers_build_stdin_args_and_free_ids() {
         let stdin: serde_json::Value =
@@ -1835,6 +1851,38 @@ mod tests {
             view.load(cx);
             view
         }
+    }
+
+    #[gpui::test]
+    fn restoring_a_template_retires_its_deletion_notice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.row_status.insert(
+                "retro".into(),
+                (
+                    StatusKind::Done,
+                    Feedback::Named(
+                        Key::SettingsTemplatesDeleteDone,
+                        TemplateName::Literal("Retro".into()),
+                        None,
+                    ),
+                ),
+            );
+            view.load(cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.row_status.contains_key("retro")));
+        templates::save_user(&data, "retro", "Retro", "", "Write a summary.").unwrap();
+        view.update(cx, |view, cx| view.load(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.template("retro").is_some());
+            assert!(!view.row_status.contains_key("retro"));
+        });
     }
 
     #[gpui::test]
@@ -1889,6 +1937,25 @@ mod tests {
         }
     }
 
+    fn template_dialog_window(
+        cx: &mut TestAppContext,
+        state: Entity<AppState>,
+    ) -> (Entity<TemplatesSettings>, gpui::VisualTestContext) {
+        cx.update(crate::ui::theme::init);
+        let mut entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
+            entity = Some(view.clone());
+            gpui::component::Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.run_until_parked();
+        (
+            view,
+            gpui::VisualTestContext::from_window(window.into(), cx),
+        )
+    }
+
     #[gpui::test]
     fn template_delete_dialog_cancel_returns_to_the_same_template(cx: &mut TestAppContext) {
         use crate::ui::kit::dialog_gate::{Expected, cancel_both_ways, click, draw};
@@ -1904,16 +1971,8 @@ mod tests {
             "List it.",
         )
         .unwrap();
-        cx.update(crate::ui::theme::init);
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        cx.run_until_parked();
-        let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let (view, mut visual) = template_dialog_window(cx, state);
+        let vcx = &mut visual;
         draw(vcx);
         let index = view.read_with(vcx, |view, _| {
             view.templates()
@@ -1967,16 +2026,7 @@ mod tests {
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         templates::save_user(&data_dir, "bant", "Acorn recap", "", "List the risks.").unwrap();
-        cx.update(crate::ui::theme::init);
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        cx.run_until_parked();
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let (view, mut visual) = template_dialog_window(cx, state);
         let open = |visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
                 view.update(cx, |this, cx| {
@@ -2298,16 +2348,7 @@ mod tests {
         use crate::ui::kit::dialog_gate::draw;
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
-        cx.update(crate::ui::theme::init);
-        let mut view = None;
-        let window = cx.add_window(|window, cx| {
-            let settings = cx.new(|cx| TemplatesSettings::loaded(state, cx));
-            view = Some(settings.clone());
-            gpui::component::Root::new(settings, window, cx)
-        });
-        let view = view.unwrap();
-        cx.run_until_parked();
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let (view, mut visual) = template_dialog_window(cx, state);
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.assert_button_label("template-new", "New template…");
@@ -2685,10 +2726,11 @@ mod tests {
         assert!(!cx.windows().contains(&handle), "discard resumes exit");
     }
 
-    #[gpui::test]
-    fn an_outside_change_is_a_conflict_that_keeps_the_draft(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
+    fn retro_window(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> (gpui::WindowHandle<TemplatesSettings>, std::path::PathBuf) {
+        let (app, _, _) = fixtures::state_with_fake_cli(cx, dir, fake_cli(dir));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -2698,11 +2740,15 @@ mod tests {
             "List it.",
         )
         .unwrap();
-        let window = cx.add_window({
-            let app = app.clone();
-            move |_, cx| TemplatesSettings::loaded(app, cx)
-        });
+        let window = cx.add_window(move |_, cx| TemplatesSettings::loaded(app, cx));
         cx.run_until_parked();
+        (window, data_dir)
+    }
+
+    #[gpui::test]
+    fn an_outside_change_is_a_conflict_that_keeps_the_draft(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, data_dir) = retro_window(cx, dir.path());
         window
             .update(cx, |t, window, cx| {
                 t.edit("synthetic-retro", window, cx);
@@ -2761,21 +2807,7 @@ mod tests {
     #[gpui::test]
     fn a_late_save_never_closes_or_fills_a_newer_editor(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
-        let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
-        templates::save_user(
-            &data_dir,
-            "synthetic-retro",
-            "Synthetic retro",
-            "",
-            "List it.",
-        )
-        .unwrap();
-        let window = cx.add_window({
-            let app = app.clone();
-            move |_, cx| TemplatesSettings::loaded(app, cx)
-        });
-        cx.run_until_parked();
+        let (window, _) = retro_window(cx, dir.path());
         window
             .update(cx, |t, window, cx| {
                 t.edit("synthetic-retro", window, cx);
@@ -2927,16 +2959,7 @@ mod tests {
         let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         templates::save_user(&data_dir, "bant", "BANT, edited", "", "Check budget.").unwrap();
-        cx.update(crate::ui::theme::init);
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        cx.run_until_parked();
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let (view, ref mut visual) = template_dialog_window(cx, state);
         draw(visual);
 
         let bant_index = view.read_with(visual, |view, _| {
@@ -3022,10 +3045,7 @@ mod tests {
         let (tx2, rx2) = futures::channel::oneshot::channel();
         let gates: Arc<Mutex<std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>>> =
             Arc::new(Mutex::new([rx1, rx2].into()));
-        let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-            dir.path(),
-        ))
-        .unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         templates::save_user(&data_dir, "weekly", "Weekly", "Notes", "Pre-save body").unwrap();
         let library = broscribe_core::Library::open(&paths.default_library_dir).unwrap();

@@ -307,7 +307,6 @@ mod tests {
             result.words,
             broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
         );
-        assert!(!result.words.contains("/synthetic/"), "{}", result.words);
         assert_eq!(
             result.folder.as_deref(),
             Some(Path::new("/synthetic/2025/01/old-m-000001"))

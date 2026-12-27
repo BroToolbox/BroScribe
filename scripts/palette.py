@@ -131,9 +131,9 @@ def scales_css():
 
 def write():
     css = Path(CSS).read_text(encoding="utf-8")
-    new = re.sub(r'/\* scales:begin.*?/\* scales:end \*/', lambda m: scales_css(), css, flags=re.S)
-    if new == css and 'scales:begin' not in css:
-        sys.exit('color.css has no scales:begin / scales:end markers')
+    new, count = re.subn(r'/\* scales:begin.*?/\* scales:end \*/', lambda m: scales_css(), css, flags=re.S)
+    if count != 1:
+        sys.exit('color.css needs exactly one scales:begin / scales:end block')
     Path(CSS).write_text(new, encoding="utf-8")
 
 

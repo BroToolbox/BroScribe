@@ -1,11 +1,12 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use broscribe_core::config::Thresholds;
 use broscribe_core::queue::IMPORT_KIND;
 use broscribe_core::schema::{Assignment, Person};
 use broscribe_core::{Library, SpeakerId};
 use broscribe_models::SpeakerEmbedder;
+use broscribe_models::fakes::FakeModelProvider;
 use chrono::DateTime;
 
 use super::*;
@@ -13,6 +14,7 @@ use crate::audio::file_sha256;
 use crate::import::{ImportOptions, import_file};
 use crate::manifest::{ManifestParticipant, ManifestPerson, SpeakerHint};
 use crate::testutil::{Fixture, models};
+use crate::worker::{WorkerEventKind, WorkerOptions, runnable, work_job};
 
 const MODEL: &str = "nemo-titanet-large";
 
@@ -385,6 +387,38 @@ fn speaker_confirmed_between_phases_2_and_3_keeps_assignment_and_id() {
     assert_eq!(
         (s3.assignment, s3.person_id.as_ref()),
         (Assignment::Confirmed, Some(&zed.id))
+    );
+}
+
+#[test]
+fn resuming_reports_forgotten_hints_only_for_the_affected_batch() {
+    let fx = Fixture::new();
+    let mut first = two_meetings(&fx);
+    let mut second = manifest(Vec::new(), vec![first.meetings.remove(0)]);
+    second.id = "test-batch-b".into();
+    for batch in [&first, &second] {
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), batch, &BatchOptions::default()).unwrap_err();
+    }
+    // A checkpoint restored after a forget still has the old hint.
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let job = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    let (bytes, _) = queue.read_metadata(&job, HINTS_JSON).unwrap().unwrap();
+    ops::with_index(&fx.lib, |tx, index| {
+        ops::forget_person(tx, index, "Ana Example")
+    })
+    .unwrap();
+    queue.write_metadata(&job, HINTS_JSON, &bytes).unwrap();
+    let summary = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+    assert_eq!(summary.resolved, 2);
+    assert_eq!(summary.forgotten, 1);
+    assert_eq!(
+        summary
+            .notes
+            .iter()
+            .filter(|n| n.contains("forgotten"))
+            .count(),
+        1
     );
 }
 
@@ -901,6 +935,34 @@ fn a_file_replaced_while_an_earlier_entry_runs_teaches_nothing() {
     }
 }
 
+fn set_earlier_model(m: &mut Meeting) {
+    for speaker in &mut m.speakers {
+        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
+    }
+}
+
+fn require_reembed(lib: &Library, id: &MeetingId) {
+    lib.write(|tx| {
+        tx.update_meeting(id, |m| {
+            set_earlier_model(m);
+            Ok(())
+        })
+    })
+    .unwrap();
+}
+
+/// Re-embedding opens the file but finds no usable speech.
+fn require_reembed_without_speech(lib: &Library, id: &MeetingId) {
+    lib.write(|tx| {
+        tx.update_meeting(id, |m| {
+            set_earlier_model(m);
+            m.segments.clear();
+            Ok(())
+        })
+    })
+    .unwrap();
+}
+
 /// Re-embedding for a new voice model treats a replaced file as a missing one:
 /// the retry ends and says to put the recording back.
 #[test]
@@ -919,16 +981,7 @@ fn a_replaced_reference_is_not_offered_again_for_reembedding() {
     };
     assert!(run(&file).failed.is_empty());
     let id = meeting_by_source(&fx.lib, "other-tool-0").id;
-    fx.lib
-        .write(|tx| {
-            tx.update_meeting(&id, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed(&fx.lib, &id);
     fx.wav("call.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
     assert_eq!(run(&copy).reembed_meetings, [id]);
     let s = run(&copy);
@@ -1589,6 +1642,55 @@ fn hints_replaced_after_the_readiness_check_are_not_enrolled() {
 }
 
 #[test]
+fn a_rerun_uses_only_the_current_audio_even_after_interrupted_analysis() {
+    for missing in [false, true] {
+        let fx = Fixture::new();
+        let file = fx.wav("source.wav", &[(Some(1), 4.0)]);
+        let mut item = entry(
+            0,
+            &file,
+            1,
+            vec![hint(Some("Ana Example"), false, &[(0.0, 4.0)])],
+        );
+        item.source_id = None;
+        let man = manifest(Vec::new(), vec![item]);
+        let opts = BatchOptions {
+            handling: Some(Handling::Copy),
+            ..Default::default()
+        };
+        FAIL_AT.set(Some(FailPoint::AfterPhase1));
+        import_manifest(&fx.env(), &mut models(), &man, &opts).unwrap_err();
+        if missing {
+            // Another batch still owns the original checkpoint.
+            let mut peer = man.clone();
+            peer.id = "peer".into();
+            FAIL_AT.set(Some(FailPoint::AfterPhase1));
+            import_manifest(&fx.env(), &mut models(), &peer, &opts).unwrap_err();
+            std::fs::remove_file(file).unwrap();
+        } else {
+            fx.wav("source.wav", &[(Some(2), 4.0)]);
+        }
+
+        let summary = import_manifest(&fx.env(), &mut models(), &man, &opts).unwrap();
+        if missing {
+            assert_eq!(summary.failed.len(), 1);
+            assert_eq!(summary.resolved, 0);
+            assert!(summary.people.is_empty());
+            assert!(fx.lib.find_person_by_name("Ana Example").unwrap().is_none());
+            assert_eq!(queue_jobs(&fx.lib), 1);
+            let resumed = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
+            assert_eq!(resumed.resolved, 1);
+            assert_eq!(resumed.people.len(), 1);
+        } else {
+            assert!(summary.failed.is_empty(), "{summary:?}");
+            assert_eq!(summary.resolved, 1);
+            assert_eq!(summary.people[0].meetings, 1);
+        }
+        assert_eq!(queue_jobs(&fx.lib), 0);
+    }
+}
+
+#[test]
 fn duplicate_recording_without_source_id_is_reported_per_entry() {
     let fx = Fixture::new();
     let a = fx.wav("a.wav", &[(Some(1), 4.0), (Some(2), 4.0)]);
@@ -1617,6 +1719,8 @@ fn duplicate_recording_without_source_id_is_reported_per_entry() {
     assert_eq!(s.failed.len(), 1, "{:?}", s.failed);
     assert_eq!(s.failed[0].index, 1);
     assert_eq!(s.failed[0].code, "invalid_manifest");
+    assert!(s.failed[0].message.contains("merge their hints"));
+    assert!(!s.failed[0].message.contains("source_id"));
     assert!(
         s.failed[0].message.contains("entry 0"),
         "{}",
@@ -1674,6 +1778,51 @@ fn sources_entry(fx: &Fixture, track: Option<usize>) -> ManifestMeeting {
     e.source_id = None;
     e.sources = vec![source(&a, 0.0), source(&b, 2.0)];
     e
+}
+
+#[test]
+fn simultaneous_hints_keep_the_first_agreeing_track_once_per_voiceprint() {
+    let fx = Fixture::new();
+    let mut e = sources_entry(&fx, None);
+    let mut parallel = e.sources[0].clone();
+    parallel.path = fx.wav("parallel.wav", &[(Some(1), 4.0)]);
+    e.sources.push(parallel);
+    for (source, name) in e
+        .sources
+        .iter_mut()
+        .zip(["Ana Example", "Bea Example", "Ana Example"])
+    {
+        source.person_hint = Some(crate::manifest::SourcePersonHint {
+            name: Some(name.into()),
+            email: None,
+            is_self: false,
+        });
+    }
+    let opts = BatchOptions {
+        handling: Some(Handling::Reference),
+        ..Default::default()
+    };
+    let summary = import_manifest(
+        &fx.env(),
+        &mut models(),
+        &manifest(Vec::new(), vec![e]),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(summary.voiceprints_added, 4, "{summary:?}");
+    let ana = fx.lib.find_person_by_name("Ana Example").unwrap().unwrap();
+    let prints = fx.lib.load_voiceprints(&ana.id).unwrap();
+    let hints: Vec<_> = prints
+        .embeddings
+        .iter()
+        .filter(|v| v.source.kind == VoiceprintKind::Hint)
+        .collect();
+    assert_eq!(hints.len(), 2);
+    assert!(
+        hints
+            .iter()
+            .all(|v| v.source.speaker_track.as_deref() == Some("t0"))
+    );
 }
 
 /// Without its track, a hint of several files stays on the old voice model
@@ -2212,15 +2361,8 @@ fn a_copied_multi_source_meeting_is_refused_after_its_json_is_destroyed() {
         // meetings, each once: the refused entry added none.
         let mut known: Vec<_> = published.iter().map(|m| m.id.clone()).collect();
         known.push(original.id.clone());
-        let rows = index_rows(&fx.lib);
-        assert!(
-            rows.windows(2).all(|w| w[0] != w[1]) && rows.iter().all(|id| known.contains(id)),
-            "round {round}: {rows:?} beside {known:?}"
-        );
-        assert!(
-            published.iter().all(|m| rows.contains(&m.id)),
-            "round {round}"
-        );
+        known.sort();
+        assert_eq!(index_rows(&fx.lib), known, "round {round}");
     }
     // The damaged meeting itself is left exactly as it was.
     assert_eq!(
@@ -2569,9 +2711,7 @@ fn reembed_unavailable_worker_resume_bounds_attempts_and_skips_exhausted_scans()
         .write(|tx| {
             tx.update_meeting(&meeting_id, |m| {
                 m.title = Some(sensitive_title.into());
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
+                set_earlier_model(m);
                 Ok(())
             })
         })
@@ -2687,19 +2827,7 @@ fn reembed_unavailable_worker_resume_bounds_attempts_and_skips_exhausted_scans()
     import_manifest(&fx2.env(), &mut models(), &man2, &BatchOptions::default()).unwrap_err();
     let mid2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
     let saved_segments = fx2.lib.load_meeting(&mid2).unwrap().segments;
-    fx2.lib
-        .write(|tx| {
-            tx.update_meeting(&mid2, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                // Remove spoken segments so re-embedding opens the file but
-                // finds no usable speech.
-                m.segments.clear();
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed_without_speech(&fx2.lib, &mid2);
     let q2 = Queue::open(fx2.lib.root()).unwrap();
     let jid2 = JobId::for_key(MANIFEST_KIND, "other-tool-0");
     // Round 0: first ReembedMeetings request spends 0 attempts.
@@ -2780,10 +2908,7 @@ fn reembed_unavailable_worker_resume_bounds_attempts_and_skips_exhausted_scans()
     assert_eq!(rerun2.resolved, 1);
 }
 
-#[test]
-fn reembed_unavailable_defers_while_eligible_peer_waits_and_charges_once_when_all_agree() {
-    use broscribe_platform::fakes::FakeProcessProbe;
-
+fn shared_reembed_batches() -> (Fixture, Queue, MeetingId, String, JobId, JobId) {
     let fx = Fixture::new();
     let shared_wav = fx.wav("shared.wav", &[(Some(0), 4.0)]);
     let sibling_wav = fx.wav("sibling.wav", &[(Some(1), 4.0)]);
@@ -2806,17 +2931,7 @@ fn reembed_unavailable_defers_while_eligible_peer_waits_and_charges_once_when_al
     import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
 
     let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
-    fx.lib
-        .write(|tx| {
-            tx.update_meeting(&mid_j, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                m.segments.clear();
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed_without_speech(&fx.lib, &mid_j);
 
     let queue = Queue::open(fx.lib.root()).unwrap();
     let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
@@ -2826,6 +2941,15 @@ fn reembed_unavailable_defers_while_eligible_peer_waits_and_charges_once_when_al
     let mut batch_a = load_batch(&queue, &man_a.id).unwrap().unwrap();
     batch_a.reembed.insert(mid_j.clone());
     fsutil::write_json_atomic(&batch_path(&queue, &batch_a.id), &batch_a).unwrap();
+
+    (fx, queue, mid_j, man_b.id, job_j, job_k)
+}
+
+#[test]
+fn reembed_unavailable_defers_while_eligible_peer_waits_and_charges_once_when_all_agree() {
+    use broscribe_platform::fakes::FakeProcessProbe;
+
+    let (fx, queue, mid_j, batch_b, job_j, job_k) = shared_reembed_batches();
 
     // Another live worker holds sibling K in sealed, phase-complete, unowned
     // Batch B, forcing Batch B to return early due to contention.
@@ -2855,7 +2979,7 @@ fn reembed_unavailable_defers_while_eligible_peer_waits_and_charges_once_when_al
     );
     assert_eq!(queue.get(&job_j).unwrap().attempts, 0);
     assert!(
-        load_batch(&queue, &man_b.id)
+        load_batch(&queue, &batch_b)
             .unwrap()
             .unwrap()
             .reembed
@@ -2894,16 +3018,7 @@ fn reembed_unavailable_does_not_charge_checkpoint_replaced_before_accounting() {
             .is_empty()
     );
     let meeting_id = meeting_by_source(&fx.lib, "other-tool-0").id;
-    fx.lib
-        .write(|tx| {
-            tx.update_meeting(&meeting_id, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed(&fx.lib, &meeting_id);
     std::fs::remove_file(&file).unwrap();
     let man_reimport = manifest(Vec::new(), vec![entry(0, &copy, 1, Vec::new())]);
     let initial = import_manifest(&fx.env(), &mut models(), &man_reimport, &options).unwrap();
@@ -2917,8 +3032,8 @@ fn reembed_unavailable_does_not_charge_checkpoint_replaced_before_accounting() {
     let hints_path = queue.job_dir(&job_id).join(HINTS_JSON);
     let (_, old_mark) = queue.read_metadata(&job_id, HINTS_JSON).unwrap().unwrap();
 
-    // Case 1: Between classification and accounting, a fresh run replaces the
-    // checkpoint under the same JobId (new content mark + restarted job).
+    // Case 1: Replace only the checkpoint between classification and
+    // accounting. The job revision still matches, so the mark must guard it.
     let replacement_bytes = {
         let mut hints = HintsFile::read(&hints_path).unwrap();
         hints.people.push(crate::hints::HintPerson {
@@ -2931,23 +3046,14 @@ fn reembed_unavailable_does_not_charge_checkpoint_replaced_before_accounting() {
         });
         serde_json::to_vec_pretty(&hints).unwrap()
     };
-    let lib_hook = fx.lib.clone();
     let q_hook = Queue::open(fx.lib.root()).unwrap();
     let id_hook = job_id.clone();
-    let pid = fx.probe.current;
     BEFORE_FAIL_UNAVAILABLE.set(Some(Box::new(move || {
-        let probe = FakeProcessProbe::new(pid);
-        let lease = q_hook.claim(&lib_hook, &id_hook, &probe).unwrap().unwrap();
-        let mut fresh_input = q_hook.get(&id_hook).unwrap().input;
-        fresh_input["replacement"] = serde_json::json!(true);
-        lease.restart(&lib_hook, fresh_input).unwrap();
+        let before = q_hook.get(&id_hook).unwrap();
         q_hook
             .write_metadata(&id_hook, HINTS_JSON, &replacement_bytes)
             .unwrap();
-        lease
-            .commit(&lib_hook, JobState::Analyzed, |_, _| Ok(()))
-            .unwrap();
-        lease.release(&lib_hook).unwrap();
+        assert!(same_job_revision(&before, &q_hook.get(&id_hook).unwrap()));
     })));
     let s1 = resume_batches(&fx.env(), models().embedder.as_ref()).unwrap();
     assert!(BEFORE_FAIL_UNAVAILABLE.take().is_none(), "barrier hook ran");
@@ -2969,6 +3075,7 @@ fn reembed_unavailable_does_not_charge_checkpoint_replaced_before_accounting() {
     assert_eq!(queue.get(&job_id).unwrap().attempts, 1);
     let (_, mark_before_case2) = queue.read_metadata(&job_id, HINTS_JSON).unwrap().unwrap();
 
+    let pid = fx.probe.current;
     let lib_hook2 = fx.lib.clone();
     let q_hook2 = Queue::open(fx.lib.root()).unwrap();
     let id_hook2 = job_id.clone();
@@ -3011,47 +3118,7 @@ fn reembed_unavailable_rechecks_stale_peer_sibling_checkpoint_under_lock() {
     // metadata write before accounting must defer charging J so B keeps its
     // budget, registers its first ReembedMeetings request on the next scan, and
     // charges J once when both eligible batches later agree.
-    let fx = Fixture::new();
-    let shared_wav = fx.wav("shared.wav", &[(Some(0), 4.0)]);
-    let sibling_wav = fx.wav("sibling.wav", &[(Some(1), 4.0)]);
-
-    let mut man_a = manifest(Vec::new(), vec![entry(0, &shared_wav, 1, Vec::new())]);
-    man_a.id = "batch-a".into();
-    FAIL_AT.set(Some(FailPoint::AfterPhase1));
-    import_manifest(&fx.env(), &mut models(), &man_a, &BatchOptions::default()).unwrap_err();
-
-    let mut man_b = manifest(
-        Vec::new(),
-        vec![
-            entry(0, &shared_wav, 1, Vec::new()),
-            entry(1, &sibling_wav, 1, Vec::new()),
-        ],
-    );
-    man_b.id = "batch-b".into();
-    FAIL_AT.set(Some(FailPoint::AfterPhase1));
-    import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
-
-    let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
-    fx.lib
-        .write(|tx| {
-            tx.update_meeting(&mid_j, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                m.segments.clear();
-                Ok(())
-            })
-        })
-        .unwrap();
-
-    let queue = Queue::open(fx.lib.root()).unwrap();
-    let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
-    let job_k = JobId::for_key(MANIFEST_KIND, "other-tool-1");
-
-    // Batch A already asked to re-embed M_J; Batch B has not yet.
-    let mut batch_a = load_batch(&queue, &man_a.id).unwrap().unwrap();
-    batch_a.reembed.insert(mid_j.clone());
-    fsutil::write_json_atomic(&batch_path(&queue, &batch_a.id), &batch_a).unwrap();
+    let (fx, queue, mid_j, batch_b, job_j, job_k) = shared_reembed_batches();
 
     // Save K's matching checkpoint bytes, then replace K with a stale
     // checkpoint belonging to another manifest entry so B skips as stale-only.
@@ -3093,7 +3160,7 @@ fn reembed_unavailable_rechecks_stale_peer_sibling_checkpoint_under_lock() {
     );
     assert_eq!(queue.get(&job_j).unwrap().attempts, 0);
     assert!(
-        load_batch(&queue, &man_b.id)
+        load_batch(&queue, &batch_b)
             .unwrap()
             .unwrap()
             .reembed
@@ -3109,45 +3176,7 @@ fn reembed_unavailable_rechecks_stale_peer_sibling_checkpoint_under_lock() {
 
     // (b) A persistently stale peer remains excluded so it cannot block
     // bounded retries indefinitely.
-    let fx2 = Fixture::new();
-    let shared2 = fx2.wav("shared2.wav", &[(Some(0), 4.0)]);
-    let sibling2 = fx2.wav("sibling2.wav", &[(Some(1), 4.0)]);
-
-    let mut man_a2 = manifest(Vec::new(), vec![entry(0, &shared2, 1, Vec::new())]);
-    man_a2.id = "batch-a2".into();
-    FAIL_AT.set(Some(FailPoint::AfterPhase1));
-    import_manifest(&fx2.env(), &mut models(), &man_a2, &BatchOptions::default()).unwrap_err();
-
-    let mut man_b2 = manifest(
-        Vec::new(),
-        vec![
-            entry(0, &shared2, 1, Vec::new()),
-            entry(1, &sibling2, 1, Vec::new()),
-        ],
-    );
-    man_b2.id = "batch-b2".into();
-    FAIL_AT.set(Some(FailPoint::AfterPhase1));
-    import_manifest(&fx2.env(), &mut models(), &man_b2, &BatchOptions::default()).unwrap_err();
-
-    let mid_j2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
-    fx2.lib
-        .write(|tx| {
-            tx.update_meeting(&mid_j2, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                m.segments.clear();
-                Ok(())
-            })
-        })
-        .unwrap();
-
-    let q2 = Queue::open(fx2.lib.root()).unwrap();
-    let job_j2 = JobId::for_key(MANIFEST_KIND, "other-tool-0");
-    let job_k2 = JobId::for_key(MANIFEST_KIND, "other-tool-1");
-    let mut batch_a2 = load_batch(&q2, &man_a2.id).unwrap().unwrap();
-    batch_a2.reembed.insert(mid_j2);
-    fsutil::write_json_atomic(&batch_path(&q2, &batch_a2.id), &batch_a2).unwrap();
+    let (fx2, q2, _, _, job_j2, job_k2) = shared_reembed_batches();
 
     let k2_path = q2.job_dir(&job_k2).join(HINTS_JSON);
     let stale_k2_bytes = {
@@ -3190,17 +3219,7 @@ fn reembed_unavailable_defers_when_job_restarts_between_agreeing_batches() {
         import_manifest(&fx.env(), &mut models(), &man_b, &BatchOptions::default()).unwrap_err();
 
         let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_j, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    m.segments.clear();
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed_without_speech(&fx.lib, &mid_j);
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
@@ -3296,13 +3315,19 @@ fn reembed_unavailable_defers_when_job_restarts_between_agreeing_batches() {
     }
 }
 
+fn worker_options(fx: &Fixture) -> WorkerOptions {
+    WorkerOptions::new(
+        fx._tmp.path().join("cache"),
+        Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+        fx._tmp.path().to_owned(),
+        Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+        Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+    )
+}
+
 #[test]
 fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_deferred_peers() {
-    use std::sync::Arc;
-
-    use crate::worker::{WorkerEventKind, WorkerOptions, work_job};
     use broscribe_core::queue::JOB_JSON;
-    use broscribe_models::fakes::FakeModelProvider;
 
     struct ResetDirSync;
     impl Drop for ResetDirSync {
@@ -3310,16 +3335,6 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
             fsutil::fail_next_dir_sync_for(None);
         }
     }
-
-    let worker_options = |fx: &Fixture| {
-        WorkerOptions::new(
-            fx._tmp.path().join("cache"),
-            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-            fx._tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-        )
-    };
 
     // (a) Single no-speech job with 1 prior attempt: a post-rename `dir_sync`
     // failure on `job.json` surfaces the I/O error through `work_job` without
@@ -3334,17 +3349,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         FAIL_AT.set(Some(FailPoint::AfterPhase1));
         import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap_err();
         let mid = meeting_by_source(&fx.lib, "other-tool-0").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    m.segments.clear();
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed_without_speech(&fx.lib, &mid);
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job_id = JobId::for_key(MANIFEST_KIND, "other-tool-0");
         // Round 0 schedules `reembed`; Round 1 spends 1 attempt (`Failed, 1`).
@@ -3441,17 +3446,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         )
         .unwrap_err();
         let mid_fail = meeting_by_source(&fx.lib, "other-tool-0").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_fail, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    m.segments.clear();
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed_without_speech(&fx.lib, &mid_fail);
         // Spend 1 attempt on `job_fail` before creating the deferred and healthy batches.
         assert!(
             resume_batches(&fx.env(), models().embedder.as_ref())
@@ -3504,17 +3499,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         import_manifest(&fx.env(), &mut models(), &man_ok, &BatchOptions::default()).unwrap_err();
 
         let mid_defer = meeting_by_source(&fx.lib, "other-tool-1").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_defer, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    m.segments.clear();
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed_without_speech(&fx.lib, &mid_defer);
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job_fail = JobId::for_key(MANIFEST_KIND, "other-tool-0");
@@ -3659,17 +3644,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
         FAIL_AT.set(Some(FailPoint::AfterPhase1));
         import_manifest(&fx.env(), &mut models(), &man_jk, &BatchOptions::default()).unwrap_err();
         let mid_j = meeting_by_source(&fx.lib, "other-tool-0").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_j, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    m.segments.clear();
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed_without_speech(&fx.lib, &mid_j);
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job_j = JobId::for_key(MANIFEST_KIND, "other-tool-0");
         let job_k = JobId::for_key(MANIFEST_KIND, "other-tool-1");
@@ -3723,16 +3698,7 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
                 .is_empty()
         );
         let mid_f = meeting_by_source(&fx.lib, "other-tool-2").id;
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_f, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed(&fx.lib, &mid_f);
         std::fs::remove_file(&missing_wav).unwrap();
         let mut man_f = manifest(Vec::new(), vec![entry(2, &missing_copy, 1, Vec::new())]);
         man_f.id = "batch-f-unavail".into();
@@ -3784,21 +3750,6 @@ fn work_job_surfaces_accounting_io_error_without_double_charging_or_charging_def
 
 #[test]
 fn worker_matches_removed_manifest_failures_by_job_id_not_source_id_and_index() {
-    use std::sync::Arc;
-
-    use crate::worker::{WorkerEventKind, WorkerOptions, work_job};
-    use broscribe_models::fakes::FakeModelProvider;
-
-    let worker_options = |fx: &Fixture| {
-        WorkerOptions::new(
-            fx._tmp.path().join("cache"),
-            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-            fx._tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-        )
-    };
-
     // (a) Two separate single-entry manifests with `source_id: None`, both at
     // index 0: healthy J resolves and is cleaned up while unavailable F fails.
     // J must NOT inherit F's failure despite sharing `(None, 0)`.
@@ -3826,16 +3777,7 @@ fn worker_matches_removed_manifest_failures_by_job_id_not_source_id_and_index() 
                 .is_empty()
         );
         let mid_f = fx.lib.list_meeting_ids().unwrap().remove(0);
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&mid_f, |m| {
-                    for speaker in &mut m.speakers {
-                        speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                    }
-                    Ok(())
-                })
-            })
-            .unwrap();
+        require_reembed(&fx.lib, &mid_f);
         std::fs::remove_file(&unavail_wav).unwrap();
 
         let mut f_entry = entry(0, &unavail_copy, 1, Vec::new());
@@ -3867,7 +3809,6 @@ fn worker_matches_removed_manifest_failures_by_job_id_not_source_id_and_index() 
             .map(|j| j.id)
             .find(|id| *id != job_f)
             .unwrap();
-        assert_ne!(job_j, job_f);
         for id in [&job_j, &job_f] {
             let rec = queue.get(id).unwrap();
             assert!(rec.input["source_id"].is_null());
@@ -3975,22 +3916,62 @@ fn worker_matches_removed_manifest_failures_by_job_id_not_source_id_and_index() 
 
 #[test]
 fn worker_bounds_unchanged_failed_job_in_open_batch_failed_jobs() {
-    use std::sync::Arc;
-
     use broscribe_core::queue::MAX_ATTEMPTS;
-    use broscribe_models::fakes::FakeModelProvider;
 
-    use crate::worker::{WorkerOptions, runnable, work_job};
-
-    let worker_options = |fx: &Fixture| {
-        WorkerOptions::new(
-            fx._tmp.path().join("cache"),
-            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-            fx._tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-        )
-    };
+    fn assert_bounded_retries(fx: &Fixture, queue: &Queue, job: &JobId, open_batch: Option<&str>) {
+        let case = if open_batch.is_some() {
+            "open batch"
+        } else {
+            "abandoned incomplete peer A"
+        };
+        let mut original_error: Option<String> = None;
+        for round in 1..=MAX_ATTEMPTS {
+            let summary = work_job(
+                &fx.env(),
+                &FakeModelProvider::default(),
+                &worker_options(fx),
+                job,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                summary.requested_failed, 1,
+                "{case}, round {round}: X must count as a failure instead of looping as Busy: {summary:?}"
+            );
+            let stored = queue.get(job).unwrap();
+            assert_eq!(
+                (stored.state, stored.attempts),
+                (JobState::Failed, round),
+                "{case}, round {round}: X must advance one attempt per worker run"
+            );
+            assert!(
+                stored
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("interrupted before it was published")),
+                "{case}, round {round}: X must preserve its actionable error: {:?}",
+                stored.error
+            );
+            if let Some(prev) = &original_error {
+                assert_eq!(stored.error.as_deref(), Some(prev.as_str()));
+            } else {
+                original_error = stored.error.clone();
+            }
+            if let Some(batch) = open_batch {
+                assert!(
+                    load_batch(queue, batch)
+                        .unwrap()
+                        .unwrap()
+                        .failed_jobs
+                        .contains(job),
+                    "X must remain listed in open batch's failed_jobs"
+                );
+            }
+        }
+        let final_x = queue.get(job).unwrap();
+        assert!(!final_x.is_claimable());
+        assert!(!runnable(queue, &final_x, &fx.probe));
+    }
 
     // One batch with U (missing referenced recording, keeping the batch open)
     // and X (meeting folder deleted after phase 1 -> `Failed, 1` recorded in
@@ -4018,16 +3999,7 @@ fn worker_bounds_unchanged_failed_job_in_open_batch_failed_jobs() {
 
     let mid_u = meeting_by_source(&fx.lib, "other-tool-0").id;
     let mid_x = meeting_by_source(&fx.lib, "other-tool-1").id;
-    fx.lib
-        .write(|tx| {
-            tx.update_meeting(&mid_u, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed(&fx.lib, &mid_u);
     // Remove U's referenced recording so U stays ReembedUnavailable and keeps
     // the batch open, and remove X's meeting folder so fail_interrupted puts X
     // into `batch.failed_jobs` at `Failed, 1`.
@@ -4037,51 +4009,7 @@ fn worker_bounds_unchanged_failed_job_in_open_batch_failed_jobs() {
     let queue = Queue::open(fx.lib.root()).unwrap();
     let job_x = JobId::for_key(MANIFEST_KIND, "other-tool-1");
 
-    let mut original_error: Option<String> = None;
-    for round in 1..=MAX_ATTEMPTS {
-        let summary = work_job(
-            &fx.env(),
-            &FakeModelProvider::default(),
-            &worker_options(&fx),
-            &job_x,
-            &mut |_| {},
-        )
-        .unwrap();
-        assert_eq!(
-            summary.requested_failed, 1,
-            "round {round}: X must count as a failure instead of looping as Busy: {summary:?}"
-        );
-        let stored = queue.get(&job_x).unwrap();
-        assert_eq!(
-            (stored.state, stored.attempts),
-            (JobState::Failed, round),
-            "round {round}: X must advance one attempt per worker run"
-        );
-        assert!(
-            stored
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("interrupted before it was published")),
-            "round {round}: X must preserve its actionable error: {:?}",
-            stored.error
-        );
-        if let Some(prev) = &original_error {
-            assert_eq!(stored.error.as_deref(), Some(prev.as_str()));
-        } else {
-            original_error = stored.error.clone();
-        }
-        assert!(
-            load_batch(&queue, &man.id)
-                .unwrap()
-                .unwrap()
-                .failed_jobs
-                .contains(&job_x),
-            "X must remain listed in open batch's failed_jobs"
-        );
-    }
-    let final_x = queue.get(&job_x).unwrap();
-    assert!(!final_x.is_claimable());
-    assert!(!runnable(&queue, &final_x, &fx.probe));
+    assert_bounded_retries(&fx, &queue, &job_x, Some(&man.id));
 
     // (b) Same open batch B(U, X) PLUS an abandoned, unowned second manifest
     // A interrupted in phase 1 (`AfterEntry`, `phase1_complete == false`) that
@@ -4122,79 +4050,19 @@ fn worker_bounds_unchanged_failed_job_in_open_batch_failed_jobs() {
 
     let mid_u2 = meeting_by_source(&fx2.lib, "other-tool-0").id;
     let mid_x2 = meeting_by_source(&fx2.lib, "other-tool-1").id;
-    fx2.lib
-        .write(|tx| {
-            tx.update_meeting(&mid_u2, |m| {
-                for speaker in &mut m.speakers {
-                    speaker.centroid.as_mut().unwrap().model = "earlier-model".into();
-                }
-                Ok(())
-            })
-        })
-        .unwrap();
+    require_reembed(&fx2.lib, &mid_u2);
     std::fs::remove_file(&u2_wav).unwrap();
     std::fs::remove_dir_all(fx2.lib.meeting_dir(&mid_x2).unwrap()).unwrap();
 
     let job_x2 = JobId::for_key(MANIFEST_KIND, "other-tool-1");
     assert!(batch_a.jobs.contains(&job_x2));
 
-    let mut orig_err2: Option<String> = None;
-    for round in 1..=MAX_ATTEMPTS {
-        let summary = work_job(
-            &fx2.env(),
-            &FakeModelProvider::default(),
-            &worker_options(&fx2),
-            &job_x2,
-            &mut |_| {},
-        )
-        .unwrap();
-        assert_eq!(
-            summary.requested_failed, 1,
-            "round {round}: abandoned incomplete peer A must not defer X: {summary:?}"
-        );
-        let stored = q2.get(&job_x2).unwrap();
-        assert_eq!(
-            (stored.state, stored.attempts),
-            (JobState::Failed, round),
-            "round {round}: X must advance exactly once per run"
-        );
-        assert!(
-            stored
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("interrupted before it was published")),
-            "round {round}: X must keep its original error: {:?}",
-            stored.error
-        );
-        if let Some(prev) = &orig_err2 {
-            assert_eq!(stored.error.as_deref(), Some(prev.as_str()));
-        } else {
-            orig_err2 = stored.error.clone();
-        }
-    }
-    let final_x2 = q2.get(&job_x2).unwrap();
-    assert!(!final_x2.is_claimable());
-    assert!(!runnable(&q2, &final_x2, &fx2.probe));
+    assert_bounded_retries(&fx2, &q2, &job_x2, None);
 }
 
 #[test]
 fn worker_rechecks_repaired_stale_sibling_before_charging_abandoned_failed_job() {
-    use std::sync::Arc;
-
     use broscribe_core::queue::MAX_ATTEMPTS;
-    use broscribe_models::fakes::FakeModelProvider;
-
-    use crate::worker::{WorkerEventKind, WorkerOptions, runnable, work_job};
-
-    let worker_options = |fx: &Fixture| {
-        WorkerOptions::new(
-            fx._tmp.path().join("cache"),
-            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-            fx._tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-        )
-    };
 
     // Helper: create a single sealed phase-complete batch B(J, K) where J is
     // at `Failed, 2` (usable meeting, prior model-load error) and K has a
@@ -4325,22 +4193,6 @@ fn worker_rechecks_repaired_stale_sibling_before_charging_abandoned_failed_job()
 
 #[test]
 fn worker_reports_last_batch_outcome_for_shared_job() {
-    use std::sync::Arc;
-
-    use broscribe_models::fakes::FakeModelProvider;
-
-    use crate::worker::{WorkerEventKind, WorkerOptions, work_job};
-
-    let worker_options = |fx: &Fixture| {
-        WorkerOptions::new(
-            fx._tmp.path().join("cache"),
-            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
-            fx._tmp.path().to_owned(),
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
-            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
-        )
-    };
-
     let run_case = |start_corrupted: bool| {
         let fx = Fixture::new();
         let shared_wav = fx.wav("shared-order.wav", &[(Some(0), 4.0)]);

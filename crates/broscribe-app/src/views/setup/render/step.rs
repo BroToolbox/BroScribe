@@ -86,10 +86,9 @@ impl SetupAssistant {
             Step::MeetingApps => self.render_meeting_apps(cx),
             Step::Storage => {
                 let config = self.state.read(cx).config().clone();
-                let days = self.retention_days.clone();
                 storage_section(
                     &config,
-                    &days,
+                    &self.retention_days,
                     &self.retention,
                     cx,
                     |this: &mut Self, h: Handling, cx| {

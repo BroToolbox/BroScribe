@@ -63,11 +63,6 @@ impl DictationSettings {
     pub(super) fn is_recording(&self) -> bool {
         self.recording.is_some()
     }
-
-    #[cfg(test)]
-    pub(super) fn recording(&self) -> Option<Shortcut> {
-        self.recording
-    }
 }
 
 fn refusal_text(refusal: RecordRefusal, host: HostPlatform, locale: Locale) -> String {
@@ -1066,7 +1061,6 @@ impl SettingsView {
                 if let Some(existing) = seen.iter().find(|s| s.eq_ignore_ascii_case(tag)) {
                     existing.clone()
                 } else {
-                    seen.push(tag.clone());
                     options.push(OptionItem::new(
                         tag.clone(),
                         crate::ui::format::language_display_name_in(locale, tag),
@@ -1089,14 +1083,14 @@ impl SettingsView {
             },
         )
         .disabled(saving);
-        let translate_note = match (&config.translate, config.translation_target()) {
-            (DictationTranslateMode::Off, _) => {
+        let translate_note = match &config.translate {
+            DictationTranslateMode::Off => {
                 i18n::t_in(locale, Key::SettingsDictationTranslateOffNote).into()
             }
-            (DictationTranslateMode::LastUsed, _) => {
+            DictationTranslateMode::LastUsed => {
                 i18n::t_in(locale, Key::SettingsDictationTranslateLastNote).into()
             }
-            (_, Some(tag)) => i18n::fmt_in(
+            DictationTranslateMode::Language(tag) => i18n::fmt_in(
                 locale,
                 Key::SettingsDictationTranslateFixedNote,
                 &[(
@@ -1104,7 +1098,6 @@ impl SettingsView {
                     &crate::ui::format::language_name_in(locale, tag),
                 )],
             ),
-            _ => String::new(),
         };
         let needs_ai = config.ai_enabled || config.translate != DictationTranslateMode::Off;
         let ai_notice =

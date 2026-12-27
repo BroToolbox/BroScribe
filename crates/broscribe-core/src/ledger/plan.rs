@@ -1,7 +1,7 @@
 //! Planning a removal from ledgers: the only way a removal finds what to
 //! take.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,7 +55,7 @@ impl Stores {
 /// Used by queue pruning, move rollback and manifest cleanup.
 #[derive(Default)]
 pub struct RecordingReferences {
-    paths: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    paths: BTreeSet<PathBuf>,
     unreadable: BTreeSet<PathBuf>,
 }
 
@@ -181,13 +181,8 @@ impl RecordingReferences {
                     .parent()
                     .zip(path.file_name())
                     .map(|(parent, leaf)| cleanup::path_identity(parent).join(leaf));
-                for name in [Some(identity), Some(path), named].into_iter().flatten() {
-                    references
-                        .paths
-                        .entry(name)
-                        .or_default()
-                        .insert(dir.clone());
-                }
+                references.paths.extend([identity, path]);
+                references.paths.extend(named);
             }
         }
         {
@@ -218,17 +213,11 @@ impl RecordingReferences {
     fn is_shared(&self, path: &Path, recursive: bool) -> bool {
         let identity = cleanup::path_identity(path);
         for base in std::iter::once(path).chain((identity != path).then_some(identity.as_path())) {
-            for (recording, meetings) in self.paths.range(base.to_owned()..) {
-                let Ok(relative) = recording.strip_prefix(base) else {
-                    break;
-                };
-                let exact = relative.as_os_str().is_empty();
-                if !recursive && !exact {
-                    break;
-                }
-                if !meetings.is_empty() {
-                    return true;
-                }
+            if let Some(recording) = self.paths.range(base.to_owned()..).next()
+                && let Ok(relative) = recording.strip_prefix(base)
+                && (recursive || relative.as_os_str().is_empty())
+            {
+                return true;
             }
         }
         false

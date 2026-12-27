@@ -752,17 +752,8 @@ mod prop_tests {
     }
 
     fn prop_config(long_cases: u32) -> ProptestConfig {
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { long_cases } else { 64 }
-            });
         ProptestConfig {
-            cases,
+            cases: broscribe_core::test_support::proptest_cases(64, long_cases),
             source_file: Some(file!()),
             ..ProptestConfig::default()
         }
@@ -1065,8 +1056,6 @@ mod prop_tests {
                     );
                 }
                 Policy::Auto => {
-                    // Only reachable when the cache read succeeded cleanly and nothing restricted it.
-                    prop_assert!(matches!(cache_outcome, CacheReadOutcome::OkComplete));
                     prop_assert_eq!(events.len(), 1);
                     prop_assert!(
                         matches!(

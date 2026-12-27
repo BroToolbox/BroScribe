@@ -1,7 +1,5 @@
 use super::*;
 
-const MD: &str = "m-0000d4";
-const CAI: &str = "p-c3c3c3";
 const DAN: &str = "p-d4d4d4";
 
 fn named(speaker: u32, person: &str) -> Speaker {
@@ -268,16 +266,7 @@ fn index_evidence_that_cannot_be_read_leaves_the_group_to_the_files() {
 fn batch_skips_the_occurrence_with_a_different_saved_line_name() {
     let a = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
     let mut b = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
-    let line = segment_fingerprint(&b.segments[0]);
-    b.utterance_people.push(schema::UtterancePerson {
-        track: line.track,
-        start: line.start,
-        end: line.end,
-        text_sha256: line.text_sha256,
-        person_id: pid(BIA),
-        at: schema::now(),
-        live_decision: None,
-    });
+    b.utterance_people.push(entry(&b.segments[0], BIA));
     let (_tmp, lib) = setup(
         vec![
             (Person::new(pid(ANA), "Ana Example"), Vec::new()),
@@ -317,16 +306,7 @@ fn batch_skips_the_occurrence_with_a_different_saved_line_name() {
 fn batch_with_new_name_rebinds_skipped_conflict_candidate_to_created_person_id() {
     let a = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
     let mut b = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
-    let line = segment_fingerprint(&b.segments[0]);
-    b.utterance_people.push(schema::UtterancePerson {
-        track: line.track,
-        start: line.start,
-        end: line.end,
-        text_sha256: line.text_sha256,
-        person_id: pid(BIA),
-        at: schema::now(),
-        live_decision: None,
-    });
+    b.utterance_people.push(entry(&b.segments[0], BIA));
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(BIA), "Bia Example"), Vec::new())],
         vec![a, b],
@@ -384,16 +364,7 @@ fn merge_people_strips_stranded_weak_auto_samples_on_conflicts_and_resumed_merge
     let mut mc = meeting(MC, 3, vec![spk(1, Some(basis(3)))]);
     mc.speakers[0].assignment = Assignment::Auto;
     mc.speakers[0].person_id = Some(pid(ANA));
-    let mc_line = segment_fingerprint(&mc.segments[0]);
-    mc.utterance_people.push(schema::UtterancePerson {
-        track: mc_line.track,
-        start: mc_line.start,
-        end: mc_line.end,
-        text_sha256: mc_line.text_sha256,
-        person_id: pid(CAI),
-        at: schema::now(),
-        live_decision: None,
-    });
+    mc.utterance_people.push(entry(&mc.segments[0], CAI));
 
     // MD: S1 Auto(source) with NO conflicts -> valid Auto sample stays on keep.
     let mut md = meeting(MD, 4, vec![spk(1, Some(basis(4)))]);
@@ -444,17 +415,7 @@ fn merge_people_strips_stranded_weak_auto_samples_on_conflicts_and_resumed_merge
     .unwrap();
 
     let pair = PersonPair::new(pid(ANA), pid(BIA));
-    let request = MergePeople {
-        source: pid(ANA),
-        keep: pid(BIA),
-        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
-    };
-    let (_, edit) = with_index(&lib, |tx, index| {
-        record_review_edit(tx, index, MODEL, |tx, index| {
-            merge_people(tx, index, &request, MODEL, None)
-        })
-    })
-    .unwrap();
+    let mut edit = merge_ana_into_bia(&lib, &pair);
 
     let keep_prints = lib.load_voiceprints(&pid(BIA)).unwrap().embeddings;
     let has_meeting_kind = |id: &str, kind: VoiceprintKind| {
@@ -500,7 +461,6 @@ fn merge_people_strips_stranded_weak_auto_samples_on_conflicts_and_resumed_merge
     assert_eq!(bia_samples.weak.len(), 1);
 
     // Undo and Redo fidelity.
-    let mut edit = edit.unwrap();
     edit.replay(&lib, false).unwrap();
     assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 6);
     assert!(
@@ -515,28 +475,21 @@ fn merge_people_strips_stranded_weak_auto_samples_on_conflicts_and_resumed_merge
 
     // Resumed merge: simulate interruption after MA was already written on disk
     // with S1 cleared to Assignment::None, before `pending.cleanup = true`.
-    let mut r_ma = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
-    r_ma.speakers[0].assignment = Assignment::Auto;
-    r_ma.speakers[0].person_id = Some(pid(ANA));
-    r_ma.speakers[0].rejected_person_ids.push(pid(BIA));
+    let r_auto = weak_sample(&ma, sid(1), &pid(ANA)).unwrap().unwrap();
     let (_tmp_r, lib_r) = setup(
         vec![
             (Person::new(pid(ANA), "Ana Example"), Vec::new()),
             (Person::new(pid(BIA), "Bia Example"), Vec::new()),
         ],
-        vec![r_ma.clone()],
+        vec![ma],
     );
-    let r_auto = weak_sample(&r_ma, sid(1), &pid(ANA)).unwrap().unwrap();
     lib_r
         .write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![r_auto]))
         .unwrap();
-    let pair_r = PersonPair::new(pid(ANA), pid(BIA));
     let req_r = MergePeople {
         source: pid(ANA),
         keep: pid(BIA),
-        revision: preview_person_merge(&lib_r, &pair_r, MODEL)
-            .unwrap()
-            .revision,
+        revision: preview_person_merge(&lib_r, &pair, MODEL).unwrap().revision,
     };
     crate::library::FAIL_AFTER_MEETING_JSON.set(true);
     assert!(
@@ -663,17 +616,7 @@ fn merge_people_preserves_agreeing_live_reader_strips_hidden_member_and_tolerate
     .unwrap();
 
     let pair = PersonPair::new(pid(ANA), pid(BIA));
-    let request = MergePeople {
-        source: pid(ANA),
-        keep: pid(BIA),
-        revision: preview_person_merge(&lib, &pair, MODEL).unwrap().revision,
-    };
-    let (_, edit) = with_index(&lib, |tx, index| {
-        record_review_edit(tx, index, MODEL, |tx, index| {
-            merge_people(tx, index, &request, MODEL, None)
-        })
-    })
-    .unwrap();
+    let mut edit = merge_ana_into_bia(&lib, &pair);
 
     let keep_prints = lib.load_voiceprints(&pid(BIA)).unwrap().embeddings;
     assert!(
@@ -717,7 +660,6 @@ fn merge_people_preserves_agreeing_live_reader_strips_hidden_member_and_tolerate
     );
 
     // Undo and Redo fidelity.
-    let mut edit = edit.unwrap();
     edit.replay(&lib, false).unwrap();
     assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 5);
     assert!(
@@ -996,20 +938,12 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
         .rejected_person_ids
         .push(pid(BIA));
     for segment in &m.segments[1..4] {
-        let line = segment_fingerprint(segment);
-        m.utterance_people.push(schema::UtterancePerson {
-            track: line.track,
-            start: line.start,
-            end: line.end,
-            text_sha256: line.text_sha256,
-            person_id: pid(if segment.speaker == Some(sid(4)) {
-                CAI
-            } else {
-                BIA
-            }),
-            at: schema::now(),
-            live_decision: None,
-        });
+        let person = if segment.speaker == Some(sid(4)) {
+            CAI
+        } else {
+            BIA
+        };
+        m.utterance_people.push(entry(segment, person));
     }
     let evidence = UserSpeakerEvidence::of(&m);
     for id in [sid(2), sid(3), sid(4)] {
@@ -1076,16 +1010,7 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
 fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclusions() {
     let a = meeting(MA, 1, vec![named(1, ANA)]);
     let mut b = meeting(MB, 2, vec![named(1, BIA)]);
-    let line = segment_fingerprint(&b.segments[0]);
-    b.utterance_people.push(schema::UtterancePerson {
-        track: line.track,
-        start: line.start,
-        end: line.end,
-        text_sha256: line.text_sha256,
-        person_id: pid(BIA),
-        at: schema::now(),
-        live_decision: None,
-    });
+    b.utterance_people.push(entry(&b.segments[0], BIA));
     let (_tmp, lib) = setup(
         vec![
             (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),

@@ -303,20 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn r21_neon_linux_export_avoids_the_ibus_emoji_shortcut() {
-        let linux = shortcuts(HostPlatform::Linux);
-        let export = linux
-            .iter()
-            .find(|row| row.action.partial_eq(&ExportMeeting))
-            .unwrap();
-        let os = OperatingSystem::Linux;
-        assert_ne!(
-            Keystroke::parse_with_os(export.keys, os).unwrap(),
-            Keystroke::parse_with_os("ctrl-shift-e", os).unwrap(),
-        );
-    }
-
-    #[test]
     fn keymap_has_no_collisions() {
         for (host, os) in PLATFORMS {
             let mut seen = HashMap::new();

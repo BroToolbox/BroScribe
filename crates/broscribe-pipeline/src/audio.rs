@@ -138,7 +138,7 @@ pub fn decode_meeting_track(
     source: &TrackSource,
     checked: &mut CheckedFiles,
 ) -> Result<Vec<f32>> {
-    read_track(lib, meeting, source, checked, |path| {
+    read_track_with(lib, meeting, source, checked, false, |path, _| {
         Ok(decode_track_16k(decoders, path, source.track_index)?.samples)
     })
 }
@@ -153,7 +153,7 @@ pub fn decode_meeting_ranges(
     checked: &mut CheckedFiles,
 ) -> Result<KeptSamples> {
     let parts = parts_of(ranges, source.offset_s);
-    read_track(lib, meeting, source, checked, |path| {
+    read_track_with(lib, meeting, source, checked, false, |path, _| {
         Ok(decode_parts(decoders, path, Some(source.track_index), &parts, usize::MAX)?.0)
     })
 }
@@ -190,16 +190,6 @@ fn read_track_with<T>(
         return Err(ops::recording_changed(&path));
     }
     Ok(samples)
-}
-
-fn read_track<T>(
-    lib: &broscribe_core::Library,
-    meeting: &broscribe_core::schema::Meeting,
-    source: &TrackSource,
-    checked: &mut CheckedFiles,
-    read: impl FnOnce(&Path) -> Result<T>,
-) -> Result<T> {
-    read_track_with(lib, meeting, source, checked, false, |path, _| read(path))
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
@@ -285,6 +275,9 @@ pub fn playback_clip_checked(
     if stop() {
         return Err(clip_cancelled());
     }
+    if clip.start > clip.end || (clamp_end && clip.start == clip.end) {
+        return Ok(None);
+    }
     let tracks = meeting_tracks(meeting);
     let [source] = tracks.as_slice() else {
         if let [a, b] = tracks.as_slice()
@@ -356,9 +349,9 @@ pub fn playback_clip_checked(
 
 fn clip_end(clip: &Part<usize>, available: usize, clamp: bool) -> Option<usize> {
     if clamp {
-        (clip.start < available && !clip.is_empty()).then_some(clip.end.min(available))
+        (clip.start < available).then_some(clip.end.min(available))
     } else {
-        (clip.start <= clip.end && clip.end <= available).then_some(clip.end)
+        (clip.end <= available).then_some(clip.end)
     }
 }
 
@@ -1062,6 +1055,8 @@ mod tests {
         loud[..4_800].fill(-2.0);
         let decoder = |samples| Box::new(FakeDecoder::new("loud", 48_000, samples));
         let chain = DecoderChain::new(vec![decoder(loud)]);
+        let reversed = Part { start: 4, end: 2 };
+        assert_eq!(playback_clip(&lib, &chain, &m, reversed).unwrap(), None);
         for offset_s in [0.0, 0.250_04, -0.05, -0.250_04, -2.0] {
             m.recording.as_mut().unwrap().sources[0].offset_s = offset_s;
             let mix = playback_mix(&lib, &chain, &m).unwrap();

@@ -93,9 +93,7 @@ impl TransferTiming {
 pub fn keysym(key: HotkeyKey) -> Option<u32> {
     Some(match key {
         HotkeyKey::Fn => return None,
-        HotkeyKey::RightCtrl => CONTROL_R,
         HotkeyKey::Space => 0x20,
-        HotkeyKey::Esc => ESCAPE,
         HotkeyKey::Enter => RETURN,
         HotkeyKey::Tab => 0xff09,
         HotkeyKey::Backspace => 0xff08,

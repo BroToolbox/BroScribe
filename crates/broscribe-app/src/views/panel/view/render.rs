@@ -806,6 +806,17 @@ impl RecordingPanel {
                 .iter()
                 .map(|issue| (issue.session_id.as_str(), issue))
                 .collect();
+        let show_other = |label| {
+            Button::new("show-other")
+                .label(i18n::t_in(locale, label))
+                .small()
+                .outline()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_details(window, cx);
+                    this.other_recordings_anchor.scroll_to(window, cx);
+                }))
+                .into_any_element()
+        };
         // Keep the current controls reachable if several jobs are outstanding.
         if model.stopped.len() > 1 {
             let total = crate::ui::format::integer_in(locale, model.stopped.len());
@@ -852,15 +863,7 @@ impl RecordingPanel {
                     face,
                     Some(words.into()),
                     None,
-                    [Button::new("show-other")
-                        .label(i18n::t_in(locale, Key::PanelLiveShow))
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_details(window, cx);
-                            this.other_recordings_anchor.scroll_to(window, cx);
-                        }))
-                        .into_any_element()],
+                    [show_other(Key::PanelLiveShow)],
                     cx,
                 )
                 .into_any_element(),
@@ -881,17 +884,7 @@ impl RecordingPanel {
                             .into_any_element()
                     })
                     .into_iter()
-                    .chain(Some(
-                        Button::new("show-other")
-                            .label(i18n::t_in(locale, Key::PanelLiveShowDetails))
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_details(window, cx);
-                                this.other_recordings_anchor.scroll_to(window, cx);
-                            }))
-                            .into_any_element(),
-                    ));
+                    .chain(Some(show_other(Key::PanelLiveShowDetails)));
                 kit::visor_status(
                     "other-recording-visor",
                     face,
@@ -1027,13 +1020,9 @@ impl RecordingPanel {
         } else if self.discard_waiting(&entry.session_id, cx) {
             (kit::Face::Waiting, i18n::t(DISCARD_WAITING, cx).into())
         } else {
-            let locale = crate::i18n::locale(cx);
-            let job_running = self.any_job_running(cx);
-            let capture_active =
-                self.model(cx).recording.is_some() || self.model(cx).missed_updates.is_some();
             (
                 kit::Face::Working,
-                stopped_summary_in(&entry.state, job_running, capture_active, locale),
+                i18n::t(Key::RecordSavingDiscardingEllipsis, cx).into(),
             )
         }
     }
@@ -1401,31 +1390,32 @@ impl RecordingPanel {
                 cx,
             ));
         }
-        let missed = div()
-            .id("live-missed-strip")
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
-            .flex_none()
-            .when_some(model.missed_updates, |row, dropped| {
-                row.child(announcement(
-                    "live-missed",
-                    missed_updates_notice_in(locale).to_owned(),
-                    false,
-                ))
-                .child(
-                    text_line(
-                        "live-missed-count",
-                        Role::Label,
-                        missed_updates_count_in(locale, dropped),
-                    )
-                    .text_role(TextRole::Caption)
-                    .whitespace_nowrap()
-                    .flex_none(),
-                )
-            });
-        notices = notices.when(model.missed_updates.is_some(), |el| el.child(missed));
+        if let Some(dropped) = model.missed_updates {
+            notices = notices.child(
+                div()
+                    .id("live-missed-strip")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .flex_none()
+                    .child(announcement(
+                        "live-missed",
+                        missed_updates_notice_in(locale).to_owned(),
+                        false,
+                    ))
+                    .child(
+                        text_line(
+                            "live-missed-count",
+                            Role::Label,
+                            missed_updates_count_in(locale, dropped),
+                        )
+                        .text_role(TextRole::Caption)
+                        .whitespace_nowrap()
+                        .flex_none(),
+                    ),
+            );
+        }
         if connected {
             notices = notices.children(identity_notice_in(locale, &model.identity).map(|text| {
                 announcement(
@@ -1551,7 +1541,10 @@ impl RecordingPanel {
             .position(|row| row.key == RowKey::Turn(id.clone()));
         let anchor = ix
             .and_then(|ix| self.transcript.bounds_for_item(ix))
-            .map_or_else(|| window.bounds().center(), |bounds| bounds.bottom_left());
+            .map_or_else(
+                || gpui::Bounds::new(gpui::Point::default(), window.viewport_size()).center(),
+                |bounds| bounds.bottom_left(),
+            );
         Some(popup.render_at(anchor))
     }
 
@@ -1892,7 +1885,7 @@ impl RecordingPanel {
         let busy =
             self.live_pending() || self.live_naming.is_some() || !self.daemon.read(cx).connected;
         let locale = i18n::locale(cx);
-        let actions = self.live_row_actions(locale, turn);
+        let actions = Self::live_row_actions(locale, turn, library_revision);
         let badge = if state.naming {
             (
                 kit::BadgeTone::Neutral,
@@ -2006,6 +1999,9 @@ impl RecordingPanel {
             row.on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !this.library_link_is_current(library_revision, cx) {
+                        return;
+                    }
                     let items = Self::live_row_menu(
                         kit::MenuItems::new(),
                         &actions,
@@ -2145,10 +2141,7 @@ impl RecordingPanel {
             && key.control == Control::Live
             && key.session.as_deref() == Some(shown.session_id.as_str())
             && key.turn.as_deref() == Some(shown.turn_id.as_str())
-            && self
-                .model(cx)
-                .turn(&shown.turn_id)
-                .is_some_and(|turn| ShownTurn::of(turn) == *shown)
+            && self.shown_turn_is_current(shown, cx)
         {
             let shown = shown.clone();
             let person = person.clone();
@@ -2176,10 +2169,7 @@ impl RecordingPanel {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.library_link_is_current(library_revision, cx)
                         || this.live_name_undo.as_ref() != Some(&(shown.clone(), person.clone()))
-                        || !this
-                            .model(cx)
-                            .turn(&shown.turn_id)
-                            .is_some_and(|turn| ShownTurn::of(turn) == shown)
+                        || !this.shown_turn_is_current(&shown, cx)
                     {
                         return;
                     }
@@ -3172,6 +3162,18 @@ impl RecordingPanel {
             let last_known = Self::last_known_state(locale, paused, &spoken_elapsed);
             format!("{label} · {disconnected} · {last_known}")
         };
+        let elapsed_timer = || {
+            crate::ui::type_scale::tabular(timer_line(
+                "visor-elapsed",
+                i18n::t_in(locale, Key::FeedbackGenerationElapsed),
+                spoken_elapsed,
+                format_clock(elapsed),
+            ))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_role(TextRole::Mono)
+            .text_color(colours.visor_accent)
+            .debug_selector(|| "visor-elapsed".into())
+        };
         let pill = pill_shell(cx)
             .id("recording-visor")
             .debug_selector(|| "recording-visor".into())
@@ -3262,19 +3264,7 @@ impl RecordingPanel {
                     .text_role(TextRole::Visor)
                     .debug_selector(|| "visor-state".into()),
                 )
-                .child(
-                    crate::ui::type_scale::tabular(timer_line(
-                        "visor-elapsed",
-                        i18n::t_in(locale, Key::FeedbackGenerationElapsed),
-                        spoken_elapsed,
-                        format_clock(elapsed),
-                    ))
-                    .ml_auto()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_role(TextRole::Mono)
-                    .text_color(colours.visor_accent)
-                    .debug_selector(|| "visor-elapsed".into()),
-                )
+                .child(elapsed_timer().ml_auto())
         } else {
             div()
                 .flex_basis(gpui::rems(8.))
@@ -3295,18 +3285,7 @@ impl RecordingPanel {
                         .spoken(Role::Status, i18n::t_in(locale, Key::RecordStatusRecording)),
                 )
                 .child(self.compact_meters.clone())
-                .child(
-                    crate::ui::type_scale::tabular(timer_line(
-                        "visor-elapsed",
-                        i18n::t_in(locale, Key::FeedbackGenerationElapsed),
-                        spoken_elapsed,
-                        format_clock(elapsed),
-                    ))
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_role(TextRole::Mono)
-                    .text_color(colours.visor_accent)
-                    .debug_selector(|| "visor-elapsed".into()),
-                )
+                .child(elapsed_timer())
         };
 
         let session = &recording.session_id;
@@ -4199,13 +4178,8 @@ impl RecordingPanel {
                     ));
                 }
                 (Running { fraction }, _)
-                    if fraction
-                        .and_then(crate::ui::format::progress_value)
-                        .is_some() =>
+                    if let Some(percent) = fraction.and_then(crate::ui::format::progress_value) =>
                 {
-                    let percent = fraction
-                        .and_then(crate::ui::format::progress_value)
-                        .unwrap();
                     row = row
                         .child(
                             div()
@@ -4809,11 +4783,7 @@ impl RecordingPanel {
             return None;
         }
         let locale = i18n::locale(cx);
-        let notes: Vec<&str> = self
-            .old_notes
-            .iter()
-            .map(|(_, note)| note.as_str())
-            .collect();
+        let notes: Vec<&str> = self.old_notes.iter().map(|(_, note)| note.trim()).collect();
         let notes = notes.join("\n");
         let status = kit::status_line(
             "old-note",
@@ -4931,6 +4901,32 @@ impl RecordingPanel {
                 .into_any_element(),
         );
         items
+    }
+
+    fn update_hold(compact: bool, cx: &Context<Self>) -> [AnyElement; 2] {
+        let status = kit::status_line(
+            "panel-update-hold",
+            kit::StatusKind::Attention,
+            i18n::t(Key::RecordUpdateHeld, cx),
+            cx,
+        );
+        let button = kit::wrapping_action(
+            Button::new("panel-open-updates"),
+            i18n::t(Key::RecordRecoveryUpdates, cx),
+            if compact {
+                kit::CONTROL_SM
+            } else {
+                kit::CONTROL_MD
+            },
+        )
+        .when(compact, |button| button.small())
+        .outline()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |_, cx| {
+                cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Updates)))
+            });
+        }));
+        [status.into_any_element(), button.into_any_element()]
     }
 }
 
@@ -5347,31 +5343,7 @@ impl Render for RecordingPanel {
                     if update_waiting {
                         attention.push(
                             kit::stack()
-                                .child(kit::status_line(
-                                    "panel-update-hold",
-                                    kit::StatusKind::Attention,
-                                    i18n::t_in(locale, Key::RecordUpdateHeld),
-                                    cx,
-                                ))
-                                .child(
-                                    Button::new("panel-open-updates")
-                                        .map(|button| {
-                                            kit::wrapping_action(
-                                                button,
-                                                i18n::t_in(locale, Key::RecordRecoveryUpdates),
-                                                kit::CONTROL_SM,
-                                            )
-                                        })
-                                        .small()
-                                        .outline()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.update(cx, |_, cx| {
-                                                cx.emit(crate::state::AppEvent::OpenSettings(
-                                                    Some(crate::state::SettingsPage::Updates),
-                                                ));
-                                            });
-                                        })),
-                                )
+                                .children(Self::update_hold(true, cx))
                                 .into_any_element(),
                         );
                     }
@@ -5433,7 +5405,6 @@ impl Render for RecordingPanel {
                             .child(
                                 Button::new("panel-start")
                                     .track_focus(&self.first_control)
-                                    // The record dot sits before the words.
                                     .child(kit::record_dot(
                                         !has_primary,
                                         start_pending || update_waiting,
@@ -5470,30 +5441,7 @@ impl Render for RecordingPanel {
                             ),
                     )
                     .when(update_waiting, |el| {
-                        el.child(kit::status_line(
-                            "panel-update-hold",
-                            kit::StatusKind::Attention,
-                            i18n::t_in(locale, Key::RecordUpdateHeld),
-                            cx,
-                        ))
-                        .child(
-                            Button::new("panel-open-updates")
-                                .map(|button| {
-                                    kit::wrapping_action(
-                                        button,
-                                        i18n::t_in(locale, Key::RecordRecoveryUpdates),
-                                        kit::CONTROL_MD,
-                                    )
-                                })
-                                .outline()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |_, cx| {
-                                        cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                                            crate::state::SettingsPage::Updates,
-                                        )))
-                                    });
-                                })),
-                        )
+                        el.children(Self::update_hold(false, cx))
                     })
                     .children(self.status_line(&ControlKey::new(Control::Start, None), cx))
                     .children(self.start_refusal.as_ref().and_then(|refusal| {

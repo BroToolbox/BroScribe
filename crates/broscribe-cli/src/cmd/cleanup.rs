@@ -65,20 +65,15 @@ pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
                         );
                         writeln!(out, "Review files with {cmd}.")?;
                     }
-                    if entry.can_keep_discard() {
+                    let keep = entry.can_keep_discard();
+                    if keep || entry.can_dismiss() {
                         let cmd = super::format_bound_removal_command(
                             &cli,
                             &library_fp,
                             &["cleanup", "dismiss", &target],
                         );
-                        writeln!(out, "Keep recording with {cmd}.")?;
-                    } else if entry.can_dismiss() {
-                        let cmd = super::format_bound_removal_command(
-                            &cli,
-                            &library_fp,
-                            &["cleanup", "dismiss", &target],
-                        );
-                        writeln!(out, "Dismiss with {cmd}.")?;
+                        let label = if keep { "Keep recording" } else { "Dismiss" };
+                        writeln!(out, "{label} with {cmd}.")?;
                     }
                 }
                 if entry.can_dismiss_foreign(&lib) {

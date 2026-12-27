@@ -46,6 +46,10 @@ env:
   CARGO_INCREMENTAL: "0"
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONUTF8: "1"
+  # Run full proptest and 500-meeting scale coverage on main pushes and
+  # manual dispatches; pull requests use the fast default budgets.
+  BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+  BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
 
 defaults:
   run:
@@ -205,11 +209,12 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
+        run: &checkout_sha |
           set -euo pipefail
           auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::${auth}"
           git init --quiet .
+          # Shell scripts must keep LF endings for Git Bash.
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           for attempt in 1 2 3; do
@@ -250,7 +255,7 @@ jobs:
       - name: Restore shared Cargo registry cache
         id: registry-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &registry_cache
           path: .ci-cargo-registry
           key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
@@ -282,11 +287,6 @@ jobs:
         run: scripts/check-shipping-features.sh aarch64-apple-darwin
 
       - name: Tests
-        env:
-          # Run full proptest and 500-meeting scale coverage on main pushes and
-          # manual dispatches; pull requests use the fast default budgets.
-          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
-          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
       # The tests link broscribe-app (its integration test needs the binary) with
@@ -344,25 +344,7 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_sha
 
       - name: Verify the native Linux container host
         env:
@@ -375,12 +357,7 @@ jobs:
       - name: Restore shared Cargo registry cache
         id: registry-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cargo-registry
-          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-v2-
-          enableCrossOsArchive: true
+        with: *registry_cache
 
       - name: Unpack shared Cargo registry cache
         run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
@@ -409,10 +386,6 @@ jobs:
           CARGO_BUILD_JOBS: "4"
           # Dev/test builds keep line tables only, as on Windows.
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
-          # Run full proptest and 500-meeting scale coverage on main pushes and
-          # manual dispatches; pull requests use the fast default budgets.
-          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
-          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
           # arm64 links the shipping packages on every run, pull requests too; its
           # saved cache holds what screenshots.yml builds. x64 only checks them on
           # pull requests; main also checks, for the cache those restore.
@@ -455,29 +428,10 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          # Shell scripts must keep LF endings for Git Bash.
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_sha
 
       - name: Native prerequisites (CMake and PowerShell)
-        run: |
+        run: &windows_prerequisites |
           set -euo pipefail
           command -v cmake >/dev/null || { echo "cmake is required (whisper.cpp)" >&2; exit 1; }
           cmake --version | head -n 1
@@ -511,12 +465,7 @@ jobs:
       - name: Restore shared Cargo registry cache
         id: registry-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cargo-registry
-          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-v2-
-          enableCrossOsArchive: true
+        with: *registry_cache
 
       - name: Unpack shared Cargo registry cache
         run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry
@@ -550,11 +499,6 @@ jobs:
       # fake/synthetic tests are distinct from Windows hardware, permissions,
       # UI Automation, credentials, tray and GUI acceptance.
       - name: Workspace tests (fakes and synthetic fixtures)
-        env:
-          # Run full proptest and 500-meeting scale coverage on main pushes and
-          # manual dispatches; pull requests use the fast default budgets.
-          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
-          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -602,34 +546,10 @@ jobs:
       - name: Check out the exact commit
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::${auth}"
-          git init --quiet .
-          # Shell scripts must keep LF endings for Git Bash.
-          git config core.autocrlf false
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            if GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
-          git checkout --quiet --detach FETCH_HEAD
-          git log -1 --format='checked out %H'
+        run: *checkout_sha
 
       - name: Native prerequisites (CMake and PowerShell)
-        run: |
-          set -euo pipefail
-          command -v cmake >/dev/null || { echo "cmake is required (whisper.cpp)" >&2; exit 1; }
-          cmake --version | head -n 1
-          command -v bzip2 >/dev/null
-          command -v powershell.exe >/dev/null
+        run: *windows_prerequisites
 
       - name: Native Windows prerequisites
         shell: pwsh
@@ -650,12 +570,7 @@ jobs:
       - name: Restore shared Cargo registry cache
         id: registry-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cargo-registry
-          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-v2-
-          enableCrossOsArchive: true
+        with: *registry_cache
 
       - name: Unpack shared Cargo registry cache
         run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry

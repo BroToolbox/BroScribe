@@ -275,11 +275,7 @@ impl SetupAssistant {
                             "setup-ready-permissions-error",
                             message,
                             cx,
-                            |this, _, cx| {
-                                if !this.permission_request_pending {
-                                    this.refresh_permissions(None, cx);
-                                }
-                            },
+                            |this, _, cx| this.refresh_permissions(None, cx),
                         )
                         .min_w_0()
                         .max_w_full(),

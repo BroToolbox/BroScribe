@@ -465,14 +465,6 @@ impl RtenTextEmbedder {
                 seq_len,
                 hidden,
             )?;
-            if pooled.len() != chunk.len() {
-                return Err(Error::Inference(format!(
-                    "model {} returned {} vectors for {} inputs",
-                    self.id,
-                    pooled.len(),
-                    chunk.len()
-                )));
-            }
             for (&orig_idx, vec) in chunk.iter().zip(pooled) {
                 vectors[orig_idx] = vec;
             }
@@ -925,6 +917,8 @@ impl TextEmbedder for FakeTextEmbedder {
 mod tests {
     use super::*;
     use crate::Registry;
+    use crate::llm::http::tests::{serve_once_with, serve_sequence};
+    use broscribe_core::config::Config;
 
     fn dot(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -1160,12 +1154,7 @@ mod tests {
             vec![],
             vec![vec![1.0, 2.0], vec![1.0]],
         ] {
-            let expected = if bad.is_empty() { 0 } else { bad.len() };
-            let res = if expected == 0 {
-                finish("m", 1, bad)
-            } else {
-                finish("m", expected, bad)
-            };
+            let res = finish("m", bad.len().max(1), bad);
             assert!(res.is_err());
         }
     }
@@ -1357,34 +1346,11 @@ mod tests {
 
     /// A loopback server answering one request per reply, in order.
     fn serve_replies(replies: Vec<String>) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for body in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut request = vec![0u8; len];
-                reader.read_exact(&mut request).unwrap();
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-        format!("http://127.0.0.1:{port}/v1")
+        let responses = replies
+            .into_iter()
+            .map(|body| (200, String::new(), body.into_bytes()))
+            .collect();
+        serve_sequence(responses).0
     }
 
     fn vectors_reply(n: usize, dim: usize, indexed: impl Fn(usize) -> bool) -> String {
@@ -1478,11 +1444,30 @@ mod tests {
         assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
     }
 
+    fn search_embedder(
+        profile: &std::path::Path,
+        entry: &ProviderEntry,
+        base: &str,
+    ) -> HttpEmbedder {
+        let mut config = Config::default();
+        config.profile.text_embedding = entry.id.clone();
+        config
+            .providers
+            .insert(entry.id.clone(), embeddings_config(base, "sample"));
+        config.save(profile).unwrap();
+        HttpEmbedder::open(
+            entry,
+            &config,
+            profile,
+            crate::outbound::Selection::Search,
+            None,
+            &system_ctx(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn every_embedding_http_sub_batch_rechecks_the_current_grant() {
-        use crate::llm::http::tests::serve_once_with;
-        use crate::outbound::Selection;
-        use broscribe_core::config::Config;
         let profile = tempfile::tempdir().unwrap();
         let data = profile.path().to_owned();
         let entry = http_entry();
@@ -1501,29 +1486,7 @@ mod tests {
                 .unwrap();
             },
         );
-        let mut config = Config::default();
-        config.profile.text_embedding = entry.id.clone();
-        config
-            .providers
-            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
-        config.save(profile.path()).unwrap();
-        let model = HttpEmbedder::new(
-            &entry,
-            config.provider(&entry.id).unwrap(),
-            None,
-            &system_ctx(),
-        )
-        .unwrap()
-        .with_outbound(
-            OutboundProvider::capture(
-                profile.path(),
-                &config,
-                &entry,
-                Selection::Search,
-                Some("sample"),
-            )
-            .unwrap(),
-        );
+        let model = search_embedder(profile.path(), &entry, &base);
         let error = model
             .embed_scoped(&texts(BATCH + 1), &RequestScope::Direct)
             .unwrap_err();
@@ -1539,7 +1502,6 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        use broscribe_core::config::Config;
         use broscribe_core::index::Index;
         use broscribe_core::schema::{Meeting, Segment, Source};
         use broscribe_core::{Library, MeetingId};
@@ -1700,41 +1662,17 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(raw)
     }
 
-    fn serve_recording(
-        responses: Vec<(u16, String, Vec<u8>)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (status, extra_headers, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut request = vec![0u8; len];
-                reader.read_exact(&mut request).unwrap();
-                seen.push(String::from_utf8(request).unwrap());
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-            }
-            seen
-        });
-        (format!("http://127.0.0.1:{port}/v1"), handle)
+    fn encoding_formats(requests: &[String]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["encoding_format"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
     }
 
     #[test]
@@ -1750,7 +1688,7 @@ mod tests {
             ]
         })
         .to_string();
-        let (base, server) = serve_recording(vec![(200, String::new(), reply.into_bytes())]);
+        let (base, server) = serve_sequence(vec![(200, String::new(), reply.into_bytes())]);
         let e =
             HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
         let (vecs, model) = e.embed_reporting_model(&texts(2)).unwrap();
@@ -1763,9 +1701,7 @@ mod tests {
         assert!((vecs[1][2] - 12.0 / 13.0).abs() < 1e-6);
 
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        let req_json: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
-        assert_eq!(req_json["encoding_format"], "base64");
+        assert_eq!(encoding_formats(&requests), ["base64"]);
     }
 
     #[test]
@@ -1784,7 +1720,7 @@ mod tests {
             json!({"data": [{"index": 0, "embedding": encode_b64_f32(&[f32::INFINITY, 1.0])}]}).to_string(),
         ];
         for reply in bad_replies {
-            let (base, server) = serve_recording(vec![(200, String::new(), reply.into_bytes())]);
+            let (base, server) = serve_sequence(vec![(200, String::new(), reply.into_bytes())]);
             let e = HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx())
                 .unwrap();
             let err = e.embed(&texts(1)).unwrap_err();
@@ -1797,7 +1733,7 @@ mod tests {
     fn http_embedder_falls_back_to_float_on_400_or_422_and_caches_it() {
         let entry = http_entry();
         for status in [400u16, 422u16] {
-            let (base, server) = serve_recording(vec![
+            let (base, server) = serve_sequence(vec![
                 (status, String::new(), b"{}".to_vec()),
                 (
                     200,
@@ -1816,16 +1752,7 @@ mod tests {
             // Second call must skip base64 and send float directly.
             assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
             let requests = server.join().unwrap();
-            assert_eq!(requests.len(), 3, "status {status}");
-            let formats: Vec<String> = requests
-                .iter()
-                .map(|r| {
-                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
+            let formats = encoding_formats(&requests);
             assert_eq!(formats, ["base64", "float", "float"], "status {status}");
         }
     }
@@ -1840,7 +1767,7 @@ mod tests {
         .into_bytes();
 
         for (first_status, fallback_status) in [(400u16, 503u16), (422u16, 429u16)] {
-            let (base, server) = serve_recording(vec![
+            let (base, server) = serve_sequence(vec![
                 // Call 1: base64 gets 400/422, float fallback gets transient 503/429.
                 (first_status, String::new(), b"{}".to_vec()),
                 (fallback_status, String::new(), b"{}".to_vec()),
@@ -1857,15 +1784,7 @@ mod tests {
             assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
 
             let requests = server.join().unwrap();
-            let formats: Vec<String> = requests
-                .iter()
-                .map(|r| {
-                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
+            let formats = encoding_formats(&requests);
             assert_eq!(
                 formats,
                 ["base64", "float", "base64"],
@@ -1884,7 +1803,7 @@ mod tests {
                 br#"{"data":[{"index":0,"embedding":[]}]}"#.as_slice(),
             ),
         ] {
-            let (base, server) = serve_recording(vec![
+            let (base, server) = serve_sequence(vec![
                 (400, String::new(), b"{}".to_vec()),
                 (200, String::new(), bad_body.to_vec()),
                 (200, String::new(), b64_ok.clone()),
@@ -1898,15 +1817,7 @@ mod tests {
             );
             assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3, "{case}");
             let requests = server.join().unwrap();
-            let formats: Vec<String> = requests
-                .iter()
-                .map(|r| {
-                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
+            let formats = encoding_formats(&requests);
             assert_eq!(
                 formats,
                 ["base64", "float", "base64"],
@@ -1915,7 +1826,7 @@ mod tests {
         }
 
         // Cross-batch dimension mismatch on float fallback also must not poison cache.
-        let (base, server) = serve_recording(vec![
+        let (base, server) = serve_sequence(vec![
             (200, String::new(), b64_ok.clone()),
             (400, String::new(), b"{}".to_vec()),
             (
@@ -1932,15 +1843,7 @@ mod tests {
         assert!(err.to_string().contains("2-dimensional"), "{err}");
         assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
         let requests = server.join().unwrap();
-        let formats: Vec<String> = requests
-            .iter()
-            .map(|r| {
-                serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
+        let formats = encoding_formats(&requests);
         assert_eq!(
             formats,
             ["base64", "base64", "float", "base64"],
@@ -1950,10 +1853,6 @@ mod tests {
 
     #[test]
     fn http_embedder_compatibility_retry_rechecks_consent_before_float_fallback() {
-        use crate::llm::http::tests::serve_once_with;
-        use crate::outbound::Selection;
-        use broscribe_core::config::Config;
-
         let profile = tempfile::tempdir().unwrap();
         let data = profile.path().to_owned();
         let entry = http_entry();
@@ -1965,29 +1864,7 @@ mod tests {
             })
             .unwrap();
         });
-        let mut config = Config::default();
-        config.profile.text_embedding = entry.id.clone();
-        config
-            .providers
-            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
-        config.save(profile.path()).unwrap();
-        let model = HttpEmbedder::new(
-            &entry,
-            config.provider(&entry.id).unwrap(),
-            None,
-            &system_ctx(),
-        )
-        .unwrap()
-        .with_outbound(
-            OutboundProvider::capture(
-                profile.path(),
-                &config,
-                &entry,
-                Selection::Search,
-                Some("sample"),
-            )
-            .unwrap(),
-        );
+        let model = search_embedder(profile.path(), &entry, &base);
         let error = model
             .embed_scoped(&texts(1), &RequestScope::Direct)
             .unwrap_err();
@@ -1998,35 +1875,10 @@ mod tests {
 
     #[test]
     fn http_embedder_query_scoped_enforces_revoked_consent() {
-        use crate::outbound::Selection;
-        use broscribe_core::config::Config;
-
         let profile = tempfile::tempdir().unwrap();
         let entry = http_entry();
         let base = serve_replies(vec![]);
-        let mut config = Config::default();
-        config.profile.text_embedding = entry.id.clone();
-        config
-            .providers
-            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
-        config.save(profile.path()).unwrap();
-        let model = HttpEmbedder::new(
-            &entry,
-            config.provider(&entry.id).unwrap(),
-            None,
-            &system_ctx(),
-        )
-        .unwrap()
-        .with_outbound(
-            OutboundProvider::capture(
-                profile.path(),
-                &config,
-                &entry,
-                Selection::Search,
-                Some("sample"),
-            )
-            .unwrap(),
-        );
+        let model = search_embedder(profile.path(), &entry, &base);
         Config::update(profile.path(), |current| {
             current.providers.get_mut(&entry.id).unwrap().enabled = false;
             Ok(())
@@ -2071,8 +1923,7 @@ mod tests {
         let entry = http_entry();
         let bomb = crate::http::test_gzip::gzip_repeated_ascii(b' ', 65_536);
         assert!(bomb.len() < 1024);
-        let (base, server) =
-            serve_recording(vec![(200, "Content-Encoding: gzip\r\n".into(), bomb)]);
+        let (base, server) = serve_sequence(vec![(200, "Content-Encoding: gzip\r\n".into(), bomb)]);
         let mut e =
             HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
         e.http.reply_limit = 4096;

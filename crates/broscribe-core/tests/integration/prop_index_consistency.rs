@@ -16,8 +16,8 @@ use broscribe_core::{
     },
     ops::{self, NewPersonSpec, PersonEditSpec, SpeakerFence},
     schema::{
-        Action, ActionStatus, Assignment, Decision, Enrichment, GroupOrigin, Meeting,
-        ProcessingStatus, Segment, Source, Speaker, StatusSource,
+        Action, ActionStatus, Decision, Enrichment, GroupOrigin, Meeting, ProcessingStatus,
+        Segment, Source, Speaker, StatusSource,
     },
 };
 use chrono::{DateTime, FixedOffset, TimeDelta};
@@ -207,27 +207,6 @@ fn base_time() -> DateTime<FixedOffset> {
     DateTime::parse_from_rfc3339("2026-11-10T09:00:00+00:00").unwrap()
 }
 
-fn make_speaker(num: u32, talk_s: f64) -> Speaker {
-    Speaker {
-        id: SpeakerId::new(num).unwrap(),
-        track: "system".into(),
-        talk_s,
-        clean_speech: Vec::new(),
-        centroid: None,
-        person_id: None,
-        assignment: Assignment::None,
-        auto_source: None,
-        score: None,
-        suggestion: None,
-        live_suggestion_lines: None,
-        live_promotion: None,
-        live_speaker_override: false,
-        identity_conflict: None,
-        rejected_person_ids: Vec::new(),
-        review_dismissed_at: None,
-    }
-}
-
 fn build_meeting(
     id: MeetingId,
     seq: i64,
@@ -246,9 +225,12 @@ fn build_meeting(
     for t in tags {
         meeting.add_tag(&t);
     }
-    let count = u32::from(speaker_count.clamp(1, 3));
-    for i in 1..=count {
-        meeting.speakers.push(make_speaker(i, 12.0));
+    for i in 1..=u32::from(speaker_count) {
+        let sid = SpeakerId::new(i).unwrap();
+        meeting.speakers.push(Speaker {
+            talk_s: 12.0,
+            ..Speaker::new(sid, "system")
+        });
         let start = f64::from((i - 1) * 15);
         let end = start + 12.0;
         let text = if i % 2 == 1 {
@@ -256,17 +238,9 @@ fn build_meeting(
         } else {
             format!("Confirmed {word_b} ownership with {word_a} followups.")
         };
-        meeting.segments.push(Segment {
-            original_text: None,
-            id: i,
-            track: "system".into(),
-            speaker: Some(SpeakerId::new(i).unwrap()),
-            start,
-            end,
-            text,
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
+        meeting
+            .segments
+            .push(Segment::new(i, "system", Some(sid), start, end, text));
     }
     if with_enrichment {
         let rev = broscribe_core::index::meeting_window_revision(&meeting);
@@ -461,9 +435,6 @@ fn run_index_sequence(actions: &[IndexAction]) -> std::result::Result<(), TestCa
                         alias_idx,
                         with_email,
                     } => {
-                        if people.len() >= 6 {
-                            continue;
-                        }
                         *email_seq += 1;
                         let spec = NewPersonSpec {
                             name: format!("{} {}", PERSON_NAMES[*name_idx], *email_seq),

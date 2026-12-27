@@ -197,12 +197,7 @@ pub fn saved_instructions(config: &Config) -> &str {
 
 /// `m:ss`, or `h:mm:ss` from an hour on.
 pub fn elapsed_text(seconds: i64) -> String {
-    let s = seconds.max(0);
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
+    crate::ui::format::format_clock_seconds(seconds.max(0) as u64)
 }
 
 /// "Queued · N jobs ahead".
@@ -419,6 +414,16 @@ pub enum ModelChoice {
     Listed(String),
     /// Free text from the "Other…" field.
     Other,
+}
+
+impl ModelChoice {
+    fn from_picker(id: &str) -> Self {
+        match id {
+            "default" => Self::Default,
+            "other" => Self::Other,
+            id => Self::Listed(id.strip_prefix("model:").unwrap_or(id).to_owned()),
+        }
+    }
 }
 
 /// Where a generation stands.
@@ -845,9 +850,7 @@ impl GeneratePanel {
                 });
                 cx.notify();
             }),
-            cx.observe_in(&state, window, |this, _, window, cx| {
-                this.state_changed(window, cx)
-            }),
+            cx.observe_in(&state, window, |this, _, _, cx| this.state_changed(cx)),
             cx.subscribe(&other, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.other_error = None;
@@ -1041,7 +1044,6 @@ impl GeneratePanel {
         }
     }
 
-    /// Moves to `phase`.
     fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
         self.phase = phase;
         if !matches!(self.phase, Phase::Queued(_) | Phase::Running(_)) {
@@ -1150,10 +1152,7 @@ impl GeneratePanel {
             && !self.editing_generation
             && !self.meeting_busy
             && !self.definition_missing
-            && self
-                .provider
-                .as_deref()
-                .is_some_and(|id| self.row(id).is_some())
+            && self.selected_row().is_some()
             && self.choice.is_some()
             && !self.refreshed_choice
             && self.pending_choice.is_none()
@@ -1528,12 +1527,7 @@ impl GeneratePanel {
                 }
                 let current_revision = this.state.read(cx).model_list_revision(&provider);
                 if current_revision != start_revision {
-                    if this.provider.as_deref() == Some(provider.as_str()) {
-                        this.handle_model_revision_change(&provider, current_revision, cx);
-                    } else {
-                        this.models.loading = false;
-                        cx.notify();
-                    }
+                    this.handle_model_revision_change(&provider, current_revision, cx);
                     return;
                 }
                 this.models.loading = false;
@@ -1819,7 +1813,7 @@ impl GeneratePanel {
         .detach();
     }
 
-    fn state_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn state_changed(&mut self, cx: &mut Context<Self>) {
         let providers = self.state.read(cx).providers_revision();
         if providers != self.seen_providers {
             self.seen_providers = providers;
@@ -2055,11 +2049,7 @@ impl GeneratePanel {
         }
         let finished = !next.in_flight();
         let done = next == Phase::Done;
-        let pending = self.pending.take();
         self.set_phase(next, cx);
-        if !finished {
-            self.pending = pending;
-        }
         let used = if finished {
             self.request.take().and_then(|r| r.provider)
         } else {
@@ -2467,14 +2457,7 @@ impl GeneratePanel {
                 options,
                 if listing { String::new() } else { selected },
                 cx,
-                |this, id, _, cx| {
-                    let choice = match id {
-                        "default" => ModelChoice::Default,
-                        "other" => ModelChoice::Other,
-                        id => ModelChoice::Listed(id.trim_start_matches("model:").to_owned()),
-                    };
-                    this.choose_model(choice, cx);
-                },
+                |this, id, _, cx| this.choose_model(ModelChoice::from_picker(id), cx),
             )
             .placeholder(if listing {
                 i18n::t(Key::SettingsProvidersListingModels, cx)
@@ -3851,7 +3834,7 @@ impl ModelLists {
 #[cfg(test)]
 mod tests {
     use broscribe_core::config::ProviderConfig;
-    use broscribe_core::queue::ENRICH_KIND;
+    use broscribe_core::queue::{ENRICH_KIND, LeaseHandle};
     use broscribe_core::schema::Meeting;
     use broscribe_core::{Library, MeetingId};
     use broscribe_platform::fakes::FakeProcessProbe;
@@ -4083,7 +4066,8 @@ mod tests {
                 {"id": "large", "resolved": "synthetic-large-2"},
                 {"id": "small"},
                 {"id": "exact-1", "resolved": "exact-1"},
-                {"id": "blank", "resolved": "  "}
+                {"id": "blank", "resolved": "  "},
+                {"id": "model:foo"}
             ],
             "default_resolved": "synthetic-medium-3"
         }))
@@ -4103,6 +4087,10 @@ mod tests {
             (Locale::FrFr, "Dernière exécution : "),
         ] {
             let options = model_options(locale, &config, &ready, Some(&list));
+            assert_eq!(
+                ModelChoice::from_picker(&options[5].value),
+                ModelChoice::Listed("model:foo".into())
+            );
             assert!(
                 options
                     == [
@@ -4117,6 +4105,7 @@ mod tests {
                         // A hint that only repeats the ID is not shown.
                         OptionItem::new("model:exact-1", "exact-1"),
                         OptionItem::new("model:blank", "blank"),
+                        OptionItem::new("model:model:foo", "model:foo"),
                         OptionItem::new(
                             "other",
                             i18n::t_in(locale, Key::SettingsProvidersModelOtherOption)
@@ -4257,10 +4246,7 @@ mod tests {
         let app = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init_fake(
-                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
-                        dir,
-                    ))
-                    .unwrap(),
+                    crate::test_support::test_paths(dir),
                     Default::default(),
                     library,
                     handler,
@@ -4330,6 +4316,14 @@ mod tests {
     }
 
     fn event(kind: ProgressEventKind, job: &JobId) -> WorkerBatch {
+        event_with_message(kind, job, None)
+    }
+
+    fn event_with_message(
+        kind: ProgressEventKind,
+        job: &JobId,
+        message: Option<String>,
+    ) -> WorkerBatch {
         let mut batch = WorkerBatch::default();
         batch.push(WorkerMsg::Progress(ProgressEvent {
             event: kind,
@@ -4338,7 +4332,7 @@ mod tests {
             meeting_id: None,
             fraction: None,
             failure_attempt: None,
-            message: None,
+            message,
             retention_stop: None,
         }));
         batch
@@ -4372,6 +4366,24 @@ mod tests {
                 panel.update(cx, |p, cx| p.generate(window, cx))
             })
             .unwrap();
+    }
+
+    fn queued_fixture(cx: &mut TestAppContext) -> Fixture {
+        let f = open(cx);
+        f.panel
+            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
+        cx.run_until_parked();
+        enqueue_job(&f.lib, &f.s.meeting);
+        generate(&f, cx);
+        cx.run_until_parked();
+        f
+    }
+
+    fn advance_reconciliation(cx: &mut TestAppContext, intervals: u32) {
+        for _ in 0..intervals * RECONCILE_TICKS {
+            cx.executor().advance_clock(GENERATION_TICK);
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
@@ -4495,20 +4507,7 @@ mod tests {
         // …publishes, releases and removes the finished job, then reports
         // it (the real worker's order): the meeting's new enrichment says
         // done, and the meeting reloads.
-        let meeting = f.s.meeting.clone();
-        lease
-            .commit(&f.lib, JobState::Done, |tx, _| {
-                let mut m: Meeting = tx.library().load_meeting(&meeting)?;
-                m.enrichment = Some(
-                    serde_json::from_value(json!({
-                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
-                        "summary": "Synthetic summary."
-                    }))
-                    .unwrap(),
-                );
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        commit_summary(&f.lib, &f.s.meeting, &lease, "2026-11-15T00:00:00Z");
         finish_like_the_worker(&f, lease);
         f.app.update(cx, |s, cx| {
             s.apply_worker_batch(event(ProgressEventKind::JobDone, &f.job), cx)
@@ -4550,23 +4549,12 @@ mod tests {
         enqueue_job(&f.lib, &f.s.meeting);
         generate(&f, cx);
         cx.run_until_parked();
-        let job_path = queue.dir().join(f.job.as_str());
-        if job_path.is_dir() {
-            std::fs::remove_dir_all(&job_path).unwrap();
-        } else {
-            std::fs::remove_file(&job_path).unwrap();
-        }
-        let mut failed = WorkerBatch::default();
-        failed.push(WorkerMsg::Progress(ProgressEvent {
-            event: ProgressEventKind::JobFailed,
-            job_id: Some(f.job.to_string()),
-            kind: Some(ENRICH_KIND.into()),
-            meeting_id: None,
-            fraction: None,
-            failure_attempt: None,
-            message: Some("synthetic provider error".into()),
-            retention_stop: None,
-        }));
+        std::fs::remove_dir_all(queue.job_dir(&f.job)).unwrap();
+        let failed = event_with_message(
+            ProgressEventKind::JobFailed,
+            &f.job,
+            Some("synthetic provider error".into()),
+        );
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();
         // Words BroScribe can't classify are never shown as they are.
@@ -4589,13 +4577,7 @@ mod tests {
     #[gpui::test]
     fn a_stored_job_error_is_said_in_words(cx: &mut TestAppContext) {
         const PRIVATE: &str = "/Users/synthetic-private/Library/BroScribe";
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         let rendered = |cx: &mut TestAppContext| {
             cx.update_window(f.window.into(), |_, window, cx| {
                 crate::ui::spoken_log::while_building(|| window.draw(cx).clear(cx)).1
@@ -4625,10 +4607,7 @@ mod tests {
             queue.get(&f.job).unwrap().error.as_deref(),
             Some(stored.as_str())
         );
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         let (status, _) = f.panel.read_with(cx, |p, cx| p.status(cx)).unwrap();
         assert!(
             status.starts_with(
@@ -4647,25 +4626,14 @@ mod tests {
         );
 
         // The run then ends on a provider's bad answer, reported by its event.
-        let job_path = queue.dir().join(f.job.as_str());
-        if job_path.is_dir() {
-            std::fs::remove_dir_all(&job_path).unwrap();
-        } else {
-            std::fs::remove_file(&job_path).unwrap();
-        }
-        let mut failed = WorkerBatch::default();
-        failed.push(WorkerMsg::Progress(ProgressEvent {
-            event: ProgressEventKind::JobFailed,
-            job_id: Some(f.job.to_string()),
-            kind: Some(ENRICH_KIND.into()),
-            meeting_id: None,
-            fraction: None,
-            failure_attempt: None,
-            message: Some(format!(
+        std::fs::remove_dir_all(queue.job_dir(&f.job)).unwrap();
+        let failed = event_with_message(
+            ProgressEventKind::JobFailed,
+            &f.job,
+            Some(format!(
                 "inference error: synthetic-zq8 returned {PRIVATE}/reply.json (exit status: 9)"
             )),
-            retention_stop: None,
-        }));
+        );
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
         cx.run_until_parked();
         let line = "Couldn't generate the summary. The AI provider didn't give a usable answer.";
@@ -4707,9 +4675,25 @@ mod tests {
         assert_eq!(enrich_calls(f.dir.path()), before);
     }
 
+    fn commit_summary(lib: &Library, meeting: &MeetingId, lease: &LeaseHandle, created_at: &str) {
+        lease
+            .commit(lib, JobState::Done, |tx, _| {
+                let mut m: Meeting = tx.library().load_meeting(meeting)?;
+                m.enrichment = Some(
+                    serde_json::from_value(json!({
+                        "provider": "agent-a", "created_at": created_at,
+                        "summary": "Synthetic summary."
+                    }))
+                    .unwrap(),
+                );
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+    }
+
     /// What the worker does after a job's commit: release the lease and
     /// remove the finished job, before any event is sent.
-    fn finish_like_the_worker(f: &Fixture, lease: broscribe_core::queue::LeaseHandle) {
+    fn finish_like_the_worker(f: &Fixture, lease: LeaseHandle) {
         lease.release(&f.lib).unwrap();
         f.lib
             .write(|tx| {
@@ -4821,17 +4805,25 @@ mod tests {
                         .detail(Some("Last run: alpha-1-2026".into()))
             }));
         });
-        draw(&f, cx);
         // The summary names the provider and the reported model.
-        f.window
-            .update(cx, |view, _, cx| {
-                let (text, _) = view.credit_line(cx).unwrap();
-                assert!(
-                    text.starts_with("AI summary · Synthetic Agent · alpha-1-2026 · "),
-                    "{text}"
-                );
-            })
-            .unwrap();
+        cx.update_window(f.window.into(), |_, window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (role, credit) = tree.read(tree.find("enrichment-credit"));
+            assert_eq!(role, "Label");
+            assert!(
+                credit.starts_with("AI summary by Synthetic Agent ")
+                    && credit.contains("using model alpha-1-2026,"),
+                "{credit}"
+            );
+            let texts = gpui::base::test_support::texts(window);
+            assert!(
+                texts.iter().any(|text| text
+                    .text()
+                    .starts_with("AI summary · Synthetic Agent · alpha-1-2026 · ")),
+                "{texts:?}"
+            );
+        })
+        .unwrap();
         cx.run_until_parked();
         assert_eq!(models_log(), "agent-a\nagent-a\n");
     }
@@ -5208,6 +5200,26 @@ mod tests {
         assert!(enrich_calls(f.dir.path()).is_empty());
     }
 
+    fn summary_panel(
+        f: &Fixture,
+        width: Option<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<GeneratePanel>,
+    ) -> GeneratePanel {
+        let mut panel = GeneratePanel::new(
+            f.app.clone(),
+            f.s.meeting.clone(),
+            GenerationTarget::Summary,
+            window,
+            cx,
+        );
+        if let Some(width) = width {
+            panel.set_options_width(width, cx);
+        }
+        panel.ensure_loaded(cx);
+        panel
+    }
+
     /// Round 13: the run options open as a dialog in a narrow panel and
     /// scroll in the kit; at both sizes in a short window, Tab reveals every
     /// option and passes through the multi-line instructions.
@@ -5216,18 +5228,7 @@ mod tests {
         let f = open(cx);
         // The main window's smallest size.
         let (panel, visual) = crate::ui::kit::root_window(cx, 600., 420., |window, cx| {
-            cx.new(|cx| {
-                let mut panel = GeneratePanel::new(
-                    f.app.clone(),
-                    f.s.meeting.clone(),
-                    GenerationTarget::Summary,
-                    window,
-                    cx,
-                );
-                panel.set_options_width(gpui::px(420.), cx);
-                panel.ensure_loaded(cx);
-                panel
-            })
+            cx.new(|cx| summary_panel(&f, Some(gpui::px(420.)), window, cx))
         });
         crate::ui::kit::dialog_gate::click(visual, "regenerate", Role::Button);
         assert!(panel.read_with(visual, |panel, _| panel.options_dialog));
@@ -5270,17 +5271,7 @@ mod tests {
         use crate::ui::kit::dialog_gate::{click, draw};
         let f = open(cx);
         let (panel, visual) = crate::ui::kit::root_window(cx, 1440., 900., |window, cx| {
-            cx.new(|cx| {
-                let mut panel = GeneratePanel::new(
-                    f.app.clone(),
-                    f.s.meeting.clone(),
-                    GenerationTarget::Summary,
-                    window,
-                    cx,
-                );
-                panel.ensure_loaded(cx);
-                panel
-            })
+            cx.new(|cx| summary_panel(&f, None, window, cx))
         });
         for size in [
             broscribe_core::config::ReadingSize::Standard,
@@ -5351,14 +5342,7 @@ mod tests {
         let f = open(cx);
         let (_, visual) = crate::ui::kit::root_window(cx, 1440., 720., |window, cx| {
             let panel = cx.new(|cx| {
-                let mut panel = GeneratePanel::new(
-                    f.app.clone(),
-                    f.s.meeting.clone(),
-                    GenerationTarget::Summary,
-                    window,
-                    cx,
-                );
-                panel.ensure_loaded(cx);
+                let mut panel = summary_panel(&f, None, window, cx);
                 panel.toggle_instructions(window, cx);
                 panel
             });
@@ -5392,18 +5376,7 @@ mod tests {
             gpui::init(cx);
             let keys = crate::ui::keymap::key_bindings(cx);
             cx.bind_keys(keys);
-            let panel = cx.new(|cx| {
-                let mut panel = GeneratePanel::new(
-                    f.app.clone(),
-                    f.s.meeting.clone(),
-                    GenerationTarget::Summary,
-                    window,
-                    cx,
-                );
-                panel.set_options_width(gpui::px(420.), cx);
-                panel.ensure_loaded(cx);
-                panel
-            });
+            let panel = cx.new(|cx| summary_panel(&f, Some(gpui::px(420.)), window, cx));
             *panel_ref.borrow_mut() = Some(panel.clone());
             Root::new(panel, window, cx)
         });
@@ -5831,20 +5804,7 @@ mod tests {
         });
         draw(&f, cx);
 
-        let meeting = f.s.meeting.clone();
-        lease
-            .commit(&f.lib, JobState::Done, |tx, _| {
-                let mut m: Meeting = tx.library().load_meeting(&meeting)?;
-                m.enrichment = Some(
-                    serde_json::from_value(json!({
-                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
-                        "summary": "Synthetic summary."
-                    }))
-                    .unwrap(),
-                );
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        commit_summary(&f.lib, &f.s.meeting, &lease, "2026-11-15T00:00:00Z");
         finish_like_the_worker(&f, lease);
         f.app.update(cx, |s, cx| {
             s.apply_worker_batch(event(ProgressEventKind::JobDone, &f.job), cx)
@@ -5909,20 +5869,7 @@ mod tests {
             .claim(&lib, &job, &FakeProcessProbe::new(4242))
             .unwrap()
             .unwrap();
-        let meeting = s.meeting.clone();
-        lease
-            .commit(&lib, JobState::Done, |tx, _| {
-                let mut m: Meeting = tx.library().load_meeting(&meeting)?;
-                m.enrichment = Some(
-                    serde_json::from_value(json!({
-                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
-                        "summary": "Synthetic summary."
-                    }))
-                    .unwrap(),
-                );
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        commit_summary(&lib, &s.meeting, &lease, "2026-11-15T00:00:00Z");
         lease.release(&lib).unwrap();
         lib.write(|tx| {
             Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
@@ -5994,20 +5941,7 @@ mod tests {
             .claim(&lib, &job, &FakeProcessProbe::new(4242))
             .unwrap()
             .unwrap();
-        let meeting = s.meeting.clone();
-        lease
-            .commit(&lib, JobState::Done, |tx, _| {
-                let mut m: Meeting = tx.library().load_meeting(&meeting)?;
-                m.enrichment = Some(
-                    serde_json::from_value(json!({
-                        "provider": "agent-a", "created_at": "2026-11-15T00:00:00Z",
-                        "summary": "Synthetic summary."
-                    }))
-                    .unwrap(),
-                );
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        commit_summary(&lib, &s.meeting, &lease, "2026-11-15T00:00:00Z");
         lease.release(&lib).unwrap();
         lib.write(|tx| {
             Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
@@ -6091,21 +6025,7 @@ mod tests {
             .claim(&f.lib, &f.job, &FakeProcessProbe::new(4242))
             .unwrap()
             .unwrap();
-        let meeting = f.s.meeting.clone();
-        let created_at = created_at.to_owned();
-        lease
-            .commit(&f.lib, JobState::Done, |tx, _| {
-                let mut m: Meeting = tx.library().load_meeting(&meeting)?;
-                m.enrichment = Some(
-                    serde_json::from_value(json!({
-                        "provider": "agent-a", "created_at": created_at,
-                        "summary": "Synthetic summary."
-                    }))
-                    .unwrap(),
-                );
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        commit_summary(&f.lib, &f.s.meeting, &lease, created_at);
         finish_like_the_worker(f, lease);
     }
 
@@ -6128,23 +6048,14 @@ mod tests {
 
     #[gpui::test]
     fn a_lost_job_event_still_ends_the_run_from_the_files(cx: &mut TestAppContext) {
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
             assert!(p.ticking());
         });
         // The worker finishes, but its events never reach the app.
         publish_silently(&f, "2026-11-15T00:00:00Z");
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Done, "not Generating for ever");
             assert!(!p.ticking());
@@ -6404,13 +6315,7 @@ mod tests {
     fn pending_polls_reuse_file_version_and_terminal_reads_skip_meeting(cx: &mut TestAppContext) {
         // 1. Bound pending polls reuse the cached meeting FileVersion without rereading
         // meeting.json, yet still detect a silent publish on the next tick.
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
             assert!(
@@ -6423,10 +6328,7 @@ mod tests {
         });
         #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
-        for _ in 0..(3 * RECONCILE_TICKS) {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 3);
         #[cfg(debug_assertions)]
         assert_eq!(
             broscribe_core::library::meeting_reads(),
@@ -6435,22 +6337,13 @@ mod tests {
         );
         // Silent publish still ends the run on the next reconcile tick.
         publish_silently(&f, "2026-11-15T00:00:00Z");
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Done);
         });
 
         // 2. Cancelled run resolves to Phase::Cancelled even when meeting.json is unavailable.
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         let queue = Queue::open(f.lib.root()).unwrap();
         let run = queue.get(&f.job).unwrap().generation_run.unwrap();
         f.lib
@@ -6462,10 +6355,7 @@ mod tests {
             .unwrap()
             .join(broscribe_core::paths::MEETING_JSON);
         std::fs::remove_file(&meeting_json).unwrap();
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(
                 p.phase(),
@@ -6475,13 +6365,7 @@ mod tests {
         });
 
         // 3. Superseded run resolves to Phase::Idle even when meeting.json is unavailable.
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         let queue = Queue::open(f.lib.root()).unwrap();
         let run = queue.get(&f.job).unwrap().generation_run.unwrap();
         f.lib
@@ -6501,10 +6385,7 @@ mod tests {
             .unwrap()
             .join(broscribe_core::paths::MEETING_JSON);
         std::fs::remove_file(&meeting_json).unwrap();
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(
                 p.phase(),
@@ -6519,13 +6400,7 @@ mod tests {
     fn pending_poll_revalidates_changed_meeting_and_skips_symlinked_directory(
         cx: &mut TestAppContext,
     ) {
-        let f = open(cx);
-        f.panel
-            .update(cx, |p, cx| p.choose_provider("agent-a".into(), cx));
-        cx.run_until_parked();
-        enqueue_job(&f.lib, &f.s.meeting);
-        generate(&f, cx);
-        cx.run_until_parked();
+        let f = queued_fixture(cx);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
         });
@@ -6540,19 +6415,13 @@ mod tests {
                 tx.save_meeting(&m)
             })
             .unwrap();
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_eq!(p.phase(), &Phase::Queued(f.job.clone()));
         });
         #[cfg(debug_assertions)]
         broscribe_core::library::reset_read_counters();
-        for _ in 0..(2 * RECONCILE_TICKS) {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 2);
         #[cfg(debug_assertions)]
         assert_eq!(
             broscribe_core::library::meeting_reads(),
@@ -6583,10 +6452,7 @@ mod tests {
         std::fs::remove_dir_all(&meeting_dir).unwrap();
         std::os::unix::fs::symlink(&backup_dir, &meeting_dir).unwrap();
 
-        for _ in 0..RECONCILE_TICKS {
-            cx.executor().advance_clock(GENERATION_TICK);
-            cx.run_until_parked();
-        }
+        advance_reconciliation(cx, 1);
         f.panel.read_with(cx, |p, _| {
             assert_ne!(
                 p.phase(),

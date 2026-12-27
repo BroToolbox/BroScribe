@@ -1053,7 +1053,6 @@ mod tests {
         assert_eq!((report.pending, report.embedded, report.stale), (5, 5, 0));
         assert_eq!(fake.calls(), 1);
 
-        // Naming a speaker and renaming its person: zero embedding calls.
         ops::with_index(&lib, |tx, idx| {
             ops::name_speaker(
                 tx,

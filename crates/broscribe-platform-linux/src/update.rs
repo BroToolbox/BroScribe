@@ -417,6 +417,20 @@ mod tests {
         assert!(!link_inside(root, &link, Path::new("a/../../..")));
     }
 
+    fn foreign_executable(dir: &Path) -> PathBuf {
+        let root = dir.join("BroScribe");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            root.join(BUILD_INFO_FILE),
+            r#"{"schema":1,"product":"BroScribe","version":"1.0.0","build":1,"target":"riscv64gc-unknown-none-elf"}"#,
+        )
+        .unwrap();
+        let executable = root.join("bin/broscribe");
+        std::fs::write(&executable, b"synthetic").unwrap();
+        executable
+    }
+
     #[test]
     fn a_handed_off_executable_is_qualified_through_its_own_installation() {
         let dir = tempfile::tempdir().unwrap();
@@ -433,16 +447,7 @@ mod tests {
 
         // `<root>/bin/<exe>` with build information built for another
         // machine: the handed-off installation's own checks refuse it.
-        let root = dir.path().join("BroScribe");
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            root.join(BUILD_INFO_FILE),
-            r#"{"schema":1,"product":"BroScribe","version":"1.0.0","build":1,"target":"riscv64gc-unknown-none-elf"}"#,
-        )
-        .unwrap();
-        let executable = root.join("bin/broscribe");
-        std::fs::write(&executable, b"synthetic").unwrap();
+        let executable = foreign_executable(dir.path());
         let error = LinuxUpdatePlatform::for_executable(executable)
             .installation()
             .unwrap_err();
@@ -480,16 +485,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("BroScribe");
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            root.join(BUILD_INFO_FILE),
-            r#"{"schema":1,"product":"BroScribe","version":"1.0.0","build":1,"target":"riscv64gc-unknown-none-elf"}"#,
-        )
-        .unwrap();
-        let executable = root.join("bin/broscribe");
-        std::fs::write(&executable, b"synthetic").unwrap();
+        let executable = foreign_executable(dir.path());
         let error = LinuxUpdatePlatform::for_executable(executable)
             .installation()
             .unwrap_err();

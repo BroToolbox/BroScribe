@@ -74,7 +74,6 @@ proptest! {
     fn prop_display_units_length_never_panics_and_matches_rounding(seconds in any_f64_including_specials()) {
         let secs = displayed_length_seconds(seconds);
         let text = length(seconds);
-        prop_assert!(!text.is_empty());
         if !seconds.is_finite() || seconds < 0.0 {
             prop_assert_eq!(secs, 0);
             prop_assert_eq!(text, "0 s");
@@ -116,7 +115,6 @@ proptest! {
     #[test]
     fn prop_display_units_bytes_uses_decimal_units_and_documented_precision(n in any::<u64>()) {
         let out = bytes(n);
-        prop_assert!(!out.is_empty());
         prop_assert!(out.len() <= 16, "bytes label unexpectedly long: {out:?}");
         let parts: Vec<&str> = out.split(' ').collect();
         prop_assert_eq!(parts.len(), 2, "expected '<num> <unit>', got {:?}", out);
@@ -124,7 +122,6 @@ proptest! {
         prop_assert!(matches!(unit, "B" | "KB" | "MB" | "GB" | "TB"));
         if n < 1_000 {
             prop_assert_eq!(unit, "B");
-            prop_assert!(!num.contains('.'));
             prop_assert_eq!(num, n.to_string());
         } else {
             let divisor: u64 = match unit {

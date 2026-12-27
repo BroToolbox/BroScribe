@@ -313,6 +313,9 @@ pub(crate) enum Command {
         title: Option<String>,
         #[arg(long)]
         stdin: bool,
+        /// Include the title pair for the meeting editor's undo stack.
+        #[arg(long, hide = true, requires = "stdin")]
+        history: bool,
     },
     /// Correct when an imported meeting started. Summaries and template
     /// results become out of date. The Storage rule counts from the new date;
@@ -2157,7 +2160,6 @@ pub(crate) enum SpeakerNamingCmd {
     },
 }
 
-// Maps to `config::ThemeChoice`.
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ThemeArg {
@@ -2177,7 +2179,6 @@ impl From<ThemeArg> for broscribe_core::config::ThemeChoice {
     }
 }
 
-// Maps to `config::AppLanguage`.
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) enum AppLanguageArg {
     /// Follow the operating system's preferred language.
@@ -2674,10 +2675,10 @@ pub(crate) enum TranscriptCmd {
         )]
         segment: Option<u32>,
         /// Read replacement text for `--segment` from stdin (never in argv).
-        #[arg(long, conflicts_with_all = ["restore", "spec_stdin"])]
+        #[arg(long)]
         text_stdin: bool,
         /// Restore `--segment` to its original transcribed text.
-        #[arg(long, conflicts_with_all = ["text_stdin", "spec_stdin"])]
+        #[arg(long)]
         restore: bool,
         /// Read a JSON spec from stdin: `{"edits":[{"fingerprint":{…},"text":"…"}], "fence"?: {…}}`
         /// or `{"restore":[{…}], "fence"?: {…}}`.
@@ -2730,12 +2731,7 @@ pub(crate) enum TranscriptCmd {
         /// Meeting ID (m-…).
         meeting: String,
         /// Segment ID to split (as `transcript --json` lists it).
-        #[arg(
-            long = "segment",
-            value_name = "ID",
-            requires = "at_word",
-            conflicts_with = "spec_stdin"
-        )]
+        #[arg(long = "segment", value_name = "ID", requires = "at_word")]
         segment: Option<u32>,
         /// Zero-based word index where the second voice starts (must be >= 1).
         #[arg(
@@ -2779,7 +2775,7 @@ pub(crate) enum TranscriptCmd {
         /// Meeting ID (m-…).
         meeting: String,
         /// Any segment ID of the earlier line; it merges with the line right after it.
-        #[arg(long = "segment", value_name = "ID", conflicts_with = "spec_stdin")]
+        #[arg(long = "segment", value_name = "ID")]
         segment: Option<u32>,
         /// Which line's speaker survives.
         #[arg(
@@ -4317,6 +4313,9 @@ pub(crate) enum IntegrationsCmd {
         /// while to apply it.
         #[arg(long)]
         revoke_at_google: bool,
+        /// Refuse revocation if the Google sign-in has changed since confirmation.
+        #[arg(long, requires = "revoke_at_google")]
+        generation: Option<u64>,
     },
     /// Refresh calendar data for connected integrations.
     Sync { integration: Option<IntegrationArg> },
@@ -4588,10 +4587,10 @@ mod recording_args_tests {
         let s = |id: &str| SessionArg {
             session: Some(id.to_owned()),
         };
-        assert_eq!(
-            format!("{:?}", record(&["stop", "--session", "s-a"]).unwrap()),
-            format!("{:?}", RecordCmd::Stop { session: s("s-a") })
-        );
+        assert!(matches!(
+            record(&["stop", "--session", "s-a"]).unwrap(),
+            RecordCmd::Stop { session } if session == s("s-a")
+        ));
         for args in [
             vec!["pause", "--session", "s-a"],
             vec!["resume", "--session", "s-a"],

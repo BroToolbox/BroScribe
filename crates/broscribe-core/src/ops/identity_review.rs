@@ -581,9 +581,7 @@ pub fn identify_batch(
         }
     }
     for (occurrence, conflict) in &mut skipped {
-        if conflict.candidate.is_some() {
-            conflict.candidate = Some(person.id.clone());
-        }
+        conflict.candidate = Some(person.id.clone());
         // Only a note on a voice that stays in Review.
         if let Err(e) = tx
             .load_meeting(&occurrence.meeting_id)
@@ -642,10 +640,12 @@ mod tests {
         // Very large finite embeddings and zero vectors.
         let huge = vec![1e38f32, -1e38, 0.0, 1e38];
         let (hv, nh) = vector_with_norm(huge.clone()).expect("huge norm");
+        let fast_huge = cosine_with_norms(&hv, nh, &hv, nh);
         assert_eq!(
-            cosine_with_norms(&hv, nh, &hv, nh).to_bits(),
+            fast_huge.to_bits(),
             identity::cosine(&huge, &huge).to_bits()
         );
+        assert!((fast_huge - 1.0).abs() < 1e-6);
         assert!(vector_with_norm(vec![0.0; 4]).is_none());
     }
 }

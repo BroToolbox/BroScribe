@@ -141,18 +141,12 @@ pub enum ProgressEventKind {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ProgressEvent {
     pub event: ProgressEventKind,
-    #[serde(default)]
     pub job_id: Option<String>,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub meeting_id: Option<broscribe_core::MeetingId>,
-    #[serde(default)]
     pub failure_attempt: Option<String>,
     /// 0.0–1.0 within the current job.
-    #[serde(default)]
     pub fraction: Option<f64>,
-    #[serde(default)]
     pub message: Option<String>,
     #[serde(
         default,
@@ -209,7 +203,7 @@ impl std::fmt::Display for WorkerSpawnFailure {
 
 /// Worker messages received between two UI updates. A `progress` event of a
 /// job merges into that job's pending `progress` since the last other
-/// message (newest fraction, message and kind win field by field, as
+/// message (newest fraction, message, kind and meeting ID win field by field, as
 /// [`JobsStatus::apply`] would leave them), unknown events and repeated
 /// `idle` are dropped (they change nothing), and job starts, ends, failures
 /// and worker exits are always kept, in order.
@@ -239,6 +233,7 @@ impl WorkerBatch {
                     for last in pending {
                         if last.job_id == new.job_id {
                             last.kind = new.kind.clone().or(last.kind.take());
+                            last.meeting_id = new.meeting_id.clone().or(last.meeting_id.take());
                             last.fraction = new.fraction.or(last.fraction);
                             last.message = new.message.clone().or(last.message.take());
                             if new.retention_stop.is_some() || new.message.is_some() {
@@ -492,7 +487,7 @@ type UntokenedSignature = (
 );
 
 /// Background processing as the UI shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct JobsStatus {
     pub worker: WorkerState,
     /// Jobs the worker reported as started and not finished yet.
@@ -519,27 +514,11 @@ pub struct JobsStatus {
     pub ui_updates: u64,
 }
 
-impl Default for JobsStatus {
-    fn default() -> Self {
-        Self::with_failure_seq(Arc::new(AtomicU64::new(0)))
-    }
-}
-
 impl JobsStatus {
     pub fn with_failure_seq(failure_seq: Arc<AtomicU64>) -> Self {
         Self {
-            worker: WorkerState::default(),
-            active: Vec::new(),
-            completed: 0,
-            recent_failures: VecDeque::new(),
-            failure_events: 0,
             failure_seq,
-            retired_failure_attempts: HashMap::new(),
-            retired_attempt_order: VecDeque::new(),
-            retired_untokened_failures: HashMap::new(),
-            retired_untokened_order: VecDeque::new(),
-            last_crash: None,
-            ui_updates: 0,
+            ..Self::default()
         }
     }
 
@@ -631,29 +610,30 @@ impl JobsStatus {
             })
     }
 
+    fn clear_active(&mut self, source: JobSource) -> bool {
+        let before = self.active.len();
+        self.active.retain(|j| j.source != source);
+        self.active.len() != before
+    }
+
     /// Removes daemon-sourced active jobs without touching local-worker jobs.
     pub fn clear_daemon_active(&mut self) -> bool {
-        let before = self.active.len();
-        self.active.retain(|j| j.source != JobSource::Daemon);
-        self.active.len() != before
+        self.clear_active(JobSource::Daemon)
     }
 
     /// Removes all daemon-sourced active jobs and recent failures without
     /// touching local-worker jobs or retired-attempt history.
     pub fn clear_daemon_all(&mut self) -> bool {
-        let active_before = self.active.len();
+        let active_changed = self.clear_daemon_active();
         let failures_before = self.recent_failures.len();
-        self.active.retain(|j| j.source != JobSource::Daemon);
         self.recent_failures
             .retain(|f| f.source != JobSource::Daemon);
-        self.active.len() != active_before || self.recent_failures.len() != failures_before
+        active_changed || self.recent_failures.len() != failures_before
     }
 
     /// Removes local-worker active jobs without touching daemon jobs.
     pub fn clear_local_active(&mut self) -> bool {
-        let before = self.active.len();
-        self.active.retain(|j| j.source != JobSource::LocalWorker);
-        self.active.len() != before
+        self.clear_active(JobSource::LocalWorker)
     }
 
     /// Applies one progress event from `source` and returns whether anything
@@ -663,9 +643,7 @@ impl JobsStatus {
     pub fn apply(&mut self, ev: ProgressEvent, source: JobSource) -> ApplyOutcome {
         match ev.event {
             ProgressEventKind::Idle => {
-                let before = self.active.len();
-                self.active.retain(|j| j.source != source);
-                if self.active.len() != before {
+                if self.clear_active(source) {
                     ApplyOutcome::Changed
                 } else {
                     ApplyOutcome::Ignored
@@ -1839,11 +1817,7 @@ pub fn sentence(text: &str) -> String {
     let Some(first) = chars.next() else {
         return String::new();
     };
-    let mut out: String = first.to_uppercase().chain(chars).collect();
-    if !out.ends_with(['.', '!', '?']) {
-        out.push('.');
-    }
-    out
+    closed(first.to_uppercase().chain(chars).collect())
 }
 
 /// One failure line in the pattern "Couldn't <do X>. <Cause>. <Next step>."
@@ -2277,13 +2251,13 @@ impl CliRunner {
         command
     }
 
-    fn command(&self, args: &[OsString], json: bool) -> Command {
+    fn command(&self, args: &[OsString]) -> Command {
         let mut command = self.profile_command();
-        command.arg("--library").arg(&self.library);
-        if json {
-            command.arg("--json");
-        }
-        command.args(args);
+        command
+            .arg("--library")
+            .arg(&self.library)
+            .arg("--json")
+            .args(args);
         if NativePlatform::host_platform() == broscribe_platform::HostPlatform::Windows {
             configure_windows_maintenance_command(&mut command, args, || {
                 std::env::current_dir().ok()
@@ -2339,7 +2313,7 @@ impl CliRunner {
                 "--report-file".into(),
                 report.clone().into_os_string(),
             ]);
-            let mut command = this.command(&args, true);
+            let mut command = this.command(&args);
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2481,7 +2455,7 @@ impl CliRunner {
         if let Some(fake) = &self.fake {
             return self.run_fake(fake.as_ref(), args, input.as_deref(), on_stderr);
         }
-        let mut command = self.command(args, true);
+        let mut command = self.command(args);
         command
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -2595,21 +2569,10 @@ impl CliRunner {
             let Some(cb) = on_stderr.as_mut() else {
                 return;
             };
-            let _ = for_each_line(
-                std::io::Cursor::new(chunk),
-                MAX_PROGRESS_LINE,
-                |line| match line {
-                    Line::Text(bytes) => cb(bytes),
-                    Line::TooLong(bytes) => tracing::debug!(
-                        bytes,
-                        limit = MAX_PROGRESS_LINE,
-                        "skipped an over-long CLI stderr line"
-                    ),
-                },
-            );
+            let _ = forward_stderr(std::io::Cursor::new(chunk), cb);
         };
         let full_args = self
-            .command(args, true)
+            .command(args)
             .get_args()
             .map(std::ffi::OsStr::to_os_string)
             .collect();
@@ -2670,7 +2633,6 @@ impl CliRunner {
         let reply = self.run_blocking_cooperative(
             args,
             |mut pipe| {
-                use std::io::Write as _;
                 sent = pipe.write_all(spec);
             },
             |_| {},
@@ -2696,7 +2658,6 @@ impl CliRunner {
         let reply = self.run_blocking_cooperative(
             args,
             |mut pipe| {
-                use std::io::Write as _;
                 sent = pipe.write_all(spec_line).and_then(|()| pipe.flush());
                 if sent.is_ok() {
                     keep_stdin(pipe);
@@ -2718,7 +2679,7 @@ impl CliRunner {
         if let Some(fake) = &self.fake {
             return self.run_fake(fake.as_ref(), args, None, Some(on_stderr));
         }
-        let mut command = self.command(args, true);
+        let mut command = self.command(args);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2746,6 +2707,17 @@ impl CliRunner {
     }
 }
 
+fn forward_stderr(stderr: impl Read, mut on_stderr: impl FnMut(&[u8])) -> std::io::Result<()> {
+    for_each_line(stderr, MAX_PROGRESS_LINE, |line| match line {
+        Line::Text(bytes) => on_stderr(bytes),
+        Line::TooLong(bytes) => tracing::debug!(
+            bytes,
+            limit = MAX_PROGRESS_LINE,
+            "skipped an over-long CLI stderr line"
+        ),
+    })
+}
+
 /// The shared bounded stderr reader for cooperative and contained runs.
 fn spawn_stderr_reader(
     stderr: Option<std::process::ChildStderr>,
@@ -2758,15 +2730,7 @@ fn spawn_stderr_reader(
             .name("cli-stderr".into())
             .spawn(move || {
                 let _admission = admission;
-                let read = for_each_line(stderr, MAX_PROGRESS_LINE, |line| match line {
-                    Line::Text(bytes) => on_stderr(bytes),
-                    Line::TooLong(bytes) => tracing::debug!(
-                        bytes,
-                        limit = MAX_PROGRESS_LINE,
-                        "skipped an over-long CLI stderr line"
-                    ),
-                });
-                if let Err(e) = read {
+                if let Err(e) = forward_stderr(stderr, &mut on_stderr) {
                     tracing::warn!(kind = ?e.kind(), "reading CLI stderr failed");
                 }
                 let _ = done.send(());
@@ -3183,6 +3147,13 @@ fn is_partial_cli_report(exit_code: Option<i32>, report: &serde_json::Value) -> 
             && report["not_started"].is_array())
 }
 
+fn cli_error(value: &serde_json::Value) -> Option<CliError> {
+    let error = value.get("error")?;
+    let code = error["code"].as_str().unwrap_or("internal");
+    let message = error["message"].as_str().unwrap_or("the command failed");
+    Some(CliError::answered(code, message))
+}
+
 fn cli_result_inner(
     success: bool,
     exit_code: Option<i32>,
@@ -3190,10 +3161,8 @@ fn cli_result_inner(
     out: &[u8],
 ) -> std::result::Result<serde_json::Value, CliError> {
     let value: Option<serde_json::Value> = serde_json::from_slice(out).ok();
-    if let Some(error) = value.as_ref().and_then(|v| v.get("error")) {
-        let code = error["code"].as_str().unwrap_or("internal");
-        let message = error["message"].as_str().unwrap_or("the command failed");
-        return Err(CliError::answered(code, message));
+    if let Some(error) = value.as_ref().and_then(cli_error) {
+        return Err(error);
     }
     if !success
         && !value
@@ -3267,10 +3236,8 @@ pub(crate) fn cli_result_json(
     {
         return Err(output_too_large_for(max));
     }
-    if let Some(error) = value.get("error") {
-        let code = error["code"].as_str().unwrap_or("internal");
-        let message = error["message"].as_str().unwrap_or("the command failed");
-        return Err(CliError::answered(code, message));
+    if let Some(error) = cli_error(&value) {
+        return Err(error);
     }
     Ok(value)
 }
@@ -3291,50 +3258,37 @@ mod tests {
     use broscribe_core::queue::JobState;
     use broscribe_platform::fakes::FakeProcessProbe;
 
-    #[test]
-    fn settings_reads_the_report_from_a_blocked_uninstall_preview() {
+    fn status_of(code: i32) -> ExitStatus {
         #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt as _;
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt as _;
         #[cfg(unix)]
-        let status = ExitStatus::from_raw(2 << 8);
+        {
+            ExitStatus::from_raw(code << 8)
+        }
         #[cfg(windows)]
-        let status = ExitStatus::from_raw(2);
+        {
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
+    #[test]
+    fn settings_reads_the_report_from_a_blocked_uninstall_preview() {
+        let status = status_of(2);
         let report = br#"{"uninstall_report":true,"dry_run":true,"ready":false,"steps":[]}"#;
         assert_eq!(cli_result(status, report).unwrap()["ready"], false);
     }
 
     #[test]
     fn settings_reads_a_repair_report_with_a_nonzero_exit() {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-        #[cfg(unix)]
-        let status = ExitStatus::from_raw(1 << 8);
-        #[cfg(windows)]
-        let status = ExitStatus::from_raw(1);
+        let status = status_of(1);
         let report = br#"{"repair_report":true,"status":"partly_done","scopes":{"index":{"status":"preview_changed"}}}"#;
         assert_eq!(cli_result(status, report).unwrap()["status"], "partly_done");
     }
 
     #[test]
     fn settings_reads_a_refused_batch_summary_report_with_exit_one_and_rejects_ordinary_failures() {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-        let status_of = |code: i32| {
-            #[cfg(unix)]
-            {
-                ExitStatus::from_raw(code << 8)
-            }
-            #[cfg(windows)]
-            {
-                ExitStatus::from_raw(code as u32)
-            }
-        };
         let status_1 = status_of(1);
         let status_130 = status_of(130);
 
@@ -4347,6 +4301,8 @@ mod tests {
         sent.extend([
             progress("j-2", 0.1),
             // Merges across the other job's progress.
+            ev(r#"{"event":"progress","job_id":"j-1","meeting_id":"m-001001"}"#),
+            ev(r#"{"event":"progress","job_id":"j-1","meeting_id":"m-001002"}"#),
             progress("j-1", 1.0),
             ev(r#"{"event":"something_new"}"#),
             ev(r#"{"event":"job_failed","job_id":"j-1","message":"boom"}"#),
@@ -4368,7 +4324,7 @@ mod tests {
                 event: ProgressEventKind::Progress,
                 job_id: Some("j-1".into()),
                 kind: None,
-                meeting_id: None,
+                meeting_id: Some(broscribe_core::MeetingId::parse("m-001002").unwrap()),
                 fraction: Some(1.0),
                 failure_attempt: None,
                 message: Some("decoding".into()),
@@ -4480,10 +4436,9 @@ mod tests {
         sender.join().unwrap();
         received.extend(rx.take().into_msgs());
         assert_eq!(received.len(), MAX_PENDING_WORKER_MSGS + extra + 1);
-        assert_eq!(
-            received[MAX_PENDING_WORKER_MSGS + 3],
-            done(MAX_PENDING_WORKER_MSGS + 3)
-        );
+        for (index, message) in received[..received.len() - 1].iter().enumerate() {
+            assert_eq!(message, &done(index), "completion {index}");
+        }
         assert_eq!(received.last(), Some(&WorkerMsg::Finished));
 
         // Once the app's side is gone a sender never waits.
@@ -4800,27 +4755,16 @@ exit 3
             }
         });
         padded.set_output_limit(64);
-        assert_eq!(
-            padded
-                .run_blocking(&["padded".into()], ChildKind::Command)
-                .unwrap_err()
-                .code,
-            "output_too_large"
-        );
-        assert_eq!(
-            padded
-                .run_blocking(&["error".into()], ChildKind::Command)
-                .unwrap_err()
-                .code,
-            "output_too_large"
-        );
-        assert_eq!(
-            padded
-                .run_blocking(&["raw".into()], ChildKind::Command)
-                .unwrap_err()
-                .code,
-            "output_too_large"
-        );
+        for case in ["padded", "error", "raw"] {
+            assert_eq!(
+                padded
+                    .run_blocking(&[case.into()], ChildKind::Command)
+                    .unwrap_err()
+                    .code,
+                "output_too_large",
+                "{case}"
+            );
+        }
 
         // Exact-boundary raw output (`b"1e2"` = 3 bytes) succeeds even though
         // re-serializing the parsed JSON value (`100.0` = 5 bytes) would exceed
@@ -5250,63 +5194,59 @@ exit 3
 
     #[test]
     fn p3a_job_done_scopes_failure_cleanup_by_source_and_meeting() {
+        use broscribe_core::queue::{RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND};
+        let failed = |id: &str, kind: &str, meeting_id, message: &str| ProgressEvent {
+            event: ProgressEventKind::JobFailed,
+            job_id: Some(id.into()),
+            kind: Some(kind.into()),
+            meeting_id,
+            failure_attempt: Some("queue:1".into()),
+            fraction: None,
+            message: Some(message.into()),
+            retention_stop: None,
+        };
+        let done = |id: &str, kind: &str, meeting_id| ProgressEvent {
+            event: ProgressEventKind::JobDone,
+            job_id: Some(id.into()),
+            kind: Some(kind.into()),
+            meeting_id,
+            failure_attempt: None,
+            fraction: Some(1.0),
+            message: None,
+            retention_stop: None,
+        };
+
         let mut status = JobsStatus::default();
         let m1 = broscribe_core::MeetingId::parse("m-001001").unwrap();
         let m2 = broscribe_core::MeetingId::parse("m-001002").unwrap();
 
         // LocalWorker failure on j-shared and provisional failures on m1 and m2.
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobFailed,
-                job_id: Some("j-shared".into()),
-                kind: Some("enrich".into()),
-                meeting_id: Some(m1.clone()),
-                failure_attempt: Some("queue:1".into()),
-                fraction: None,
-                message: Some("local error".into()),
-                retention_stop: None,
-            },
+            failed("j-shared", "enrich", Some(m1.clone()), "local error"),
             JobSource::LocalWorker,
         );
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobFailed,
-                job_id: Some("j-prov-m1".into()),
-                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
-                meeting_id: Some(m1.clone()),
-                failure_attempt: Some("queue:1".into()),
-                fraction: None,
-                message: Some("draft 1 failed".into()),
-                retention_stop: None,
-            },
+            failed(
+                "j-prov-m1",
+                RECORD_PROVISIONAL_KIND,
+                Some(m1.clone()),
+                "draft 1 failed",
+            ),
             JobSource::Daemon,
         );
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobFailed,
-                job_id: Some("j-prov-m2".into()),
-                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
-                meeting_id: Some(m2.clone()),
-                failure_attempt: Some("queue:1".into()),
-                fraction: None,
-                message: Some("draft 2 failed".into()),
-                retention_stop: None,
-            },
+            failed(
+                "j-prov-m2",
+                RECORD_PROVISIONAL_KIND,
+                Some(m2),
+                "draft 2 failed",
+            ),
             JobSource::Daemon,
         );
 
         // Daemon JobDone for j-shared must NOT clear LocalWorker failure on j-shared.
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobDone,
-                job_id: Some("j-shared".into()),
-                kind: Some("enrich".into()),
-                meeting_id: Some(m1.clone()),
-                failure_attempt: None,
-                fraction: Some(1.0),
-                message: None,
-                retention_stop: None,
-            },
+            done("j-shared", "enrich", Some(m1.clone())),
             JobSource::Daemon,
         );
         assert!(
@@ -5318,16 +5258,7 @@ exit 3
 
         // Daemon RECORD_FINAL_KIND JobDone for m1 clears j-prov-m1 but preserves j-prov-m2!
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobDone,
-                job_id: Some("j-final-m1".into()),
-                kind: Some(broscribe_core::queue::RECORD_FINAL_KIND.into()),
-                meeting_id: Some(m1),
-                failure_attempt: None,
-                fraction: Some(1.0),
-                message: None,
-                retention_stop: None,
-            },
+            done("j-final-m1", RECORD_FINAL_KIND, Some(m1)),
             JobSource::Daemon,
         );
         assert!(
@@ -5340,29 +5271,16 @@ exit 3
         // unrelated provisional failures (session identity is unproven without
         // disk reconciliation; recording jobs have meeting_id == None).
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobFailed,
-                job_id: Some("j-prov-no-meeting".into()),
-                kind: Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND.into()),
-                meeting_id: None,
-                failure_attempt: Some("queue:1".into()),
-                fraction: None,
-                message: Some("other session draft failed".into()),
-                retention_stop: None,
-            },
+            failed(
+                "j-prov-no-meeting",
+                RECORD_PROVISIONAL_KIND,
+                None,
+                "other session draft failed",
+            ),
             JobSource::Daemon,
         );
         status.apply(
-            ProgressEvent {
-                event: ProgressEventKind::JobDone,
-                job_id: Some("j-final-other".into()),
-                kind: Some(broscribe_core::queue::RECORD_FINAL_KIND.into()),
-                meeting_id: None,
-                failure_attempt: None,
-                fraction: Some(1.0),
-                message: None,
-                retention_stop: None,
-            },
+            done("j-final-other", RECORD_FINAL_KIND, None),
             JobSource::Daemon,
         );
         assert!(
@@ -5383,7 +5301,6 @@ exit 3
     #[test]
     fn p3a_untokened_replay_returns_reconcile_only_and_preserves_newer_active_job() {
         let mut status = JobsStatus::default();
-        // Retire an untokened failure signature for j-retry.
         status.retire_untokened_failure(
             "j-retry",
             Some("enrich".into()),

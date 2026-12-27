@@ -11,8 +11,7 @@ publish.workspace = true
 # Workspace dev-dependency speedup. With debug assertions off, the feature
 # leaves normal file and SQLite sync enabled, including in release benchmarks.
 test-no-fsync = []
-# Source checks of the deletion rules (`cleanup::source_checks`). Enabled only
-# through dev-dependencies; never active in shipping binaries.
+# Shared fixtures and deletion source checks, enabled only by dev-dependencies.
 test-support = []
 
 [dependencies]
@@ -38,7 +37,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 windows-sys = { version = "0.61.2", features = ["Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
-broscribe-core = { path = ".", features = ["test-no-fsync"] }
+broscribe-core = { path = ".", features = ["test-no-fsync", "test-support"] }
 proptest = "=1.12.0"
 
 [lints]

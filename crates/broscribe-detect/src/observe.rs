@@ -145,10 +145,8 @@ pub fn observe(
             TitleState::Matched(title)
         } else if seen_title.contains(id.as_str()) {
             TitleState::NotMatched
-        } else if s.has_windows || s.mic_held {
-            TitleState::Unknown
         } else {
-            TitleState::NotMatched
+            TitleState::Unknown
         };
     }
     out

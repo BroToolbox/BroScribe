@@ -91,10 +91,6 @@ fn resolved_last_run_model<'a>(
     }
 }
 
-fn list_providers_command() -> Vec<OsString> {
-    args(["providers", "list"])
-}
-
 /// Provider IDs may start with a hyphen, including the literal ID `--`.
 /// Keep every option in front of the positional terminator in that case.
 fn provider_command(verb: &str, id: &str, options: &[&str]) -> Vec<OsString> {
@@ -107,10 +103,6 @@ fn provider_command(verb: &str, id: &str, options: &[&str]) -> Vec<OsString> {
         command.extend(options.iter().copied().map(OsString::from));
     }
     command
-}
-
-fn prefer_provider_command(id: &str) -> Vec<OsString> {
-    provider_command("prefer", id, &[])
 }
 
 pub(crate) fn provider_models_command(id: &str) -> Vec<OsString> {
@@ -170,10 +162,6 @@ fn extract_non_empty_field(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| v[*k].as_str().map(str::trim).filter(|d| !d.is_empty()))
         .map(str::to_owned)
-}
-
-fn extract_test_model(v: &Value) -> Option<String> {
-    extract_non_empty_field(v, &["model"])
 }
 
 fn extract_test_failure(v: &Value) -> String {
@@ -458,8 +446,8 @@ pub struct ProvidersView {
     default_models_enabled: bool,
     /// No page shows this view; [`Self::reload`] catches up when one does.
     hidden: bool,
-    model_save_generation: u64,
-    model_saving: Option<(u64, String)>,
+    /// Both model editors share this slot until the pending save completes.
+    model_saving: Option<String>,
     model_notice: Option<(String, ProviderResult)>,
     prefer_notice: Option<(String, ProviderResult)>,
     other_model: Option<OtherModelDraft>,
@@ -473,6 +461,9 @@ pub struct ProvidersView {
     consent_text: Option<String>,
     /// The commands running, by provider.
     running: BTreeMap<String, Vec<ProviderOp>>,
+    /// Only one test can run per provider. Keep it busy until it finishes,
+    /// but discard its wait and reply once its provider has been disabled.
+    outdated_tests: std::collections::BTreeSet<String>,
     /// The last outcome of each control, by provider.
     results: BTreeMap<(String, ProviderControl), ProviderResult>,
     _state_observer: Subscription,
@@ -574,7 +565,6 @@ impl ProvidersView {
                 return;
             }
             this.last_state_snapshot = snapshot.clone();
-            this.prune_stale_model_state(cx);
             this.reconcile_other_draft(cx);
             this.ensure_default_models_loaded(cx);
             if this.loaded && this.last_reloaded_key_revision < snapshot.provider_key_revision {
@@ -606,7 +596,6 @@ impl ProvidersView {
             models_error: None,
             default_models_enabled: true,
             hidden: false,
-            model_save_generation: 0,
             model_saving: None,
             model_notice: None,
             prefer_notice: None,
@@ -618,6 +607,7 @@ impl ProvidersView {
             consent_origin: None,
             consent_text: None,
             running: BTreeMap::new(),
+            outdated_tests: Default::default(),
             results: BTreeMap::new(),
             _state_observer,
         }
@@ -666,6 +656,13 @@ impl ProvidersView {
     /// control's last outcome.
     fn tell(&mut self, id: String, control: ProviderControl, outcome: ProviderResult) {
         self.results.insert((id, control), outcome);
+    }
+
+    fn invalidate_test(&mut self, id: &str) {
+        self.results.remove(&(id.to_owned(), ProviderControl::Test));
+        if self.running(id).contains(&ProviderOp::Test) {
+            self.outdated_tests.insert(id.to_owned());
+        }
     }
 
     pub(crate) fn summary_rows(&self, config: &Config) -> Vec<&ProviderRow> {
@@ -886,19 +883,14 @@ impl ProvidersView {
                         state.model_list_cache_revision(&provider_id),
                     )
                 };
+                this.models_loading_for = None;
                 // Another key, or a list a meeting read meanwhile, is newer than this one.
                 if current != (start_revision, start_cache_revision) {
-                    if this.models_loading_for.as_ref()
-                        == Some(&(key.clone(), start_revision, start_cache_revision))
-                    {
-                        this.models_loading_for = None;
-                    }
                     this.ensure_default_models_loaded(cx);
                     this.last_state_snapshot = this.state_snapshot(cx);
                     cx.notify();
                     return;
                 }
-                this.models_loading_for = None;
                 let still_matches = {
                     let s = state.read(cx);
                     let config = s.config();
@@ -976,9 +968,7 @@ impl ProvidersView {
         {
             return;
         }
-        self.model_save_generation += 1;
-        let save_gen = self.model_save_generation;
-        self.model_saving = Some((save_gen, provider_id.clone()));
+        self.model_saving = Some(provider_id.clone());
         self.model_notice = None;
         self.prefer_notice = None;
         cx.notify();
@@ -995,13 +985,7 @@ impl ProvidersView {
                 state.update(cx, |s, cx| s.end_provider_write(&provider_id, cx));
             });
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .model_saving
-                    .as_ref()
-                    .is_some_and(|(gen_id, _)| *gen_id == save_gen)
-                {
-                    this.model_saving = None;
-                }
+                this.model_saving = None;
                 let still_active = this
                     .active_default_provider(this.state.read(cx).config())
                     .map(|r| r.id.as_str())
@@ -1113,9 +1097,7 @@ impl ProvidersView {
             draft.saving = true;
             draft.error = None;
         }
-        self.model_save_generation += 1;
-        let save_gen = self.model_save_generation;
-        self.model_saving = Some((save_gen, provider_id.clone()));
+        self.model_saving = Some(provider_id.clone());
         self.model_notice = None;
         self.prefer_notice = None;
         cx.notify();
@@ -1135,13 +1117,7 @@ impl ProvidersView {
             });
             let closed = this
                 .update(cx, |this, cx| {
-                    if this
-                        .model_saving
-                        .as_ref()
-                        .is_some_and(|(gen_id, _)| *gen_id == save_gen)
-                    {
-                        this.model_saving = None;
-                    }
+                    this.model_saving = None;
                     let still_active = this
                         .active_default_provider(this.state.read(cx).config())
                         .map(|r| r.id.as_str())
@@ -1219,9 +1195,10 @@ impl ProvidersView {
             .iter()
             .find(|r| r.id == id)
             .map_or_else(|| id.clone(), |r| r.name.clone());
-        let task = state
-            .read(cx)
-            .run_cli(prefer_provider_command(&id), ChildKind::Command, cx);
+        let task =
+            state
+                .read(cx)
+                .run_cli(provider_command("prefer", &id, &[]), ChildKind::Command, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             cx.update(|cx| reload_config(&state, cx)).await;
@@ -1255,9 +1232,7 @@ impl ProvidersView {
     }
 
     pub(crate) fn is_saving_model_for(&self, id: &str) -> bool {
-        self.model_saving
-            .as_ref()
-            .is_some_and(|(_, saving_id)| saving_id == id)
+        self.model_saving.as_deref() == Some(id)
     }
 
     pub(crate) fn is_provider_busy_for_model(&self, id: &str, cx: &App) -> bool {
@@ -2009,7 +1984,7 @@ impl ProvidersView {
         let task = self
             .state
             .read(cx)
-            .run_cli(list_providers_command(), ChildKind::Command, cx);
+            .run_cli(args(["providers", "list"]), ChildKind::Command, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -2210,10 +2185,8 @@ impl ProvidersView {
                     }
                     Err(e) => Err(ProviderText::Failed(op.failed(), ProviderCause::command(e))),
                 };
-                if op == ProviderOp::Disable && text.is_ok() {
-                    // The Test button goes with the provider: so does its
-                    // last outcome.
-                    this.results.remove(&(id.clone(), ProviderControl::Test));
+                if matches!(op, ProviderOp::Disable | ProviderOp::Remove) && committed {
+                    this.invalidate_test(&id);
                 }
                 if key_invalidated {
                     this.prune_stale_model_state(cx);
@@ -2225,7 +2198,7 @@ impl ProvidersView {
                     this.setup_focus.remove(&id);
                     this.remove_focus.retain(|(row_id, _), _| row_id != &id);
                     this.tell(String::new(), ProviderControl::Key, text);
-                } else {
+                } else if op != ProviderOp::Test || !this.outdated_tests.remove(&id) {
                     this.tell(id, op.control(), text);
                 }
                 let current_rev = this.state.read(cx).provider_key_revision();
@@ -2243,13 +2216,6 @@ impl ProvidersView {
 
     /// Deletes the stored key for `id`.
     pub fn remove_api_key(&mut self, id: String, cx: &mut Context<Self>) {
-        if !ProviderOp::DeleteKey.may_start(self.running(&id))
-            || self.is_configuring(&id)
-            || self.is_saving_model_for(&id)
-            || self.state.read(cx).is_provider_writing(&id)
-        {
-            return;
-        }
         self.run(ProviderOp::DeleteKey, id, cx);
     }
 
@@ -2304,6 +2270,9 @@ impl ProvidersView {
         control: ProviderControl,
         cx: &App,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        if control == ProviderControl::Test && self.outdated_tests.contains(id) {
+            return None;
+        }
         let line = control.line_id(id);
         if let Some(op) = self.running(id).iter().find(|op| op.control() == control) {
             return Some(kit::status_line(
@@ -2648,7 +2617,7 @@ fn provider_summary(op: ProviderOp, tested: &Tested<'_>, v: &Value) -> ProviderR
         ProviderOp::Remove => Key::SettingsProvidersRemovedOk,
         ProviderOp::Test => match v["ok"].as_bool() {
             Some(true) => {
-                if let Some(model) = extract_test_model(v) {
+                if let Some(model) = extract_non_empty_field(v, &["model"]) {
                     return Ok(ProviderText::PassedModel(model));
                 }
                 Key::SettingsProvidersTestPassed
@@ -2830,7 +2799,6 @@ impl Render for ProvidersView {
             } else {
                 let mut card = settings_card(cx);
                 let has_available = !available.is_empty();
-                let available_len = available.len();
                 let missing_len = missing.len();
                 card = card.children(available.into_iter().enumerate().map(|(index, provider)| {
                     settings_card_row(index != 0, cx)
@@ -2858,7 +2826,7 @@ impl Render for ProvidersView {
                                 .child(kit::focus_target(self.provider_row(provider, &config, cx)))
                         }));
                     }
-                } else if available_len == 0 {
+                } else if !has_available {
                     card = card.child(settings_card_row(false, cx).child(muted(
                         "providers-none",
                         i18n::t_in(locale, Key::SettingsProvidersNone),
@@ -3008,7 +2976,7 @@ impl ProvidersView {
                                 locale,
                                 Key::SettingsProvidersDefaultNoneSelected,
                             ))
-                            .disabled(any_configuring || model_saving || any_provider_busy),
+                            .disabled(model_saving || any_provider_busy),
                         )
                     },
                     cx,
@@ -3618,9 +3586,7 @@ impl ProvidersView {
                         )
                         .self_start()
                         .disabled(
-                            changing
-                                || self.model_saving.is_some()
-                                || self.is_provider_busy_for_model(id, cx),
+                            self.model_saving.is_some() || self.is_provider_busy_for_model(id, cx),
                         )
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.prefer(preferred.clone(), cx)),
@@ -3655,8 +3621,6 @@ pub(crate) mod tests {
 
     use broscribe_core::Library;
     use broscribe_core::config::ProviderConfig;
-    use broscribe_platform::fakes::FakePaths;
-    use broscribe_platform::resolve_paths;
     use gpui::TestAppContext;
 
     use super::*;
@@ -3816,7 +3780,7 @@ pub(crate) mod tests {
         dir: &Path,
         mut config: Option<Config>,
     ) -> Entity<AppState> {
-        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        let paths = crate::test_support::test_paths(dir);
         let cli = synthetic_providers_cli(dir, &paths.data_dir);
         if let Some(config) = &mut config {
             config.save(&paths.data_dir).unwrap();
@@ -3871,17 +3835,35 @@ pub(crate) mod tests {
         }
     }
 
-    fn providers_root(
-        cx: &mut TestAppContext,
-        state: Entity<AppState>,
-    ) -> (
+    type ProvidersRoot = (
         Entity<ProvidersView>,
         gpui::WindowHandle<gpui::component::Root>,
-    ) {
+    );
+
+    fn providers_root(cx: &mut TestAppContext, state: Entity<AppState>) -> ProvidersRoot {
         cx.update(crate::ui::theme::init);
+        load_providers_root(cx, |cx| ProvidersView::new(state, ProviderScope::All, cx))
+    }
+
+    fn providers_root_with_menu(cx: &mut TestAppContext, state: Entity<AppState>) -> ProvidersRoot {
+        cx.update(crate::ui::theme::init);
+        cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
+        load_providers_root(cx, |cx| ProvidersView::new(state, ProviderScope::All, cx))
+    }
+
+    fn setup_providers_root(cx: &mut TestAppContext, state: &Entity<AppState>) -> ProvidersRoot {
+        load_providers_root(cx, |cx| {
+            ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup()
+        })
+    }
+
+    fn load_providers_root(
+        cx: &mut TestAppContext,
+        build: impl FnOnce(&mut Context<ProvidersView>) -> ProvidersView,
+    ) -> ProvidersRoot {
         let mut entity = None;
         let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| ProvidersView::new(state, ProviderScope::All, cx));
+            let view = cx.new(build);
             entity = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -4560,7 +4542,7 @@ pub(crate) mod tests {
         // A model is configured, but the agent CLI can't be given it and
         // runs its own default: the reply names no model, so neither does
         // the line.
-        let data_dir = resolve_paths(&FakePaths::new(dir.path())).unwrap().data_dir;
+        let data_dir = crate::test_support::test_paths(dir.path()).data_dir;
         let mut config = Config::default();
         config.providers.insert(
             AGENT.into(),
@@ -4809,6 +4791,28 @@ pub(crate) mod tests {
         assert!(!has(&disabled, "provider-result-remote"), "{disabled:?}");
         assert!(has(&disabled, "provider-consent-result-remote"));
         assert!(has(&disabled, "provider-key-result-remote"));
+
+        // Reverse the completion order: the disable succeeds before the
+        // test of the previous configuration returns.
+        window
+            .update(cx, |this, _, cx| {
+                this.test("remote".into(), cx);
+                assert_eq!(this.running("remote"), [ProviderOp::Test]);
+                this.invalidate_test("remote");
+                assert!(
+                    this.control_line("remote", "Remote", ProviderControl::Test, cx)
+                        .is_none()
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert!(this.running("remote").is_empty());
+                assert_eq!(this.result("remote", ProviderControl::Test), None);
+                assert!(this.outdated_tests.is_empty());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -5100,8 +5104,8 @@ pub(crate) mod tests {
             true,
             ProviderLocation::Cloud,
         );
-        cx.update(|cx| {
-            providers.update(cx, |v, _| v.rows = vec![embed_row]);
+        let search_only_cfg = cx.update(|cx| {
+            providers.update(cx, |v, _| v.rows = vec![embed_row.clone()]);
             let mut cfg = Config::default();
             cfg.profile.text_embedding = "remote-embed".into();
             cfg.providers.insert(
@@ -5115,14 +5119,19 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(
-                cloud_ai_privacy(&cfg, providers.read(cx)).0,
-                CloudAiPrivacyState::On
+                cloud_ai_privacy(&cfg, providers.read(cx)),
+                (
+                    CloudAiPrivacyState::On,
+                    crate::state::SettingsPage::SpeechModels
+                )
             );
+            let selected = cfg.clone();
             cfg.profile.text_embedding = "off".into();
             assert_eq!(
                 cloud_ai_privacy(&cfg, providers.read(cx)).0,
                 CloudAiPrivacyState::Off
             );
+            selected
         });
 
         // A failed list with no cloud AI active -> Unknown.
@@ -5194,48 +5203,16 @@ pub(crate) mod tests {
                 CloudAiPrivacyState::Off
             );
 
-            // Routing target: search-only Cloud AI routes to SpeechModels; summary Cloud AI routes to SummariesAndAi.
-            let embed_row = synthetic_provider_row(
-                "remote-embed",
-                Some("text_embedding"),
-                true,
-                ProviderLocation::Cloud,
-            );
+            // An unselected search provider does not change the summary route.
             providers.update(cx, |v, _| v.rows = vec![embed_row]);
-            let mut search_only_cfg = Config::default();
-            search_only_cfg.profile.text_embedding = "remote-embed".into();
-            search_only_cfg.providers.insert(
-                "remote-embed".into(),
-                ProviderConfig {
-                    enabled: true,
-                    consented_at,
-                    base_url: Some("https://api.example.com/v1".into()),
-                    model: Some("embed-1".into()),
-                    ..Default::default()
-                },
-            );
-            assert_eq!(
-                cloud_ai_privacy(&search_only_cfg, providers.read(cx)).1,
-                crate::state::SettingsPage::SpeechModels
-            );
             assert_eq!(
                 cloud_ai_privacy(&cfg, providers.read(cx)).1,
                 crate::state::SettingsPage::SummariesAndAi
             );
 
             // Neon M1 / Opus m-2: loading or error never misclassifies config-only rows as On.
-            let mut mixed_cfg = Config::default();
+            let mut mixed_cfg = search_only_cfg.clone();
             mixed_cfg.profile.text_embedding = "off".into();
-            mixed_cfg.providers.insert(
-                "remote-embed".into(),
-                ProviderConfig {
-                    enabled: true,
-                    consented_at,
-                    base_url: Some("https://api.example.com/v1".into()),
-                    model: Some("embed-1".into()),
-                    ..Default::default()
-                },
-            );
             mixed_cfg.providers.insert(
                 "remote-unconfigured".into(),
                 ProviderConfig {
@@ -5320,7 +5297,7 @@ pub(crate) mod tests {
                 },
             );
             config.profile.llm = vec!["http-b".into()];
-            let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+            let paths = crate::test_support::test_paths(dir.path());
             let list_path = dir.path().join("providers.json");
             let models_path = dir.path().join("models.json");
             let log_path = dir.path().join("args.log");
@@ -5441,7 +5418,7 @@ pub(crate) mod tests {
              "consent_text": "Terms B.", "has_key": true}
         ]});
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
         std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
         write_models_file(
@@ -5623,7 +5600,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let log = dir.path().join("args.log");
         let list_path = dir.path().join("providers.json");
         let models_path = dir.path().join("models.json");
@@ -5944,7 +5921,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a", "cli-b"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let cli = synthetic_providers_cli(dir.path(), &paths.data_dir);
         std::fs::write(dir.path().join("providers.json"), list_payload.to_string()).unwrap();
         write_models_file(
@@ -6200,6 +6177,23 @@ pub(crate) mod tests {
         });
     }
 
+    fn fake_configure(words: &[std::borrow::Cow<'_, str>], data_dir: &Path) {
+        let id = words[2].to_string();
+        let url_ix = words
+            .iter()
+            .position(|w| w.as_ref() == "--base-url")
+            .expect("--base-url flag");
+        let model_ix = words
+            .iter()
+            .position(|w| w.as_ref() == "--model")
+            .expect("--model flag");
+        let mut cfg = Config::load(data_dir).unwrap();
+        let entry = cfg.providers.entry(id).or_default();
+        entry.base_url = Some(words[url_ix + 1].to_string());
+        entry.model = Some(words[model_ix + 1].to_string());
+        cfg.save(data_dir).unwrap();
+    }
+
     #[gpui::test]
     fn cross_window_http_setup_preserves_newer_model_and_shares_write_lock(
         cx: &mut TestAppContext,
@@ -6244,20 +6238,7 @@ pub(crate) mod tests {
                         crate::test_support::cli_result_raw(0, b"{}")
                     }
                     "configure" => {
-                        let id = words[2].to_string();
-                        let url_ix = words
-                            .iter()
-                            .position(|w| w.as_ref() == "--base-url")
-                            .expect("--base-url flag");
-                        let model_ix = words
-                            .iter()
-                            .position(|w| w.as_ref() == "--model")
-                            .expect("--model flag");
-                        let mut cfg = Config::load(&data_dir).unwrap();
-                        let entry = cfg.providers.entry(id).or_default();
-                        entry.base_url = Some(words[url_ix + 1].to_string());
-                        entry.model = Some(words[model_ix + 1].to_string());
-                        cfg.save(&data_dir).unwrap();
+                        fake_configure(&words, &data_dir);
                         crate::test_support::cli_result_raw(0, b"{}")
                     }
                     "set-key" => {
@@ -6275,16 +6256,7 @@ pub(crate) mod tests {
 
         let (settings_view, settings_window) = providers_root(cx, state.clone());
         let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
-        let mut setup_entity = None;
-        let setup_window = cx.add_window(|window, cx| {
-            let view =
-                cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
-            setup_entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let setup_view = setup_entity.unwrap();
-        setup_view.update(cx, |v, cx| v.reload(cx));
-        cx.run_until_parked();
+        let (setup_view, setup_window) = setup_providers_root(cx, &state);
         let mut setup_visual = gpui::VisualTestContext::from_window(setup_window.into(), cx);
         draw(&mut settings_visual);
         draw(&mut setup_visual);
@@ -6491,7 +6463,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, list_payload) = cli_pair_config_and_list(&["cli-a"]);
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let list_path = dir.path().join("providers.json");
         let models_path = dir.path().join("models.json");
         let log_path = dir.path().join("args.log");
@@ -6526,16 +6498,7 @@ pub(crate) mod tests {
 
         // Part A: Setup (no default card) reports failed `prefer` on `ProviderControl::Consent`.
         cx.update(crate::ui::theme::init);
-        let mut setup_entity = None;
-        let setup_window = cx.add_window(|window, cx| {
-            let view =
-                cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
-            setup_entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let setup_view = setup_entity.unwrap();
-        setup_view.update(cx, |v, cx| v.reload(cx));
-        cx.run_until_parked();
+        let (setup_view, setup_window) = setup_providers_root(cx, &state);
         let mut setup_visual = gpui::VisualTestContext::from_window(setup_window.into(), cx);
         setup_view.update_in(&mut setup_visual, |this, _, cx| {
             assert!(!this.shows_default_card());
@@ -6616,20 +6579,7 @@ pub(crate) mod tests {
                         crate::test_support::cli_result_raw(0, &bytes)
                     }
                     "configure" => {
-                        let id = words[2].to_string();
-                        let url_ix = words
-                            .iter()
-                            .position(|w| w.as_ref() == "--base-url")
-                            .expect("--base-url flag");
-                        let model_ix = words
-                            .iter()
-                            .position(|w| w.as_ref() == "--model")
-                            .expect("--model flag");
-                        let mut cfg = Config::load(&data_dir).unwrap();
-                        let entry = cfg.providers.entry(id).or_default();
-                        entry.base_url = Some(words[url_ix + 1].to_string());
-                        entry.model = Some(words[model_ix + 1].to_string());
-                        cfg.save(&data_dir).unwrap();
+                        fake_configure(&words, &data_dir);
                         crate::test_support::cli_result_raw(0, b"{}")
                     }
                     "set-key" => {
@@ -6668,16 +6618,7 @@ pub(crate) mod tests {
 
         let (settings_view, settings_window) = providers_root(cx, state.clone());
         let mut settings_visual = gpui::VisualTestContext::from_window(settings_window.into(), cx);
-        let mut setup_entity = None;
-        let setup_window = cx.add_window(|window, cx| {
-            let view =
-                cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::Llm, cx).in_setup());
-            setup_entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let setup_view = setup_entity.unwrap();
-        setup_view.update(cx, |v, cx| v.reload(cx));
-        cx.run_until_parked();
+        let (setup_view, setup_window) = setup_providers_root(cx, &state);
         let mut setup_visual = gpui::VisualTestContext::from_window(setup_window.into(), cx);
         draw(&mut settings_visual);
         draw(&mut setup_visual);
@@ -6924,7 +6865,7 @@ pub(crate) mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let consented_at = Some("2026-11-14T00:00:00+00:00".parse().unwrap());
-        let mut config = Config::default();
+        let (mut config, cli_list) = cli_pair_config_and_list(&["cli-a"]);
         config.providers.insert(
             "http-b".into(),
             ProviderConfig {
@@ -6935,40 +6876,16 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         );
-        config.providers.insert(
-            "cli-a".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.providers.insert(
-            "cli-b".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at,
-                ..Default::default()
-            },
-        );
-        config.profile.llm = vec!["cli-a".into()];
-
-        let list_payload = |has_key: bool| {
-            serde_json::json!({"providers": [
-                {"id": "http-b", "name": "HTTP Beta", "runtime": "openai-compatible-http",
-                 "purpose": "llm", "enabled": true, "consented": true,
-                 "origin": "http://127.0.0.1:11434", "consent_text": "Terms B.",
-                 "has_key": has_key, "detection": {"status": "ready"}},
-                {"id": "cli-a", "name": "CLI Alpha", "runtime": "agent-cli", "purpose": "llm",
-                 "enabled": true, "consented": true, "detection": {"status": "ready"},
-                 "consent_text": "Terms A.", "has_key": null},
-                {"id": "cli-b", "name": "CLI Beta", "runtime": "agent-cli", "purpose": "llm",
-                 "enabled": true, "consented": true, "detection": {"status": "ready"},
-                 "consent_text": "Terms B.", "has_key": null}
-            ]})
+        let list_payload = move |has_key: bool| {
+            let mut list = cli_list.clone();
+            list["providers"].as_array_mut().unwrap().insert(
+                0,
+                http_b_list_payload(has_key, None)["providers"][0].clone(),
+            );
+            list
         };
 
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let log_path = dir.path().join("args.log");
         let list_calls = Arc::new(AtomicUsize::new(0));
         let models_path = dir.path().join("models.json");
@@ -7059,7 +6976,7 @@ pub(crate) mod tests {
         use broscribe_models::llm::ProviderRegistry;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         let custom_id = "openai-http-0123456789ab";
         let added_id = "openai-http-abcdef012345";
@@ -7179,17 +7096,7 @@ pub(crate) mod tests {
         });
         let library = Library::open(dir.path().join("lib")).unwrap();
         let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
-        cx.update(crate::ui::theme::init);
-        cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
+        let (view, window) = providers_root_with_menu(cx, state);
 
         // Translated consent text keeps the custom server's name and translates the generic server vendor.
         view.read_with(cx, |this, _| {
@@ -7382,7 +7289,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let added_id = "openai-http-000000123456";
         let mut config = Config::default();
         config.save(&paths.data_dir).unwrap();
@@ -7551,7 +7458,7 @@ pub(crate) mod tests {
         use broscribe_models::llm::ProviderRegistry;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let id_a = "openai-http-000001aaaaaa";
         let id_b = "openai-http-000002aaaaaa";
         let long_name = "L".repeat(80);
@@ -7623,17 +7530,7 @@ pub(crate) mod tests {
         });
         let library = Library::open(dir.path().join("lib")).unwrap();
         let state = cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx));
-        cx.update(crate::ui::theme::init);
-        cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
+        let (view, window) = providers_root_with_menu(cx, state.clone());
 
         // Both rows, translated consent texts, Settings default picker, and Generate
         // picker start with widened distinguishing prefixes (`#1aaaaaa ·` vs `#2aaaaaa ·`)
@@ -7644,7 +7541,6 @@ pub(crate) mod tests {
             assert_ne!(row_a.name, row_b.name);
             assert!(row_a.name.starts_with("#1aaaaaa · "), "{}", row_a.name);
             assert!(row_b.name.starts_with("#2aaaaaa · "), "{}", row_b.name);
-            assert_ne!(&row_a.name[..20], &row_b.name[..20]);
             assert!(!row_a.name.contains("team-a") && !row_b.name.contains("team-b"));
             for locale in [Locale::EnUs, Locale::PtBr, Locale::FrFr] {
                 let ca = consent_words_in(locale, row_a, &terms_a);
@@ -7653,20 +7549,19 @@ pub(crate) mod tests {
                 assert!(ca.contains("#1aaaaaa · ") && cb.contains("#2aaaaaa · "));
                 assert!(!ca.contains("team-a") && !cb.contains("team-b"));
             }
-            let opts: Vec<_> = this
-                .summary_rows(state.read(cx).config())
-                .into_iter()
-                .map(|r| (r.name.clone(), effective_origin(r, state.read(cx).config())))
-                .collect();
+            let opts = this.summary_rows(state.read(cx).config());
             assert_eq!(opts.len(), 2);
-            assert_ne!(&opts[0].0[..20], &opts[1].0[..20]);
+            let (first, second) = (&opts[0].name, &opts[1].name);
+            assert!(
+                first.chars().take(20).ne(second.chars().take(20)),
+                "same picker prefix for {first:?} and {second:?}"
+            );
             // Generate picker options and destination disclosure also preserve leading tags
             // under narrow truncation without exposing `/team-a` or `/team-b`.
             let gen_opt_a = crate::views::generate::provider_option(Locale::EnUs, row_a);
             let gen_opt_b = crate::views::generate::provider_option(Locale::EnUs, row_b);
             assert!(gen_opt_a.label.starts_with("#1aaaaaa · "));
             assert!(gen_opt_b.label.starts_with("#2aaaaaa · "));
-            assert_ne!(&gen_opt_a.label[..20], &gen_opt_b.label[..20]);
             assert!(!gen_opt_a.label.contains("team-a") && !gen_opt_b.label.contains("team-b"));
             let gen_dest_a = crate::views::generate::destination_summary(Locale::EnUs, row_a);
             let gen_dest_b = crate::views::generate::destination_summary(Locale::EnUs, row_b);
@@ -7737,7 +7632,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let data_dir = paths.data_dir.clone();
         let mut config = Config::default();
         config.save(&data_dir).unwrap();
@@ -7876,17 +7771,7 @@ pub(crate) mod tests {
             }
         });
         let state = cx.new(|cx| AppState::new(init, cx));
-        cx.update(crate::ui::theme::init);
-        cx.update(|cx| cx.bind_keys(crate::menu::key_bindings(cx)));
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
+        let (view, window) = providers_root_with_menu(cx, state);
 
         // Part A: Open Add dialog with an API key, start Save, press Escape
         // while `providers add` is in flight, then release `providers add`.
@@ -8004,7 +7889,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let mut config = Config::default();
         for (id, port) in [("http-a", 11434), ("http-b", 11435)] {
             config.providers.insert(
@@ -8087,16 +7972,7 @@ pub(crate) mod tests {
             }
         });
         let state = cx.new(|cx| AppState::new(init, cx));
-        cx.update(crate::ui::theme::init);
-        let mut entity = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
-            entity = Some(view.clone());
-            gpui::component::Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
-        view.update(cx, |this, cx| this.reload(cx));
-        cx.run_until_parked();
+        let (view, window) = providers_root(cx, state);
 
         // Start overlapping DeleteKey on both A and B; A finishes and refreshes
         // the provider list while B is still in flight with its key stored.
@@ -8169,7 +8045,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         );
-        let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
+        let paths = crate::test_support::test_paths(dir.path());
         let library = Library::open(dir.path().join("lib")).unwrap();
         let init = crate::test_support::app_init_fake(paths, config, library, |_, _| {
             Ok(serde_json::json!({ "providers": [] }))
@@ -8180,6 +8056,29 @@ pub(crate) mod tests {
             cx.add_window_view(|_, cx| ProvidersView::new(state.clone(), ProviderScope::All, cx));
         visual.run_until_parked();
 
+        fn edit_form(
+            generation: u64,
+            window: &mut Window,
+            cx: &mut Context<ProvidersView>,
+        ) -> HttpForm {
+            let address = cx.new(|cx| InputState::new(window, cx));
+            let _validation = cx.observe(&address, |_, _, _| {});
+            HttpForm {
+                provider: "http-a".into(),
+                generation,
+                name: None,
+                address,
+                model: cx.new(|cx| InputState::new(window, cx)),
+                key: cx.new(|cx| InputState::new(window, cx)),
+                baseline_address: "https://api-a.example.test/v1".into(),
+                baseline_model: "model-a".into(),
+                invalid_address: false,
+                error: None,
+                created: None,
+                _validation,
+            }
+        }
+
         // Dialog-only validation and address-changed notices are cleared on reset_drafts.
         for label in [
             Key::SettingsProvidersSetupModelInvalid,
@@ -8187,22 +8086,7 @@ pub(crate) mod tests {
         ] {
             visual.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    let address = cx.new(|cx| InputState::new(window, cx));
-                    let _validation = cx.observe(&address, |_, _, _| {});
-                    this.http_form = Some(HttpForm {
-                        provider: "http-a".into(),
-                        generation: 1,
-                        name: None,
-                        address,
-                        model: cx.new(|cx| InputState::new(window, cx)),
-                        key: cx.new(|cx| InputState::new(window, cx)),
-                        baseline_address: "https://api-a.example.test/v1".into(),
-                        baseline_model: "model-a".into(),
-                        invalid_address: false,
-                        error: None,
-                        created: None,
-                        _validation,
-                    });
+                    this.http_form = Some(edit_form(1, window, cx));
                     this.tell(
                         "http-a".into(),
                         ProviderControl::Key,
@@ -8222,22 +8106,7 @@ pub(crate) mod tests {
         // Real command save outcomes stay visible on the row after reset_drafts.
         visual.update(|window, cx| {
             view.update(cx, |this, cx| {
-                let address = cx.new(|cx| InputState::new(window, cx));
-                let _validation = cx.observe(&address, |_, _, _| {});
-                this.http_form = Some(HttpForm {
-                    provider: "http-a".into(),
-                    generation: 2,
-                    name: None,
-                    address,
-                    model: cx.new(|cx| InputState::new(window, cx)),
-                    key: cx.new(|cx| InputState::new(window, cx)),
-                    baseline_address: "https://api-a.example.test/v1".into(),
-                    baseline_model: "model-a".into(),
-                    invalid_address: false,
-                    error: None,
-                    created: None,
-                    _validation,
-                });
+                this.http_form = Some(edit_form(2, window, cx));
                 this.tell(
                     "http-a".into(),
                     ProviderControl::Key,

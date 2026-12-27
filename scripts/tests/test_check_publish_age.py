@@ -141,6 +141,25 @@ class PublishAgeTests(unittest.TestCase):
         self.assertNotIn("--precise", out)
         self.assertIn("app 0.1.0 needs 1.2.5", out)
 
+    def test_suggestion_respects_excluded_local_patch_requirement(self):
+        fx = Fixture(self, {"outer": "2"}, [
+            app_on("outer"),
+            {"name": "outer", "version": "2.0.0", "source": None, "dependencies": ["widget"]},
+            {"name": "widget", "version": "1.2.3"},
+        ], {"widget": [entry("1.2.2"), entry("1.2.3", NEW)]})
+        with (fx.root / "Cargo.toml").open("a") as manifest:
+            manifest.write('exclude = ["crates/outer"]\n[patch.crates-io]\nouter = { path = "crates/outer" }\n')
+        outer = fx.root / "crates/outer"
+        outer.mkdir()
+        (outer / "UPSTREAM.toml").touch()
+        (outer / "Cargo.toml").write_text(
+            '[package]\nname = "outer"\nversion = "2.0.0"\n[dependencies]\nwidget = "=1.2.3"\n')
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("unreviewed", out)
+        self.assertNotIn("--precise", out)
+        self.assertIn("outer 2.0.0 needs =1.2.3", out)
+
     def test_suggestion_respects_registry_dependent_requirement(self):
         fx = Fixture(self, {"outer": "2"}, [
             app_on("outer"),
@@ -193,6 +212,39 @@ class PublishAgeTests(unittest.TestCase):
     def test_offline_requires_index_dir(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(age.main(["Cargo.lock", "--offline"]), 2)
+
+    def test_index_io_errors_name_the_cache_file(self):
+        fx = Fixture(self, {"widget": "1"}, [app_on("widget"), {"name": "widget", "version": "1.0.0"}],
+                     {"widget": [entry("1.0.0")]})
+        cached = fx.index / age.index_path("widget")
+        read_text = Path.read_text
+
+        def read(path, **kwargs):
+            if path == cached:
+                raise PermissionError("read denied")
+            return read_text(path, **kwargs)
+
+        with patch.object(Path, "read_text", read):
+            code, out = fx.run()
+        self.assertEqual(code, 2, out)
+        self.assertIn(str(cached), out)
+        self.assertIn("read denied", out)
+        index = age.Index(fx.index, offline=False)
+        self.addCleanup(index.close)
+        with (patch.object(index, "_download", return_value="{}"),
+              patch.object(os, "replace", side_effect=PermissionError("write denied")),
+              self.assertRaises(age.CheckError) as error):
+            index.versions("widget")
+        self.assertIn(str(cached), str(error.exception))
+        self.assertEqual(list(cached.parent.iterdir()), [cached])
+
+    def test_unrepresentable_min_age_is_a_usage_error(self):
+        fx = Fixture(self, {}, [app_on()], {})
+        for days in ("nan", "inf", "1e300", "1000000"):
+            with self.subTest(days=days):
+                code, out = fx.run("--min-age-days", days)
+                self.assertEqual(code, 2, out)
+                self.assertIn("--min-age-days", out)
 
     def test_checksum_mismatch_and_missing_checksums_fail(self):
         fx = Fixture(
@@ -248,6 +300,14 @@ class PublishAgeTests(unittest.TestCase):
         code, out = fx.run()
         self.assertEqual(code, 1, out)
         self.assertIn("unreviewed local/path dependency", out)
+
+    def test_repo_hygiene_reports_scan_io_error(self):
+        hygiene = load_script("check-repo-hygiene.py")
+        with (patch.object(hygiene.subprocess, "run", return_value=MagicMock(stdout=b"Cargo.toml\0")),
+              patch.object(Path, "read_bytes", side_effect=PermissionError("read denied")),
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(hygiene.main(), 2)
+        self.assertIn("read denied", err.getvalue())
 
     def test_repo_hygiene_rejects_private_env_and_key_files(self):
         hygiene = load_script("check-repo-hygiene.py")

@@ -116,7 +116,6 @@ struct Active {
 struct Audio {
     source_rate: Option<u32>,
     resampler: broscribe_capture::resample::Resample16k,
-    flushed: bool,
     rate_changed: bool,
 }
 
@@ -691,11 +690,12 @@ impl Manager {
                     "A dictation history entry exceeds the IPC limit.",
                 ));
             }
-            if bytes + size + 1 > broscribe_ipc::MAX_LINE_BYTES - 1024 {
+            let charged = size + usize::from(!page.is_empty()); // Comma between entries.
+            if bytes + charged > broscribe_ipc::MAX_LINE_BYTES - 1024 {
                 next_before = page.last().map(|entry: &DictationEntry| entry.id.clone());
                 break;
             }
-            bytes += size + 1;
+            bytes += charged;
             page.push(entry);
         }
         Ok(DictationRecentsPage {
@@ -1070,6 +1070,16 @@ impl Manager {
             self.end(End::Failed(error.code()));
         }
         let state = lock(&self.state);
+        let sweep_wait = || {
+            state
+                .last_sweep
+                .max(state.last_sweep_error)
+                .map_or(Duration::from_secs(1), |last| {
+                    Duration::from_secs(60)
+                        .saturating_sub(last.elapsed())
+                        .max(Duration::from_secs(1))
+                })
+        };
         if state.active.is_some()
             || state
                 .worker
@@ -1082,15 +1092,6 @@ impl Manager {
             // Sleep until the earliest of idle unload, retention sweep, mute recovery,
             // or a low-frequency config check instead of waking at 1 Hz.
             const IDLE_CONFIG_CHECK: Duration = Duration::from_secs(15);
-            let sweep_ref = match (state.last_sweep, state.last_sweep_error) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let sweep_wait = sweep_ref.map_or(Duration::from_secs(1), |last| {
-                Duration::from_secs(60)
-                    .saturating_sub(last.elapsed())
-                    .max(Duration::from_secs(1))
-            });
             let unload_wait = state
                 .config
                 .as_ref()
@@ -1103,7 +1104,7 @@ impl Manager {
                     DictationUnloadPolicy::Never => None,
                 })
                 .unwrap_or(IDLE_CONFIG_CHECK);
-            let mut wait = unload_wait.min(sweep_wait).min(IDLE_CONFIG_CHECK);
+            let mut wait = unload_wait.min(sweep_wait()).min(IDLE_CONFIG_CHECK);
             if state.mute_recovery_pending {
                 wait = wait.min(MUTE_RECOVERY_INTERVAL);
             }
@@ -1112,15 +1113,7 @@ impl Manager {
             MUTE_RECOVERY_INTERVAL
         } else {
             // Start and warmup wake us immediately. Only retention needs a timer.
-            let sweep_ref = match (state.last_sweep, state.last_sweep_error) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            sweep_ref.map_or(Duration::from_secs(1), |last| {
-                Duration::from_secs(60)
-                    .saturating_sub(last.elapsed())
-                    .max(Duration::from_secs(1))
-            })
+            sweep_wait()
         }
     }
 
@@ -1291,10 +1284,7 @@ impl Manager {
                 // Capture has already stopped (`finish_capture`); flush the
                 // resampler tail and move the completed 16 kHz PCM buffer out
                 // without cloning.
-                if !audio.flushed {
-                    audio.resampler.flush();
-                    audio.flushed = true;
-                }
+                audio.resampler.flush();
                 Some(audio.resampler.take_samples())
             } else {
                 let window = rate as usize * PARTIAL_WINDOW.as_secs() as usize;
@@ -1310,11 +1300,6 @@ impl Manager {
         let State { active, worker, .. } = &mut *state;
         let active = active.as_mut().expect("operation owns capture");
         if active.disconnected || active.meeting_pending {
-            if !recording && let Some(samples) = samples {
-                let audio = active.audio.clone();
-                drop(state);
-                lock(&audio).resampler.set_samples(samples);
-            }
             return Ok(());
         }
         if let Some(level) = level {
@@ -1761,6 +1746,26 @@ mod tests {
     }
 
     impl Fixture {
+        fn install_worker(
+            manager: &Manager,
+            requests: &Arc<Mutex<Vec<WorkerRequest>>>,
+        ) -> mpsc::Sender<WorkerReply> {
+            let (replies, received) = mpsc::channel();
+            let start = Instant::now();
+            lock(&manager.state).worker = Some(Worker {
+                input: Some(Box::new(WorkerInput(requests.clone()))),
+                process: None,
+                replies: received,
+                wav: None,
+                ready: true,
+                pending: None,
+                next_seq: 1,
+                deadline: start,
+                last_used: start,
+            });
+            replies
+        }
+
         fn new(mute: bool, limit: Duration) -> Self {
             let data = tempfile::tempdir().unwrap();
             Config::update(data.path(), |config| {
@@ -1784,19 +1789,7 @@ mod tests {
             assert!(muter.calls().contains(&AudioMuteCall::Recover(marker)));
             manager.capture_limit = limit;
             let requests = Arc::new(Mutex::new(Vec::new()));
-            let (replies, received) = mpsc::channel();
-            let start = Instant::now();
-            lock(&manager.state).worker = Some(Worker {
-                input: Some(Box::new(WorkerInput(requests.clone()))),
-                process: None,
-                replies: received,
-                wav: None,
-                ready: true,
-                pending: None,
-                next_seq: 1,
-                deadline: start,
-                last_used: start,
-            });
+            let replies = Self::install_worker(&manager, &requests);
             Self {
                 manager,
                 mic,
@@ -1838,20 +1831,19 @@ mod tests {
         }
 
         fn attach_worker(&self) -> mpsc::Sender<WorkerReply> {
-            let (replies, received) = mpsc::channel();
-            let start = Instant::now();
-            lock(&self.manager.state).worker = Some(Worker {
-                input: Some(Box::new(WorkerInput(self.requests.clone()))),
-                process: None,
-                replies: received,
-                wav: None,
-                ready: true,
-                pending: None,
-                next_seq: 1,
-                deadline: start,
-                last_used: start,
-            });
-            replies
+            Self::install_worker(&self.manager, &self.requests)
+        }
+
+        fn seed_history(&self, prefix: &str, count: usize) {
+            let now_ts = now();
+            for n in 0..count {
+                let entry = DictationEntry {
+                    created_at: now_ts,
+                    text: format!("{prefix} {n}"),
+                    ..recent_entry()
+                };
+                self.manager.store.append(entry, None, now_ts).unwrap();
+            }
         }
     }
 
@@ -1875,7 +1867,6 @@ mod tests {
     fn owner_and_unique_id_fence_capture_and_disconnect_restores_mute() {
         let fixture = Fixture::new(true, CAPTURE_LIMIT);
         let (id, mut rec) = fixture.start();
-        let (_other, mut outside) = async_mpsc::channel::<DictationEvent>(32);
         assert_eq!(
             fixture.manager.reserve(Some(OTHER)).unwrap_err().code,
             IpcError::BUSY
@@ -1902,7 +1893,6 @@ mod tests {
         assert!(
             matches!(rec.try_recv().unwrap(), DictationEvent::Level { dictation_id, level } if dictation_id == id && level > 0.0)
         );
-        assert!(outside.try_recv().is_err());
         fixture.manager.disconnect(OTHER);
         assert!(fixture.muter.muted());
         fixture.manager.disconnect(OWNER);
@@ -2512,6 +2502,42 @@ mod tests {
         ));
     }
 
+    fn recent_entry() -> DictationEntry {
+        DictationEntry {
+            schema_version: DictationEntry::SCHEMA_VERSION,
+            id: DictationId::generate(),
+            created_at: now(),
+            target_app: None,
+            text: "Synthetic dictation.".into(),
+            original_text: None,
+            source_language: None,
+            target_language: None,
+            ai_rewritten: false,
+            audio_file: None,
+            audio_expires_at: None,
+            outcome: DictationDeliveryRecord::SavedOnly { reason: None },
+        }
+    }
+
+    #[test]
+    fn recents_exactly_at_the_page_limit_still_has_a_cursor() {
+        let fixture = Fixture::new(false, CAPTURE_LIMIT);
+        let manager = &fixture.manager;
+        let older = manager.store.append(recent_entry(), None, now()).unwrap();
+        let mut entry = recent_entry();
+        entry.target_app = Some(String::new());
+        let remaining =
+            broscribe_ipc::MAX_LINE_BYTES - 1024 - serde_json::to_vec(&entry).unwrap().len();
+        entry.target_app = Some("x".repeat(remaining));
+        let newest = manager.store.append(entry, None, now()).unwrap();
+        let first = manager.recents(None).unwrap();
+        assert_eq!(first.next_before.as_ref(), Some(&newest.id));
+        assert_eq!(first.entries, [newest]);
+        let second = manager.recents(first.next_before.as_ref()).unwrap();
+        assert_eq!(second.entries, [older]);
+        assert_eq!(second.next_before, None);
+    }
+
     #[tokio::test]
     async fn recents_clear_replay_keeps_entries_added_after_the_original_request() {
         use broscribe_ipc::{Call, Request, RequestState};
@@ -2519,28 +2545,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
         let store = daemon.shared.dictation.store();
-        let save = || {
-            store
-                .append(
-                    DictationEntry {
-                        schema_version: DictationEntry::SCHEMA_VERSION,
-                        id: DictationId::generate(),
-                        created_at: now(),
-                        target_app: None,
-                        text: "Synthetic dictation.".into(),
-                        original_text: None,
-                        source_language: None,
-                        target_language: None,
-                        ai_rewritten: false,
-                        audio_file: None,
-                        audio_expires_at: None,
-                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-                    },
-                    None,
-                    now(),
-                )
-                .unwrap()
-        };
+        let save = || store.append(recent_entry(), None, now()).unwrap();
         save();
         let request = Request::new(Call::DictationRecentsClear);
         let first = daemon
@@ -3230,31 +3235,7 @@ mod tests {
         .unwrap();
         lock(&fixture.manager.state).checked_config = None;
         fixture.manager.tick();
-        let now_ts = now();
-        for n in 0..5 {
-            fixture
-                .manager
-                .store
-                .append(
-                    DictationEntry {
-                        schema_version: DictationEntry::SCHEMA_VERSION,
-                        id: DictationId::generate(),
-                        created_at: now_ts,
-                        target_app: None,
-                        text: format!("Saved {n}"),
-                        original_text: None,
-                        source_language: None,
-                        target_language: None,
-                        ai_rewritten: false,
-                        audio_file: None,
-                        audio_expires_at: None,
-                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-                    },
-                    None,
-                    now_ts,
-                )
-                .unwrap();
-        }
+        fixture.seed_history("Saved", 5);
         assert_eq!(fixture.manager.store.list().unwrap().len(), 5);
 
         let (id, mut rec) = fixture.start();
@@ -3322,31 +3303,7 @@ mod tests {
         );
 
         std::fs::write(Config::path(&fixture.manager.data_dir), "[").unwrap();
-        let now_ts = now();
-        for n in 0..6 {
-            fixture
-                .manager
-                .store
-                .append(
-                    DictationEntry {
-                        schema_version: DictationEntry::SCHEMA_VERSION,
-                        id: DictationId::generate(),
-                        created_at: now_ts,
-                        target_app: None,
-                        text: format!("Entry {n}"),
-                        original_text: None,
-                        source_language: None,
-                        target_language: None,
-                        ai_rewritten: false,
-                        audio_file: None,
-                        audio_expires_at: None,
-                        outcome: DictationDeliveryRecord::SavedOnly { reason: None },
-                    },
-                    None,
-                    now_ts,
-                )
-                .unwrap();
-        }
+        fixture.seed_history("Entry", 6);
         assert_eq!(fixture.manager.store.list().unwrap().len(), 6);
 
         {

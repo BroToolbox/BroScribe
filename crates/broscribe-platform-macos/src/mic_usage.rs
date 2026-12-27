@@ -179,7 +179,7 @@ impl MicUsageMonitor for MacMicUsageMonitor {
         });
 
         let mut old_listeners = None;
-        if users.is_empty() && !any_running_input && !any_running_read_failed {
+        if scan_is_idle(any_running_input, any_running_read_failed) {
             objects.sort_unstable();
             let listeners_already_current = {
                 let guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,14 +202,7 @@ impl MicUsageMonitor for MacMicUsageMonitor {
             if !listeners_already_current {
                 old_listeners = std::mem::replace(&mut guard.listeners, installed);
             }
-            if should_cache_idle(
-                users.is_empty(),
-                any_running_input,
-                any_running_read_failed,
-                listeners_already_current,
-                gen_before,
-                gen_after,
-            ) {
+            if should_cache_idle(listeners_already_current, gen_before, gen_after) {
                 guard.idle_at = Some((gen_after, now));
             } else {
                 guard.idle_at = None;
@@ -223,23 +216,14 @@ impl MicUsageMonitor for MacMicUsageMonitor {
     }
 }
 
-/// Only enter the idle cache when every process reported `IsRunningInput == 0`
-/// (no active input, even if PID lookup failed; no failed running-state reads),
-/// listeners covering this exact process set were already active before
-/// `gen_before`, and no HAL callback fired during the scan.
-fn should_cache_idle(
-    users_empty: bool,
-    any_running_input: bool,
-    any_running_read_failed: bool,
-    listeners_already_current: bool,
-    gen_before: u64,
-    gen_after: u64,
-) -> bool {
-    users_empty
-        && !any_running_input
-        && !any_running_read_failed
-        && listeners_already_current
-        && gen_after == gen_before
+/// A running input counts even when its PID lookup failed and no user was added.
+fn scan_is_idle(any_running_input: bool, any_running_read_failed: bool) -> bool {
+    !any_running_input && !any_running_read_failed
+}
+
+/// The same listeners must cover the whole idle scan without a HAL callback.
+fn should_cache_idle(listeners_already_current: bool, gen_before: u64, gen_after: u64) -> bool {
+    listeners_already_current && gen_after == gen_before
 }
 
 /// The bundle id of a running process registered with Launch Services.
@@ -315,13 +299,12 @@ mod tests {
 
     #[test]
     fn running_input_with_failed_pid_lookup_cannot_cache_idle() {
-        // `users_empty == true` because PID read/conversion failed, yet
-        // `any_running_input == true` because `IsRunningInput != 0` was seen.
-        assert!(!should_cache_idle(true, true, false, true, 7, 7));
-        assert!(!should_cache_idle(true, false, true, true, 7, 7));
-        assert!(!should_cache_idle(true, false, false, false, 7, 7));
-        assert!(!should_cache_idle(true, false, false, true, 7, 8));
-        assert!(should_cache_idle(true, false, false, true, 7, 7));
+        assert!(!scan_is_idle(true, false));
+        assert!(!scan_is_idle(false, true));
+        assert!(scan_is_idle(false, false));
+        assert!(!should_cache_idle(false, 7, 7));
+        assert!(!should_cache_idle(true, 7, 8));
+        assert!(should_cache_idle(true, 7, 7));
     }
 
     /// Prints counts only (no process names), per the privacy rules.

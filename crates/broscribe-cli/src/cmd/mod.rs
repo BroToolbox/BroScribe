@@ -89,9 +89,7 @@ fn format_cli_hint(path: &Path, source: crate::LibrarySource, powershell: bool) 
 }
 
 /// Short canonical-path fingerprint binding a printed command to one library.
-pub(crate) fn library_fingerprint(root: &Path) -> String {
-    broscribe_platform::library_fingerprint(root)
-}
+pub(crate) use broscribe_platform::library_fingerprint;
 
 /// Refuses a bound command when the opened library differs from `expected`.
 /// Call under the same lock as the change before touching a request or file.
@@ -356,7 +354,8 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             meeting,
             title,
             stdin,
-        } => lifecycle::title(ctx, &meeting, title, stdin),
+            history,
+        } => lifecycle::title(ctx, &meeting, title, stdin, history),
         Command::Date { meeting, date } => lifecycle::date(ctx, &meeting, &date),
         Command::Delete {
             meeting,

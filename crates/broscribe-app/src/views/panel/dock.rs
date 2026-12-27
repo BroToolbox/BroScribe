@@ -20,7 +20,7 @@
 //!   only per-turn actions stay Name, Confirm and Clear (design.md, *Live
 //!   speaker identity*).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use broscribe_core::names::folded_name;
 use broscribe_ipc::live::{
@@ -77,19 +77,47 @@ pub struct KnownPerson {
     pub hue: u8,
 }
 
-/// One immutable people revision. Keep the rows in library order for change
-/// detection and the first e-mail match. The two sorted indexes only store
-/// row numbers, so neither IDs nor folded names need a second copy.
+/// One immutable people revision. Keep library order for the first e-mail
+/// match and index rows by number to avoid copying IDs and folded names.
 #[derive(Debug, Default)]
 pub struct KnownPeople {
     people: Vec<KnownPerson>,
     by_id: Vec<usize>,
     by_name: Vec<usize>,
     by_email: HashMap<String, usize>,
+    /// An alias can make a guest name ambiguous, but cannot identify a speaker.
+    folded_aliases: HashSet<String>,
 }
 
 impl KnownPeople {
-    pub fn new(people: Vec<KnownPerson>) -> Self {
+    pub fn from_profiles(
+        profiles: Vec<broscribe_core::index::PersonProfile>,
+        voices: &BTreeSet<String>,
+    ) -> Self {
+        let folded_aliases = profiles
+            .iter()
+            .flat_map(|p| &p.aliases)
+            .map(|alias| folded_name(alias))
+            .collect();
+        let people = profiles
+            .into_iter()
+            .map(|p| KnownPerson {
+                has_voice: voices.contains(p.id.as_str()),
+                id: p.id.as_str().to_owned(),
+                folded: folded_name(&p.name),
+                name: p.name,
+                emails: p.emails,
+                is_self: p.is_self,
+                hue: p.hue,
+            })
+            .collect();
+        Self {
+            folded_aliases,
+            ..Self::new(people)
+        }
+    }
+
+    fn new(people: Vec<KnownPerson>) -> Self {
         let mut by_id: Vec<_> = (0..people.len()).collect();
         let mut by_name = by_id.clone();
         by_id.sort_by_key(|&i| &people[i].id);
@@ -108,11 +136,8 @@ impl KnownPeople {
             by_id,
             by_name,
             by_email,
+            folded_aliases: HashSet::new(),
         }
-    }
-
-    pub fn all(&self) -> &[KnownPerson] {
-        &self.people
     }
 
     pub fn get(&self, id: &str) -> Option<&KnownPerson> {
@@ -288,8 +313,7 @@ fn merge(people: &mut Vec<DockPerson>, known: &KnownPeople, c: Candidate) {
                 .person_id
                 .clone()
                 .or_else(|| c.email.as_deref().map(str::to_lowercase))
-                .or_else(|| Some(folded_name(&c.name)).filter(|k| !k.is_empty()))
-                .unwrap_or_default();
+                .unwrap_or_else(|| folded_name(&c.name));
             if key.is_empty() {
                 return;
             }
@@ -414,7 +438,8 @@ pub fn people(inputs: DockInputs<'_>) -> Vec<DockPerson> {
         person.ambiguous = person.person_id.is_none()
             && !folded.is_empty()
             && (name_counts.get(folded.as_str()).copied().unwrap_or(0) > 1
-                || known.named(folded).next().is_some());
+                || known.named(folded).next().is_some()
+                || known.folded_aliases.contains(folded));
     }
     out
 }
@@ -736,17 +761,18 @@ pub fn tap(person: &DockPerson, turn: &LiveTurn) -> Option<(LiveAction, String)>
 }
 
 #[cfg(test)]
+pub(super) fn member(name: &str, email: Option<&str>) -> RosterMember {
+    RosterMember {
+        name: name.into(),
+        email: email.map(Into::into),
+        is_self: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use broscribe_ipc::live::LiveSuggestion;
-
-    fn member(name: &str, email: Option<&str>) -> RosterMember {
-        RosterMember {
-            name: name.into(),
-            email: email.map(Into::into),
-            is_self: false,
-        }
-    }
 
     fn known(id: &str, name: &str, email: &str, voice: bool) -> KnownPerson {
         KnownPerson {
@@ -948,19 +974,23 @@ mod tests {
         assert_eq!(people[0].person_id.as_deref(), Some("p-new"));
     }
 
-    #[test]
-    fn order_is_first_seen_for_the_whole_recording() {
-        let p = |name: &str| DockPerson {
+    fn dock_person(name: &str, id: Option<&str>, email: Option<&str>) -> DockPerson {
+        DockPerson {
             key: folded_name(name),
             name: name.into(),
-            person_id: None,
-            email: None,
+            person_id: id.map(Into::into),
+            email: email.map(Into::into),
             sources: BTreeSet::new(),
             has_voice: false,
             hue: None,
             ambiguous: false,
             slot: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn order_is_first_seen_for_the_whole_recording() {
+        let p = |name: &str| dock_person(name, None, None);
         let mut order = Vec::new();
         let first = stable_order(&mut order, vec![p("Iris"), p("Noor")]);
         assert_eq!(names(&first), ["Iris", "Noor"]);
@@ -973,10 +1003,7 @@ mod tests {
         let fourth = stable_order(&mut order, vec![p("Ben"), p("Noor"), p("Iris")]);
         assert_eq!(names(&fourth), ["Iris", "Noor", "Ben"]);
         // Noor becomes a registered person: same slot, same key.
-        let noor = DockPerson {
-            person_id: Some("p-noor".into()),
-            ..p("Noor")
-        };
+        let noor = dock_person("Noor", Some("p-noor"), None);
         let fifth = stable_order(&mut order, vec![p("Ben"), noor, p("Iris")]);
         let slots: Vec<_> = fifth.iter().map(|p| (p.name.as_str(), p.slot)).collect();
         assert_eq!(slots, [("Iris", 0), ("Noor", 1), ("Ben", 2)]);
@@ -1293,17 +1320,7 @@ mod tests {
 
     #[test]
     fn an_exact_id_keeps_its_slot_before_a_name_takes_it() {
-        let p = |id: Option<&str>, email: Option<&str>| DockPerson {
-            key: "sam lee".into(),
-            name: "Sam Lee".into(),
-            person_id: id.map(Into::into),
-            email: email.map(Into::into),
-            sources: BTreeSet::new(),
-            has_voice: false,
-            hue: None,
-            ambiguous: false,
-            slot: 0,
-        };
+        let p = |id, email| dock_person("Sam Lee", id, email);
         let mut order = Vec::new();
         stable_order(
             &mut order,
@@ -1430,17 +1447,7 @@ mod tests {
 
     #[test]
     fn tap_names_confirms_or_does_nothing() {
-        let person = |id: Option<&str>, name: &str| DockPerson {
-            key: folded_name(name),
-            name: name.into(),
-            person_id: id.map(Into::into),
-            email: None,
-            sources: BTreeSet::new(),
-            has_voice: false,
-            hue: None,
-            ambiguous: false,
-            slot: 0,
-        };
+        let person = |id, name| dock_person(name, id, None);
         let tomas = person(Some("p-tomas"), "Tomás Reyes");
         let noor = person(None, "Noor Haddad");
         let sugg = suggested(

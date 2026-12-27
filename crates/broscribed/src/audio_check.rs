@@ -178,6 +178,17 @@ impl AudioCheck for DeviceAudioCheck {
         let mut chunks = Vec::new();
         let mut count = 0usize;
         let maximum = (seconds * 384_000.0) as usize + 384_000;
+        let mut drain = |meter: &mut dyn FnMut(&[f32])| {
+            for chunk in receive.try_iter() {
+                count += chunk.samples_mono_f32.len();
+                if count > maximum {
+                    overflow.store(true, Ordering::Relaxed);
+                    break;
+                }
+                meter(&chunk.samples_mono_f32);
+                chunks.push(chunk);
+            }
+        };
         let mut playback_error = false;
         let mut played_cursor = 0usize;
         while played_at.elapsed().as_secs_f64() < seconds {
@@ -185,15 +196,7 @@ impl AudioCheck for DeviceAudioCheck {
                 .clamp(played_cursor, played.len());
             levels(&[], &played[played_cursor..position]);
             played_cursor = position;
-            for chunk in receive.try_iter() {
-                count += chunk.samples_mono_f32.len();
-                if count > maximum {
-                    overflow.store(true, Ordering::Relaxed);
-                    break;
-                }
-                levels(&chunk.samples_mono_f32, &[]);
-                chunks.push(chunk);
-            }
+            drain(&mut |heard| levels(heard, &[]));
             if matches!(player.poll(), PlayerState::Failed { .. }) {
                 playback_error = true;
                 break;
@@ -205,14 +208,7 @@ impl AudioCheck for DeviceAudioCheck {
         session
             .stop()
             .map_err(|e| Error::Internal(format!("stopping microphone: {e}")))?;
-        for chunk in receive.try_iter() {
-            count += chunk.samples_mono_f32.len();
-            if count > maximum {
-                overflow.store(true, Ordering::Relaxed);
-                break;
-            }
-            chunks.push(chunk);
-        }
+        drain(&mut |_| {});
         if playback_error {
             return Err(Error::Internal("test playback failed".into()));
         }

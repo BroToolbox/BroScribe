@@ -17,6 +17,7 @@ use crate::schema::{
 
 const MODEL: &str = "test-embedder";
 const SESSION: &str = "s-20261116-100000-abcd";
+const JOURNAL_START: &str = "2026-11-02T10:00:00Z";
 // SHA-256 of the default synthetic primary bytes, b"aac!".
 const SHA: &str = "fe5f5800fe275d0526f9e0cb2ea5792ca683334d2e6a6937dff1452f691433be";
 
@@ -84,9 +85,9 @@ impl Fx {
     /// A stopped journal of `session` (only the manifest fields lifecycle
     /// reads; the capture crate owns the rest of the format).
     fn journal(&self, session: &str) -> PathBuf {
-        self.journal_in(session, "stopped", 4242)
+        self.journal_in(session, "stopped", 4242, JOURNAL_START)
     }
-    fn journal_in(&self, session: &str, state: &str, owner_pid: u32) -> PathBuf {
+    fn journal_in(&self, session: &str, state: &str, owner_pid: u32, started_at: &str) -> PathBuf {
         let dir = self.journal_root().join(session);
         fs::create_dir_all(dir.join("mic")).unwrap();
         let chunk = dir.join("mic").join("000000.f32");
@@ -95,7 +96,7 @@ impl Fx {
         let file_id = cleanup::file_identity(&fs::File::open(&chunk).unwrap()).unwrap();
         let manifest = serde_json::json!({
             "version": SESSION_MANIFEST_VERSION, "session_id": session, "state": state, "owner_pid": owner_pid,
-            "started_at": "2026-11-02T10:00:00Z",
+            "started_at": started_at,
             "meta": { "library_root": self.lib.root().canonicalize().unwrap() },
             "mic": { "chunks": [{ "seq": 0, "owned": true, "mark": mark, "file_id": file_id }] },
         });
@@ -174,6 +175,14 @@ impl Fx {
         )
         .unwrap();
         job
+    }
+    fn damaged_move_journal(&self, id: &MeetingId) -> PathBuf {
+        let import = self.enqueue("import", SHA, serde_json::json!({ "sha256": SHA }));
+        let dir = self.queue().job_dir(&import);
+        self.list_meeting(id, &dir, ledger::Kind::Job);
+        let journal = dir.join(crate::queue::MOVE_JOURNAL);
+        fs::write(&journal, b"{ not a journal").unwrap();
+        journal
     }
     fn claim(&self, id: &JobId) -> LeaseHandle {
         self.queue()
@@ -276,10 +285,6 @@ fn print(person: &PersonId, kind: VoiceprintKind, meeting: Option<&str>, n: u8) 
     }
 }
 
-fn code(e: &Error) -> &'static str {
-    e.code()
-}
-
 // ---- titles ----
 
 #[test]
@@ -339,7 +344,9 @@ fn set_meeting_title_updates_search_and_keeps_the_folder() {
     assert_eq!(fx.search("zebra"), vec![m.id.clone()]);
     for bad in ["", "   ", "two\nlines"] {
         assert_eq!(
-            code(&set_meeting_title(&fx.lib, &fx.journal_root(), &m.id, bad).unwrap_err()),
+            set_meeting_title(&fx.lib, &fx.journal_root(), &m.id, bad)
+                .unwrap_err()
+                .code(),
             "invalid_input"
         );
     }
@@ -395,14 +402,14 @@ fn session_title_is_refused_for_stale_sessions_and_routed_after_publication() {
     // No journal: stale, nothing written.
     let err =
         set_session_title(&fx.lib, &fx.journal_root(), SESSION, "Title", || Ok(())).unwrap_err();
-    assert_eq!(code(&err), STALE_SESSION);
+    assert_eq!(err.code(), STALE_SESSION);
     let journal = fx.journal(SESSION);
     // The caller's own check refuses: nothing is written.
     let err = set_session_title(&fx.lib, &fx.journal_root(), SESSION, "Title", || {
         Err(stale_session(SESSION))
     })
     .unwrap_err();
-    assert_eq!(code(&err), STALE_SESSION);
+    assert_eq!(err.code(), STALE_SESSION);
     assert!(read_session_title(&journal).unwrap().is_none());
     // A stopped session waiting for its final job (no meeting yet).
     set_session_title(
@@ -421,7 +428,7 @@ fn session_title_is_refused_for_stale_sessions_and_routed_after_publication() {
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     let err =
         set_session_title(&fx.lib, &fx.journal_root(), SESSION, "Late", || Ok(())).unwrap_err();
-    assert_eq!(code(&err), STALE_SESSION);
+    assert_eq!(err.code(), STALE_SESSION);
     fs::remove_file(discard_intent_path(&fx.journal_root(), SESSION).unwrap()).unwrap();
     // Saved: the meeting must be renamed instead.
     let m = recording("m-000001", ProcessingStatus::Done);
@@ -445,7 +452,9 @@ fn publication_is_blocked_by_an_intent_or_a_missing_manifest() {
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     assert!(publication_blocked(fx.lib.root(), &dir, SESSION));
     assert_eq!(
-        code(&check_publication(fx.lib.root(), &dir, SESSION).unwrap_err()),
+        check_publication(fx.lib.root(), &dir, SESSION)
+            .unwrap_err()
+            .code(),
         RECORDING_DISCARDED
     );
     assert_eq!(discard_intents(&fx.journal_root()).unwrap(), [SESSION]);
@@ -569,8 +578,30 @@ fn delete_removes_the_meeting_and_its_derived_data_only() {
     assert!(!meeting_deleted(&fx.lib, &m.id));
     // Deleting again: not found.
     assert_eq!(
-        code(&delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap_err()),
+        delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id)
+            .unwrap_err()
+            .code(),
         "not_found"
+    );
+}
+
+#[test]
+fn delete_preserves_unrelated_samples_with_the_same_id() {
+    let fx = Fx::new();
+    let (m, person) = populated(&fx, Handling::Copy);
+    let mut prints = fx.lib.load_voiceprints(&person).unwrap();
+    // A restored file can reuse a learned ID for another meeting or an enrollment.
+    prints.embeddings[2].id = prints.embeddings[0].id.clone();
+    prints.embeddings[3].id = prints.embeddings[1].id.clone();
+    prints.embeddings[3].source.meeting_id = Some(m.id.clone());
+    fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+
+    let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert_eq!(report.state, DeleteState::Deleted);
+    assert_eq!(report.voice_samples, 2);
+    assert_eq!(
+        fx.lib.load_voiceprints(&person).unwrap().embeddings,
+        prints.embeddings[2..]
     );
 }
 
@@ -760,6 +791,22 @@ fn a_moved_original_is_reported_as_the_only_copy() {
 }
 
 #[test]
+fn relative_library_reports_the_moved_original_once() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = Path::new(tmp.path().file_name().unwrap()).join("library");
+    let fx = Fx {
+        lib: Library::open(root).unwrap(),
+        tmp,
+        probe: Probe::new(),
+    };
+    let (m, _) = populated(&fx, Handling::Move);
+    let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
+    assert!(plan.moved_original);
+    assert_eq!(plan.owned_audio.len(), 1);
+    assert!(plan.owned_audio[0].ends_with("/audio.m4a"));
+}
+
+#[test]
 fn an_unreadable_cleanup_list_blocks_even_a_proven_meeting_removal() {
     let fx = Fx::new();
     let (meeting, _) = populated(&fx, Handling::Copy);
@@ -815,7 +862,6 @@ fn an_unsaved_recording_keeps_its_deletion_pending_on_the_journal() {
     let journal = fx.journal(SESSION);
     let m = recording("m-000001", ProcessingStatus::Provisional);
     fx.save(&m);
-    fx.adopt(SESSION, &m.id);
     let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     let pending = plan.pending.expect("pending");
     assert_eq!(pending.items.len(), 1, "{pending:?}");
@@ -962,7 +1008,7 @@ fn r78_unrecordable_ledger_fallback_fails_the_save() {
             .unwrap_err()
     };
     let err = save();
-    assert_eq!(code(&err), "recording_save_unverified");
+    assert_eq!(err.code(), "recording_save_unverified");
     assert_eq!(
         crate::activity::final_save_recovery(Some(&err.to_string())),
         Some((
@@ -974,7 +1020,7 @@ fn r78_unrecordable_ledger_fallback_fails_the_save() {
 
     fs::remove_file(&file).unwrap();
     ledger::require_repair(&file).unwrap();
-    assert_eq!(code(&save()), "recording_save_unverified");
+    assert_eq!(save().code(), "recording_save_unverified");
     assert!(!retained_journal_is_finished(&dir).unwrap());
     assert_eq!(fs::read(&path).unwrap().as_slice(), prior);
 }
@@ -1101,7 +1147,7 @@ fn r67_title_restore_keeps_an_unproven_session_title() {
     };
     let restore =
         || restore_meeting_title_checked(&fx.lib, &fx.journal_root(), &m.id, &cleared, || Ok(()));
-    assert_eq!(code(&restore().unwrap_err()), "already_exists");
+    assert_eq!(restore().unwrap_err().code(), "already_exists");
     assert_eq!(fs::read(&title).unwrap(), restored);
 
     fs::remove_file(&title).unwrap();
@@ -1269,16 +1315,7 @@ fn r33_owner_discard_retry_keeps_a_peers_reserved_meeting_and_job() {
     let mut m = recording("m-000001", ProcessingStatus::Provisional);
     m.started_at = started;
     fx.save_unlinked(&m);
-    let job = fx.enqueue(
-        "record-final",
-        SESSION,
-        serde_json::json!({ "session_id": SESSION, "journal_dir": peer }),
-    );
-    fs::write(
-        fx.queue().job_dir(&job).join(RECORD_MEETING_ID_FILE),
-        m.id.as_str(),
-    )
-    .unwrap();
+    let job = fx.reserve_recording("record-final", SESSION, &peer, &m.id);
 
     // Ledgers: the peer's job reads the peer's journal, and nothing links
     // the peer's provisional meeting to this profile's session. The discard
@@ -1319,11 +1356,7 @@ fn every_unproven_item_keeps_a_deletion_pending_until_the_instruction_is_followe
             (fx.queue().job_dir(&job), Doubt::InUse, Some(lease))
         }),
         ("only copy of a moved original", |fx, m| {
-            let import = fx.enqueue("import", SHA, serde_json::json!({ "sha256": SHA }));
-            fx.list_meeting(&m.id, &fx.queue().job_dir(&import), ledger::Kind::Job);
-            let journal = fx.queue().job_dir(&import).join(crate::queue::MOVE_JOURNAL);
-            fs::write(&journal, b"{ not a journal").unwrap();
-            (journal, Doubt::OnlyCopy, None)
+            (fx.damaged_move_journal(&m.id), Doubt::OnlyCopy, None)
         }),
         ("the meeting's ledger damaged", |fx, m| {
             let file =
@@ -1408,9 +1441,6 @@ fn every_unproven_item_keeps_a_deletion_pending_until_the_instruction_is_followe
             .collect();
         assert_eq!(row.len(), 1, "{name}");
         let advice = match reason {
-            Doubt::RestoreMeeting => {
-                "Restore the listed meeting records from a backup or make them readable, then choose Try again."
-            }
             Doubt::RestoreLedger if path.starts_with(fx.cache()) => cleanup::MEETING_LEDGER_ADVICE,
             Doubt::RestoreLedger => cleanup::LEGACY_MEETING_LEDGER_ADVICE,
             Doubt::InUse => "Try again when it finishes.",
@@ -1613,13 +1643,7 @@ fn a_legacy_marker_waits_for_the_same_manual_removal_as_other_requests() {
 fn a_pending_entry_holds_the_target_title_and_items_only() {
     let fx = Fx::new();
     let (m, _) = populated(&fx, Handling::Copy);
-    let import = fx.enqueue("import", SHA, serde_json::json!({ "sha256": SHA }));
-    fx.list_meeting(&m.id, &fx.queue().job_dir(&import), ledger::Kind::Job);
-    fs::write(
-        fx.queue().job_dir(&import).join(crate::queue::MOVE_JOURNAL),
-        b"{ not a journal",
-    )
-    .unwrap();
+    fx.damaged_move_journal(&m.id);
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert_eq!(report.state, DeleteState::CleanupPending);
     let text = fs::read_to_string(fx.lib.root().join(cleanup::PENDING_FILE)).unwrap();
@@ -1636,13 +1660,7 @@ fn a_pending_entry_holds_the_target_title_and_items_only() {
 fn an_unchanged_pending_entry_is_not_rewritten() {
     let fx = Fx::new();
     let (m, _) = populated(&fx, Handling::Copy);
-    let import = fx.enqueue("import", SHA, serde_json::json!({ "sha256": SHA }));
-    fx.list_meeting(&m.id, &fx.queue().job_dir(&import), ledger::Kind::Job);
-    fs::write(
-        fx.queue().job_dir(&import).join(crate::queue::MOVE_JOURNAL),
-        b"{ not a journal",
-    )
-    .unwrap();
+    fx.damaged_move_journal(&m.id);
     let first = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     let file = fx.lib.root().join(cleanup::PENDING_FILE);
     let written = fs::read(&file).unwrap();
@@ -1670,8 +1688,6 @@ fn discard_with_learned_samples(fx: &Fx) -> (PathBuf, PathBuf, PersonId) {
     let mut meeting = recording("m-000001", ProcessingStatus::Provisional);
     meeting.started_at = at("2026-11-16T10:00:00Z");
     fx.save(&meeting);
-    // A later pass published the session as m-000001.
-    fx.adopt(SESSION, &meeting.id);
     let dir = fx.dir(&meeting.id);
     fs::write(dir.join("audio.m4a"), b"aac!").unwrap();
     fx.list_meeting(&meeting.id, &dir.join("audio.m4a"), ledger::Kind::Recording);
@@ -1749,7 +1765,7 @@ fn r22_discard_inspects_voiceprints_before_removing_a_provisional_meeting() {
 #[cfg(unix)]
 fn r22_discard_retries_a_failed_voiceprint_write_with_its_evidence_intact() {
     let fx = Fx::new();
-    let (dir, reservation, pid) = discard_with_learned_samples(&fx);
+    let (dir, _, pid) = discard_with_learned_samples(&fx);
     let person = fx.lib.person_dir(&pid);
     set_mode(&person, 0o500);
     let first = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE);
@@ -1757,7 +1773,6 @@ fn r22_discard_retries_a_failed_voiceprint_write_with_its_evidence_intact() {
 
     let pending = first.unwrap().pending.unwrap();
     assert!(pending.items.iter().any(|i| i.reason == Doubt::NotUpdated));
-    let _ = reservation;
     assert!(dir.join(crate::paths::MEETING_JSON).is_file());
     let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
     assert!(retry.complete, "{retry:?}");
@@ -1894,7 +1909,7 @@ fn name_only_people_created_during_a_session_survive_its_discard() {
 #[test]
 fn discard_finishes_a_journal_orphaned_while_recording() {
     let fx = Fx::new();
-    let journal = fx.journal_in(SESSION, "recording", 4242);
+    let journal = fx.journal_in(SESSION, "recording", 4242, JOURNAL_START);
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     let report = discard_session(
         &fx.lib,
@@ -1909,7 +1924,7 @@ fn discard_finishes_a_journal_orphaned_while_recording() {
     assert!(!has_discard_intent(&fx.journal_root(), SESSION));
     for owner in [9999, 4242] {
         let fx = Fx::new();
-        let journal = fx.journal_in(SESSION, "recording", owner);
+        let journal = fx.journal_in(SESSION, "recording", owner, JOURNAL_START);
         write_discard_intent(&fx.journal_root(), SESSION).unwrap();
         let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
         assert!(report.complete, "owner {owner}: {report:?}");
@@ -1922,7 +1937,7 @@ fn discard_finishes_a_journal_orphaned_while_recording() {
 fn discard_waits_for_a_live_capture_owner() {
     let fx = Fx::new();
     let m = recording("m-000001", ProcessingStatus::Provisional);
-    let journal = fx.journal_in(SESSION, "recording", 4242);
+    let journal = fx.journal_in(SESSION, "recording", 4242, JOURNAL_START);
     fx.save(&m);
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     let report = discard_session(
@@ -1937,7 +1952,7 @@ fn discard_waits_for_a_live_capture_owner() {
     fx.probe.alive.lock().unwrap().insert(7777);
     let journal = {
         fs::remove_dir_all(&journal).unwrap();
-        fx.journal_in(SESSION, "recording", 7777)
+        fx.journal_in(SESSION, "recording", 7777, JOURNAL_START)
     };
     let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
     assert!(!report.complete);
@@ -2036,15 +2051,14 @@ fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed
         if let Some(lease) = lease {
             assert_eq!(pending.advice, "Try again when it finishes.", "{name}");
             lease.release(&fx.lib).unwrap();
-        } else if reason == Doubt::RestoreLedger {
+        } else {
+            assert_eq!(reason, Doubt::RestoreLedger, "{name}");
             assert!(pending.advice.starts_with("Restore the required records"));
             fs::remove_file(&session_ledger).unwrap();
             let retry =
                 discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
             assert!(!retry.complete && audio.is_file(), "{retry:?}");
             fs::rename(session_ledger.with_extension("bak"), session_ledger).unwrap();
-        } else {
-            follow_the_instruction(&fx, &pending);
         }
         let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
         assert!(report.complete, "{name}: {report:?}");
@@ -2070,7 +2084,7 @@ fn an_unreadable_intent_folder_fences_publication_and_keeps_the_discard() {
     let discarded = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE);
     set_mode(&intents, 0o700);
     assert!(fenced);
-    assert_eq!(code(&discarded.unwrap_err()), "io");
+    assert_eq!(discarded.unwrap_err().code(), "io");
     assert!(journal.exists());
     let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
     assert!(report.complete, "{report:?}");
@@ -2148,6 +2162,10 @@ fn diagnosis_reports_pending_fences_by_identifier_and_changes_nothing() {
     let unreadable = deleting.join("m-000002.json");
     fs::write(&unreadable, b"not a marker").unwrap();
     fs::create_dir_all(root.join(DELETED_DIR).join("m-000003")).unwrap();
+    // A marker filed under the wrong ID cannot account for this staged folder.
+    let mut misplaced = marker.clone();
+    misplaced["meeting_id"] = "m-000003".into();
+    fsutil::write_json_atomic(&deleting.join("m-000005.json"), &misplaced).unwrap();
     write_discard_intent(&fx.journal_root(), SESSION).unwrap();
     let dead = deleting.join(".m-000001.json.tmp-999-0000abcd");
     let mine = deleting.join(".m-000001.json.tmp-4242-0000abcd");
@@ -2161,13 +2179,7 @@ fn diagnosis_reports_pending_fences_by_identifier_and_changes_nothing() {
     // And a pending removal of another meeting.
     let other = meeting("m-000004", Handling::Copy, "audio.m4a");
     fx.save(&other);
-    let import = fx.enqueue("import", SHA, serde_json::json!({ "sha256": SHA }));
-    fx.list_meeting(&other.id, &fx.queue().job_dir(&import), ledger::Kind::Job);
-    fs::write(
-        fx.queue().job_dir(&import).join(crate::queue::MOVE_JOURNAL),
-        b"{ not a journal",
-    )
-    .unwrap();
+    fx.damaged_move_journal(&other.id);
     let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &other.id).unwrap();
     assert_eq!(report.state, DeleteState::CleanupPending);
 
@@ -2176,7 +2188,7 @@ fn diagnosis_reports_pending_fences_by_identifier_and_changes_nothing() {
     assert_eq!(d.pending_deletions.len(), 1, "{d:?}");
     assert_eq!(d.pending_deletions[0].meeting_id, m.id);
     assert_eq!(d.pending_deletions[0].stage, DeletionStage::Staged);
-    assert_eq!(d.unreadable_deletion_markers, 1);
+    assert_eq!(d.unreadable_deletion_markers, 2);
     assert_eq!(d.unaccounted_staged, 1);
     assert_eq!(d.pending_discards, vec![SESSION.to_owned()]);
     assert_eq!(d.unpublished_meetings, vec![mid("m-00abcd")]);
@@ -2400,8 +2412,6 @@ fn other_core_cleanup_paths_ask_only_through_the_cleanup_helpers() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
-// ---- council corrections ----
-
 /// A tag removed during a recording after "Process now" is recorded on the
 /// provisional meeting (`tags_removed`), which the final pass keeps, so it
 /// cannot come back; re-adding it clears the removal.
@@ -2485,7 +2495,7 @@ fn session_tags_use_the_start_minute_and_titles_follow_the_binding() {
     );
 
     corrupt("m-000003", "2026-11-02T10:00:45Z");
-    assert_eq!(code(&tags("gamma").unwrap_err()), "schema");
+    assert_eq!(tags("gamma").unwrap_err().code(), "schema");
     title("Bound").unwrap();
     assert_eq!(
         read_session_title(&journal).unwrap().unwrap().title,
@@ -2562,7 +2572,6 @@ fn unpublished_folders_are_found_by_meeting_id_after_a_title_change() {
 /// unreadable marker is reported, never repaired.
 #[test]
 fn maintenance_removes_only_aged_temporaries_of_dead_writers() {
-    use std::time::SystemTime;
     let fx = Fx::new();
     let deleting = fx.lib.root().join(DELETING_DIR);
     fs::create_dir_all(&deleting).unwrap();
@@ -2574,14 +2583,8 @@ fn maintenance_removes_only_aged_temporaries_of_dead_writers() {
     for path in [&aged_dead, &aged_mine, &fresh_dead, &lookalike, &unreadable] {
         fs::write(path, b"{").unwrap();
     }
-    let old = SystemTime::now() - Duration::from_secs(60 * 60);
     for path in [&aged_dead, &aged_mine, &lookalike] {
-        fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        age(path);
     }
     assert_eq!(
         sweep_orphan_temps(&fx.lib, &fx.data_dir(), &fx.probe).unwrap(),
@@ -2701,22 +2704,23 @@ fn source_checks(file: &Path) -> bool {
     file.ends_with("broscribe-core/src/cleanup/source_checks.rs")
 }
 
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 /// The ownership rule is one type with one constructor
 /// (`cleanup::Ownership::from_evidence`): no source of the workspace outside
 /// `cleanup.rs` names one of its variants, so none can answer "another's"
 /// without evidence or read "unknown" as "not mine".
 #[test]
 fn no_source_names_an_ownership_variant_outside_the_cleanup_module() {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for krate in fs::read_dir(crates).unwrap() {
@@ -2755,16 +2759,6 @@ fn no_source_names_an_ownership_variant_outside_the_cleanup_module() {
 /// holder grace.
 #[test]
 fn no_boolean_ownership_helper_or_holder_rule_outside_the_cleanup_module() {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
     for krate in [
@@ -2873,23 +2867,7 @@ fn newer_version_record(fx: &Fx, kind: &str, key: &str, input: serde_json::Value
 
 /// The record job and its unpublished attempt of a discarded session.
 fn unpublished_attempt(fx: &Fx) -> (JobId, PathBuf, PathBuf) {
-    let journal = fx.journal(SESSION);
-    let chunk = journal.join("mic/000000.f32");
-    let mark = ledger::file_mark(&chunk).unwrap();
-    let file_id = cleanup::file_identity(&fs::File::open(&chunk).unwrap()).unwrap();
-    fs::write(
-        journal.join(SESSION_MANIFEST),
-        serde_json::json!({
-            "version": SESSION_MANIFEST_VERSION, "session_id": SESSION, "state": "stopped", "owner_pid": 4242,
-            "started_at": "2026-11-16T10:00:00Z",
-            "meta": { "library_root": fx.lib.root().canonicalize().unwrap() },
-            "mic": { "chunks": [{ "seq": 0, "owned": true, "mark": mark, "file_id": file_id }] },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let session = ledger::Owner::Session(SESSION.into());
-    fx.list(&session, &journal, ledger::Kind::Journal);
+    let journal = fx.journal_in(SESSION, "stopped", 4242, "2026-11-16T10:00:00Z");
     let job = fx.enqueue(
         "record-final",
         SESSION,
@@ -3296,19 +3274,24 @@ fn r41_rename_with_a_reused_folder_keeps_both_recordings() {
     assert_eq!(fs::read(to.join("audio.m4a")).unwrap(), b"recorded");
 }
 
+fn damaged_meeting_ledger(fx: &Fx) -> (Meeting, PathBuf, PathBuf, Vec<u8>) {
+    let m = meeting("m-00000a", Handling::Move, "audio.m4a");
+    fx.save(&m);
+    let audio = placed_audio(fx, &m.id, b"recorded");
+    fs::write(&audio, b"personal replacement").unwrap();
+    let book = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
+    let original = fs::read(&book).unwrap();
+    fs::write(&book, b"incomplete ledger").unwrap();
+    (m, audio, book, original)
+}
+
 #[test]
 fn r41_jobs_cannot_replace_the_ledger_needed_for_repair() {
     use crate::queue::{ENRICH_KIND, PLAYBACK_KIND, REPROCESS_KIND};
 
     for kind in [ENRICH_KIND, PLAYBACK_KIND, REPROCESS_KIND] {
         let fx = Fx::new();
-        let m = meeting("m-00000a", Handling::Move, "audio.m4a");
-        fx.save(&m);
-        let audio = placed_audio(&fx, &m.id, b"recorded");
-        fs::write(&audio, b"personal replacement").unwrap();
-        let book = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
-        let original = fs::read(&book).unwrap();
-        fs::write(&book, b"incomplete ledger").unwrap();
+        let (m, audio, book, original) = damaged_meeting_ledger(&fx);
         let first = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
         assert!(first.pending.is_some() && audio.is_file(), "{first:?}");
         fs::rename(&book, fx.tmp.path().join("set-aside-ledger")).unwrap();
@@ -3320,6 +3303,11 @@ fn r41_jobs_cannot_replace_the_ledger_needed_for_repair() {
         };
         assert!(fx.queue().get(&job).is_ok());
         let ledger: ledger::Ledger = crate::fsutil::read_json(&book).unwrap();
+        let job_path = Path::new(crate::paths::QUEUE_DIR).join(job.as_str());
+        assert!(
+            ledger.entries.iter().any(|entry| entry.path == job_path),
+            "missing job {job} in recreated ledger"
+        );
         assert!(
             ledger
                 .entries
@@ -3341,12 +3329,7 @@ fn r41_jobs_cannot_replace_the_ledger_needed_for_repair() {
 #[test]
 fn r41_recording_repair_blocks_deletion_of_the_whole_meeting() {
     let fx = Fx::new();
-    let m = meeting("m-00000a", Handling::Move, "audio.m4a");
-    fx.save(&m);
-    let audio = placed_audio(&fx, &m.id, b"recorded");
-    fs::write(&audio, b"personal replacement").unwrap();
-    let book = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
-    fs::write(&book, b"incomplete ledger").unwrap();
+    let (m, audio, book, _) = damaged_meeting_ledger(&fx);
     fx.lib
         .write(|tx| {
             let dir = fx.dir(&m.id);
@@ -3377,12 +3360,7 @@ fn dismiss_request(fx: &Fx, report: &DeleteReport) {
 fn r43_dismissed_repair_request_keeps_replacement_audio() {
     for migrate in [false, true] {
         let fx = Fx::new();
-        let m = meeting("m-00000a", Handling::Move, "audio.m4a");
-        fx.save(&m);
-        let audio = placed_audio(&fx, &m.id, b"recorded");
-        fs::write(&audio, b"personal replacement").unwrap();
-        let book = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
-        fs::write(&book, b"incomplete ledger").unwrap();
+        let (m, audio, book, _) = damaged_meeting_ledger(&fx);
         let first = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
         assert_ledger_repair(&first, &book);
         fs::rename(&book, fx.tmp.path().join("set-aside-ledger")).unwrap();
@@ -3403,13 +3381,7 @@ fn r43_dismissed_repair_request_keeps_replacement_audio() {
 #[test]
 fn r43_restoring_the_original_ledger_clears_the_obligation() {
     let fx = Fx::new();
-    let m = meeting("m-00000a", Handling::Move, "audio.m4a");
-    fx.save(&m);
-    let audio = placed_audio(&fx, &m.id, b"recorded");
-    fs::write(&audio, b"personal replacement").unwrap();
-    let book = ledger::Store::library(fx.lib.root()).file(&Owner::Meeting(m.id.clone()));
-    let original = fs::read(&book).unwrap();
-    fs::write(&book, b"incomplete ledger").unwrap();
+    let (m, audio, book, original) = damaged_meeting_ledger(&fx);
     let first = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
     assert_ledger_repair(&first, &book);
     let marker = ledger::repair_file(&book);
@@ -3450,10 +3422,7 @@ fn r35_an_unlisted_cache_file_is_never_deleted() {
     let fx = Fx::new();
     let (a, _) = populated(&fx, Handling::Copy);
     // B references a cache-shaped file nobody listed.
-    let wav = fx
-        .cache()
-        .join(PLAYBACK_CACHE_DIR)
-        .join(format!("{}.wav", "b".repeat(64)));
+    let wav = ops::playback_cache_path(&fx.cache(), &a.recording.as_ref().unwrap().sha256);
     fs::write(&wav, b"the only source of b").unwrap();
     let mut b = meeting("m-00000b", Handling::Reference, "");
     b.recording.as_mut().unwrap().path = wav.clone();
@@ -3488,27 +3457,8 @@ fn r35_a_deletion_takes_only_this_profiles_caches() {
     assert!(theirs.is_file());
 }
 
-/// R27A-2: a pending discard never takes a different capture restored at
-/// the same journal path — here one that started 333 ms later with other
-/// audio. Its ledger recorded the capture it authorized.
-#[test]
-fn r75_discard_retry_keeps_a_restored_live_sidecar() {
-    use crate::live_identity::{LiveAction, LiveRange, NewDecision, record_decision, sidecar_path};
-
-    let fx = Fx::new();
-    fx.journal(SESSION);
-    fx.lib
-        .write(|tx| replace_discard_intent(tx, &fx.journal_root(), SESSION, false))
-        .unwrap();
-    let first = discard_session(
-        &fx.lib,
-        &fx.probe,
-        &fx.opts(),
-        SESSION,
-        CaptureOwnership::Agent { live: true },
-    )
-    .unwrap();
-    assert!(first.pending.is_some());
+fn clear_live_mic_turn(fx: &Fx) {
+    use crate::live_identity::{LiveAction, LiveRange, NewDecision, record_decision};
 
     fx.lib
         .write(|tx| {
@@ -3532,6 +3482,31 @@ fn r75_discard_retry_keeps_a_restored_live_sidecar() {
             )
         })
         .unwrap();
+}
+
+/// R27A-2: a pending discard never takes a different capture restored at
+/// the same journal path — here one that started 333 ms later with other
+/// audio. Its ledger recorded the capture it authorized.
+#[test]
+fn r75_discard_retry_keeps_a_restored_live_sidecar() {
+    use crate::live_identity::sidecar_path;
+
+    let fx = Fx::new();
+    fx.journal(SESSION);
+    fx.lib
+        .write(|tx| replace_discard_intent(tx, &fx.journal_root(), SESSION, false))
+        .unwrap();
+    let first = discard_session(
+        &fx.lib,
+        &fx.probe,
+        &fx.opts(),
+        SESSION,
+        CaptureOwnership::Agent { live: true },
+    )
+    .unwrap();
+    assert!(first.pending.is_some());
+
+    clear_live_mic_turn(&fx);
     let path = sidecar_path(fx.lib.root(), SESSION).unwrap();
     let bytes = fs::read(&path).unwrap();
     let retry = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
@@ -3860,13 +3835,8 @@ fn r35_a_record_job_without_a_meeting_id_never_blocks_deletion() {
     let provisional = fx.enqueue("record-provisional", &format!("{SESSION}@1"), input.clone());
     let m = recording("m-000001", ProcessingStatus::Done);
     fx.save(&m);
-    let late = fx.enqueue("record-provisional", &format!("{SESSION}@2"), input.clone());
-    let final_job = fx.enqueue("record-final", SESSION, input);
-    fs::write(
-        fx.queue().job_dir(&final_job).join(RECORD_MEETING_ID_FILE),
-        m.id.as_str(),
-    )
-    .unwrap();
+    let late = fx.enqueue("record-provisional", &format!("{SESSION}@2"), input);
+    let final_job = fx.reserve_recording("record-final", SESSION, &journal, &m.id);
     // The final job removed the journal on success.
     fs::remove_dir_all(&journal).unwrap();
     let plan = delete_plan(&fx.lib, &fx.probe, &fx.opts(), &m.id).unwrap();
@@ -4169,12 +4139,7 @@ fn r35_the_migration_builds_only_conservative_ledgers() {
         fs::write(dir.join(name), name).unwrap();
     }
     let input = serde_json::json!({ "session_id": SESSION, "journal_dir": journal });
-    let final_job = fx.enqueue("record-final", SESSION, input.clone());
-    fs::write(
-        fx.queue().job_dir(&final_job).join(RECORD_MEETING_ID_FILE),
-        m.id.as_str(),
-    )
-    .unwrap();
+    let final_job = fx.reserve_recording("record-final", SESSION, &journal, &m.id);
     let sibling = fx.enqueue("record-provisional", &format!("{SESSION}@1"), input);
     let elsewhere = fx.enqueue(
         "record-provisional",
@@ -4309,12 +4274,10 @@ fn r43_queue_cleanup_keeps_nested_recording_references() {
         .lib
         .write(|tx| queue.prune(tx, &fx.probe, &criteria))
         .unwrap();
-    assert_eq!(
-        (preview.removed.len(), removed, pruned.kept.len()),
-        (0, 0, 1)
-    );
+    assert_eq!(removed, 0);
     for report in [preview, pruned] {
         assert!(report.removed.is_empty());
+        assert_eq!(report.kept.len(), 1);
         assert_eq!(report.kept[0].id, job);
         assert_eq!(report.kept[0].reason, crate::queue::PruneKeep::Shared);
     }
@@ -4349,16 +4312,12 @@ fn r39_copied_profile_cannot_change_original_recording() {
     let _original = ModeLease::acquire(&data, Duration::ZERO).unwrap();
     let original = fx.journal(SESSION);
     let meeting = recording("m-000001", ProcessingStatus::Provisional);
-    let job = fx.enqueue(
+    let job = fx.reserve_recording(
         "record-provisional",
         &format!("{SESSION}@1"),
-        serde_json::json!({ "session_id": SESSION, "journal_dir": original }),
+        &original,
+        &meeting.id,
     );
-    fs::write(
-        fx.queue().job_dir(&job).join(RECORD_MEETING_ID_FILE),
-        meeting.id.as_str(),
-    )
-    .unwrap();
     fx.save(&meeting);
     let shared = ledger::Store::library(fx.lib.root()).file(&Owner::Session(SESSION.into()));
     let before = fs::read(&shared).unwrap();
@@ -4560,7 +4519,6 @@ fn r47_permission_denied_ledger_persists_repair_obligation() {
     set_mode(&book, 0o000);
 
     let first = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id);
-    // Always restore mode before asserting so tempdir cleans up.
     let marker = ledger::repair_file(&book);
     let marker_exists = marker.is_file();
     let first = match first {
@@ -4623,8 +4581,7 @@ fn r47_sync_conflict_copy_in_ledger_dir_does_not_block_or_leave_stale_state() {
         assert!(!audio_b.exists(), "{name}");
 
         // And with a conflict copy present, deleting A still succeeds without blocking.
-        let stray2 = fx.lib.root().join(ledger::LIBRARY_DIR).join(name);
-        fs::copy(store.file(&Owner::Meeting(a.id.clone())), &stray2).unwrap();
+        fs::copy(store.file(&Owner::Meeting(a.id.clone())), &stray).unwrap();
         let del_a = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &a.id).unwrap();
         assert_eq!(del_a.state, DeleteState::Deleted, "{name}: {del_a:?}");
     }
@@ -5135,10 +5092,8 @@ fn r56_recording_refusal_retires_after_manual_folder_removal() {
     assert_eq!(second.removed, 0, "{second:?}");
 }
 
-#[test]
-fn r57_legacy_meeting_deletion_keeps_audio_and_does_not_reappear_on_rebuild() {
-    let fx = Fx::new();
-    let mut legacy = meeting("m-00570a", Handling::Copy, "audio.m4a");
+fn write_legacy_meeting(fx: &Fx, id: &str) -> (Meeting, PathBuf) {
+    let mut legacy = meeting(id, Handling::Copy, "audio.m4a");
     legacy.ledger_tracked = false;
     let dir = fx.lib.root().join(crate::paths::meeting_rel_dir(
         &legacy.started_at,
@@ -5147,6 +5102,13 @@ fn r57_legacy_meeting_deletion_keeps_audio_and_does_not_reappear_on_rebuild() {
     ));
     fs::create_dir_all(&dir).unwrap();
     fsutil::write_json_atomic(&dir.join(crate::paths::MEETING_JSON), &legacy).unwrap();
+    (legacy, dir)
+}
+
+#[test]
+fn r57_legacy_meeting_deletion_keeps_audio_and_does_not_reappear_on_rebuild() {
+    let fx = Fx::new();
+    let (legacy, dir) = write_legacy_meeting(&fx, "m-00570a");
     fs::write(dir.join(crate::paths::MEETING_MD), b"# Legacy notes\n").unwrap();
     fs::write(dir.join("roster.json"), b"[]").unwrap();
     let audio = dir.join("audio.m4a");
@@ -5249,15 +5211,7 @@ fn r57_current_version_meeting_still_deletes_normally() {
 fn r58_refusal_advice_requires_matching_owner_ledger() {
     let fx = Fx::new();
     // 1. Legacy meeting with intact migrated library ledger + damaged playback cache ledger.
-    let mut legacy = meeting("m-00570b", Handling::Copy, "audio.m4a");
-    legacy.ledger_tracked = false;
-    let legacy_dir = fx.lib.root().join(crate::paths::meeting_rel_dir(
-        &legacy.started_at,
-        legacy.title.as_deref(),
-        &legacy.id,
-    ));
-    fs::create_dir_all(&legacy_dir).unwrap();
-    fsutil::write_json_atomic(&legacy_dir.join(crate::paths::MEETING_JSON), &legacy).unwrap();
+    let (legacy, legacy_dir) = write_legacy_meeting(&fx, "m-00570b");
     fs::write(legacy_dir.join("audio.m4a"), b"synthetic legacy recording").unwrap();
     let _ = fs::remove_file(fx.lib.root().join(".ledger/.migrated"));
     fx.lib.write(|_| Ok(())).unwrap(); // triggers migration -> migrated legacy library ledger
@@ -5512,15 +5466,8 @@ fn r57_manual_removal_receipt_describes_kept_and_eligible_playback() {
         let lib = fx.lib.clone().with_playback_cache(&cache);
         let (meeting, _) = populated(&fx, Handling::Copy);
         let owner = Owner::Meeting(meeting.id.clone());
-        let hash = meeting.recording.as_ref().unwrap().sha256.clone();
-        let copy =
-            crate::ops::playback_cache_candidate(&cache, meeting.started_at, &hash, 1).unwrap();
-        fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        fs::write(&copy, b"synthetic playback").unwrap();
+        let copy = populated_playback(&cache, &meeting);
         let store = ledger::Store::cache(&cache, lib.root());
-        store
-            .record(&owner, &copy, ledger::Kind::PlaybackCache)
-            .unwrap();
         let damaged = store.file(&owner);
         if case == "shared" {
             ledger::Store::cache(&cache, &fx.tmp.path().join("peer"))
@@ -5847,27 +5794,16 @@ fn p3a_session_meetings_batch_mixed_journal_and_damaged_candidates_with_counters
     m_gone.processing.status = crate::schema::ProcessingStatus::Done;
     fx.save(&m_gone);
     let gone_dir = fx.journal_root().join(session_gone);
-    let q = Queue::open(fx.lib.root()).unwrap();
-    let id = fx
-        .lib
-        .write(|tx| {
-            q.enqueue(
-                tx,
-                crate::queue::RECORD_FINAL_KIND,
-                session_gone,
-                serde_json::json!({
-                    "session_id": session_gone,
-                    "journal_dir": gone_dir,
-                }),
-            )
-        })
-        .unwrap();
+    let id = fx.enqueue(
+        crate::queue::RECORD_FINAL_KIND,
+        session_gone,
+        serde_json::json!({
+            "session_id": session_gone,
+            "journal_dir": gone_dir,
+        }),
+    );
     fs::write(
-        fx.lib
-            .root()
-            .join(".queue")
-            .join(id.as_str())
-            .join(RECORD_MEETING_ID_FILE),
+        fx.queue().job_dir(&id).join(RECORD_MEETING_ID_FILE),
         m_gone.id.as_str(),
     )
     .unwrap();
@@ -5890,7 +5826,6 @@ fn p3a_session_meetings_batch_mixed_journal_and_damaged_candidates_with_counters
         crate::library::month_listings_count() <= 1,
         "month listing must happen at most once per month"
     );
-    // session_ok finds its valid meeting even alongside a damaged sibling in the same minute.
     let ok_res = batch.get(session_ok).unwrap().as_ref().unwrap();
     assert_eq!(ok_res.len(), 1);
     assert_eq!(ok_res[0].id, m_ok.id);
@@ -5905,15 +5840,13 @@ fn p3a_session_meetings_batch_mixed_journal_and_damaged_candidates_with_counters
 #[cfg(unix)]
 #[test]
 fn p3a_tolerant_meeting_lookup_isolates_inaccessible_branch() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let fx = Fx::new();
     let m_good = meeting("m-009910", Handling::Copy, "audio.m4a");
     fx.save(&m_good);
 
     let blocked_month = fx.lib.root().join("2025").join("11");
     fs::create_dir_all(&blocked_month).unwrap();
-    fs::set_permissions(&blocked_month, fs::Permissions::from_mode(0o000)).unwrap();
+    set_mode(&blocked_month, 0o000);
 
     let lookup = fx.lib.meeting_lookup_tolerant().unwrap();
     // Accessible meeting still resolves cleanly.
@@ -5921,7 +5854,7 @@ fn p3a_tolerant_meeting_lookup_isolates_inaccessible_branch() {
     // Inaccessible month preserves its error (when not running as root).
     let blocked_res = lookup.month_names("2025", "11");
     // Restore permissions before asserting so tempdir cleanup always succeeds.
-    fs::set_permissions(&blocked_month, fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&blocked_month, 0o755);
     if unsafe { libc::geteuid() } != 0 {
         assert!(
             blocked_res.is_err(),
@@ -6021,34 +5954,13 @@ fn a_delete_blocked_by_a_misplaced_voice_file_names_that_file_only() {
 #[cfg(unix)]
 #[test]
 fn discard_retry_handles_shifted_st_dev_on_live_sidecar_and_rejects_replaced_inode() {
-    use crate::live_identity::{LiveAction, LiveRange, NewDecision, record_decision, sidecar_path};
+    use crate::live_identity::sidecar_path;
     use std::os::unix::fs::MetadataExt as _;
 
     let setup = || {
         let fx = Fx::new();
         fx.journal(SESSION);
-        fx.lib
-            .write(|tx| {
-                record_decision(
-                    tx,
-                    SESSION,
-                    NewDecision {
-                        turn_id: "mic-0".into(),
-                        epoch: 0,
-                        turn_revision: 1,
-                        action: LiveAction::Clear,
-                        person_id: None,
-                        range: LiveRange {
-                            track: "mic".into(),
-                            from_sample: 0,
-                            to_sample: 16_000,
-                            from: None,
-                            to: None,
-                        },
-                    },
-                )
-            })
-            .unwrap();
+        clear_live_mic_turn(&fx);
         fx.lib
             .write(|tx| replace_discard_intent(tx, &fx.journal_root(), SESSION, false))
             .unwrap();

@@ -461,6 +461,20 @@ fn identity_checks_apply_minimum_speech_and_group_distinct_meetings_by_person_id
 }
 
 #[test]
+fn indexed_checks_report_unreadable_pending_meetings_without_voice_profiles() {
+    let m = meeting(MA, 1, vec![spk(1, None)]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    lib.write(|tx| tx.mark_meetings([&m.id])).unwrap();
+    fs::write(
+        lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON),
+        b"{",
+    )
+    .unwrap();
+    let checks = identity_checks_indexed(&lib, None, &Config::default()).unwrap();
+    assert_eq!(checks.unreadable_meetings, 1);
+}
+
+#[test]
 fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evidence() {
     let ana = pid(ANA);
     let bia = pid(BIA);
@@ -562,6 +576,28 @@ fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evi
     assert_eq!(sample.start, 8.0);
 }
 
+fn reference_prints(
+    person: &PersonId,
+    ids: &[&str],
+    day: u32,
+    direction: usize,
+) -> Vec<Voiceprint> {
+    ids.iter()
+        .map(|id| {
+            new_voiceprint(
+                person,
+                MODEL,
+                &meeting(id, day, vec![]),
+                &basis(direction),
+                0.0,
+                3.0,
+                VoiceprintKind::Confirmation,
+                Strength::Confirmed,
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() {
     let ana = pid(ANA);
@@ -599,21 +635,7 @@ fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() 
     // Ana has samples from MA S1/S2 plus 3 reference meetings of basis(0).
     // Bia has 2 confirmed samples of basis(1) so re-resolving suggests Bia.
     lib.write(|tx| {
-        let mut ana_prints: Vec<_> = [MC, MD, ME]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &ana,
-                    MODEL,
-                    &meeting(id, 4, vec![]),
-                    &basis(0),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
+        let mut ana_prints = reference_prints(&ana, &[MC, MD, ME], 4, 0);
         let m_ref = lib.load_meeting(&mid(MA))?;
         for turn in &m_ref.segments {
             let mut vp = new_voiceprint(
@@ -630,23 +652,7 @@ fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() 
             ana_prints.push(vp);
         }
         tx.upsert_voiceprints(&ana, ana_prints)?;
-        let bia_prints: Vec<_> = [MC, MD]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &bia,
-                    MODEL,
-                    &meeting(id, 4, vec![]),
-                    &basis(1),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
-        tx.upsert_voiceprints(&bia, bia_prints)?;
-        Ok(())
+        tx.upsert_voiceprints(&bia, reference_prints(&bia, &[MC, MD], 4, 1))
     })
     .unwrap();
     let mut config = Config::default();
@@ -718,10 +724,7 @@ fn unconfirm_speaker_clears_confirmation_drops_samples_reresolves_and_replays() 
     assert!(s2.rejected_person_ids.contains(&ana));
     assert_eq!(lib.load_voiceprints(&ana).unwrap().embeddings.len(), 3);
     assert!(
-        identity_checks(&lib, Some(&ana), &config)
-            .unwrap()
-            .kept
-            .is_empty(),
+        identity_checks::read_kept(&lib, &ana).unwrap().is_empty(),
         "kept check entry cleared on unconfirm"
     );
 
@@ -853,25 +856,8 @@ fn keep_reopen_undo_and_closer_person_reopening() {
     );
 
     // Learning Bia's voice (matching MA's basis(1)) automatically reopens the kept alert!
-    lib.write(|tx| {
-        let bia_prints: Vec<_> = [MC, MD]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &bia,
-                    MODEL,
-                    &meeting(id, 6, vec![]),
-                    &basis(1),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
-        tx.upsert_voiceprints(&bia, bia_prints)
-    })
-    .unwrap();
+    lib.write(|tx| tx.upsert_voiceprints(&bia, reference_prints(&bia, &[MC, MD], 6, 1)))
+        .unwrap();
     let reopened = identity_checks(&lib, Some(&ana), &config).unwrap();
     assert_eq!(reopened.alerts.len(), 1);
     assert!(reopened.kept.is_empty());
@@ -904,25 +890,8 @@ fn identity_checks_flag_strong_closer_person_with_fewer_than_three_self_referenc
         })
         .unwrap();
     }
-    lib.write(|tx| {
-        let bia_prints: Vec<_> = [MC, MD]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &bia,
-                    MODEL,
-                    &meeting(id, 4, vec![]),
-                    &basis(1),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
-        tx.upsert_voiceprints(&bia, bia_prints)
-    })
-    .unwrap();
+    lib.write(|tx| tx.upsert_voiceprints(&bia, reference_prints(&bia, &[MC, MD], 4, 1)))
+        .unwrap();
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
     let direct = identity_checks(&lib, None, &config).unwrap();
@@ -977,21 +946,7 @@ fn sample_outliers_catch_bad_enrollment_and_corrupted_clip_and_remove_with_undo(
     bad_clip.id = "vp-bad-clip".into();
     bad_clip.source.set_speaker(&m1_loaded, sid(1));
     lib.write(|tx| {
-        let mut prints: Vec<_> = [MB, MC, MD]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &ana,
-                    MODEL,
-                    &meeting(id, 4, vec![]),
-                    &basis(0),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
+        let mut prints = reference_prints(&ana, &[MB, MC, MD], 4, 0);
         prints.push(enrollment.clone());
         prints.push(bad_clip.clone());
         tx.upsert_voiceprints(&ana, prints)
@@ -1488,14 +1443,7 @@ fn forget_person_anonymises() {
         text: "Voice 1 and Voice 2 may be the same person.".into(),
     });
     let mut stale_only = meeting(MB, 11, vec![spk(1, None)]);
-    stale_only.review_notes.push(schema::ReviewNote {
-        source: schema::ReviewSource::SpeakerIdentity,
-        text: "Voice 1 sounds like Ana Example.".into(),
-    });
-    stale_only.review_notes.push(schema::ReviewNote {
-        source: schema::ReviewSource::Grouping,
-        text: "Voice 1 and Voice 2 may be the same person.".into(),
-    });
+    stale_only.review_notes = m.review_notes.clone();
     let (_tmp, lib) = setup(vec![(ana, rng.voices(0, 2, 0.03))], vec![m, stale_only]);
     assert!(md(&lib, MA).contains("Ana Example"));
     let hints = write_hints(&lib);
@@ -1745,6 +1693,47 @@ fn tags_show_in_index_search() {
 }
 
 #[test]
+fn pending_review_uses_current_candidates_before_grouping_and_counting() {
+    let ana = pid(ANA);
+    let mut first = meeting(MA, 1, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+    first.speakers[0].assignment = Assignment::Confirmed;
+    first.speakers[0].person_id = Some(ana.clone());
+    let second = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![first.clone(), second],
+    );
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 2);
+
+    // Publish without the index upsert. The new candidate recurs in MB.
+    first.speakers[0].assignment = Assignment::None;
+    first.speakers[0].person_id = None;
+    first.speakers[1].assignment = Assignment::Confirmed;
+    first.speakers[1].person_id = Some(ana);
+    lib.write(|tx| tx.save_meeting(&first)).unwrap();
+    let pending = Index::pending_review_state(lib.root()).unwrap();
+    assert!(!pending.rebuild && pending.meetings.contains(&first.id));
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    let keys: Vec<_> = queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    assert_eq!(keys, [(mid(MB), sid(1)), (mid(MA), sid(1))]);
+    assert_eq!(queue.groups.unwrap()[0].occurrences.len(), 2);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 1);
+    assert_eq!(
+        meeting_voice_review(&lib, &config, &first)
+            .unwrap()
+            .needs_names,
+        [sid(1)]
+    );
+}
+
+#[test]
 fn review_queue_includes_sample_text() {
     let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
     m.segments = vec![
@@ -1844,16 +1833,15 @@ fn review_separates_untranscribed_clusters_without_resolving_them() {
     m.speakers.retain(|s| s.id != sid(4));
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     assert!(
-        !review_queue(&lib, None)
+        review_queue(&lib, None)
             .unwrap()
             .iter()
-            .find(|r| r.item.speaker_id == sid(4))
-            .unwrap()
-            .without_transcript
+            .all(|r| r.item.speaker_id != sid(4))
     );
     let dir = lib.list_meeting_dirs().unwrap().pop().unwrap();
     std::fs::write(dir.join(crate::paths::MEETING_JSON), b"not-json").unwrap();
     let rows = review_queue(&lib, None).unwrap();
+    assert!(!rows.is_empty());
     assert!(
         rows.iter()
             .all(|r| !r.without_transcript && !r.too_short && r.sample_text_error.is_some())
@@ -2337,6 +2325,31 @@ fn caption_samples_cannot_self_match_and_rejection_removes_them() {
 
 #[test]
 fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excluding_matching() {
+    fn seed_reader_samples(lib: &Library, m: &Meeting) -> (String, String, String) {
+        let ana = pid(ANA);
+        let auto = weak_sample(m, sid(1), &ana).unwrap().unwrap();
+        let confirmed = |kind, start, end| {
+            let mut print = new_voiceprint(
+                &ana,
+                MODEL,
+                m,
+                &basis(0),
+                start,
+                end,
+                kind,
+                Strength::Confirmed,
+            );
+            print.source.set_speaker(m, sid(1));
+            print
+        };
+        let caption = confirmed(VoiceprintKind::Captions, 0.0, 1.0);
+        let activity = confirmed(VoiceprintKind::UiActivity, 1.0, 2.0);
+        let ids = (auto.id.clone(), caption.id.clone(), activity.id.clone());
+        lib.write(|tx| tx.upsert_voiceprints(&ana, vec![auto, caption, activity]))
+            .unwrap();
+        ids
+    }
+
     // Direct rejection of an automatic name removes weak samples only, leaving
     // promoted Confirmed Captions & UiActivity samples stored while excluding
     // them from matching via `allows_voiceprint`.
@@ -2350,39 +2363,7 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         ],
         vec![m.clone()],
     );
-    let weak_auto = weak_sample(&m, sid(1), &pid(ANA)).unwrap().unwrap();
-    let mut confirmed_caption = new_voiceprint(
-        &pid(ANA),
-        MODEL,
-        &m,
-        &basis(0),
-        0.0,
-        1.0,
-        VoiceprintKind::Captions,
-        Strength::Confirmed,
-    );
-    confirmed_caption.source.set_speaker(&m, sid(1));
-    let mut confirmed_activity = new_voiceprint(
-        &pid(ANA),
-        MODEL,
-        &m,
-        &basis(0),
-        1.0,
-        2.0,
-        VoiceprintKind::UiActivity,
-        Strength::Confirmed,
-    );
-    confirmed_activity.source.set_speaker(&m, sid(1));
-    let caption_id = confirmed_caption.id.clone();
-    let activity_id = confirmed_activity.id.clone();
-    let auto_id = weak_auto.id.clone();
-    lib.write(|tx| {
-        tx.upsert_voiceprints(
-            &pid(ANA),
-            vec![weak_auto, confirmed_caption, confirmed_activity],
-        )
-    })
-    .unwrap();
+    let (auto_id, caption_id, activity_id) = seed_reader_samples(&lib, &m);
     // Positive control: before rejection, BOTH Confirmed reader samples load
     // for another meeting.
     assert_eq!(
@@ -2425,9 +2406,7 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         "rejected confirmed reader samples must not match other meetings"
     );
 
-    // Same preservation when a grouped speaker's automatic name is cleared via
-    // a grouped member's rejection (both through redirected `reject_suggestion`
-    // and inherited member rejection in `sync_weak_samples`).
+    // The group inherits a member's rejection when automatic names are rechecked.
     let mut gm = meeting(MA, 10, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
     gm.speakers[0].assignment = Assignment::Auto;
     gm.speakers[0].person_id = Some(pid(ANA));
@@ -2439,36 +2418,7 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
         ],
         vec![gm.clone()],
     );
-    let g_auto = weak_sample(&gm, sid(1), &pid(ANA)).unwrap().unwrap();
-    let mut g_caption = new_voiceprint(
-        &pid(ANA),
-        MODEL,
-        &gm,
-        &basis(0),
-        0.0,
-        1.0,
-        VoiceprintKind::Captions,
-        Strength::Confirmed,
-    );
-    g_caption.source.set_speaker(&gm, sid(1));
-    let mut g_activity = new_voiceprint(
-        &pid(ANA),
-        MODEL,
-        &gm,
-        &basis(0),
-        1.0,
-        2.0,
-        VoiceprintKind::UiActivity,
-        Strength::Confirmed,
-    );
-    g_activity.source.set_speaker(&gm, sid(1));
-    let (g_auto_id, g_cap_id, g_act_id) = (
-        g_auto.id.clone(),
-        g_caption.id.clone(),
-        g_activity.id.clone(),
-    );
-    lib2.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![g_auto, g_caption, g_activity]))
-        .unwrap();
+    let (g_auto_id, g_cap_id, g_act_id) = seed_reader_samples(&lib2, &gm);
     assert_eq!(
         load_person_samples(&lib2, MODEL)
             .unwrap()
@@ -2568,6 +2518,45 @@ fn rejection_and_group_rejection_preserve_confirmed_reader_samples_while_excludi
 
 #[test]
 fn reject_and_group_remove_weak_samples_before_late_failures_and_repeat_cleans_orphans() {
+    fn fail_index_upsert(lib: &Library) {
+        let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
+             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+        )
+        .unwrap();
+    }
+
+    fn assert_group_cleanup(lib: &Library, meeting: &Meeting, warning: &str) {
+        let outcome = with_index(lib, |tx, idx| {
+            group_speakers(
+                tx,
+                idx,
+                &meeting.id,
+                sid(1),
+                &[sid(2)],
+                GroupOrigin::User,
+                &SpeakerFence::of(meeting),
+                MODEL,
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(outcome.followup_warnings, [warning]);
+        assert!(
+            lib.load_voiceprints(&pid(ANA))
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        assert!(
+            load_person_samples(lib, MODEL)
+                .unwrap()
+                .for_meeting(&mid(MB))
+                .is_empty()
+        );
+    }
+
     let make_auto_lib = |with_member_rejection: bool| {
         let mut s1 = spk(1, Some(basis(0)));
         s1.assignment = Assignment::Auto;
@@ -2613,14 +2602,7 @@ fn reject_and_group_remove_weak_samples_before_late_failures_and_repeat_cleans_o
     // 2) reject_suggestion with failed SQLite index upsert: weak Auto sample is
     // already gone and does not influence another meeting.
     let (_tmp2, lib2, m2) = make_auto_lib(false);
-    {
-        let conn = rusqlite::Connection::open(Index::path(lib2.root())).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
-             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
-        )
-        .unwrap();
-    }
+    fail_index_upsert(&lib2);
     let out2 = with_index(&lib2, |tx, idx| {
         reject_suggestion(tx, idx, &m2.id, sid(1), Some(ANA), MODEL, None)
     })
@@ -2673,71 +2655,11 @@ fn reject_and_group_remove_weak_samples_before_late_failures_and_repeat_cleans_o
     // removes weak samples BEFORE FAIL_AFTER_MEETING_JSON and SQLite failures.
     let (_tmp4, lib4, m4) = make_auto_lib(true);
     crate::library::FAIL_AFTER_MEETING_JSON.set(true);
-    let gout4 = with_index(&lib4, |tx, idx| {
-        group_speakers(
-            tx,
-            idx,
-            &m4.id,
-            sid(1),
-            &[sid(2)],
-            GroupOrigin::User,
-            &SpeakerFence::of(&m4),
-            MODEL,
-            None,
-        )
-    })
-    .unwrap();
-    assert_eq!(gout4.followup_warnings, ["meeting_save_incomplete"]);
-    assert!(
-        lib4.load_voiceprints(&pid(ANA))
-            .unwrap()
-            .embeddings
-            .is_empty()
-    );
-    assert!(
-        load_person_samples(&lib4, MODEL)
-            .unwrap()
-            .for_meeting(&mid(MB))
-            .is_empty()
-    );
+    assert_group_cleanup(&lib4, &m4, "meeting_save_incomplete");
 
     let (_tmp4b, lib4b, m4b) = make_auto_lib(true);
-    {
-        let conn = rusqlite::Connection::open(Index::path(lib4b.root())).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_upsert BEFORE INSERT ON meetings
-             BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
-        )
-        .unwrap();
-    }
-    let gout4b = with_index(&lib4b, |tx, idx| {
-        group_speakers(
-            tx,
-            idx,
-            &m4b.id,
-            sid(1),
-            &[sid(2)],
-            GroupOrigin::User,
-            &SpeakerFence::of(&m4b),
-            MODEL,
-            None,
-        )
-    })
-    .unwrap();
-    assert_eq!(gout4b.followup_warnings, ["index_refresh_failed"]);
-    assert!(
-        lib4b
-            .load_voiceprints(&pid(ANA))
-            .unwrap()
-            .embeddings
-            .is_empty()
-    );
-    assert!(
-        load_person_samples(&lib4b, MODEL)
-            .unwrap()
-            .for_meeting(&mid(MB))
-            .is_empty()
-    );
+    fail_index_upsert(&lib4b);
+    assert_group_cleanup(&lib4b, &m4b, "index_refresh_failed");
 
     // 5) Pre-rename failure during reject_suggestion rolls back the weak sample
     // so an unchanged meeting keeps its profile intact.
@@ -2789,6 +2711,13 @@ fn forgetting_deletes_enrollment_audio_under_write_transaction() {
         let dir = lib.person_dir(&pid(ANA)).join("enrollment");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("synthetic.wav"), b"synthetic").unwrap();
+        fs::write(dir.join("take.WAV"), b"synthetic").unwrap();
+        let preview = preview_forget(&lib, ANA, anonymise, |_, _| {}).unwrap();
+        assert_eq!(preview.kept_readings, 2);
+        assert_eq!(
+            preview.kept_readings,
+            enrollment_files(&lib, &pid(ANA)).unwrap().len()
+        );
         let out = with_index(&lib, |tx, idx| {
             if anonymise {
                 forget_person(tx, idx, ANA)
@@ -4049,12 +3978,11 @@ fn person_hits(lib: &Library, person: &str) -> Vec<(String, u32, String)> {
 fn queued_jobs(lib: &Library) -> usize {
     match fs::read_dir(lib.root().join(paths::QUEUE_DIR)) {
         Ok(entries) => entries
-            .filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("j-"))
-            })
+            .map(|entry| entry.expect("read queue entry"))
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("j-"))
             .count(),
-        Err(_) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("read queue directory: {e}"),
     }
 }
 
@@ -4094,6 +4022,22 @@ fn set_automatic_name(speaker: &mut Speaker, person: Option<&str>) {
     speaker.person_id = person.map(pid);
     speaker.assignment = person.map_or(Assignment::None, |_| Assignment::Auto);
     speaker.auto_source = person.map(|_| schema::AutoNameSource::Voice);
+}
+
+fn merge_ana_into_bia(lib: &Library, pair: &PersonPair) -> ReviewEdit {
+    let request = MergePeople {
+        source: pid(ANA),
+        keep: pid(BIA),
+        revision: preview_person_merge(lib, pair, MODEL).unwrap().revision,
+    };
+    with_index(lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap()
+    .1
+    .unwrap()
 }
 
 fn recorded_removal(lib: &Library, person: &PersonId, sample: &str) -> ReviewEdit {
@@ -4508,6 +4452,18 @@ fn line_corrections_are_refused_before_done_while_enriching_or_when_stale() {
     // An unknown e-mail is not a new person.
     let err = attribute(&lib, &[1], Some("nobody@example.com")).unwrap_err();
     assert_eq!(err.code(), "not_found");
+}
+
+#[test]
+fn line_label_allocation_reuses_a_gap_after_the_largest_number() {
+    let mut labels = BTreeMap::from([
+        ("P1".into(), pid(ANA)),
+        (format!("P{}", u32::MAX), pid(BIA)),
+    ]);
+    let label = attribution::person_label(&mut labels, &pid(CAI));
+    assert_eq!(label, "P2");
+    assert_eq!(labels["P1"], pid(ANA));
+    assert_eq!(labels[&label], pid(CAI));
 }
 
 #[test]
@@ -5076,11 +5032,10 @@ fn review_history_requeues_finished_search_without_widening_approval() {
     }
 }
 
-#[test]
-fn kept_revision_hash_matches_legacy_v040_nine_tuple_when_no_closer_person() {
-    let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+// MA is the outlier. MB, MC and MD each supply an independent confirmation.
+fn confirmed_outlier_library() -> (TempDir, Library) {
+    let (tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), vec![])],
         vec![
             meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
             meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
@@ -5094,30 +5049,18 @@ fn kept_revision_hash_matches_legacy_v040_nine_tuple_when_no_closer_person() {
         })
         .unwrap();
     }
-    let m_a = lib.load_meeting(&mid(MA)).unwrap();
-    let s1 = m_a.speaker(sid(1)).unwrap();
-    let mut prints = lib.load_voiceprints(&ana).unwrap().embeddings;
-    prints.sort_by(|a, b| a.id.cmp(&b.id));
-    let evidence: Vec<_> = prints
-        .iter()
-        .filter(|p| p.source.meeting_id.as_ref() != Some(&m_a.id))
-        .map(|p| (&p.id, &p.vector_b64, &p.source))
-        .collect();
-    // Exact v0.4.0 9-tuple serialization before `closer_person` existed.
-    let legacy_revision = crate::ops::identity_review::review_revision(&(
-        &m_a.id,
-        &m_a.speaker_namespace,
-        &m_a.recording.as_ref().map(|r| r.sha256.clone()),
-        s1.id,
-        &ana,
-        s1.centroid.as_ref().unwrap(),
-        &super::group_of(&m_a, s1.id).cloned(),
-        0.35_f32,
-        evidence,
-    ))
-    .unwrap();
-    let mut kept = BTreeMap::new();
-    kept.insert(format!("{MA}/S1/{MODEL}"), legacy_revision.clone());
+    (tmp, lib)
+}
+
+#[test]
+fn kept_revision_hash_matches_legacy_v040_nine_tuple_when_no_closer_person() {
+    let ana = pid(ANA);
+    let (_tmp, lib) = confirmed_outlier_library();
+    // SHA-256 of the compact v0.4.0 nine-tuple for MA/S1 at 0.35, with
+    // MB–MD's 0–2 s confirmation evidence ordered by sample ID. Keep this
+    // independent of the current revision writer and its serialization.
+    let legacy_revision = "d95787d1975969a48f516fc38030238c1c48132d77ec3199e64569da83518e73";
+    let kept = BTreeMap::from([(format!("{MA}/S1/{MODEL}"), legacy_revision)]);
     crate::fsutil::write_json_atomic(&lib.person_dir(&ana).join(IDENTITY_CHECKS_FILE), &kept)
         .unwrap();
 
@@ -5246,6 +5189,22 @@ fn remove_voice_sample_rejects_embedded_person_id_mismatch_without_touching_file
     assert_eq!(std::fs::read(&b_path).unwrap(), b_bytes);
 }
 
+fn enrollment_print(id: &str, sha: &str, vector: &[f32], end: f64) -> Voiceprint {
+    Voiceprint {
+        id: id.into(),
+        model: MODEL.into(),
+        dim: vector.len(),
+        vector_b64: schema::encode_vector(vector),
+        source: VoiceprintSource {
+            sha256: Some(sha.repeat(32)),
+            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, end)
+        },
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: schema::now(),
+    }
+}
+
 #[test]
 fn sample_outlier_keep_reopen_undo_and_auto_reopen_on_closer_person() {
     let ana = pid(ANA);
@@ -5257,19 +5216,7 @@ fn sample_outlier_keep_reopen_undo_and_auto_reopen_on_closer_person() {
         ],
         vec![],
     );
-    let mk_enroll = |id: &str, sha: &str, vec: &[f32]| Voiceprint {
-        id: id.into(),
-        model: MODEL.into(),
-        dim: vec.len(),
-        vector_b64: schema::encode_vector(vec),
-        source: VoiceprintSource {
-            sha256: Some(sha.repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
+    let mk_enroll = |id: &str, sha: &str, v: &[f32]| enrollment_print(id, sha, v, 3.0);
     lib.write(|tx| {
         tx.upsert_voiceprints(
             &ana,
@@ -5436,26 +5383,13 @@ fn closer_person_strong_trigger_ignores_single_recording_shadow_candidate() {
         })
         .unwrap();
     }
-    let mk_vp = |_person: &PersonId, id: &str, sha: &str, v: &[f32]| Voiceprint {
-        id: id.into(),
-        model: MODEL.into(),
-        dim: v.len(),
-        vector_b64: schema::encode_vector(v),
-        source: VoiceprintSource {
-            sha256: Some(sha.repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
     lib.write(|tx| {
-        tx.upsert_voiceprints(&bia, vec![mk_vp(&bia, "vp-b1", "b1", &v_b)])?;
+        tx.upsert_voiceprints(&bia, vec![enrollment_print("vp-b1", "b1", &v_b, 3.0)])?;
         tx.upsert_voiceprints(
             &cai,
             vec![
-                mk_vp(&cai, "vp-c1", "c1", &v_c),
-                mk_vp(&cai, "vp-c2", "c2", &v_c),
+                enrollment_print("vp-c1", "c1", &v_c, 3.0),
+                enrollment_print("vp-c2", "c2", &v_c, 3.0),
             ],
         )?;
         Ok(())
@@ -5481,8 +5415,13 @@ fn closer_person_strong_trigger_ignores_single_recording_shadow_candidate() {
         unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
     })
     .unwrap();
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![mk_vp(&ana, "vp-a-outlier", "a9", &v_query)]))
-        .unwrap();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &ana,
+            vec![enrollment_print("vp-a-outlier", "a9", &v_query, 3.0)],
+        )
+    })
+    .unwrap();
     let outlier_checks = identity_checks(&lib, Some(&ana), &config).unwrap();
     let enroll_outlier = outlier_checks
         .sample_outliers
@@ -5493,6 +5432,33 @@ fn closer_person_strong_trigger_ignores_single_recording_shadow_candidate() {
         enroll_outlier.closer_person.as_ref().map(|c| &c.person_id),
         Some(&cai)
     );
+}
+
+fn downgrade_check_evidence(lib: &Library) {
+    let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT meeting_id, speaker_id, check_evidence FROM speakers WHERE check_evidence IS NOT NULL")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(!rows.is_empty(), "expected indexed speaker evidence");
+    for (m_id, s_id, raw) in rows {
+        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("rejected");
+        assert!(obj.remove("grouping_revision").is_some());
+        let updated = conn
+            .execute(
+                "UPDATE speakers SET check_evidence = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
+                rusqlite::params![v.to_string(), m_id, s_id],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
 }
 
 #[test]
@@ -5532,22 +5498,10 @@ fn closer_person_respects_speaker_and_group_rejections_including_legacy_index() 
         .unwrap();
     }
     lib.write(|tx| {
-        let bia_prints: Vec<_> = ["m-009101", "m-009102"]
-            .into_iter()
-            .map(|id| {
-                new_voiceprint(
-                    &bia,
-                    MODEL,
-                    &meeting(id, 7, vec![]),
-                    &basis(1),
-                    0.0,
-                    3.0,
-                    VoiceprintKind::Confirmation,
-                    Strength::Confirmed,
-                )
-            })
-            .collect();
-        tx.upsert_voiceprints(&bia, bia_prints)
+        tx.upsert_voiceprints(
+            &bia,
+            reference_prints(&bia, &["m-009101", "m-009102"], 7, 1),
+        )
     })
     .unwrap();
 
@@ -5569,28 +5523,7 @@ fn closer_person_respects_speaker_and_group_rejections_including_legacy_index() 
     // Strip `rejected` and `grouping_revision` from indexed `check_evidence` JSON
     // to simulate an un-rebuilt v0.4.0 index, and verify legacy fallback still
     // honours rejections and populates `speaker_fence`.
-    let conn = rusqlite::Connection::open(crate::index::Index::path(lib.root())).unwrap();
-    let rows: Vec<(String, String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT meeting_id, speaker_id, check_evidence FROM speakers WHERE check_evidence IS NOT NULL")
-            .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
-    };
-    for (m_id, s_id, raw) in rows {
-        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let obj = v.as_object_mut().unwrap();
-        obj.remove("rejected");
-        obj.remove("grouping_revision");
-        conn.execute(
-            "UPDATE speakers SET check_evidence = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
-            rusqlite::params![v.to_string(), m_id, s_id],
-        )
-        .unwrap();
-    }
-    drop(conn);
+    downgrade_check_evidence(&lib);
 
     let legacy_indexed = review_work(&lib, &config).unwrap().identity_checks.unwrap();
     assert_eq!(legacy_indexed, direct);
@@ -5713,19 +5646,7 @@ fn closer_person_threshold_boundaries_uncalibrated_and_calibrated() {
     }
     let set_bia_cos = |cos: f32| {
         let v = [0.0_f32, cos, (1.0 - cos * cos).sqrt()];
-        let mk = |id: &str, sha: &str| Voiceprint {
-            id: id.into(),
-            model: MODEL.into(),
-            dim: 3,
-            vector_b64: schema::encode_vector(&v),
-            source: VoiceprintSource {
-                sha256: Some(sha.repeat(32)),
-                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 3.0)
-            },
-            device: None,
-            strength: Strength::Confirmed,
-            created_at: schema::now(),
-        };
+        let mk = |id: &str, sha: &str| enrollment_print(id, sha, &v, 3.0);
         lib.write(|tx| {
             let mut vps = Voiceprints::empty(bia.clone());
             vps.embeddings = vec![mk("vp-b1", "b1"), mk("vp-b2", "b2")];
@@ -6128,8 +6049,22 @@ fn unconfirm_refuses_mismatched_candidate_owner_leaving_three_profiles_and_meeti
     assert_eq!(lib.load_voiceprints(&cai).unwrap(), cai_before);
 }
 
-#[test]
-fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
+fn ana_confirmation(m: &Meeting) -> Voiceprint {
+    let mut print = new_voiceprint(
+        &pid(ANA),
+        MODEL,
+        m,
+        &basis(1),
+        0.0,
+        4.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    print.source.set_speaker(m, sid(1));
+    print
+}
+
+fn sample_pool_library() -> (TempDir, Library, PersonId, PersonId) {
     let ana = pid(ANA);
     let bia = pid(BIA);
     let cai = pid(CAI);
@@ -6137,7 +6072,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
     m.speakers[0].assignment = Assignment::Confirmed;
     m.speakers[0].person_id = Some(ana.clone());
 
-    let (_tmp, lib) = setup(
+    let (tmp, lib) = setup(
         vec![
             (Person::new(ana.clone(), "Ana Example"), vec![]),
             (Person::new(bia.clone(), "Bia Example"), vec![]),
@@ -6146,39 +6081,42 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
         vec![m],
     );
     let loaded = lib.load_meeting(&mid(MA)).unwrap();
-    let ana_vp = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
-        );
-        p.source.set_speaker(&loaded, sid(1));
-        p
-    };
-    let cai_vp = Voiceprint {
-        id: "vp-cai-valid".into(),
-        model: MODEL.into(),
-        dim: DIM,
-        vector_b64: schema::encode_vector(&basis(1)),
-        source: VoiceprintSource {
-            sha256: Some("c1".repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
+    let ana_vp = ana_confirmation(&loaded);
+    let cai_vp = enrollment_print("vp-cai-valid", "c1", &basis(1), 4.0);
     lib.write(|tx| {
         tx.upsert_voiceprints(&ana, vec![ana_vp])?;
         tx.upsert_voiceprints(&cai, vec![cai_vp])?;
         Ok(())
     })
     .unwrap();
+    (tmp, lib, bia, cai)
+}
+
+fn unconfirm_with_degraded_pool(lib: &Library) -> (UnconfirmOutcome, Thresholds) {
+    let thresholds = Thresholds {
+        suggest: Some(0.5),
+        auto_name: Some(0.6),
+        margin: Some(0.1),
+        ..Default::default()
+    };
+    let outcome = with_index(lib, |tx, index| {
+        unconfirm_speaker(
+            tx,
+            index,
+            &mid(MA),
+            sid(1),
+            Some(ANA),
+            MODEL,
+            Some(&thresholds),
+        )
+    })
+    .unwrap();
+    (outcome, thresholds)
+}
+
+#[test]
+fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
+    let (_tmp, lib, bia, cai) = sample_pool_library();
 
     // Tamper Bia's voiceprints.json so its embedded person_id points at Cai.
     // Read-only voice matching must skip Bia with a warning rather than
@@ -6221,24 +6159,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
     assert!(!sample_people.contains(&bia));
     assert!(sample_people.contains(&cai));
 
-    let thresholds = Thresholds {
-        suggest: Some(0.5),
-        auto_name: Some(0.6),
-        margin: Some(0.1),
-        ..Default::default()
-    };
-    let outcome = with_index(&lib, |tx, index| {
-        unconfirm_speaker(
-            tx,
-            index,
-            &mid(MA),
-            sid(1),
-            Some(ANA),
-            MODEL,
-            Some(&thresholds),
-        )
-    })
-    .unwrap();
+    let (outcome, _) = unconfirm_with_degraded_pool(&lib);
     assert_eq!(
         outcome.after.assignment,
         Assignment::Suggested,
@@ -6257,49 +6178,7 @@ fn load_person_samples_skips_mismatched_owner_and_still_ranks_other_people() {
 
 #[test]
 fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_fails() {
-    let ana = pid(ANA);
-    let bia = pid(BIA);
-    let cai = pid(CAI);
-    let mut m = meeting(MA, 2, vec![spk(1, Some(basis(1)))]);
-    m.speakers[0].assignment = Assignment::Confirmed;
-    m.speakers[0].person_id = Some(ana.clone());
-
-    let (_tmp, lib) = setup(
-        vec![
-            (Person::new(ana.clone(), "Ana Example"), vec![]),
-            (Person::new(bia.clone(), "Bia Example"), vec![]),
-            (Person::new(cai.clone(), "Cai Example"), vec![]),
-        ],
-        vec![m],
-    );
-    let loaded = lib.load_meeting(&mid(MA)).unwrap();
-    let ana_vp = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
-        );
-        p.source.set_speaker(&loaded, sid(1));
-        p
-    };
-    let cai_good = Voiceprint {
-        id: "vp-cai-valid".into(),
-        model: MODEL.into(),
-        dim: DIM,
-        vector_b64: schema::encode_vector(&basis(1)),
-        source: VoiceprintSource {
-            sha256: Some("c1".repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
+    let (_tmp, lib, bia, cai) = sample_pool_library();
     let cai_bad = Voiceprint {
         id: "vp-cai-bad-b64".into(),
         model: MODEL.into(),
@@ -6313,12 +6192,8 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
         strength: Strength::Confirmed,
         created_at: schema::now(),
     };
-    lib.write(|tx| {
-        tx.upsert_voiceprints(&ana, vec![ana_vp])?;
-        tx.upsert_voiceprints(&cai, vec![cai_good, cai_bad])?;
-        Ok(())
-    })
-    .unwrap();
+    lib.write(|tx| tx.upsert_voiceprints(&cai, vec![cai_bad]))
+        .unwrap();
 
     // Corrupt unrelated Bia's voiceprints.json completely.
     std::fs::write(
@@ -6357,24 +6232,7 @@ fn load_person_samples_skips_corrupt_profile_and_malformed_sample_while_strict_f
         "{not valid json",
     )
     .unwrap();
-    let thresholds = Thresholds {
-        suggest: Some(0.5),
-        auto_name: Some(0.6),
-        margin: Some(0.1),
-        ..Default::default()
-    };
-    let outcome = with_index(&lib, |tx, index| {
-        unconfirm_speaker(
-            tx,
-            index,
-            &mid(MA),
-            sid(1),
-            Some(ANA),
-            MODEL,
-            Some(&thresholds),
-        )
-    })
-    .unwrap();
+    let (outcome, thresholds) = unconfirm_with_degraded_pool(&lib);
     assert_eq!(outcome.after.assignment, Assignment::Suggested);
     assert_eq!(outcome.after.person_id, Some(cai.clone()));
     assert!(
@@ -6686,21 +6544,7 @@ fn forget_fences_and_legacy_voice_mark_respect_metadata_eligibility() {
 #[test]
 fn unconfirm_interrupted_after_meeting_save_finishes_cleanup_on_retry() {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![
-            meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
-            meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
-            meeting(MC, 4, vec![spk(1, Some(basis(0)))]),
-            meeting(MD, 5, vec![spk(1, Some(basis(0)))]),
-        ],
-    );
-    for id in [MA, MB, MC, MD] {
-        with_index(&lib, |tx, index| {
-            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
-        })
-        .unwrap();
-    }
+    let (_tmp, lib) = confirmed_outlier_library();
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
     let alert = identity_checks(&lib, Some(&ana), &config)
@@ -6941,29 +6785,7 @@ fn sample_outlier_rejections_match_across_indexed_direct_legacy_and_keep_for_sho
     // Reopen all, then simulate legacy v12 SQLite index (missing `rejected` and `grouping_revision`).
     lib.write(|tx| reopen_identification(tx, &ana, None, None, MODEL))
         .unwrap();
-    let conn = rusqlite::Connection::open(Index::path(lib.root())).unwrap();
-    let rows: Vec<(String, String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT meeting_id, speaker_id, check_evidence FROM speakers WHERE check_evidence IS NOT NULL")
-            .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap()
-    };
-    for (meeting_id, speaker_id, raw) in rows {
-        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        if let Some(obj) = v.as_object_mut() {
-            obj.remove("rejected");
-            obj.remove("grouping_revision");
-        }
-        conn.execute(
-            "UPDATE speakers SET check_evidence = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
-            rusqlite::params![serde_json::to_string(&v).unwrap(), meeting_id, speaker_id],
-        )
-        .unwrap();
-    }
-    drop(conn);
+    downgrade_check_evidence(&lib);
 
     // Even on legacy index rows, indexed checks (with and without clips, and
     // review_count with include_clips=false) must match direct checks and allow
@@ -7081,8 +6903,6 @@ fn closer_thresholds_preserve_disabled_above_one_and_zero_margin() {
     let ana = pid(ANA);
     let bia = pid(BIA);
     // Ana has 3 refs at [1, 0, 0], speaker in MA has [0.30, 0.9539, 0] (self score 0.30 < 0.35).
-    // Bia has 2 refs giving cosine ~0.42 + wait: let's set self score 0.30 and Bia score 0.67
-    // vs 0.42 to test both >1.0 disabling and margin=0.0 -> 0.10.
     let ana_v = [1.0_f32, 0.0, 0.0];
     let spk_v = [0.30_f32, (1.0 - 0.30_f32 * 0.30).sqrt(), 0.0];
     // Vector whose cosine with spk_v is 0.42 (margin over self 0.30 is 0.12: >= 0.10, < 0.15).
@@ -7431,21 +7251,7 @@ fn kept_key_parsing_handles_model_ids_containing_slashes() {
 #[test]
 fn unconfirm_recovers_after_fail_after_meeting_json() {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![
-            meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
-            meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
-            meeting(MC, 4, vec![spk(1, Some(basis(0)))]),
-            meeting(MD, 5, vec![spk(1, Some(basis(0)))]),
-        ],
-    );
-    for id in [MA, MB, MC, MD] {
-        with_index(&lib, |tx, index| {
-            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
-        })
-        .unwrap();
-    }
+    let (_tmp, lib) = confirmed_outlier_library();
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
     let alert = identity_checks(&lib, Some(&ana), &config)
@@ -7639,15 +7445,13 @@ fn unconfirm_a_interrupted_then_name_b_then_unconfirm_b_cleans_a() {
     );
 }
 
-#[test]
-fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stale_fence() {
-    let ana = pid(ANA);
+fn grouped_unconfirm_meeting() -> Meeting {
     let mut m = meeting(MA, 2, vec![spk(1, Some(basis(1))), spk(2, Some(basis(2)))]);
     m.speakers[0].assignment = Assignment::Confirmed;
-    m.speakers[0].person_id = Some(ana.clone());
+    m.speakers[0].person_id = Some(pid(ANA));
     // Caption-proven S2 grouped under kept speaker S1: unconfirm separates S2.
     m.speakers[1].assignment = Assignment::Auto;
-    m.speakers[1].person_id = Some(ana.clone());
+    m.speakers[1].person_id = Some(pid(ANA));
     m.speaker_groups.push(SpeakerGroup {
         id: "G1".into(),
         kept: sid(1),
@@ -7655,27 +7459,13 @@ fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stal
         origin: GroupOrigin::User,
         at: schema::now(),
     });
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![m],
-    );
+    m
+}
+
+fn seed_grouped_samples(lib: &Library, caption_id: &str) -> Meeting {
     let loaded = lib.load_meeting(&mid(MA)).unwrap();
-    let vp_s1 = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
-        );
-        p.source.set_speaker(&loaded, sid(1));
-        p
-    };
     let vp_s2_caption = Voiceprint {
-        id: "vp-s2-captions".into(),
+        id: caption_id.into(),
         model: MODEL.into(),
         dim: DIM,
         vector_b64: schema::encode_vector(&basis(2)),
@@ -7690,8 +7480,20 @@ fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stal
         strength: Strength::Weak,
         created_at: schema::now(),
     };
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![vp_s1, vp_s2_caption]))
-        .unwrap();
+    lib.write(|tx| {
+        tx.upsert_voiceprints(&pid(ANA), vec![ana_confirmation(&loaded), vp_s2_caption])
+    })
+    .unwrap();
+    loaded
+}
+
+#[test]
+fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stale_fence() {
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Ana Example"), vec![])],
+        vec![grouped_unconfirm_meeting()],
+    );
+    let loaded = seed_grouped_samples(&lib, "vp-s2-captions");
 
     let original_fence = SpeakerFence::of(&loaded);
     let rev_s1 = speaker_revision(&loaded, loaded.speaker(sid(1)).unwrap());
@@ -7789,21 +7591,7 @@ fn unconfirm_exact_fenced_retry_succeeds_with_separated_members_and_refuses_stal
 #[test]
 fn unconfirm_interrupted_after_voiceprints_save_still_clears_kept_sample() {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![
-            meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
-            meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
-            meeting(MC, 4, vec![spk(1, Some(basis(0)))]),
-            meeting(MD, 5, vec![spk(1, Some(basis(0)))]),
-        ],
-    );
-    for id in [MA, MB, MC, MD] {
-        with_index(&lib, |tx, index| {
-            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
-        })
-        .unwrap();
-    }
+    let (_tmp, lib) = confirmed_outlier_library();
     let mut config = Config::default();
     config.profile.speaker_embedding = MODEL.into();
     let checks = identity_checks(&lib, Some(&ana), &config).unwrap();
@@ -7843,9 +7631,24 @@ fn unconfirm_interrupted_after_voiceprints_save_still_clears_kept_sample() {
     );
     assert!(has_pending_unconfirms(&lib));
 
-    // Retry finds 0 remaining embeddings in voiceprints.json, yet still clears
-    // `sample/<id>/<model>` from `identity-checks.json` using persisted IDs and
-    // reports the full removed sample count from the interrupted attempt.
+    // The sample cleanup can complete while refreshing the recheck fails.
+    // The original receipt must survive until both stages have succeeded.
+    let job = Queue::open(lib.root())
+        .unwrap()
+        .job_dir(&learning::profile_job_id(&lib, MODEL))
+        .join(queue::JOB_JSON);
+    let saved = fs::read(&job).unwrap();
+    fs::write(&job, b"{").unwrap();
+    let err = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), "schema");
+    assert!(!kept_path.exists());
+    assert!(has_pending_unconfirms(&lib));
+    fs::write(job, saved).unwrap();
+
+    // Even with no remaining embeddings, retry reports the original count.
     let resumed = with_index(&lib, |tx, index| {
         unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
     })
@@ -8063,6 +7866,19 @@ fn merge_people_drains_pending_unconfirm_so_rejected_sample_is_not_copied_to_kee
     );
 }
 
+#[test]
+fn strict_unconfirm_drain_rejects_a_directory_in_place_of_the_journal() {
+    let (_tmp, lib) = setup(Vec::new(), Vec::new());
+    let journal = pending_unconfirm_path(&lib);
+    fs::create_dir_all(&journal).unwrap();
+    let error = with_index(&lib, |tx, index| {
+        finish_pending_unconfirms_for_people(tx, index, &[&pid(ANA)])
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), "io");
+    assert!(journal.is_dir());
+}
+
 #[cfg(unix)]
 #[test]
 fn pending_unconfirm_io_error_preserves_journal_instead_of_erasing_it() {
@@ -8147,18 +7963,7 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
     let ana = pid(ANA);
     let bia = pid(BIA);
     let cai = pid(CAI);
-    let mut m_a = meeting(MA, 2, vec![spk(1, Some(basis(1))), spk(2, Some(basis(2)))]);
-    m_a.speakers[0].assignment = Assignment::Confirmed;
-    m_a.speakers[0].person_id = Some(ana.clone());
-    m_a.speakers[1].assignment = Assignment::Auto;
-    m_a.speakers[1].person_id = Some(ana.clone());
-    m_a.speaker_groups.push(SpeakerGroup {
-        id: "G1".into(),
-        kept: sid(1),
-        members: vec![sid(2)],
-        origin: GroupOrigin::User,
-        at: schema::now(),
-    });
+    let m_a = grouped_unconfirm_meeting();
     let m_b = meeting(MB, 3, vec![spk(1, Some(basis(3)))]);
 
     let (_tmp, lib) = setup(
@@ -8169,39 +7974,7 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
         ],
         vec![m_a, m_b],
     );
-    let loaded_a = lib.load_meeting(&mid(MA)).unwrap();
-    let vp_a_s1 = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded_a,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
-        );
-        p.source.set_speaker(&loaded_a, sid(1));
-        p
-    };
-    let vp_a_s2_caption = Voiceprint {
-        id: "vp-a-s2-captions".into(),
-        model: MODEL.into(),
-        dim: DIM,
-        vector_b64: schema::encode_vector(&basis(2)),
-        source: VoiceprintSource {
-            meeting_id: Some(mid(MA)),
-            sha256: loaded_a.recording.as_ref().map(|r| r.sha256.clone()),
-            speaker_id: Some(sid(2)),
-            speaker_namespace: loaded_a.speaker_namespace.clone(),
-            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 4.0)
-        },
-        device: None,
-        strength: Strength::Weak,
-        created_at: schema::now(),
-    };
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![vp_a_s1, vp_a_s2_caption]))
-        .unwrap();
+    seed_grouped_samples(&lib, "vp-a-s2-captions");
     with_index(&lib, |tx, index| {
         name_speaker(tx, index, &mid(MB), sid(1), CAI, vec![], MODEL)
     })
@@ -8275,6 +8048,41 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
     );
 }
 
+// A recorded track rules out S1 early. Without either field the colliding
+// ID must not be used to attribute the sample to S1. Compare the original
+// sample since reconciliation could recreate the same ID with S2 provenance.
+fn unconfirm_with_colliding_sample(m: &Meeting, with_track: bool) -> (Voiceprint, Vec<Voiceprint>) {
+    let ana = pid(ANA);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![m.clone()],
+    );
+    let loaded = lib.load_meeting(&mid(MA)).unwrap();
+    let explicit = ana_confirmation(&loaded);
+    let explicit_id = explicit.id.clone();
+    let mut legacy = weak_sample(&loaded, sid(2), &ana).unwrap().unwrap();
+    assert_eq!(
+        legacy.id,
+        weak_sample(&loaded, sid(1), &ana).unwrap().unwrap().id
+    );
+    legacy.source.speaker_id = None;
+    assert_eq!(legacy.source.speaker_track.as_deref(), Some("t1"));
+    if !with_track {
+        legacy.source.speaker_track = None;
+    }
+    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![explicit, legacy.clone()]))
+        .unwrap();
+
+    let outcome = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(outcome.samples_removed, 1, "with_track={with_track}");
+    let remaining = lib.load_voiceprints(&ana).unwrap().embeddings;
+    assert!(!remaining.iter().any(|e| e.id == explicit_id));
+    (legacy, remaining)
+}
+
 #[test]
 fn unconfirm_preserves_ambiguous_legacy_auto_sample_when_two_tracks_share_span() {
     let ana = pid(ANA);
@@ -8290,79 +8098,30 @@ fn unconfirm_preserves_ambiguous_legacy_auto_sample_when_two_tracks_share_span()
         Segment::new(1, "t0", Some(sid(1)), 0.0, 4.0, "Mic track"),
         Segment::new(2, "t1", Some(sid(2)), 0.0, 4.0, "System track"),
     ];
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![m],
-    );
-    let loaded = lib.load_meeting(&mid(MA)).unwrap();
-    let explicit_s1 = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
+    for with_track in [true, false] {
+        let (legacy, remaining) = unconfirm_with_colliding_sample(&m, with_track);
+        assert!(
+            remaining.contains(&legacy),
+            "ambiguous legacy auto sample shared across coinciding track spans must be preserved: {remaining:?}"
         );
-        p.source.set_speaker(&loaded, sid(1));
-        p
-    };
-    // Legacy ID-less auto sample whose deterministic ID coincides with both S1 and S2's span.
-    let mut ambiguous_auto = weak_sample(&loaded, sid(2), &ana).unwrap().unwrap();
-    ambiguous_auto.source.speaker_id = None;
-    let ambiguous_id = ambiguous_auto.id.clone();
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![explicit_s1.clone(), ambiguous_auto]))
-        .unwrap();
-
-    with_index(&lib, |tx, index| {
-        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
-    })
-    .unwrap();
-
-    let remaining: Vec<String> = lib
-        .load_voiceprints(&ana)
-        .unwrap()
-        .embeddings
-        .into_iter()
-        .map(|e| e.id)
-        .collect();
-    assert!(!remaining.contains(&explicit_s1.id));
-    assert!(
-        remaining.contains(&ambiguous_id),
-        "ambiguous legacy auto sample shared across coinciding track spans must be preserved: {remaining:?}"
-    );
+    }
 }
 
-#[test]
-fn remove_voice_sample_recovers_and_captures_undo_after_failure_between_writes() {
+fn kept_enrollment_outlier(outlier_id: &str, references: [&str; 3]) -> (TempDir, Library, PathBuf) {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
+    let (tmp, lib) = setup(
         vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
         vec![],
     );
-    let mk = |id: &str, sha: &str, v: &[f32]| Voiceprint {
-        id: id.into(),
-        model: MODEL.into(),
-        dim: v.len(),
-        vector_b64: schema::encode_vector(v),
-        source: VoiceprintSource {
-            sha256: Some(sha.repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
+    let mk = |id: &str, sha: &str, v: &[f32]| enrollment_print(id, sha, v, 4.0);
     lib.write(|tx| {
         tx.upsert_voiceprints(
             &ana,
             vec![
-                mk("vp-out-rw", "a1", &basis(1)),
-                mk("vp-ref-1", "a2", &basis(0)),
-                mk("vp-ref-2", "a3", &basis(0)),
-                mk("vp-ref-3", "a4", &basis(0)),
+                mk(outlier_id, "a1", &basis(1)),
+                mk(references[0], "a2", &basis(0)),
+                mk(references[1], "a3", &basis(0)),
+                mk(references[2], "a4", &basis(0)),
             ],
         )
     })
@@ -8373,12 +8132,20 @@ fn remove_voice_sample_recovers_and_captures_undo_after_failure_between_writes()
         .unwrap()
         .sample_outliers
         .into_iter()
-        .find(|s| s.sample_id == "vp-out-rw")
+        .find(|s| s.sample_id == outlier_id)
         .unwrap();
     lib.write(|tx| keep_sample_outlier(tx, &outlier.decision(), &config))
         .unwrap();
     let kept_path = lib.person_dir(&ana).join("identity-checks.json");
     assert!(kept_path.exists());
+    (tmp, lib, kept_path)
+}
+
+#[test]
+fn remove_voice_sample_recovers_and_captures_undo_after_failure_between_writes() {
+    let ana = pid(ANA);
+    let (_tmp, lib, kept_path) =
+        kept_enrollment_outlier("vp-out-rw", ["vp-ref-1", "vp-ref-2", "vp-ref-3"]);
 
     // Fail between `write_kept` and `tx.save_voiceprints`.
     super::identity_checks::AFTER_REMOVE_SAMPLE_KEPT_WRITE.with(|cell| {
@@ -8539,47 +8306,8 @@ fn unconfirm_drain_withholds_retention_when_speaker_was_edited_after_interruptio
 #[test]
 fn remove_voice_sample_survives_post_rename_dir_sync_failure_with_undo() {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![],
-    );
-    let mk = |id: &str, sha: &str, v: &[f32]| Voiceprint {
-        id: id.into(),
-        model: MODEL.into(),
-        dim: v.len(),
-        vector_b64: schema::encode_vector(v),
-        source: VoiceprintSource {
-            sha256: Some(sha.repeat(32)),
-            ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: schema::now(),
-    };
-    lib.write(|tx| {
-        tx.upsert_voiceprints(
-            &ana,
-            vec![
-                mk("vp-sync-out", "a1", &basis(1)),
-                mk("vp-sync-r1", "a2", &basis(0)),
-                mk("vp-sync-r2", "a3", &basis(0)),
-                mk("vp-sync-r3", "a4", &basis(0)),
-            ],
-        )
-    })
-    .unwrap();
-    let mut config = Config::default();
-    config.profile.speaker_embedding = MODEL.into();
-    let outlier = identity_checks(&lib, Some(&ana), &config)
-        .unwrap()
-        .sample_outliers
-        .into_iter()
-        .find(|s| s.sample_id == "vp-sync-out")
-        .unwrap();
-    lib.write(|tx| keep_sample_outlier(tx, &outlier.decision(), &config))
-        .unwrap();
-    let kept_path = lib.person_dir(&ana).join("identity-checks.json");
-    assert!(kept_path.exists());
+    let (_tmp, lib, kept_path) =
+        kept_enrollment_outlier("vp-sync-out", ["vp-sync-r1", "vp-sync-r2", "vp-sync-r3"]);
 
     // Inject a post-rename directory sync error on `voiceprints.json`.
     crate::fsutil::FAIL_DIR_SYNC_FOR.set(Some(crate::paths::VOICEPRINTS_JSON));
@@ -8719,21 +8447,7 @@ fn unconfirm_checked_resumes_exact_marker_selected_by_fence_and_revision_without
 #[test]
 fn orphan_cleanup_preserves_replacement_sample_and_kept_decision_in_new_namespace() {
     let ana = pid(ANA);
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![
-            meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
-            meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
-            meeting(MC, 4, vec![spk(1, Some(basis(0)))]),
-            meeting(MD, 5, vec![spk(1, Some(basis(0)))]),
-        ],
-    );
-    for id in [MA, MB, MC, MD] {
-        with_index(&lib, |tx, index| {
-            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
-        })
-        .unwrap();
-    }
+    let (_tmp, lib) = confirmed_outlier_library();
 
     // Interrupt unconfirm of Ana on MA (in original namespace).
     super::AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| {
@@ -8818,52 +8532,13 @@ fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_di
         Segment::new(1, "t0", Some(sid(1)), 0.0, 4.0, "Mic span 0..4"),
         Segment::new(2, "t1", Some(sid(2)), 1.0, 5.0, "Sys span 1..5"),
     ];
-    let (_tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![m],
-    );
-    let loaded = lib.load_meeting(&mid(MA)).unwrap();
-    assert_eq!(
-        weak_sample(&loaded, sid(1), &ana).unwrap().unwrap().id,
-        weak_sample(&loaded, sid(2), &ana).unwrap().unwrap().id
-    );
-    let explicit_s1 = {
-        let mut p = new_voiceprint(
-            &ana,
-            MODEL,
-            &loaded,
-            &basis(1),
-            0.0,
-            4.0,
-            VoiceprintKind::Confirmation,
-            Strength::Confirmed,
+    for with_track in [true, false] {
+        let (legacy, remaining) = unconfirm_with_colliding_sample(&m, with_track);
+        assert!(
+            remaining.contains(&legacy),
+            "legacy auto sample whose weak_sample ID collides via centroid ranges must be preserved: {remaining:?}"
         );
-        p.source.set_speaker(&loaded, sid(1));
-        p
-    };
-    let mut colliding_auto = weak_sample(&loaded, sid(2), &ana).unwrap().unwrap();
-    colliding_auto.source.speaker_id = None;
-    let colliding_id = colliding_auto.id.clone();
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![explicit_s1.clone(), colliding_auto]))
-        .unwrap();
-
-    with_index(&lib, |tx, index| {
-        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
-    })
-    .unwrap();
-
-    let remaining: Vec<String> = lib
-        .load_voiceprints(&ana)
-        .unwrap()
-        .embeddings
-        .into_iter()
-        .map(|e| e.id)
-        .collect();
-    assert!(!remaining.contains(&explicit_s1.id));
-    assert!(
-        remaining.contains(&colliding_id),
-        "legacy auto sample whose weak_sample ID collides via centroid ranges must be preserved: {remaining:?}"
-    );
+    }
 }
 
 // ---- Saved Notes ----
@@ -8972,6 +8647,37 @@ fn retrying_saved_notes_repairs_interrupted_markdown_publication() {
         assert_eq!(md(&lib, MA).contains("A synthetic note"), body.is_some());
         assert!(Index::health_for(&lib).unwrap().is_current());
     }
+}
+
+#[test]
+fn transcript_undo_ignores_unrelated_damaged_merge_exclusions() {
+    let m = meeting(MA, 1, vec![spk(1, None)]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    let edit = SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[0]),
+        text: "Revised line".into(),
+    };
+    let (_, receipt) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, &[edit], None, Some(MODEL))
+        })
+    })
+    .unwrap();
+    let path = person_merge::file(&lib, person_merge::SEPARATE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{").unwrap();
+    let mut receipt = receipt.unwrap();
+    receipt.replay(&lib, false).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().segments[0].text,
+        m.segments[0].text
+    );
+    receipt.replay(&lib, true).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().segments[0].text,
+        "Revised line"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"{");
 }
 
 #[test]
@@ -9423,8 +9129,7 @@ fn every_speaker_count_surface_agrees() {
         m
     };
     lib.write(|tx| {
-        let index = Index::open(tx.root())?;
-        let mut index = index;
+        let mut index = Index::open(tx.root())?;
         for m in [&recurring_a, &recurring_b] {
             tx.create_meeting_dir(m)?;
             tx.save_meeting(m)?;

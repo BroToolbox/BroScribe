@@ -370,16 +370,7 @@ pub struct AppConfig {
 /// Normalizes a POSIX/BCP-47 locale tag by stripping any `@modifier`,
 /// `.codeset`, trimming whitespace, and replacing `_` with `-`.
 pub fn normalize_locale_tag(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_modifier = trimmed.split('@').next().unwrap_or(trimmed);
-    let without_codeset = without_modifier
-        .split('.')
-        .next()
-        .unwrap_or(without_modifier);
-    let normalized = without_codeset.trim().replace('_', "-");
+    let normalized = raw.split(['@', '.']).next()?.trim().replace('_', "-");
     (!normalized.is_empty()).then_some(normalized)
 }
 
@@ -1012,7 +1003,6 @@ impl Retention {
             }),
             other => {
                 if let Some(days) = other.strip_prefix("days:")
-                    && !days.is_empty()
                     && days.bytes().all(|b| b.is_ascii_digit())
                     && let Ok(days) = days.parse::<u32>()
                     && (1..=Self::MAX_DAYS).contains(&days)
@@ -1238,18 +1228,17 @@ pub fn next_custom_http_provider_id<'a>(
     existing: impl IntoIterator<Item = &'a str>,
 ) -> Result<String> {
     const MAX_MS: u64 = 0xffff_ffff_ffff;
-    let taken: HashSet<&'a str> = existing.into_iter().collect();
+    let latest = existing
+        .into_iter()
+        .filter_map(custom_http_provider_ms)
+        .max();
     let now_ms = u64::try_from(crate::schema::now().timestamp_millis().max(0)).unwrap_or(u64::MAX);
     if now_ms > MAX_MS {
         return Err(Error::InvalidInput(
             "custom provider ID counter exceeded its 48-bit maximum".into(),
         ));
     }
-    let floor_ms = match taken
-        .iter()
-        .filter_map(|id| custom_http_provider_ms(id))
-        .max()
-    {
+    let floor_ms = match latest {
         Some(max_ms) => max_ms
             .checked_add(1)
             .filter(|&n| n <= MAX_MS)
@@ -1258,16 +1247,8 @@ pub fn next_custom_http_provider_id<'a>(
             })?,
         None => 0,
     };
-    let mut ms = now_ms.max(floor_ms);
-    loop {
-        let id = format!("openai-http-{ms:012x}");
-        if !taken.contains(id.as_str()) {
-            return Ok(id);
-        }
-        ms = ms.checked_add(1).filter(|&n| n <= MAX_MS).ok_or_else(|| {
-            Error::InvalidInput("custom provider ID counter exceeded its 48-bit maximum".into())
-        })?;
-    }
+    let ms = now_ms.max(floor_ms);
+    Ok(format!("openai-http-{ms:012x}"))
 }
 
 /// Optional custom provider label (`None` when blank; one line, ≤ 80 chars).
@@ -1374,7 +1355,8 @@ fn complete_extensions(normalized: &str) -> bool {
     true
 }
 
-fn normalize_preferred_language_tag(tag: &str) -> Option<String> {
+/// Normalizes a concrete preferred language, rejecting `auto`, `und` and incomplete extensions.
+pub fn normalize_preferred_language_tag(tag: &str) -> Option<String> {
     normalize_concrete_language_tag(tag).filter(|tag| complete_extensions(tag))
 }
 
@@ -1954,11 +1936,7 @@ impl Config {
     /// Loads `config.toml` from `data_dir`, returning defaults when absent.
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = Self::path(data_dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(Error::io_at(&path, e)),
-        };
+        let bytes = Self::read_optional_bytes(&path).map_err(|e| Error::io_at(&path, e))?;
         Self::parse_bytes(&path, bytes.as_deref())
     }
 
@@ -2022,11 +2000,8 @@ impl Config {
     /// Returns `None` when `models.toml` is unreadable or malformed so callers
     /// skip retired-model migration cleanly.
     fn user_model_ids(data_dir: &Path) -> Option<BTreeSet<String>> {
-        match std::fs::read(data_dir.join("models.toml")) {
-            Ok(bytes) => Self::parse_user_model_ids(Some(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
-            Err(_) => None,
-        }
+        let bytes = Self::read_optional_bytes(&data_dir.join("models.toml")).ok()?;
+        Self::parse_user_model_ids(bytes.as_deref())
     }
 
     fn apply_effective_with_user_ids(
@@ -3486,7 +3461,6 @@ mod tests {
         let future = "openai-http-030000000000";
         let next = next_custom_http_provider_id(["openai-http", future]).unwrap();
         assert_eq!(next, "openai-http-030000000001");
-        assert!(next.as_str() > future);
 
         // Persisted high-water mark stays omitted when None and keeps IDs
         // monotonic after the entry is removed from `config.providers`.
@@ -3615,11 +3589,6 @@ mod tests {
         assert_eq!(ReadingSize::Standard.smaller(), Some(ReadingSize::Small));
         assert_eq!(ReadingSize::Small.smaller(), None);
         assert_eq!(ReadingSize::Largest.larger(), None);
-        assert!(
-            ReadingSize::ALL
-                .windows(2)
-                .all(|pair| pair[0].scale() < pair[1].scale())
-        );
     }
 
     /// ACC-31: the five steps keep their saved names and draw at 87.5, 100,

@@ -396,7 +396,6 @@ impl Mixer {
                 // First packet, or ticks rebased backwards: join at the
                 // packet's own cycle, never over the stream's own audio.
                 _ => {
-                    self.cursor?;
                     let joined = self.frame_at(cycle_ns)?;
                     (
                         expected.map_or(joined, |expected| joined.max(expected)),
@@ -449,10 +448,8 @@ impl Mixer {
             }
             self.clock_cycles.push_back((cycle_ns, start));
         }
-        if prefix != 0 {
-            for _ in 0..prefix {
-                self.data.push_front(0.0);
-            }
+        for _ in 0..prefix {
+            self.data.push_front(0.0);
         }
         if self.data.len() < length {
             self.data.resize(length, 0.0);
@@ -762,20 +759,23 @@ mod tests {
         );
     }
 
+    fn delayed_packets(delay: u64) -> Vec<AppPacket> {
+        (60..300)
+            .map(|c| AppPacket {
+                cycle: c,
+                ticks: scaled_ticks((c - 60) * 512, 1, 44_100).unwrap(),
+                pushed_after: c + delay,
+            })
+            .collect()
+    }
+
     /// A first packet delivered late but still inside the holdback lands at
     /// its own cycle, not at the delivery cursor: the stream is not shifted.
     #[test]
     fn a_late_first_packet_within_the_holdback_keeps_its_cycle() {
         // Cycles 60.. are handed over three cycles (~35 ms with the drain
         // cadence) after their own, less than the 50 ms holdback.
-        let packets: Vec<_> = (60..300)
-            .map(|c| AppPacket {
-                cycle: c,
-                ticks: scaled_ticks((c - 60) * 512, 1, 44_100).unwrap(),
-                pushed_after: c + 3,
-            })
-            .collect();
-        let mix = mix(None, &packets).unwrap();
+        let mix = mix(None, &delayed_packets(3)).unwrap();
         let app = assert_contiguous(&mix);
         assert!(
             app[0].abs_diff(mix.frames[60]) <= 1,
@@ -790,14 +790,9 @@ mod tests {
     /// capture fails, so the recorder starts a fresh segment.
     #[test]
     fn a_first_packet_after_its_deadline_fails_instead_of_shifting() {
-        let packets: Vec<_> = (60..300)
-            .map(|c| AppPacket {
-                cycle: c,
-                ticks: scaled_ticks((c - 60) * 512, 1, 44_100).unwrap(),
-                pushed_after: c + 30,
-            })
-            .collect();
-        let error = mix(None, &packets).err().expect("late audio must fail");
+        let error = mix(None, &delayed_packets(30))
+            .err()
+            .expect("late audio must fail");
         assert!(error.to_string().contains("deadline"), "{error}");
     }
 
