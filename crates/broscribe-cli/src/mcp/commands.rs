@@ -12,12 +12,23 @@ use super::*;
 use crate::cli::*;
 
 mod input;
-#[cfg(test)]
-#[path = "../../tests/support/loopback.rs"]
-mod loopback;
 mod read;
 mod session;
 mod write;
+
+fn partition_text_edits(
+    entries: Vec<input::TranscriptTextEditEntry>,
+) -> (Vec<Value>, Vec<input::Fingerprint>) {
+    let mut edits = Vec::new();
+    let mut restore = Vec::new();
+    for entry in entries {
+        match entry.text {
+            Some(text) => edits.push(json!({ "fingerprint": entry.fingerprint, "text": text })),
+            None => restore.push(entry.fingerprint),
+        }
+    }
+    (edits, restore)
+}
 
 struct CancelCommand(Arc<AtomicBool>);
 
@@ -463,6 +474,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback;
 
     #[test]
     fn microphone_enrollment_plans_match_the_capture_duration() {
@@ -475,6 +487,19 @@ mod tests {
             assert_eq!(input.plan()["plan"]["source"]["seconds"], expected);
             assert_eq!(input.into_voice().seconds, expected);
         }
+    }
+
+    fn test_command(args: &[&str]) -> Command {
+        let crate::cli::Parsed::Run(cli) = crate::cli::parse(
+            ["broscribe"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect(),
+        ) else {
+            panic!("test command did not parse: {args:?}");
+        };
+        cli.command
     }
 
     #[test]
@@ -587,16 +612,7 @@ mod tests {
             ],
             &["providers", "remove", "openai-http-0123456789ab"],
         ] {
-            let crate::cli::Parsed::Run(cli) = crate::cli::parse(
-                ["broscribe"]
-                    .into_iter()
-                    .chain(args.iter().copied())
-                    .map(Into::into)
-                    .collect(),
-            ) else {
-                panic!("test command did not parse: {args:?}");
-            };
-            assert!(check_command(&cli.command).is_err(), "{args:?}");
+            assert!(check_command(&test_command(args)).is_err(), "{args:?}");
         }
     }
 
@@ -862,16 +878,7 @@ mod tests {
             &["mcp", "tools", "show"],
             &["agents", "status"],
         ] {
-            let crate::cli::Parsed::Run(cli) = crate::cli::parse(
-                ["broscribe"]
-                    .into_iter()
-                    .chain(args.iter().copied())
-                    .map(Into::into)
-                    .collect(),
-            ) else {
-                panic!("test command did not parse: {args:?}");
-            };
-            assert!(check_command(&cli.command).is_ok(), "{args:?}");
+            assert!(check_command(&test_command(args)).is_ok(), "{args:?}");
         }
     }
 }

@@ -8,83 +8,41 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use broscribe_cli::run_with_input;
+use broscribe_core::Library;
 use broscribe_core::activity::{ActivityVerb, snapshot};
 use broscribe_core::index::Index;
 use broscribe_core::maintenance::ModeLease;
 use broscribe_core::queue::{JobState, Queue, TRANSLATE_KIND, translate_job_key};
-use broscribe_core::schema::{
-    Meeting, ProcessingStatus, Segment, Source, Speaker, Track, TrackRole, TranscriptTranslation,
-    TranslatedSegment, sha256_hex,
-};
+use broscribe_core::schema::{TranscriptTranslation, TranslatedSegment, sha256_hex};
 use broscribe_core::translation::source_fingerprint;
-use broscribe_core::{Library, SpeakerId};
 use serde_json::Value;
 
 fn seed(lib_dir: &Path) -> String {
-    let lib = Library::open(lib_dir).unwrap();
-    let id = lib.new_meeting_id().unwrap();
-    let started = chrono::DateTime::parse_from_rfc3339("2026-10-05T14:00:00-03:00").unwrap();
-    let mut m = Meeting::new(id.clone(), Source::Import, started);
-    m.title = Some("Budget sync".into());
-    m.duration_s = 10.0;
-    m.tracks = vec![Track {
-        id: "mixed".into(),
-        role: TrackRole::Mixed,
-    }];
-    for n in 1..=2 {
-        m.speakers
-            .push(Speaker::new(SpeakerId::new(n).unwrap(), "mixed"));
-    }
-    for (i, (spk, start, text)) in [
-        (1, 0.0, "The budget is approved"),
-        (2, 5.0, "Then we start in March"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        m.segments.push(Segment {
-            original_text: None,
-            speech_overlap: Vec::new(),
-            id: i as u32,
-            track: "mixed".into(),
-            speaker: Some(SpeakerId::new(spk).unwrap()),
-            start,
-            end: start + 4.0,
-            text: text.into(),
-            words: Vec::new(),
-        });
-    }
-    m.processing.status = ProcessingStatus::Done;
-    m.translations.insert(
-        "pt-BR".into(),
-        TranscriptTranslation {
-            target_lang: "pt-BR".into(),
-            provider: "synthetic".into(),
-            destination: None,
-            model: Some("synthetic-model".into()),
-            translated_at: broscribe_core::schema::now(),
-            source_fingerprint: source_fingerprint(&m),
-            segments: m
-                .segments
-                .iter()
-                .map(|s| TranslatedSegment {
-                    segment_id: s.id,
-                    track: s.track.clone(),
-                    start: s.start,
-                    end: s.end,
-                    source_text_sha256: sha256_hex(s.text.as_bytes()),
-                    text: format!("pt:{}", s.text),
-                })
-                .collect(),
-        },
-    );
-    lib.write(|tx| {
-        tx.create_meeting_dir(&m)?;
-        tx.save_meeting(&m)?;
-        Index::open(tx.root())?.upsert_meeting(tx, &m)
+    super::templates_stdin::seed_budget(lib_dir, |m| {
+        m.translations.insert(
+            "pt-BR".into(),
+            TranscriptTranslation {
+                target_lang: "pt-BR".into(),
+                provider: "synthetic".into(),
+                destination: None,
+                model: Some("synthetic-model".into()),
+                translated_at: broscribe_core::schema::now(),
+                source_fingerprint: source_fingerprint(m),
+                segments: m
+                    .segments
+                    .iter()
+                    .map(|s| TranslatedSegment {
+                        segment_id: s.id,
+                        track: s.track.clone(),
+                        start: s.start,
+                        end: s.end,
+                        source_text_sha256: sha256_hex(s.text.as_bytes()),
+                        text: format!("pt:{}", s.text),
+                    })
+                    .collect(),
+            },
+        );
     })
-    .unwrap();
-    id.as_str().to_owned()
 }
 
 fn run(tmp: &Path, args: &[&str]) -> (bool, Value, String, String) {

@@ -361,18 +361,7 @@ fn counts_are_real_identical_over_cli_and_mcp_and_carry_no_private_data() {
         )
         .unwrap(),
     );
-    Config::update(&data_dir, |config| {
-        config.mcp.enabled = Some(true);
-        // Tests reach every tool; the default set is Basic.
-        config
-            .mcp
-            .tools
-            .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
-                broscribe_core::config::McpToolsPreset::All,
-            ));
-        Ok(())
-    })
-    .unwrap();
+    super::mcp::opt_in(&data_dir);
     let before = tree(&root);
 
     let v = report(&deps, Some(&lib_dir));
@@ -516,18 +505,7 @@ fn r43_bound_profile_reports_a_bad_claims_registry() {
 
     let library = deps.paths.default_library_dir();
     Library::open(&library).unwrap();
-    Config::update(&data, |config| {
-        config.mcp.enabled = Some(true);
-        // Tests reach every tool; the default set is Basic.
-        config
-            .mcp
-            .tools
-            .get_or_insert(broscribe_core::config::McpToolsConfig::Preset(
-                broscribe_core::config::McpToolsPreset::All,
-            ));
-        Ok(())
-    })
-    .unwrap();
+    super::mcp::opt_in(&data);
     let value = report(&deps, Some(&library));
     assert_eq!(value["profile_claims_error"], "invalid_input");
     let (mcp, _) = mcp_diagnostics(&deps, library, data);
@@ -583,7 +561,6 @@ fn missing_and_unreadable_inputs_are_reported_never_created() {
     // Unreadable settings: the library they name is unknown (no default
     // library is guessed), and so is the profile.
     std::fs::create_dir_all(root.join("library").join("people")).unwrap();
-    std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::write(Config::path(&data_dir), "[unterminated").unwrap();
     let v = report(&deps, None);
     assert_eq!(v["config"]["state"], "unreadable");

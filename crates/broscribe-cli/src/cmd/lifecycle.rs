@@ -21,7 +21,8 @@ use crate::{Ctx, to_value};
 /// agent is then asked to re-read that sidecar (`record.title_refresh`, no
 /// second edit), so the recording panel shows the latest title; that is best
 /// effort and reported as `agent_notified`.
-fn set_title(
+/// Request admission is checked under the lock. Only the app requests an undo receipt.
+pub(crate) fn set_title_checked(
     lib: &Library,
     data_dir: &Path,
     id: &MeetingId,
@@ -52,18 +53,6 @@ fn set_title(
     Ok(value)
 }
 
-/// MCP request admission is checked after the lock is held. Only the app
-/// requests an undo receipt.
-pub(crate) fn set_title_checked(
-    lib: &Library,
-    data_dir: &Path,
-    id: &MeetingId,
-    title: &str,
-    check: impl FnOnce() -> Result<()>,
-) -> Result<Value> {
-    set_title(lib, data_dir, id, title, false, check)
-}
-
 pub(super) fn title(
     ctx: &mut Ctx<'_>,
     meeting: &str,
@@ -83,7 +72,7 @@ pub(super) fn title(
     };
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let value = set_title(&lib, ctx.data_dir(), &id, &title, history, || {
+    let value = set_title_checked(&lib, ctx.data_dir(), &id, &title, history, || {
         ctx.check_request_cancelled()
     })?;
     ctx.emit(value, |out| writeln!(out, "{id}: renamed"))

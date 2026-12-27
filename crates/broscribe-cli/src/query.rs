@@ -581,9 +581,7 @@ pub(crate) fn checked_instructions(mut text: String) -> Result<String> {
 
 /// The core's title rule (trimmed, one non-empty line, bounded length),
 /// applied before the agent or the library is asked.
-pub(crate) fn checked_title(text: &str) -> Result<String> {
-    broscribe_core::ops::validate_title(text)
-}
+pub(crate) use broscribe_core::ops::validate_title as checked_title;
 
 #[cfg(test)]
 mod tests {

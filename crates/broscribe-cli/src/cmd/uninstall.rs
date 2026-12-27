@@ -2716,7 +2716,6 @@ fn apply(
             Err(error) => report.outcome("Inspect update state", Some(&updates), Err(error)),
             Ok(true)
                 if staging_removed
-                    && !args.keep_app
                     && !report.blocked()
                     && !report.update_state_unusable(&updates) =>
             {
@@ -2855,20 +2854,7 @@ fn apply(
                     );
                 }
                 if let Some(root) = installation {
-                    report.add(
-                        "Remove BroScribe app after exit",
-                        Some(root),
-                        "pending",
-                        Some(receipt_detail(&receipt)),
-                    );
-                    for cleanup in &update_cleanup {
-                        report.add(
-                            "Remove update state after exit",
-                            Some(&cleanup.data_dir.join("updates")),
-                            "pending",
-                            Some(receipt_detail(&receipt)),
-                        );
-                    }
+                    report_pending_installation(report, root, &update_cleanup, &receipt);
                 }
                 report_helper_reference(report, &reference, &receipt);
                 if installation.is_some() {
@@ -2880,20 +2866,7 @@ fn apply(
     } else if let Some(root) = installation {
         match platform.remove_installation(&ctx.deps.agents.cli, root, &check) {
             Ok(Some(receipt)) => {
-                report.add(
-                    "Remove BroScribe app after exit",
-                    Some(root),
-                    "pending",
-                    Some(receipt_detail(&receipt)),
-                );
-                for cleanup in &update_cleanup {
-                    report.add(
-                        "Remove update state after exit",
-                        Some(&cleanup.data_dir.join("updates")),
-                        "pending",
-                        Some(receipt_detail(&receipt)),
-                    );
-                }
+                report_pending_installation(report, root, &update_cleanup, &receipt);
                 report_helper_reference(report, &reference, &receipt);
             }
 
@@ -3031,11 +3004,7 @@ fn cleanup_helper_run(temp: &Path, receipt: &Path) -> Result<profile_cleanup::Cl
             )
         ) && regular_file(&path)
         {
-            match std::fs::remove_file(&path) {
-                Ok(()) => cleanup.changed = true,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io_at(&path, e)),
-            }
+            cleanup.changed |= remove_file(&path)?;
         } else if present(&path)? {
             cleanup.kept.push(path);
         }
@@ -3054,6 +3023,28 @@ fn receipt_detail(receipt: &Path) -> String {
         receipt.display(),
         receipt_details_path(receipt).display(),
     )
+}
+
+fn report_pending_installation(
+    report: &mut Report,
+    root: &Path,
+    updates: &[DeferredUpdateCleanup],
+    receipt: &Path,
+) {
+    report.add(
+        "Remove BroScribe app after exit",
+        Some(root),
+        "pending",
+        Some(receipt_detail(receipt)),
+    );
+    for cleanup in updates {
+        report.add(
+            "Remove update state after exit",
+            Some(&cleanup.data_dir.join("updates")),
+            "pending",
+            Some(receipt_detail(receipt)),
+        );
+    }
 }
 
 fn report_helper_reference(report: &mut Report, reference: &Path, receipt: &Path) {

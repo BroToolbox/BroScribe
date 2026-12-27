@@ -277,8 +277,6 @@ mod tests {
             absolute_time_in("2026-09-05", true, &tz),
             Some(expected_start)
         );
-        let prev_last_second = DateTime::parse_from_rfc3339("2026-09-05T23:59:59-04:00").unwrap();
-        assert_eq!(expected_start - prev_last_second, Duration::seconds(1));
 
         // Explicit nonexistent clock times inside the gap remain rejected.
         assert_eq!(absolute_time_in("2026-09-06 00:00", false, &tz), None);

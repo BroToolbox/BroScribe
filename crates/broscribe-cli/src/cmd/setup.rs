@@ -512,20 +512,7 @@ fn stale_me_error() -> Error {
 /// person matching one of the e-mails or the name, else a new one. A name
 /// [`admit_me_name`] refuses changes nothing, nor does a misplaced voice file
 /// when the caller goes on to `enroll`.
-#[cfg(test)]
-pub(super) fn upsert_me(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    name: Option<&str>,
-    emails: &[String],
-    enroll: bool,
-) -> Result<(Person, bool)> {
-    upsert_me_checked(tx, index, name, emails, None, enroll)
-}
-
-/// Creates or updates the Me person with optional baseline expectations on the
-/// existing self person, fencing conflicting Setup edits against concurrent
-/// People edits.
+/// Optional baseline expectations fence concurrent edits from People.
 pub(super) fn upsert_me_checked(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -1175,7 +1162,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             // What a saved choice still needs (re-embedding, completed
             // steps) runs even if the request is cancelled after this.
             ctx.check_request_cancelled()?;
-            // 1. Languages.
             if let Some(preferred) = &preferred_languages {
                 c.set_preferred_languages(preferred)?;
                 mark(c, "languages");
@@ -1184,13 +1170,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
                 c.default_language = lang.clone();
                 mark(c, "languages");
             }
-            // 3. Models: profile.
             if let Some(p) = &profile {
                 c.profile = p.apply(&c.profile);
                 c.setup.asr_chosen = true;
                 reconcile_models_step(c, &data_dir)?;
             }
-            // 7. Words.
             if let Some(words) = &words {
                 words_added = c.add_hotwords(words)?;
                 mark(c, "words");
@@ -1225,7 +1209,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         report.insert("words_added".into(), json!(words_added));
     }
 
-    // 3. Models: download (done above).
     if let Some(pulled) = pulled {
         // A profile saved or a model installed above still owes its step.
         let owed = profile.is_some() || pulled.iter().any(|m| m["outcome"] == "installed");
@@ -1240,7 +1223,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         report.insert("models".into(), json!(pulled));
     }
 
-    // 4. Your voice: the Me person.
     let mut self_present = false;
     let mut enrolled_me_id = None;
     let emails: Vec<String> = a
@@ -1289,7 +1271,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             json!({ "person_id": me.id, "name": me.name, "emails": me.emails, "created": created }),
         );
     }
-    // 7. People.
     if let Some(contacts) = &contacts {
         let (created, updated) = ops::with_index_checked(
             &lib,
@@ -1307,7 +1288,6 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             json!({ "contacts": contacts.len(), "created": created, "updated": updated }),
         );
     }
-    // 4. Your voice: enrollment.
     if let (Some(source), Some(range)) = (a.enroll_me.as_deref(), range) {
         let enrolled = enroll_me(
             ctx,
@@ -1718,7 +1698,10 @@ mod seed_tests {
         };
 
         let emails = ["alpha@example.test".to_owned()];
-        ops::with_index(&lib, |tx, index| upsert_me(tx, index, None, &emails, false)).unwrap();
+        ops::with_index(&lib, |tx, index| {
+            upsert_me_checked(tx, index, None, &emails, None, false)
+        })
+        .unwrap();
         assert!(shows("alpha@example.test"), "a first e-mail, same name");
 
         let contacts = [Contact {
@@ -1729,7 +1712,7 @@ mod seed_tests {
         assert!(shows("beta@example.test"), "an imported first e-mail");
 
         ops::with_index(&lib, |tx, index| {
-            upsert_me(tx, index, Some("Alpha Renamed"), &[], false)
+            upsert_me_checked(tx, index, Some("Alpha Renamed"), &[], None, false)
         })
         .unwrap();
         assert!(shows("Alpha Renamed"));
@@ -1763,7 +1746,7 @@ mod seed_tests {
                 if seeding {
                     seed_people(tx, index, &contacts).map(drop)
                 } else {
-                    upsert_me(tx, index, Some("Alpha Again"), &[], false).map(drop)
+                    upsert_me_checked(tx, index, Some("Alpha Again"), &[], None, false).map(drop)
                 }
             })
             .unwrap_err();

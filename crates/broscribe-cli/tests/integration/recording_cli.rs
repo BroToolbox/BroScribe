@@ -1,12 +1,14 @@
 //! Synthetic command-line and daemon boundary coverage.
 use broscribe_cli::{Deps, run, run_isolated};
 use broscribe_platform::fakes::{FakeAutostart, FakeMicCapture, FakePaths, FakeProcessProbe};
+use broscribe_platform::uninstall::Layout;
 use broscribe_platform::{Autostart, DecoderChain, LoginJob, LoginRegistrationGuard};
 use broscribe_platform_native::ipc::{ConnectionReader, ConnectionWriter, Listener};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A synthetic home: under `/tmp` on Unix, which keeps the agent's socket
@@ -90,14 +92,17 @@ fn fake_login_job(deps: &mut Deps, job: LoginJob) -> Arc<FakeAutostart> {
     autostart
 }
 
-fn command(deps: &Deps, args: &[&str]) -> (i32, Value) {
+fn run_json(
+    args: &[&str],
+    runner: impl FnOnce(Vec<OsString>, &mut Vec<u8>, &mut Vec<u8>) -> i32,
+) -> (i32, Value) {
     let argv = ["broscribe", "--json"]
         .into_iter()
         .chain(args.iter().copied())
         .map(OsString::from)
         .collect();
     let (mut out, mut err) = (vec![], vec![]);
-    let code = run_isolated(argv, deps, &mut out, &mut err);
+    let code = runner(argv, &mut out, &mut err);
     (
         code,
         serde_json::from_slice(&out)
@@ -105,22 +110,16 @@ fn command(deps: &Deps, args: &[&str]) -> (i32, Value) {
     )
 }
 
+fn command(deps: &Deps, args: &[&str]) -> (i32, Value) {
+    run_json(args, |argv, out, err| run_isolated(argv, deps, out, err))
+}
+
 /// Like [`command`], but honors process `BROSCRIBE_DATA_DIR` /
 /// `BROSCRIBE_LIBRARY` overrides (for subprocess tests that explicitly set them).
 fn command_with_env(deps: &Deps, args: &[&str]) -> (i32, Value) {
-    let argv = ["broscribe", "--json"]
-        .into_iter()
-        .chain(args.iter().copied())
-        .map(OsString::from)
-        .collect();
-    let (mut out, mut err) = (vec![], vec![]);
-    let code = run(argv, deps, &mut out, &mut err);
-    (
-        code,
-        serde_json::from_slice(&out)
-            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out))),
-    )
+    run_json(args, |argv, out, err| run(argv, deps, out, err))
 }
+
 #[test]
 fn recording_commands_require_a_daemon() {
     let tmp = temp_home();
@@ -296,13 +295,12 @@ fn retention_policy_accepts_symlinked_library_matching_canonical_agent_path() {
 
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let paths =
-        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+    let data = deps.paths.data_dir();
     let real_lib = tmp.path().join("real-library");
     let link_lib = tmp.path().join("linked-library");
     broscribe_core::Library::open(&real_lib).unwrap();
     std::os::unix::fs::symlink(&real_lib, &link_lib).unwrap();
-    Config::update(&paths.data_dir, |config| {
+    Config::update(&data, |config| {
         config.library = Some(link_lib.clone());
         Ok(())
     })
@@ -327,7 +325,7 @@ fn retention_policy_accepts_symlinked_library_matching_canonical_agent_path() {
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["changed"], true, "{result}");
     assert_eq!(
-        Config::load(&paths.data_dir).unwrap().retention,
+        Config::load(&data).unwrap().retention,
         Retention::DeleteImmediately {
             wait_until_named: false
         }
@@ -417,9 +415,7 @@ where
     F: FnOnce(Listener) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let (ready, listening) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -689,9 +685,7 @@ fn named_sync_keeps_credential_recovery_codes_without_local_fallback() {
     ] {
         let tmp = temp_home();
         let deps = fixture(tmp.path());
-        let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-            .unwrap()
-            .data_dir;
+        let data = deps.paths.data_dir();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(
             broscribe_core::config::Config::path(&data),
@@ -801,9 +795,7 @@ fn controls_and_detection_use_ipc_and_preserve_json_results() {
     assert_eq!(stopped["login_job_unloaded"], true, "{stopped}");
     assert_eq!(stopped["running"], false, "{stopped}");
     assert_eq!(stopped["agent"]["stopping"], true, "{stopped}");
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     assert_eq!(
         broscribe_core::config::Config::load(&data)
             .unwrap()
@@ -879,9 +871,7 @@ fn maintenance_status_and_stop_use_control_ping_without_normal_state_or_install_
     use broscribe_core::maintenance::{Mode, ModeChange};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let change = ModeChange::acquire(&data).unwrap();
     change.set(Mode::Maintenance).unwrap();
     drop(change);
@@ -967,9 +957,7 @@ fn stopping_restarted_maintenance_control_keeps_admission_through_service_unload
     }
     let tmp = temp_home();
     let mut deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let change = ModeChange::acquire(&data).unwrap();
     change.set(Mode::Maintenance).unwrap();
     drop(change);
@@ -1066,9 +1054,7 @@ fn stopping_with_no_endpoint_fences_startup_until_the_login_job_is_unloaded() {
     for had_agent in [false, true] {
         let tmp = temp_home();
         let mut deps = fixture(tmp.path());
-        let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-            .unwrap()
-            .data_dir;
+        let data = deps.paths.data_dir();
         deps.autostart = Box::new(IdleJob(data.clone()));
         let server = had_agent.then(|| {
             let pid = std::process::id().wrapping_add(1);
@@ -1468,9 +1454,7 @@ fn stopping_cannot_claim_a_profile_with_a_held_pid_file_and_no_endpoint() {
     let mut deps = fixture(home.path());
     deps.daemon_stop_wait = Some(Duration::from_millis(60));
     fake_login_job(&mut deps, LoginJob::Absent);
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let run = data.join("run");
     broscribe_platform_native::ipc::ensure_private_dir(&run).unwrap();
     let path = run.join("broscribed.pid");
@@ -1850,52 +1834,16 @@ fn stopping_leaves_a_restarted_agent_holding_an_install_admission_running() {
     }
 }
 
-#[test]
-fn stopping_another_profile_leaves_a_recording_login_agent_running() {
-    use std::sync::atomic::Ordering;
-
+fn refused_other_profile(action: &str) -> Arc<FakeAutostart> {
     let home_a = temp_home();
     let home_b = temp_home();
     let deps_a = fixture(home_a.path());
     let mut deps_b = fixture(home_b.path());
     let pid = std::process::id().wrapping_add(1);
     let login_job = fake_login_job(&mut deps_b, running_job(pid));
-    let server_a = fake_daemon(
-        &deps_a,
-        vec![
-            ("ping", ping_value(pid, false)),
-            (
-                "status",
-                serde_json::json!({"recording": {"session_id": "s-synthetic"}}),
-            ),
-        ],
-    );
-    // An answering endpoint with a different PID cannot authorize even an
-    // initial idle stop while the unrelated login job is live.
-    let server_b = fake_daemon(
-        &deps_b,
-        vec![("ping", ping_value(pid.wrapping_add(1), false))],
-    );
-    let (code, result) = command(&deps_b, &["daemon", "stop"]);
-    server_b.join().unwrap();
-    assert_stop_unverified(code, &result);
-    assert_eq!(login_job.stops.load(Ordering::SeqCst), 0);
-
-    let (code, result) = command(&deps_a, &["daemon", "status"]);
-    server_a.join().unwrap();
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(result["state"]["recording"]["session_id"], "s-synthetic");
-}
-
-#[test]
-fn uninstall_refuses_a_login_job_serving_another_profile() {
-    let home_a = temp_home();
-    let home_b = temp_home();
-    let deps_a = fixture(home_a.path());
-    let mut deps_b = fixture(home_b.path());
-    let pid = std::process::id().wrapping_add(1);
-    let login_job = fake_login_job(&mut deps_b, running_job(pid));
-    *login_job.enabled.lock().unwrap() = true;
+    if action == "uninstall" {
+        *login_job.enabled.lock().unwrap() = true;
+    }
     let server_a = fake_daemon(
         &deps_a,
         vec![
@@ -1906,19 +1854,33 @@ fn uninstall_refuses_a_login_job_serving_another_profile() {
             ),
         ],
     );
+    // An answering endpoint with a different PID cannot authorize even an
+    // initial idle stop while the unrelated login job is live.
     let server_b = fake_daemon(
         &deps_b,
         vec![("ping", ping_value(pid.wrapping_add(1), false))],
     );
-    let (code, result) = command(&deps_b, &["daemon", "uninstall"]);
+    let (code, result) = command(&deps_b, &["daemon", action]);
     server_b.join().unwrap();
     assert_stop_unverified(code, &result);
-    assert!(*login_job.enabled.lock().unwrap());
 
     let (code, result) = command(&deps_a, &["daemon", "status"]);
     server_a.join().unwrap();
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["state"]["recording"]["session_id"], ACTIVE);
+    login_job
+}
+
+#[test]
+fn stopping_another_profile_leaves_a_recording_login_agent_running() {
+    let login_job = refused_other_profile("stop");
+    assert_eq!(login_job.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn uninstall_refuses_a_login_job_serving_another_profile() {
+    let login_job = refused_other_profile("uninstall");
+    assert!(*login_job.enabled.lock().unwrap());
 }
 
 #[test]
@@ -2353,82 +2315,81 @@ fn uninstall_keeps_the_app_when_credentials_fail_and_only_skips_them_on_request(
     );
 }
 
+struct ProfileLogin(Mutex<Option<PathBuf>>);
+impl Autostart for ProfileLogin {
+    fn is_enabled(&self) -> broscribe_core::Result<bool> {
+        Ok(self.0.lock().unwrap().is_some())
+    }
+    fn set_enabled(&self, enabled: bool) -> broscribe_core::Result<()> {
+        assert!(!enabled);
+        self.0.lock().unwrap().take();
+        Ok(())
+    }
+    fn login_job(&self, profile: &Path) -> LoginJob {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(LoginJob::Absent, |path| LoginJob::Registered {
+                serves_profile: Some(path == profile),
+            })
+    }
+    fn registered_profiles(
+        &self,
+    ) -> broscribe_core::Result<Vec<broscribe_platform::RegisteredProfile>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect())
+    }
+}
+
+struct RetryCredentials {
+    profile: PathBuf,
+    fail_times: Mutex<usize>,
+}
+impl broscribe_platform::uninstall::DesktopUninstall for RetryCredentials {
+    fn layout(&self, _: &Path) -> broscribe_core::Result<Layout> {
+        Ok(Layout::default())
+    }
+    fn secret_store(&self, _: &Path) -> Arc<dyn broscribe_platform::SecretStore> {
+        Arc::new(broscribe_platform::fakes::FakeSecretStore::default())
+    }
+    fn remove_installation(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: &broscribe_platform::uninstall::ReleaseRemovalCheck<'_>,
+    ) -> broscribe_core::Result<Option<PathBuf>> {
+        unreachable!("the layout has no installation")
+    }
+    fn remove_credentials(
+        &self,
+        profiles: &[broscribe_platform::uninstall::CredentialProfile],
+        _: bool,
+    ) -> broscribe_core::Result<usize> {
+        assert!(
+            profiles.iter().any(
+                |p| p.data_dir == self.profile && p.namespace == self.profile.to_string_lossy()
+            )
+        );
+        let mut remaining = self.fail_times.lock().unwrap();
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Err(broscribe_core::Error::Unsupported(
+                "synthetic credential failure".into(),
+            ));
+        }
+        Ok(1)
+    }
+}
+
 #[test]
 fn uninstall_retry_from_default_recovers_a_secondary_profile_after_login_removal() {
-    use broscribe_platform::uninstall::{DesktopUninstall, Layout};
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    struct Login(Mutex<Option<PathBuf>>);
-    impl Autostart for Login {
-        fn is_enabled(&self) -> broscribe_core::Result<bool> {
-            Ok(self.0.lock().unwrap().is_some())
-        }
-        fn set_enabled(&self, enabled: bool) -> broscribe_core::Result<()> {
-            assert!(!enabled);
-            self.0.lock().unwrap().take();
-            Ok(())
-        }
-        fn login_job(&self, profile: &Path) -> LoginJob {
-            self.0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or(LoginJob::Absent, |path| LoginJob::Registered {
-                    serves_profile: Some(path == profile),
-                })
-        }
-        fn registered_profiles(
-            &self,
-        ) -> broscribe_core::Result<Vec<broscribe_platform::RegisteredProfile>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect())
-        }
-    }
-
-    struct Credentials {
-        profile: PathBuf,
-        pending: Mutex<bool>,
-    }
-    impl DesktopUninstall for Credentials {
-        fn layout(&self, _: &Path) -> broscribe_core::Result<Layout> {
-            Ok(Layout::default())
-        }
-        fn secret_store(&self, _: &Path) -> Arc<dyn broscribe_platform::SecretStore> {
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default())
-        }
-        fn remove_installation(
-            &self,
-            _: &Path,
-            _: &Path,
-            _: &broscribe_platform::uninstall::ReleaseRemovalCheck<'_>,
-        ) -> broscribe_core::Result<Option<PathBuf>> {
-            unreachable!("the layout has no installation")
-        }
-        fn remove_credentials(
-            &self,
-            profiles: &[broscribe_platform::uninstall::CredentialProfile],
-            _: bool,
-        ) -> broscribe_core::Result<usize> {
-            assert!(profiles.iter().any(
-                |p| p.data_dir == self.profile && p.namespace == self.profile.to_string_lossy()
-            ));
-            let mut pending = self.pending.lock().unwrap();
-            if std::mem::replace(&mut *pending, false) {
-                return Err(broscribe_core::Error::Unsupported(
-                    "synthetic credential failure".into(),
-                ));
-            }
-            Ok(1)
-        }
-    }
-
     for scenario in [
         "intact",
         "replaced",
@@ -2447,10 +2408,10 @@ fn uninstall_retry_from_default_recovers_a_secondary_profile_after_login_removal
         if scenario == "created-default" {
             std::fs::remove_dir_all(&fixture.data).unwrap();
         }
-        fixture.deps.autostart = Box::new(Login(Mutex::new(Some(secondary.clone()))));
-        fixture.deps.agents.uninstall = Arc::new(Credentials {
+        fixture.deps.autostart = Box::new(ProfileLogin(Mutex::new(Some(secondary.clone()))));
+        fixture.deps.agents.uninstall = Arc::new(RetryCredentials {
             profile: secondary.clone(),
-            pending: Mutex::new(true),
+            fail_times: Mutex::new(1),
         });
 
         let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
@@ -2505,15 +2466,14 @@ fn uninstall_retry_from_default_recovers_a_secondary_profile_after_login_removal
         let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
         assert_eq!(code, 0, "{scenario}: {result}");
         assert!(!marker.exists());
+        assert!(secondary.join("cache/keep").is_file());
         if matches!(
             scenario,
             "replaced" | "missing marker" | "replaced marker" | "legacy"
         ) {
             assert!(result.to_string().contains("Clean up profile files"));
             assert_eq!(std::fs::read(&config).ok(), configured);
-            assert!(secondary.join("cache/keep").is_file());
         } else {
-            assert!(secondary.join("cache/keep").is_file());
             assert!(!config.exists());
             assert!(result.to_string().contains("not created by BroScribe"));
         }
@@ -2526,81 +2486,6 @@ fn uninstall_retry_from_default_recovers_a_secondary_profile_after_login_removal
 #[cfg(unix)]
 #[test]
 fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
-    use broscribe_platform::uninstall::{DesktopUninstall, Layout};
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    struct Login(Mutex<Option<PathBuf>>);
-    impl Autostart for Login {
-        fn is_enabled(&self) -> broscribe_core::Result<bool> {
-            Ok(self.0.lock().unwrap().is_some())
-        }
-        fn set_enabled(&self, enabled: bool) -> broscribe_core::Result<()> {
-            assert!(!enabled);
-            self.0.lock().unwrap().take();
-            Ok(())
-        }
-        fn login_job(&self, profile: &Path) -> LoginJob {
-            self.0
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or(LoginJob::Absent, |path| LoginJob::Registered {
-                    serves_profile: Some(path == profile),
-                })
-        }
-        fn registered_profiles(
-            &self,
-        ) -> broscribe_core::Result<Vec<broscribe_platform::RegisteredProfile>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect())
-        }
-    }
-
-    struct Credentials {
-        profile: PathBuf,
-        fail_times: Mutex<usize>,
-    }
-    impl DesktopUninstall for Credentials {
-        fn layout(&self, _: &Path) -> broscribe_core::Result<Layout> {
-            Ok(Layout::default())
-        }
-        fn secret_store(&self, _: &Path) -> Arc<dyn broscribe_platform::SecretStore> {
-            Arc::new(broscribe_platform::fakes::FakeSecretStore::default())
-        }
-        fn remove_installation(
-            &self,
-            _: &Path,
-            _: &Path,
-            _: &broscribe_platform::uninstall::ReleaseRemovalCheck<'_>,
-        ) -> broscribe_core::Result<Option<PathBuf>> {
-            unreachable!("the layout has no installation")
-        }
-        fn remove_credentials(
-            &self,
-            profiles: &[broscribe_platform::uninstall::CredentialProfile],
-            _: bool,
-        ) -> broscribe_core::Result<usize> {
-            assert!(profiles.iter().any(
-                |p| p.data_dir == self.profile && p.namespace == self.profile.to_string_lossy()
-            ));
-            let mut remaining = self.fail_times.lock().unwrap();
-            if *remaining > 0 {
-                *remaining -= 1;
-                return Err(broscribe_core::Error::Unsupported(
-                    "synthetic credential failure".into(),
-                ));
-            }
-            Ok(1)
-        }
-    }
-
     let shift_pending = |marker: &Path| {
         let mut state: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
         let default_vol = state["created_default"]["volume"].as_u64().unwrap();
@@ -2620,8 +2505,8 @@ fn uninstall_retry_matches_shifted_unix_volume_and_rejects_replaced_dirs() {
         claim_profile(&secondary);
         // Remove default so uninstall creates it solely for uninstall-pending.json.
         std::fs::remove_dir_all(&fixture.data).unwrap();
-        fixture.deps.autostart = Box::new(Login(Mutex::new(Some(secondary.clone()))));
-        fixture.deps.agents.uninstall = Arc::new(Credentials {
+        fixture.deps.autostart = Box::new(ProfileLogin(Mutex::new(Some(secondary.clone()))));
+        fixture.deps.agents.uninstall = Arc::new(RetryCredentials {
             profile: secondary.clone(),
             fail_times: Mutex::new(fail_times),
         });
@@ -4277,9 +4162,7 @@ fn stopping_does_not_report_a_live_legacy_job_on_an_unknown_endpoint_as_stopped(
 
     // Check that the old process still listens on its separate endpoint.
     check_legacy.send(()).unwrap();
-    let data = broscribe_platform::paths::resolve_paths_from(legacy_deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = legacy_deps.paths.data_dir();
     let mut client = broscribe_platform_native::ipc::Client::connect_daemon(
         &broscribe_platform_native::ipc::Endpoint::new(&data),
         AGENT_WAIT,
@@ -4529,9 +4412,7 @@ fn trailing_json_is_not_consumed_as_a_recording_tag() {
 fn integration_setup_preserves_other_provider_settings() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         broscribe_core::config::Config::path(&data),
@@ -4571,9 +4452,7 @@ fn google_client_secret_removal_and_revoking_sign_out_have_json_shapes() {
     use broscribe_integrations::{IntegrationId, account_dir, client_secret_key};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         broscribe_core::config::Config::path(&data),
@@ -4688,9 +4567,7 @@ fn google_client_secret_removal_and_revoking_sign_out_have_json_shapes() {
 fn a_refused_agent_reload_keeps_the_saved_setup() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let server = fake_agent(
         &deps,
         vec![(
@@ -4728,9 +4605,7 @@ fn registered_client_changes_retire_only_an_effective_change() {
     use broscribe_integrations::{AccountStatus, IntegrationId, MicrosoftAccount, account_dir};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let id = IntegrationId::MicrosoftGraph;
     let handle = "11111111111111111111111111111111";
     let secret_key = format!(
@@ -4887,9 +4762,7 @@ fn forgetting_a_person_removes_directory_photos() {
 fn detect_status_reports_broken_settings_and_lists_apps_when_detection_is_off() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         broscribe_detect::DetectRules::user_path(&data),
@@ -4954,10 +4827,18 @@ fn fake_agent(
     deps: &Deps,
     script: Vec<(broscribe_ipc::Call, AgentReply)>,
 ) -> std::thread::JoinHandle<()> {
+    scripted_agent(deps, script, |expected, call| assert_eq!(*call, expected))
+}
+
+fn scripted_agent<T: Send + 'static>(
+    deps: &Deps,
+    script: Vec<(T, AgentReply)>,
+    check: impl Fn(T, &broscribe_ipc::Call) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     spawn_agent(deps, move |mut listener| async move {
         for (expected, reply) in script {
             let (_reader, mut writer, request) = next_request(&mut listener).await;
-            assert_eq!(request.call, expected);
+            check(expected, &request.call);
             let response = broscribe_ipc::Response {
                 id: request.id,
                 outcome: reply,
@@ -5073,9 +4954,7 @@ fn calendar_policy_override_reports_an_older_agents_rejection() {
 fn system_calendar_needs_no_oauth_client_and_never_runs_without_the_agent() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
 
     let (code, setup) = command(&deps, &["integrations", "setup", "system-calendar"]);
     assert_eq!(code, 0, "{setup}");
@@ -5190,9 +5069,7 @@ fn native_calendar_actions_do_not_depend_on_advanced_oauth_configuration() {
     };
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let calendar = std::sync::Arc::new(FakeSystemCalendar::default());
     *calendar.authorization.lock().unwrap() = CalendarAuthorization::Granted;
     *calendar.calendars.lock().unwrap() = vec![SystemCalendarInfo {
@@ -5481,20 +5358,7 @@ type AgentScript = Vec<(Box<dyn Fn(&broscribe_ipc::Call) + Send>, AgentReply)>;
 /// An agent answering `script` in order: each entry checks the call it gets
 /// (request IDs are random) and gives the reply.
 fn checking_agent(deps: &Deps, script: AgentScript) -> std::thread::JoinHandle<()> {
-    spawn_agent(deps, move |mut listener| async move {
-        for (check, reply) in script {
-            let (_reader, mut writer, request) = next_request(&mut listener).await;
-            check(&request.call);
-            let response = broscribe_ipc::Response {
-                id: request.id,
-                outcome: reply,
-            };
-            writer
-                .write_line(response.to_line().unwrap())
-                .await
-                .unwrap();
-        }
-    })
+    scripted_agent(deps, script, |check, call| check(call))
 }
 
 #[test]
@@ -6319,9 +6183,7 @@ fn parity_app_permissions_are_queried_from_the_running_app() {
     use broscribe_platform_native::NativePlatform;
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = deps.paths.data_dir();
     let (send, mut requests) = handoff_channel();
     let channel = NativePlatform::instance_channel(&data);
     let _listen = channel.listen(send).unwrap();
@@ -6361,9 +6223,7 @@ fn parity_queue_reports_live_progress_from_its_library() {
     use serde_json::json;
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let root = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .default_library_dir;
+    let root = deps.paths.default_library_dir();
     let lib = Library::open(&root).unwrap();
     let mid = MeetingId::parse("m-000001").unwrap();
     let job = lib
@@ -6769,19 +6629,9 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     let now = broscribe_core::schema::now();
 
     let run_with_stdin = |args: &[&str], input: &str| {
-        let argv = ["broscribe", "--json"]
-            .into_iter()
-            .chain(args.iter().copied())
-            .map(OsString::from)
-            .collect();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code =
-            broscribe_cli::run_with_input(argv, &deps, Some(input.to_owned()), &mut out, &mut err);
-        (
-            code,
-            serde_json::from_slice::<Value>(&out)
-                .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out))),
-        )
+        run_json(args, |argv, out, err| {
+            broscribe_cli::run_with_input(argv, &deps, Some(input.to_owned()), out, err)
+        })
     };
 
     let expect_one_kick = || {
@@ -6973,20 +6823,24 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
     //     agent, and when no agent is running does not emit a misleading speaker-recheck note.
     let m_live = MeetingId::parse("m-0000d2").unwrap();
     let p_live = Person::new(lib.new_person_id(), "Live Named Synthetic");
-    let mut live_meeting = Meeting::new(m_live.clone(), Source::Import, now);
-    live_meeting.processing.status = ProcessingStatus::Done;
     let sid = SpeakerId::new(1).unwrap();
-    let mut sp = Speaker::new(sid, "t0");
-    sp.assignment = Assignment::Confirmed;
-    sp.person_id = Some(p_live.id.clone());
-    sp.live_promotion = Some(LivePromotion {
-        person_id: p_live.id.clone(),
-        decision_ids: vec![1],
-        line_count: 1,
-        required_lines: 1,
-        at: now,
-    });
-    live_meeting.speakers.push(sp);
+    let promoted_meeting = |id: &MeetingId, decision| {
+        let mut meeting = Meeting::new(id.clone(), Source::Import, now);
+        meeting.processing.status = ProcessingStatus::Done;
+        let mut sp = Speaker::new(sid, "t0");
+        sp.assignment = Assignment::Confirmed;
+        sp.person_id = Some(p_live.id.clone());
+        sp.live_promotion = Some(LivePromotion {
+            person_id: p_live.id.clone(),
+            decision_ids: vec![decision],
+            line_count: 1,
+            required_lines: 1,
+            at: now,
+        });
+        meeting.speakers.push(sp);
+        meeting
+    };
+    let live_meeting = promoted_meeting(&m_live, 1);
     ops::with_index(&lib, |tx, index| {
         tx.save_person(&p_live)?;
         index.upsert_person(tx, &p_live)?;
@@ -7005,19 +6859,7 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
 
     // Vectors-only undo without a running agent must not claim a speaker recheck is queued.
     let m_live_no_agent = MeetingId::parse("m-0000d6").unwrap();
-    let mut live_no_agent = Meeting::new(m_live_no_agent.clone(), Source::Import, now);
-    live_no_agent.processing.status = ProcessingStatus::Done;
-    let mut sp_na = Speaker::new(sid, "t0");
-    sp_na.assignment = Assignment::Confirmed;
-    sp_na.person_id = Some(p_live.id.clone());
-    sp_na.live_promotion = Some(LivePromotion {
-        person_id: p_live.id.clone(),
-        decision_ids: vec![2],
-        line_count: 1,
-        required_lines: 1,
-        at: now,
-    });
-    live_no_agent.speakers.push(sp_na);
+    let live_no_agent = promoted_meeting(&m_live_no_agent, 2);
     ops::with_index(&lib, |tx, index| {
         tx.create_meeting_dir(&live_no_agent)?;
         tx.save_meeting(&live_no_agent)?;
@@ -7050,19 +6892,7 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
 
     // 2b. `speakers undo-live-name` with a retracted LiveConfirmation sample kicks the agent.
     let m_live_vp = MeetingId::parse("m-0000d7").unwrap();
-    let mut live_vp = Meeting::new(m_live_vp.clone(), Source::Import, now);
-    live_vp.processing.status = ProcessingStatus::Done;
-    let mut sp_vp = Speaker::new(sid, "t0");
-    sp_vp.assignment = Assignment::Confirmed;
-    sp_vp.person_id = Some(p_live.id.clone());
-    sp_vp.live_promotion = Some(LivePromotion {
-        person_id: p_live.id.clone(),
-        decision_ids: vec![3],
-        line_count: 1,
-        required_lines: 1,
-        at: now,
-    });
-    live_vp.speakers.push(sp_vp);
+    let live_vp = promoted_meeting(&m_live_vp, 3);
     ops::with_index(&lib, |tx, index| {
         tx.create_meeting_dir(&live_vp)?;
         tx.save_meeting(&live_vp)?;
@@ -7115,22 +6945,25 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
         index.upsert_person(tx, &p_empty_src)
     })
     .unwrap();
-    let (code, preview_empty) = command(
-        &deps,
-        &[
-            "people",
-            "merge-preview",
-            p_empty_keep.id.as_str(),
-            p_empty_src.id.as_str(),
-        ],
-    );
-    assert_eq!(code, 0, "{preview_empty}");
-    let empty_merge_spec = json!({
-        "keep": p_empty_keep.id,
-        "source": p_empty_src.id,
-        "revision": preview_empty["revision"],
-    })
-    .to_string();
+    let preview_merge = |keep: &Person, source: &Person| {
+        let (code, preview) = command(
+            &deps,
+            &[
+                "people",
+                "merge-preview",
+                keep.id.as_str(),
+                source.id.as_str(),
+            ],
+        );
+        assert_eq!(code, 0, "{preview}");
+        json!({
+            "keep": keep.id,
+            "source": source.id,
+            "revision": preview["revision"],
+        })
+        .to_string()
+    };
+    let empty_merge_spec = preview_merge(&p_empty_keep, &p_empty_src);
     let empty_merge_kicks = run_counting_kicks(&|| {
         let (code, res) = run_with_stdin(&["people", "merge", "--spec-stdin"], &empty_merge_spec);
         assert_eq!(code, 0, "{res}");
@@ -7168,22 +7001,7 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
         index.upsert_person(tx, &p_done_src)
     })
     .unwrap();
-    let (code, preview_done) = command(
-        &deps,
-        &[
-            "people",
-            "merge-preview",
-            p_done_keep.id.as_str(),
-            p_done_src.id.as_str(),
-        ],
-    );
-    assert_eq!(code, 0, "{preview_done}");
-    let done_merge_spec = json!({
-        "keep": p_done_keep.id,
-        "source": p_done_src.id,
-        "revision": preview_done["revision"],
-    })
-    .to_string();
+    let done_merge_spec = preview_merge(&p_done_keep, &p_done_src);
     let agent = expect_one_kick();
     let (code, res) = run_with_stdin(&["people", "merge", "--spec-stdin"], &done_merge_spec);
     assert_eq!(code, 0, "{res}");
@@ -7231,22 +7049,7 @@ fn identity_mutations_and_meeting_cleanup_retry_kick_running_agent_after_commit(
         index.upsert_person(tx, &p_src)
     })
     .unwrap();
-    let (code, preview) = command(
-        &deps,
-        &[
-            "people",
-            "merge-preview",
-            p_keep.id.as_str(),
-            p_src.id.as_str(),
-        ],
-    );
-    assert_eq!(code, 0, "{preview}");
-    let merge_spec = json!({
-        "keep": p_keep.id,
-        "source": p_src.id,
-        "revision": preview["revision"],
-    })
-    .to_string();
+    let merge_spec = preview_merge(&p_keep, &p_src);
     let agent = expect_one_kick();
     let (code, res) = run_with_stdin(&["people", "merge", "--spec-stdin"], &merge_spec);
     assert_eq!(code, 0, "{res}");

@@ -62,9 +62,8 @@ pub(super) fn apply(
     let lib = ctx.library_existing(&config)?;
     // Each deletion decides under the lock with the policy configured then:
     // the user may switch it during a long pass.
-    // Every meeting is decided on its own: one that cannot be is reported
-    // beside the others' outcomes (`unverified`, and the command fails),
-    // never in place of them (R19A-8).
+    // A target that cannot be decided is reported as pending alongside
+    // the other targets' outcomes (R19A-8).
     let opts = RetentionOptions {
         dry_run,
         meetings: (!ids.is_empty()).then_some(ids),
@@ -2045,12 +2044,7 @@ pub(super) mod tests {
         let root = tmp.path();
         let (edited, edited_audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
         let (other, other_audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
-        let participant = person_with_reading(root, None);
-        std::fs::write(
-            participant.join(broscribe_core::paths::VOICEPRINTS_JSON),
-            ENROLLMENT_VOICEPRINTS,
-        )
-        .unwrap();
+        let participant = person_with_reading(root, Some(ENROLLMENT_VOICEPRINTS));
         let reading = participant.join("enrollment/reading.wav");
         assert_eq!(
             run(root, &["retention", "policy", "processed", "--yes"]).0,
@@ -2206,13 +2200,7 @@ pub(super) mod tests {
     #[test]
     fn apply_with_an_expected_policy_refuses_a_different_current_rule() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_, file) = meeting_named(
-            tmp.path(),
-            Handling::Copy,
-            ProcessingStatus::Done,
-            None,
-            None,
-        );
+        let (_, file) = meeting(tmp.path(), Handling::Copy, ProcessingStatus::Done);
         let (code, result) = run(tmp.path(), &["retention", "policy", "processed", "--yes"]);
         assert_eq!(code, 0, "{result}");
         // The policy write can schedule retention but does not remove this file.
@@ -2465,17 +2453,19 @@ pub(super) mod tests {
         }
     }
 
+    fn dry_policy(root: &Path, policy: &str) -> Value {
+        let (code, value) = run(
+            root,
+            &["retention", "apply", "--dry-run", "--policy", policy],
+        );
+        assert_eq!(code, 0, "{policy}: {value}");
+        value
+    }
+
     #[test]
     fn apply_dry_run_with_policy_counts_the_kept_voice_reading() {
         let tmp = tempfile::tempdir().unwrap();
-        let dry = |policy: &str| {
-            let (code, value) = run(
-                tmp.path(),
-                &["retention", "apply", "--dry-run", "--policy", policy],
-            );
-            assert_eq!(code, 0, "{value}");
-            value
-        };
+        let dry = |policy: &str| dry_policy(tmp.path(), policy);
 
         // Without voiceprints `processed` keeps the reading.
         let dir = person_with_reading(tmp.path(), None);
@@ -2597,14 +2587,7 @@ pub(super) mod tests {
     fn apply_dry_run_with_policy_counts_an_unreadable_profile_holding_a_reading() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = person_with_reading(tmp.path(), Some(ENROLLMENT_VOICEPRINTS));
-        let dry = |policy: &str| {
-            let (code, value) = run(
-                tmp.path(),
-                &["retention", "apply", "--dry-run", "--policy", policy],
-            );
-            assert_eq!(code, 0, "{value}");
-            value
-        };
+        let dry = |policy: &str| dry_policy(tmp.path(), policy);
         let readable = dry("processed");
         assert_eq!(readable["enrollment_files_removed"], 1);
         assert_eq!(readable["unreadable_people"], 0);

@@ -260,53 +260,61 @@ mod tests {
         check_new_job(false, Duration::from_millis(10));
     }
 
+    struct Pipe<F> {
+        bytes: Vec<u8>,
+        first_flush: Option<F>,
+    }
+
+    impl<F: FnOnce()> Pipe<F> {
+        fn new(first_flush: F) -> Self {
+            Self {
+                bytes: Vec::new(),
+                first_flush: Some(first_flush),
+            }
+        }
+
+        fn rows(self) -> Vec<serde_json::Value> {
+            String::from_utf8(self.bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    impl<F: FnOnce()> Write for Pipe<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let first_flush = self.first_flush.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            first_flush();
+            Ok(())
+        }
+    }
+
     fn check_new_job(notify: bool, max_silence: Duration) {
-        struct Pipe<'a> {
-            lib: &'a Library,
-            watcher: Option<&'a FakeLibraryWatcher>,
-            bytes: Vec<u8>,
-            flushed: bool,
-        }
-
-        impl Write for Pipe<'_> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.bytes.write(bytes)
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                if self.flushed {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                self.flushed = true;
-                let queue = Queue::open(self.lib.root()).unwrap();
-                let job = self
-                    .lib
-                    .write(|tx| {
-                        queue.enqueue(
-                            tx,
-                            IMPORT_KIND,
-                            "synthetic",
-                            json!({"path": "synthetic.wav"}),
-                        )
-                    })
-                    .unwrap();
-                let record = queue.job_dir(&job).join(broscribe_core::queue::JOB_JSON);
-                if let Some(watcher) = self.watcher {
-                    assert_eq!(watcher.trigger(self.lib.root(), vec![record]), 1);
-                }
-                Ok(())
-            }
-        }
-
         let temp = tempfile::tempdir().unwrap();
         let lib = Library::open(temp.path()).unwrap();
         let watcher = FakeLibraryWatcher::default();
-        let mut pipe = Pipe {
-            lib: &lib,
-            watcher: notify.then_some(&watcher),
-            bytes: Vec::new(),
-            flushed: false,
-        };
+        let mut pipe = Pipe::new(|| {
+            let queue = Queue::open(lib.root()).unwrap();
+            let job = lib
+                .write(|tx| {
+                    queue.enqueue(
+                        tx,
+                        IMPORT_KIND,
+                        "synthetic",
+                        json!({"path": "synthetic.wav"}),
+                    )
+                })
+                .unwrap();
+            if notify {
+                let record = queue.job_dir(&job).join(JOB_JSON);
+                assert_eq!(watcher.trigger(lib.root(), vec![record]), 1);
+            }
+        });
         let probe = FakeProcessProbe::new(1);
         let started = std::time::Instant::now();
         watch_items(
@@ -325,11 +333,7 @@ mod tests {
                 "the native wakeup must precede reconciliation"
             );
         }
-        let lines: Vec<serde_json::Value> = String::from_utf8(pipe.bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let lines = pipe.rows();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], json!({"items": []}));
         assert_eq!(lines[1]["items"][0]["state"], "queued");
@@ -339,27 +343,6 @@ mod tests {
 
     #[test]
     fn watch_rechecks_a_dead_worker_without_a_filesystem_event() {
-        struct Pipe<'a> {
-            probe: &'a FakeProcessProbe,
-            bytes: Vec<u8>,
-            flushed: bool,
-        }
-
-        impl Write for Pipe<'_> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.bytes.write(bytes)
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                if self.flushed {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                self.flushed = true;
-                self.probe.set_alive(self.probe.current_pid(), false);
-                Ok(())
-            }
-        }
-
         let temp = tempfile::tempdir().unwrap();
         let lib = Library::open(temp.path()).unwrap();
         let watcher = FakeLibraryWatcher::default();
@@ -378,11 +361,7 @@ mod tests {
         let before = serde_json::to_vec(&job).unwrap();
         std::fs::write(&path, &before).unwrap();
 
-        let mut pipe = Pipe {
-            probe: &probe,
-            bytes: Vec::new(),
-            flushed: false,
-        };
+        let mut pipe = Pipe::new(|| probe.set_alive(probe.current_pid(), false));
         std::thread::scope(|scope| {
             let (done, finished) = mpsc::channel();
             let (lib, watcher, wake_path) = (&lib, &watcher, path.clone());
@@ -407,11 +386,7 @@ mod tests {
             assert!(watchdog.join().unwrap(), "watch missed the lease expiry");
             result.unwrap();
         });
-        let rows: Vec<serde_json::Value> = String::from_utf8(pipe.bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = pipe.rows();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["items"][0]["state"], "running");
         assert_eq!(rows[1]["items"][0]["state"], "queued");
@@ -532,56 +507,16 @@ mod tests {
                     ..Default::default()
                 }),
             }],
-            next_lease_check: None,
-            cleanup_details: Default::default(),
-            generation_failures: Default::default(),
-            job_details: Default::default(),
-            suppressed_failures: Default::default(),
-            suppressed_import_paths: Default::default(),
-            queue_unreadable: false,
-            unreadable_job_ids: Default::default(),
-            session_meetings: Default::default(),
+            ..Default::default()
         };
-
-        struct Driver<'a> {
-            lib: &'a Library,
-            watcher: &'a FakeLibraryWatcher,
-            bytes: Vec<u8>,
-            flushes: usize,
-        }
-        impl Write for Driver<'_> {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.bytes.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.flushes += 1;
-                if self.flushes == 1 {
-                    // Trigger two sequential refreshes:
-                    // - call 2 changes ONLY #[serde(skip)] copy_meta (must be deduped)
-                    // - call 3 changes state to Running (must emit line 2)
-                    assert_eq!(
-                        self.watcher
-                            .trigger(self.lib.root(), vec![self.lib.root().join(".queue")]),
-                        1
-                    );
-                    Ok(())
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "reader closed",
-                    ))
-                }
-            }
-        }
 
         let reads = Cell::new(0usize);
-        let mut out = Driver {
-            lib: &lib,
-            watcher: &watcher,
-            bytes: Vec::new(),
-            flushes: 0,
-        };
+        let mut out = Pipe::new(|| {
+            assert_eq!(
+                watcher.trigger(lib.root(), vec![lib.root().join(".queue")]),
+                1
+            );
+        });
         watch_items(
             &lib,
             &watcher,
@@ -609,11 +544,7 @@ mod tests {
         )
         .unwrap();
 
-        let lines: Vec<serde_json::Value> = String::from_utf8(out.bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let lines = out.rows();
         assert_eq!(reads.get(), 3, "all three snapshots must be evaluated");
         assert_eq!(
             lines.len(),
@@ -643,61 +574,44 @@ mod tests {
             .expect("builtin registry has a model with display_name");
         let display_name = entry.display_name.as_deref().unwrap().trim();
 
+        let failed = ActivityItem {
+            id: "j-model".into(),
+            kind: ActivityKind::Transcription,
+            label: "Transcription failed".into(),
+            meeting: None,
+            target: None,
+            state: ActivityState::Failed,
+            confirmation: None,
+            progress: ActivityProgress {
+                fraction: None,
+                words: "A speech model it needs isn't installed.".into(),
+            },
+            started_at: now(),
+            failure_attempt: Some("queue:1".into()),
+            needs_model: true,
+            holds_only_copy: false,
+            actions: Vec::new(),
+            expires_at: None,
+            related_meetings: Vec::new(),
+            import_path: None,
+            session_id: None,
+            missing_model_id: Some(entry.id.clone()),
+            copy_meta: None,
+        };
+        let retry = ActivityItem {
+            id: "j-model-prefixed".into(),
+            label: "Saving".into(),
+            state: ActivityState::Queued,
+            progress: ActivityProgress {
+                fraction: None,
+                words: "Retrying (attempt 2) · A speech model it needs isn't installed.".into(),
+            },
+            started_at: now(),
+            failure_attempt: None,
+            ..failed.clone()
+        };
         let mut snap = ActivitySnapshot {
-            items: vec![
-                ActivityItem {
-                    id: "j-model".into(),
-                    kind: ActivityKind::Transcription,
-                    label: "Transcription failed".into(),
-                    meeting: None,
-                    target: None,
-                    state: ActivityState::Failed,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "A speech model it needs isn't installed.".into(),
-                    },
-                    started_at: now(),
-                    failure_attempt: Some("queue:1".into()),
-                    needs_model: true,
-                    holds_only_copy: false,
-                    actions: Vec::new(),
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
-                    session_id: None,
-                    missing_model_id: Some(entry.id.clone()),
-                    copy_meta: None,
-                },
-                ActivityItem {
-                    id: "j-model-prefixed".into(),
-                    kind: ActivityKind::Transcription,
-                    label: "Saving".into(),
-                    meeting: None,
-                    target: None,
-                    state: ActivityState::Queued,
-                    confirmation: None,
-                    progress: ActivityProgress {
-                        fraction: None,
-                        words: "Retrying (attempt 2) · A speech model it needs isn't installed."
-                            .into(),
-                    },
-                    started_at: now(),
-                    failure_attempt: None,
-                    needs_model: true,
-                    holds_only_copy: false,
-                    actions: Vec::new(),
-                    expires_at: None,
-                    related_meetings: Vec::new(),
-                    import_path: None,
-                    session_id: None,
-                    missing_model_id: Some(entry.id.clone()),
-                    copy_meta: None,
-                },
-            ],
-            next_lease_check: None,
-            cleanup_details: Default::default(),
-            generation_failures: Default::default(),
+            items: vec![failed, retry],
             job_details: [(
                 "j-model".into(),
                 JobFailureDetails {
@@ -708,11 +622,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            suppressed_failures: Default::default(),
-            suppressed_import_paths: Default::default(),
-            queue_unreadable: false,
-            unreadable_job_ids: Default::default(),
-            session_meetings: Default::default(),
+            ..Default::default()
         };
         let temp_data = tempfile::tempdir().unwrap();
         enrich_missing_model_names(&mut snap, temp_data.path());

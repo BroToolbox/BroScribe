@@ -1804,12 +1804,8 @@ mod tests {
         ));
     }
 
-    /// The agent's reader diagnostics reach the report as closed reasons
-    /// and counts only; the recording's title, app, library and session
-    /// stay out.
-    #[test]
-    fn reader_health_leaves_only_as_counts() {
-        let mut state: DaemonState = serde_json::from_value(serde_json::json!({
+    fn recording_with_reader(reader: serde_json::Value) -> DaemonState {
+        serde_json::from_value(serde_json::json!({
             "pid": 7, "version": VERSION, "protocol": PROTOCOL_VERSION,
             "library": "/synthetic/private-library",
             "recording": {
@@ -1820,12 +1816,33 @@ mod tests {
                 "app": "Synthetic Private App",
                 "title": "Synthetic private title",
                 "health": { "tracks": [] },
-                "reader": { "state": "degraded", "reason": "unusable_call_state" },
+                "reader": reader,
             },
             "jobs": { "running": null, "waiting": 0, "deferred": 0 },
             "preview": { "state": "off" },
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn assert_no_private_context(text: &str) {
+        for private in [
+            "private-library",
+            "private-session",
+            "Private App",
+            "private title",
+        ] {
+            assert!(!text.contains(private), "{private} leaked: {text}");
+        }
+    }
+
+    /// The agent's reader diagnostics reach the report as closed reasons
+    /// and counts only; the recording's title, app, library and session
+    /// stay out.
+    #[test]
+    fn reader_health_leaves_only_as_counts() {
+        let mut state = recording_with_reader(serde_json::json!({
+            "state": "degraded", "reason": "unusable_call_state"
+        }));
         state.recording.as_mut().unwrap().reader_health = Some(ReaderHealth {
             incomplete: Some(IncompleteReason::NodeCap),
             consecutive_failures: 3,
@@ -1859,36 +1876,15 @@ mod tests {
                 "visual_fallback_active": false,
             })
         );
-        for private in [
-            "private-library",
-            "private-session",
-            "Private App",
-            "private title",
-        ] {
-            assert!(!text.contains(private), "{private} leaked: {text}");
-        }
+        assert_no_private_context(&text);
         assert!(!text.contains("41.5"), "the retry time leaked: {text}");
     }
 
     #[test]
     fn a_refused_reader_is_degraded_and_visible_without_private_context() {
-        let state: DaemonState = serde_json::from_value(serde_json::json!({
-            "pid": 7, "version": VERSION, "protocol": PROTOCOL_VERSION,
-            "library": "/synthetic/private-library",
-            "recording": {
-                "session_id": "synthetic-private-session",
-                "status": "recording",
-                "started_at": "2026-01-01T09:00:00+00:00",
-                "elapsed_s": 12.0,
-                "app": "Synthetic Private App",
-                "title": "Synthetic private title",
-                "health": { "tracks": [] },
-                "reader": { "state": "refused", "refusal": "untrusted" }
-            },
-            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
-            "preview": { "state": "off" }
-        }))
-        .unwrap();
+        let state = recording_with_reader(serde_json::json!({
+            "state": "refused", "refusal": "untrusted"
+        }));
         let agent = Agent::Running {
             protocol: Some(u64::from(PROTOCOL_VERSION)),
             state: Ok(Box::new(state)),
@@ -1927,14 +1923,7 @@ mod tests {
             text.contains("refused") && text.contains("untrusted"),
             "{text}"
         );
-        for private in [
-            "private-library",
-            "private-session",
-            "Private App",
-            "private title",
-        ] {
-            assert!(!text.contains(private), "{private} leaked: {text}");
-        }
+        assert_no_private_context(&text);
     }
 
     #[cfg(unix)]

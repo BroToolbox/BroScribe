@@ -375,16 +375,14 @@ fn foreign_link_and_skill_are_left_alone() {
             ("skill:claude".to_owned(), false),
         ]
     );
-    let errors: Vec<&str> = installed["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["error"].as_str())
-        .collect();
-    assert!(
-        errors.iter().all(|e| e.contains("left alone")),
-        "{errors:?}"
-    );
+    for row in installed["results"].as_array().unwrap() {
+        if row["ok"] == true {
+            assert!(row["error"].is_null(), "{row}");
+        } else {
+            let error = row["error"].as_str().unwrap_or_default();
+            assert!(error.contains("left alone"), "{row}");
+        }
+    }
     assert_eq!(std::fs::read(f.link()).unwrap(), b"someone else's script");
     assert!(
         std::fs::read_to_string(f.skill("claude"))

@@ -34,6 +34,16 @@ fn recording_changed_error() -> Error {
     }
 }
 
+fn clip_audio(files: ClipFiles) -> Result<PathBuf> {
+    match files {
+        ClipFiles::Found { audio, .. } => Ok(audio),
+        ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
+            Err(recording_changed_error())
+        }
+        ClipFiles::Unavailable(_) => Err(Error::NotFound("source audio for this clip".into())),
+    }
+}
+
 fn line_changed_error() -> Error {
     Error::Service {
         code: "line_changed",
@@ -294,15 +304,7 @@ fn write_clip(
         }
         source => (locate_clip(lib, cache, source)?, None),
     };
-    let audio = match files {
-        ClipFiles::Found { audio, .. } => audio,
-        ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
-            return Err(recording_changed_error());
-        }
-        ClipFiles::Unavailable(_) => {
-            return Err(Error::NotFound("source audio for this clip".into()));
-        }
-    };
+    let audio = clip_audio(files)?;
     let check_stop = |ctx: &Ctx<'_>| -> Result<()> {
         if stop() {
             return Err(crate::mcp::cancelled());
@@ -356,15 +358,8 @@ fn write_clip(
         let expected_sha = sha256
             .as_deref()
             .or_else(|| m.recording.as_ref().map(|r| r.sha256.as_str()));
-        match locate_meeting_clip_at(lib, cache, &new_dir, &new_m, expected_sha)? {
-            ClipFiles::Found { .. } => {}
-            ClipFiles::Unavailable(ClipUnavailableReason::SampleRecordingReplaced) => {
-                return Err(recording_changed_error());
-            }
-            ClipFiles::Unavailable(_) => {
-                return Err(Error::NotFound("source audio for this clip".into()));
-            }
-        }
+        let files = locate_meeting_clip_at(lib, cache, &new_dir, &new_m, expected_sha)?;
+        clip_audio(files)?;
     }
     check_stop(ctx)?;
     checked_dir.write_new_private_file(&name, &bytes)?;

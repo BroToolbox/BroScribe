@@ -353,11 +353,7 @@ fn import_manifest_input(args: &ImportArgs) -> Result<Option<manifest::Manifest>
 }
 
 fn manifest_has_audio(entry: &manifest::ManifestMeeting, file_ok: impl Fn(&Path) -> bool) -> bool {
-    if entry.sources.is_empty() {
-        file_ok(&entry.audio_path)
-    } else {
-        file_ok(&entry.audio_path) && entry.sources.iter().all(|s| file_ok(&s.path))
-    }
+    file_ok(&entry.audio_path) && entry.sources.iter().all(|s| file_ok(&s.path))
 }
 
 fn utf8_recording_paths(recordings: &[PathBuf]) -> Result<Vec<String>> {

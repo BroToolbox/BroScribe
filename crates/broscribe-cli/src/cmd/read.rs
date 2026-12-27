@@ -1,9 +1,7 @@
 //! Read commands: search, show, transcript, people. They take no lock and
 //! read the index through a short-lived read-only connection.
 
-use broscribe_core::index::{
-    GeneratedKind, Index, MeetingHit, PageCursor, SearchHit, SearchMode, SearchQuery,
-};
+use broscribe_core::index::{GeneratedKind, Index, MeetingHit, SearchHit, SearchMode, SearchQuery};
 use broscribe_core::render::{
     NameStyle, PeopleLookup, format_hms, speaker_label, speaker_label_as,
 };
@@ -192,7 +190,10 @@ pub(super) fn plain_title(title: Option<&str>) -> String {
 }
 
 /// Human output's pointer to the next page, when there is one.
-fn write_next_page(out: &mut dyn std::io::Write, next: Option<&PageCursor>) -> std::io::Result<()> {
+pub(super) fn write_next_page(
+    out: &mut dyn std::io::Write,
+    next: Option<impl std::fmt::Display>,
+) -> std::io::Result<()> {
     match next {
         Some(cursor) => writeln!(out, "More: run again with --cursor {cursor}"),
         None => Ok(()),
@@ -1302,32 +1303,6 @@ fn write_account_errors(
     Ok(())
 }
 
-/// Each account's result, and the failure of each account that failed.
-#[derive(Debug)]
-struct PerAccount<T> {
-    done: Vec<(IntegrationId, T)>,
-    errors: Vec<AccountFailure>,
-}
-
-/// Runs `each` per account; with an explicit account its error fails the
-/// command, otherwise it becomes an `errors[]` entry and the rest continue.
-fn per_account<T>(
-    ids: &[IntegrationId],
-    explicit: bool,
-    mut each: impl FnMut(IntegrationId) -> broscribe_integrations::Result<T>,
-) -> Result<PerAccount<T>> {
-    let mut done = Vec::new();
-    let mut errors = Vec::new();
-    for &id in ids {
-        match each(id) {
-            Ok(value) => done.push((id, value)),
-            Err(error) if explicit => return Err(super::integrations::core(error)),
-            Err(error) => errors.push(AccountFailure::provider(id, &error)),
-        }
-    }
-    Ok(PerAccount { done, errors })
-}
-
 /// One directory match under its provider; a Microsoft account's match
 /// carries its account and generation in `person.source`.
 #[derive(Debug, serde::Serialize)]
@@ -1447,8 +1422,7 @@ struct CachedPhoto {
     path: PathBuf,
 }
 
-/// `people photo` output, `{person_id, photos, errors}`: the photos the
-/// accounts cached beside the failures of the accounts that could not.
+/// `people photo` keeps the plural JSON fields for the single selected source.
 #[derive(Debug, serde::Serialize)]
 struct PersonPhotos {
     person_id: PersonId,
@@ -1457,18 +1431,26 @@ struct PersonPhotos {
 }
 
 impl PersonPhotos {
-    fn new(person_id: PersonId, cached: PerAccount<Option<PathBuf>>) -> Self {
-        Self {
+    fn new(
+        person_id: PersonId,
+        integration: IntegrationId,
+        explicit: bool,
+        cached: broscribe_integrations::Result<Option<PathBuf>>,
+    ) -> Result<Self> {
+        let mut output = Self {
             person_id,
-            photos: cached
-                .done
-                .into_iter()
-                .filter_map(|(integration, path)| {
-                    path.map(|path| CachedPhoto { integration, path })
-                })
-                .collect(),
-            errors: cached.errors,
+            photos: Vec::new(),
+            errors: Vec::new(),
+        };
+        match cached {
+            Ok(Some(path)) => output.photos.push(CachedPhoto { integration, path }),
+            Ok(None) => {}
+            Err(error) if explicit => return Err(super::integrations::core(error)),
+            Err(error) => output
+                .errors
+                .push(AccountFailure::provider(integration, &error)),
         }
+        Ok(output)
     }
 
     /// Each cached photo's path, then the failures.
@@ -1480,8 +1462,6 @@ impl PersonPhotos {
     }
 }
 
-/// Cache only exact local e-mail matches, never fuzzy display-name matches.
-/// Only signed-in accounts are asked; one account's failure leaves the others.
 pub(super) fn person_photo(
     ctx: &mut Ctx<'_>,
     reference: &str,
@@ -1494,51 +1474,56 @@ pub(super) fn person_photo(
     let account = account
         .map(super::integrations::qualified_account)
         .transpose()?;
-    let ids = if let Some(account) = &account {
-        vec![
-            IntegrationId::parse(account.integration.as_str())
-                .map_err(super::integrations::core)?,
-        ]
+    let id = if let Some(account) = &account {
+        IntegrationId::parse(account.integration.as_str()).map_err(super::integrations::core)?
     } else {
         // A photo mutates local identity state: never choose a corporate account implicitly.
-        vec![IntegrationId::Google]
+        IntegrationId::Google
     };
-    let cached = per_account(&ids, account.is_some(), |id| {
-        for email in &person.emails {
-            let people = match &account {
-                Some(account) => service.account_directory_for_email(account, email)?.people,
-                None => service.directory_for_email(id, email)?,
+    let cached = cache_matching_photo(&service, &lib, &person, id, account.as_ref());
+    let photos = PersonPhotos::new(person.id, id, account.is_some(), cached)?;
+    ctx.emit_try_lazy(|| to_value(&photos), |out| photos.write_human(out))
+}
+
+/// Cache only exact local e-mail matches, never fuzzy display-name matches.
+fn cache_matching_photo(
+    service: &broscribe_integrations::Integrations,
+    lib: &broscribe_core::Library,
+    person: &broscribe_core::schema::Person,
+    id: IntegrationId,
+    account: Option<&AccountRef>,
+) -> broscribe_integrations::Result<Option<PathBuf>> {
+    let person_exists = |_: &str| lib.load_person(&person.id).is_ok();
+    for email in &person.emails {
+        let people = match account {
+            Some(account) => service.account_directory_for_email(account, email)?.people,
+            None => service.directory_for_email(id, email)?,
+        };
+        for remote in people {
+            if !remote
+                .email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+            {
+                continue;
+            }
+            let photo = if let Some(source) = &remote.source {
+                service.cache_account_photo(
+                    &source.account,
+                    source.generation,
+                    person.id.as_str(),
+                    &remote,
+                    &person_exists,
+                )?
+            } else {
+                service.cache_photo(id, person.id.as_str(), &remote, &person_exists)?
             };
-            for remote in people {
-                if !remote
-                    .email
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(email))
-                {
-                    continue;
-                }
-                let photo = if let Some(source) = &remote.source {
-                    service.cache_account_photo(
-                        &source.account,
-                        source.generation,
-                        person.id.as_str(),
-                        &remote,
-                        &|_| lib.load_person(&person.id).is_ok(),
-                    )?
-                } else {
-                    service.cache_photo(id, person.id.as_str(), &remote, &|_| {
-                        lib.load_person(&person.id).is_ok()
-                    })?
-                };
-                if let Some(path) = photo {
-                    return Ok(Some(path));
-                }
+            if let Some(path) = photo {
+                return Ok(Some(path));
             }
         }
-        Ok(None)
-    })?;
-    let photos = PersonPhotos::new(person.id, cached);
-    ctx.emit_try_lazy(|| to_value(&photos), |out| photos.write_human(out))
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1720,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn implicit_directory_uses_only_signed_in_accounts_and_keeps_going() {
+    fn implicit_directory_uses_only_signed_in_accounts() {
         let ids = active_accounts(&[
             status(IntegrationId::SystemCalendar, AccountStatus::Active),
             status(IntegrationId::MicrosoftGraph, AccountStatus::ReauthRequired),
@@ -1728,44 +1713,35 @@ mod tests {
         ]);
         // An active native-calendar account is never a directory or photo source.
         assert_eq!(ids, [IntegrationId::Google]);
-        let both = [IntegrationId::MicrosoftGraph, IntegrationId::Google];
-        let each = |id| {
-            if id == IntegrationId::MicrosoftGraph {
-                Err(IntegrationError::Transient("synthetic outage".into()))
-            } else {
-                Ok(1)
-            }
-        };
-        let outcome = per_account(&both, false, each).unwrap();
-        assert_eq!(outcome.done, [(IntegrationId::Google, 1)]);
-        assert_eq!(
-            to_value(&outcome.errors).unwrap(),
-            json!([{
-                "integration": "microsoft-graph",
-                "code": "transient",
-                "message": IntegrationError::Transient("synthetic outage".into()).public().message,
-            }])
-        );
-        // A named account's failure is the command's failure.
-        assert!(per_account(&both, true, each).is_err());
     }
 
     #[test]
-    fn photo_output_keeps_cached_photos_beside_sanitized_account_failures() {
+    fn photo_output_reports_one_source_and_sanitizes_implicit_failures() {
+        let person = PersonId::parse("p-0a1b2c").unwrap();
+        let google = |result| {
+            PersonPhotos::new(person.clone(), IntegrationId::Google, false, result).unwrap()
+        };
+        let path = PathBuf::from("/synthetic/photos/p-0a1b2c.jpg");
+        let photos = google(Ok(Some(path.clone())));
+        assert_eq!(
+            to_value(&photos).unwrap(),
+            json!({"person_id": "p-0a1b2c", "photos": [{"integration": "google", "path": path}], "errors": []})
+        );
+        let mut human = Vec::new();
+        photos.write_human(&mut human).unwrap();
+        assert_eq!(
+            String::from_utf8(human).unwrap(),
+            format!("{}\n", path.display())
+        );
+        assert_eq!(
+            to_value(&google(Ok(None))).unwrap(),
+            json!({"person_id": "p-0a1b2c", "photos": [], "errors": []})
+        );
+
         let private = std::path::Path::new("/synthetic/private/state.json");
         let failure =
             || IntegrationError::Core(Error::io_at(private, std::io::Error::other("synthetic")));
-        let path = PathBuf::from("/synthetic/photos/p-0a1b2c.jpg");
-        let cached = per_account(
-            &[IntegrationId::MicrosoftGraph, IntegrationId::Google],
-            false,
-            |id| match id {
-                IntegrationId::MicrosoftGraph => Err(failure()),
-                _ => Ok(Some(path.clone())),
-            },
-        )
-        .unwrap();
-        let photos = PersonPhotos::new(PersonId::parse("p-0a1b2c").unwrap(), cached);
+        let photos = google(Err(failure()));
         let sanitized = failure().public();
         // `people photo --json` emits exactly this value.
         let output = to_value(&photos).unwrap();
@@ -1773,9 +1749,9 @@ mod tests {
             output,
             json!({
                 "person_id": "p-0a1b2c",
-                "photos": [{"integration": "google", "path": path}],
+                "photos": [],
                 "errors": [{
-                    "integration": "microsoft-graph",
+                    "integration": "google",
                     "code": sanitized.code,
                     "message": sanitized.message,
                 }],
@@ -1788,21 +1764,25 @@ mod tests {
         let mut human = Vec::new();
         photos.write_human(&mut human).unwrap();
         let human = String::from_utf8(human).unwrap();
-        assert_eq!(
-            human,
-            format!(
-                "{}\nmicrosoft-graph: {}\n",
-                path.display(),
-                sanitized.message
-            )
-        );
+        assert_eq!(human, format!("google: {}\n", sanitized.message));
         assert!(!human.contains("/synthetic/private"), "{human}");
-        // An account that found no photo adds no entry and no failure.
-        let none = per_account(&[IntegrationId::Google], false, |_| Ok(None)).unwrap();
-        let photos = PersonPhotos::new(PersonId::parse("p-0a1b2c").unwrap(), none);
+        let transient = || IntegrationError::Transient("synthetic outage".into());
         assert_eq!(
-            to_value(&photos).unwrap(),
-            json!({"person_id": "p-0a1b2c", "photos": [], "errors": []})
+            to_value(&google(Err(transient())).errors).unwrap(),
+            json!([{
+                "integration": "google",
+                "code": "transient",
+                "message": transient().public().message,
+            }])
         );
+        // An explicit account's failure is the command's failure.
+        let error = PersonPhotos::new(
+            person,
+            IntegrationId::MicrosoftGraph,
+            true,
+            Err(transient()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "transient");
     }
 }

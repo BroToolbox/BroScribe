@@ -5,7 +5,7 @@
 //! folder, a fake agent socket and synthetic jobs.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use broscribe_cli::{Deps, run_isolated};
 use broscribe_core::Library;
@@ -13,8 +13,10 @@ use broscribe_core::config::{AutoEnrich, Config, ProviderConfig};
 use broscribe_core::queue::{JobId, Queue};
 use serde_json::{Value, json};
 
-fn fixture(root: &Path) -> Deps {
-    Deps::fake(root)
+fn data_dir(deps: &Deps) -> PathBuf {
+    broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+        .unwrap()
+        .data_dir
 }
 
 /// `broscribe --json <args>`: exit code, the JSON document on `out` and
@@ -39,7 +41,7 @@ fn af_library_switch_reserves_app_startup_until_config_is_saved() {
     use std::time::{Duration, Instant};
 
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let data = dir.path().join("data");
     let next = dir.path().join("next-library");
     Config::update(&data, |_| Ok(())).unwrap();
@@ -75,7 +77,7 @@ fn af_library_switch_reserves_app_startup_until_config_is_saved() {
 #[test]
 fn speaker_grouping_settings_share_presets_and_validate_custom_percentages() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (code, standard, _) = command(&deps, &["settings", "speaker-grouping", "standard"]);
     assert_eq!(code, 0);
     assert_eq!(standard["preset"], "standard");
@@ -111,7 +113,7 @@ fn speaker_grouping_settings_share_presets_and_validate_custom_percentages() {
 #[test]
 fn speaker_naming_settings_report_defaults_and_queue_a_library_recheck() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (_, standard, _) = command(&deps, &["settings", "speaker-naming"]);
     assert_eq!(standard["preset"], "standard");
     assert_eq!(standard["name_at"], 80.0);
@@ -154,7 +156,7 @@ fn speaker_naming_settings_report_defaults_and_queue_a_library_recheck() {
 #[test]
 fn setup_deferral_is_reported_without_changing_completed_steps() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (_, setup, _) = command(&deps, &["setup", "--lang", "en"]);
     assert_eq!(setup["deferred"], false);
     assert_eq!(setup["completed_steps"], json!(["languages"]));
@@ -176,7 +178,7 @@ fn setup_deferral_is_reported_without_changing_completed_steps() {
 #[test]
 fn setup_json_keeps_ids_and_completes_only_the_steps_taken() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (code, setup, _) = command(&deps, &["setup", "--auto-language", "--profile", "default"]);
     assert_eq!(code, 0);
     assert_eq!(setup["language"], Value::Null);
@@ -204,7 +206,7 @@ fn setup_json_keeps_ids_and_completes_only_the_steps_taken() {
 #[test]
 fn text_size_is_reported_and_persisted_with_json() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let steps = json!(["small", "standard", "large", "larger", "largest"]);
     let (code, initial, _) = command(&deps, &["settings", "text-size"]);
     assert_eq!(code, 0);
@@ -241,7 +243,7 @@ fn text_size_is_reported_and_persisted_with_json() {
 #[test]
 fn theme_defaults_to_system_and_is_persisted_with_json() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (code, initial, _) = command(&deps, &["settings", "theme"]);
     assert_eq!(code, 0);
     assert_eq!(initial, json!({"theme": "system"}));
@@ -259,7 +261,7 @@ fn theme_defaults_to_system_and_is_persisted_with_json() {
 #[test]
 fn notification_and_calendar_settings_round_trip_with_json() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (code, initial, _) = command(&deps, &["settings", "notifications"]);
     assert_eq!(code, 0);
     assert_eq!(
@@ -339,7 +341,7 @@ fn notification_and_calendar_settings_round_trip_with_json() {
 #[test]
 fn settings_preferences_and_window_state_have_json_parity() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let (_, import, _) = command(&deps, &["settings", "import-handling", "reference"]);
     let (_, consent, _) = command(&deps, &["settings", "consent-reminder", "on"]);
     assert_eq!(import["import_handling"], "reference");
@@ -351,9 +353,7 @@ fn settings_preferences_and_window_state_have_json_parity() {
     assert_eq!(command(&deps, browser_calls).1["browser_calls"], false);
     let (_, defaults, _) = command(&deps, &["settings", "window"]);
     assert_eq!(defaults, json!({"pane": "general", "window": null}));
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     let position =
         json!({"mode": "windowed", "frame": {"x": 100, "y": 120, "width": 760, "height": 600}});
     let main = json!({"sidebar_visible": false, "sidebar_width": 214., "library_width": 326., "section": "people"});
@@ -375,7 +375,7 @@ fn settings_preferences_and_window_state_have_json_parity() {
 #[test]
 fn macos_status_item_preference_round_trips_with_json() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     assert_eq!(
         command(&deps, &["app", "status-item", "status"]).1["show_status_item"],
         true
@@ -383,9 +383,7 @@ fn macos_status_item_preference_round_trips_with_json() {
 
     let (_, item, _) = command(&deps, &["app", "status-item", "off"]);
     assert_eq!(item["show_status_item"], false);
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     let saved = Config::load(&data).unwrap();
     assert!(!saved.show_status_item());
 
@@ -408,9 +406,7 @@ fn fake_agent(
     reply: Result<Value, broscribe_ipc::IpcError>,
 ) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, Write};
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(deps);
     let endpoint = broscribe_platform_native::ipc::Endpoint::new(&data);
     let loc = endpoint.socket_location().unwrap();
     broscribe_platform_native::ipc::ensure_private_dir(&loc.dir).unwrap();
@@ -441,10 +437,8 @@ fn fake_agent(
 #[test]
 fn missing_option_values_keep_json_errors_without_reinterpreting_literals() {
     let tmp = tempfile::tempdir().unwrap();
-    let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let deps = Deps::fake(tmp.path());
+    let data = data_dir(&deps);
     for args in [
         vec!["broscribe", "--library", "--json", "version"],
         vec![
@@ -493,10 +487,8 @@ fn config_only_commands_never_create_a_mistyped_library() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     #[cfg(not(unix))]
     let tmp = tempfile::tempdir().unwrap();
-    let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let deps = Deps::fake(tmp.path());
+    let data = data_dir(&deps);
     let typo = tmp.path().join("typo-library");
     let t = typo.to_str().unwrap();
     for args in [
@@ -534,10 +526,8 @@ fn config_only_commands_never_create_a_mistyped_library() {
 #[test]
 fn a_refused_detection_reload_keeps_the_saved_policy() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let deps = fixture(tmp.path());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let deps = Deps::fake(tmp.path());
+    let data = data_dir(&deps);
     let server = fake_agent(
         &deps,
         broscribe_ipc::Call::DetectReload,
@@ -566,7 +556,7 @@ fn a_refused_detection_reload_keeps_the_saved_policy() {
 #[test]
 fn queue_status_ranks_every_job_from_one_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
-    let deps = fixture(tmp.path());
+    let deps = Deps::fake(tmp.path());
     let lib_dir = tmp.path().join("library");
     let lib = Library::open(&lib_dir).unwrap();
     let queue = Queue::open(&lib_dir).unwrap();
@@ -618,7 +608,7 @@ fn queue_status_ranks_every_job_from_one_snapshot() {
 #[test]
 fn settings_lane_configuration_round_trips_through_json() {
     let root = tempfile::tempdir().unwrap();
-    let deps = fixture(root.path());
+    let deps = Deps::fake(root.path());
     let folder = root.path().join("another-library");
     let folder = folder.to_str().unwrap();
     assert_eq!(
@@ -659,9 +649,7 @@ fn settings_lane_configuration_round_trips_through_json() {
     );
     // It goes on only when it is known who receives them; a refusal saves
     // nothing, and off always works.
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     let recorded = |state| {
         let args = [
             "settings",
@@ -765,7 +753,7 @@ fn settings_lane_configuration_round_trips_through_json() {
 #[test]
 fn library_folder_write_reports_the_new_path_with_a_library_override() {
     let root = tempfile::tempdir().unwrap();
-    let deps = fixture(root.path());
+    let deps = Deps::fake(root.path());
     let old = root.path().join("previous-library");
     let next = root.path().join("new-library");
     let (code, result, _) = command(
@@ -790,7 +778,7 @@ fn library_folder_write_reports_the_new_path_with_a_library_override() {
 #[test]
 fn provider_configuration_does_not_enable_and_preference_requires_terms() {
     let root = tempfile::tempdir().unwrap();
-    let deps = fixture(root.path());
+    let deps = Deps::fake(root.path());
     let configure = |id, address| {
         command(
             &deps,
@@ -814,9 +802,7 @@ fn provider_configuration_does_not_enable_and_preference_requires_terms() {
     let (code, config, _) = configure("openai-http", "http://localhost:11434/v1/");
     assert_eq!(code, 0, "{config}");
     assert_eq!(config["base_url"], "http://localhost:11434/v1");
-    let data_dir = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data_dir = data_dir(&deps);
     let cfg = || Config::load(&data_dir).unwrap();
     assert!(!cfg().provider("openai-http").unwrap().is_consented());
     assert_ne!(command(&deps, &["providers", "prefer", "openai-http"]).0, 0);
@@ -876,7 +862,7 @@ fn provider_configuration_does_not_enable_and_preference_requires_terms() {
 #[test]
 fn parity_library_switch_saves_the_new_root_when_offline() {
     let temp = tempfile::tempdir().unwrap();
-    let deps = fixture(temp.path());
+    let deps = Deps::fake(temp.path());
     let target = temp.path().join("synthetic-library-target");
     let (code, value, err) = command(&deps, &["library", "switch", target.to_str().unwrap()]);
     assert_eq!(code, 0, "{value} {err}");
@@ -884,9 +870,7 @@ fn parity_library_switch_saves_the_new_root_when_offline() {
     assert_eq!(value["agent_switched"], false);
     let target = broscribe_platform::plain_verbatim(&target.canonicalize().unwrap());
     assert_eq!(value["library_folder"], target.to_str().unwrap());
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     assert_eq!(Config::load(&data).unwrap().library, Some(target));
 }
 
@@ -904,7 +888,7 @@ fn offline_library_switch_fences_startup_and_refuses_a_held_instance() {
     }
 
     let temp = tempfile::tempdir().unwrap();
-    let mut deps = fixture(temp.path());
+    let mut deps = Deps::fake(temp.path());
     deps.agent_instance = Box::new(CheckStartupLock(FakeAgentInstanceProbe {
         held: true.into(),
     }));
@@ -916,9 +900,7 @@ fn offline_library_switch_fences_startup_and_refuses_a_held_instance() {
         "--timeout",
         "1",
     ];
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     std::fs::create_dir_all(&data).unwrap();
     let guard = DaemonStartupLock::try_acquire(&data).unwrap().unwrap();
     let (code, value, err) = command(&deps, &args);
@@ -936,7 +918,7 @@ fn offline_library_switch_fences_startup_and_refuses_a_held_instance() {
 #[test]
 fn parity_job_fraction_is_tied_to_a_standalone_worker_lease() {
     let temp = tempfile::tempdir().unwrap();
-    let deps = fixture(temp.path());
+    let deps = Deps::fake(temp.path());
     let root = temp.path().join("synthetic-library");
     let lib = Library::open(&root).unwrap();
     let queue = Queue::open(&root).unwrap();
@@ -981,7 +963,7 @@ fn parity_about_exposes_the_same_notices_file_as_the_app() {
         SignatureKind, collect_about,
     };
     let temp = tempfile::tempdir().unwrap();
-    let mut deps = fixture(temp.path());
+    let mut deps = Deps::fake(temp.path());
     let notices = temp.path().join(NOTICES_FILE);
     std::fs::write(&notices, "Synthetic notices").unwrap();
     deps.agents.about = std::sync::Arc::new(FakeAboutReader::new(collect_about(
@@ -1006,7 +988,7 @@ fn parity_about_exposes_the_same_notices_file_as_the_app() {
 #[test]
 fn app_language_defaults_persists_with_json_preserves_unknown_and_honours_maintenance() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
 
     let (code, initial, _) = command(&deps, &["settings", "app-language"]);
     assert_eq!(code, 0);
@@ -1030,9 +1012,7 @@ fn app_language_defaults_persists_with_json_preserves_unknown_and_honours_mainte
         assert_ne!(code, 0, "expected {bad:?} to be rejected by clap");
     }
 
-    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
-        .unwrap()
-        .data_dir;
+    let data = data_dir(&deps);
     std::fs::write(Config::path(&data), "[app]\nlanguage = \"de-DE\"\n").unwrap();
     let (code, unknown, _) = command(&deps, &["settings", "app-language"]);
     assert_eq!(code, 0);
@@ -1050,18 +1030,21 @@ fn app_language_defaults_persists_with_json_preserves_unknown_and_honours_mainte
         unknown_ctrl,
         json!({"language": "system", "stored": "de-DE\n\u{1b}[31m"})
     );
-    let plain_argv = ["broscribe", "settings", "app-language"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-    let (mut plain_out, mut plain_err) = (vec![], vec![]);
-    let plain_code = run_isolated(plain_argv, &deps, &mut plain_out, &mut plain_err);
-    assert_eq!(plain_code, 0);
+    let plain_language = || {
+        let argv = ["broscribe", "settings", "app-language"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = run_isolated(argv, &deps, &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        String::from_utf8(out).unwrap()
+    };
     assert_eq!(
-        String::from_utf8(plain_out).unwrap(),
+        plain_language(),
         "App language: system (unrecognized stored value: de-DE\\n\\u{1b}[31m)\n"
     );
-    assert!(plain_err.is_empty());
 
     let (code, _, _) = command(&deps, &["settings", "theme", "dark"]);
     assert_eq!(code, 0);
@@ -1083,21 +1066,13 @@ fn app_language_defaults_persists_with_json_preserves_unknown_and_honours_mainte
     assert_eq!(code, 0);
     assert_eq!(overwritten, json!({"language": "pt-BR"}));
 
-    let plain_set_argv = ["broscribe", "settings", "app-language"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-    let (mut set_out, mut set_err) = (vec![], vec![]);
-    let set_code = run_isolated(plain_set_argv, &deps, &mut set_out, &mut set_err);
-    assert_eq!(set_code, 0);
-    assert_eq!(String::from_utf8(set_out).unwrap(), "App language: pt-BR\n");
-    assert!(set_err.is_empty());
+    assert_eq!(plain_language(), "App language: pt-BR\n");
 }
 
 #[test]
 fn settings_preferred_languages_normalizes_falls_back_and_rejects_invalid() {
     let root = tempfile::tempdir().unwrap();
-    let deps = fixture(root.path());
+    let deps = Deps::fake(root.path());
     let data = root.path().join("data");
 
     let (code, value, err) = command(&deps, &["settings", "preferred-languages"]);
@@ -1176,7 +1151,7 @@ fn settings_preferred_languages_normalizes_falls_back_and_rejects_invalid() {
 #[test]
 fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() {
     let root = tempfile::tempdir().unwrap();
-    let deps = fixture(root.path());
+    let deps = Deps::fake(root.path());
     let data = root.path().join("data");
 
     let (code, value, _) = command(
@@ -1254,7 +1229,7 @@ fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() 
     assert_eq!(cfg.preferred_languages(), &["fr", "en"]);
 
     let root2 = tempfile::tempdir().unwrap();
-    let deps2 = fixture(root2.path());
+    let deps2 = Deps::fake(root2.path());
     assert_eq!(
         command(&deps2, &["settings", "preferred-languages", "es,en"]).0,
         0
@@ -1304,7 +1279,7 @@ fn dictations(data: &Path, count: usize) -> broscribe_core::dictation::Dictation
 #[test]
 fn dictate_recents_list_reads_the_saved_file_without_the_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let list = ["dictate", "recents", "list"];
     assert_eq!(command(&deps, &list).1, json!([]));
     let data = dir.path().join("data");
@@ -1321,7 +1296,7 @@ fn dictate_recents_list_reads_the_saved_file_without_the_agent() {
 #[test]
 fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let data = dir.path().join("data");
     let run = |args: &[&str]| {
         let mut argv = vec!["settings", "dictation-retention"];
@@ -1380,7 +1355,7 @@ fn dictation_retention_asks_before_removing_and_reports_a_failed_cleanup() {
 #[test]
 fn default_language_enforces_recording_byte_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let deps = fixture(dir.path());
+    let deps = Deps::fake(dir.path());
     let max_len = format!("en{}-abcde", "-abcdefg".repeat(7));
     let too_long = format!("en{}", "-abcdefgh".repeat(7));
     assert_eq!(max_len.len(), broscribe_core::config::MAX_LANGUAGE_BYTES);
@@ -1402,7 +1377,7 @@ fn default_language_enforces_recording_byte_limit() {
 
     // Rejecting invalid --lang in a fresh data dir must not create the library.
     let fresh = tempfile::tempdir().unwrap();
-    let fresh_deps = fixture(fresh.path());
+    let fresh_deps = Deps::fake(fresh.path());
     let (code, _, _) = command(
         &fresh_deps,
         &["setup", "--non-interactive", "--lang", &too_long],

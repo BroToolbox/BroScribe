@@ -8,9 +8,8 @@ use broscribe_cli::mcp::serve_on;
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
-    Action, ActionStatus, Centroid, Decision, Enrichment, Meeting, ProcessingStatus, ReviewNote,
-    ReviewSource, Segment, Source, Speaker, StatusSource, TemplateResult, Track, TrackRole,
-    enrichment_item_id,
+    Centroid, Enrichment, Meeting, ProcessingStatus, ReviewNote, ReviewSource, Segment, Source,
+    Speaker, TemplateResult, Track, TrackRole,
 };
 use broscribe_core::{Library, MeetingId, SpeakerId};
 use broscribe_platform::DecoderChain;
@@ -24,6 +23,9 @@ use serde_json::{Value, json};
 
 #[path = "../support/loopback.rs"]
 mod loopback;
+#[path = "../support/raw_client.rs"]
+mod raw_client;
+use raw_client::RawClient;
 
 type Client = RunningService<RoleClient, ()>;
 
@@ -42,7 +44,7 @@ fn deps(data_dir: &Path) -> Deps {
     }
 }
 
-fn opt_in(data: &Path) {
+pub(super) fn opt_in(data: &Path) {
     Config::update(data, |config| {
         config.mcp.enabled = Some(true);
         // Tests reach every tool; the default set is Basic.
@@ -119,27 +121,8 @@ fn seed(lib_dir: &Path) -> MeetingId {
         topics: vec!["pricing".into()],
         keywords: vec!["memo".into()],
         tags: vec!["decision".into()],
-        decisions: vec![Decision {
-            id: enrichment_item_id("Ship the memo", 5.0),
-            text: "{{S2}} agreed to ship the memo".into(),
-            at_s: 5.0,
-            by_speaker: Some(SpeakerId::new(2).unwrap()),
-            by_name: None,
-        }],
-        actions: vec![Action {
-            id: enrichment_item_id("Write the memo", 0.0),
-            text: "{{S1}} writes the memo".into(),
-            owner_speaker: Some(SpeakerId::new(1).unwrap()),
-            owner_name: None,
-            due: None,
-            at_s: 0.0,
-            status: ActionStatus::Open,
-            status_source: StatusSource::Llm,
-            status_updated_at: None,
-            original_owner: None,
-            due_user_set: false,
-            stale: false,
-        }],
+        decisions: vec![super::search_stdin::memo_decision()],
+        actions: vec![super::search_stdin::memo_action()],
     });
     m.template_results = vec![TemplateResult {
         template_id: "bant".into(),
@@ -215,14 +198,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         })
     );
 
-    let mut tools: Vec<String> = client
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
-    tools.sort();
+    let tools = client.list_all_tools().await.unwrap();
     for previous_tool in [
         "add_person",
         "cancel_generation",
@@ -267,7 +243,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         "update_action_status",
     ] {
         assert!(
-            tools.iter().any(|name| name == previous_tool),
+            tools.iter().any(|tool| tool.name == previous_tool),
             "{previous_tool}"
         );
     }
@@ -668,6 +644,32 @@ async fn resource_text(client: &Client, uri: &str) -> String {
     }
 }
 
+/// Serve an existing library with the caller's dependencies and MCP settings.
+fn with_client<Fut: Future>(
+    deps: &Deps,
+    library: &Path,
+    data: &Path,
+    test: impl FnOnce(Client) -> Fut + Send + 'static,
+) -> Fut::Output
+where
+    Fut::Output: Send + 'static,
+{
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let client = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let client = ().serve(client_io).await.unwrap();
+                test(client).await
+            })
+    });
+    let (reader, writer) = tokio::io::split(server_io);
+    serve_on(deps, library.to_owned(), data.to_owned(), reader, writer).unwrap();
+    client.join().unwrap()
+}
+
 #[test]
 fn tools_and_resource_over_duplex() {
     let tmp = tempfile::tempdir().unwrap();
@@ -706,21 +708,10 @@ fn tools_and_resource_over_duplex() {
     );
     assert_eq!(addressed["mail"]["to"], json!(["ada@example.test"]));
     opt_in(&data_dir);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let client_data_dir = data_dir.clone();
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                script(client, id, client_data_dir).await;
-            });
+    with_client(&deps(&data_dir), &lib_dir, &data_dir, move |client| {
+        script(client, id, client_data_dir)
     });
-    let (reader, writer) = tokio::io::split(server_io);
-    serve_on(&deps(&data_dir), lib_dir, data_dir.clone(), reader, writer).unwrap();
-    client.join().unwrap();
 }
 
 #[test]
@@ -734,157 +725,145 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
     let change = ModeChange::acquire(&data).unwrap();
     change.set(Mode::Maintenance).unwrap();
     drop(change);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let client_data = data.clone();
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                assert!(
-                    ModeChange::acquire(&client_data).is_err(),
-                    "idle MCP must exclude offline changes"
-                );
-                assert_eq!(
-                    ok(&client, "get_meeting", json!({"meeting_id":id})).await["title"],
-                    "Pricing sync"
-                );
-                let transcript = ok(&client, "get_transcript", json!({"meeting_id":id})).await;
-                assert_eq!(
-                    transcript["utterances"][0]["text"],
-                    "We should ship the pricing memo"
-                );
-                assert_eq!(
-                    ok(
-                        &client,
-                        "get_template_result",
-                        json!({"meeting_id":id,"template_id":"bant"})
-                    )
-                    .await["template_name"],
-                    "Budget check"
-                );
-                assert!(ok(&client, "list_templates", json!({})).await["templates"].is_array());
-                assert!(
-                    ok(&client, "export_meeting", json!({"meeting_id":id})).await["content"]
-                        .as_str()
-                        .unwrap()
-                        .contains("pricing memo")
-                );
-                assert!(
-                    ok(
-                        &client,
-                        "get_app_setting",
-                        json!({"setting":"visual_fallback"})
-                    )
-                    .await["visual_fallback"]
-                        .is_boolean()
-                );
-                assert!(
-                    ok(
-                        &client,
-                        "get_app_setting",
-                        json!({"setting":"browser_calls"})
-                    )
-                    .await["browser_calls"]
-                        .is_boolean()
-                );
-                for (tool, arguments) in [
-                    ("search_meetings", json!({})),
-                    (
-                        "search_utterances",
-                        json!({"query":"pricing","mode":"keyword"}),
-                    ),
-                    ("list_people", json!({})),
-                    ("get_person", json!({"person":"synthetic"})),
-                    ("speaker_duplicates", json!({"meeting_id":id})),
-                    ("list_action_items", json!({})),
-                    ("add_action_item", json!({"text":"Book the room"})),
-                    ("delete_action_item", json!({"action_id":"ma-0123456789ab"})),
-                    ("list_decisions", json!({})),
-                    ("search_templates", json!({"query":"budget"})),
-                    ("get_live_preview", json!({})),
-                    ("enroll_voice", json!({"microphone":true})),
-                    ("enroll_voice", json!({"microphone":"not a boolean"})),
-                    ("add_words", json!({"words":["multiple\nlines"]})),
-                    (
-                        "replace_words",
-                        json!({"baseline":[],"words":[],"confirm":true}),
-                    ),
-                    ("preview_import", json!({})),
-                    ("forget_person", json!({"person":"synthetic"})),
-                    ("forget_voice", json!({"person":"synthetic"})),
-                    ("reject_speaker", json!({"meeting_id":id,"speaker_id":"S1"})),
-                    (
-                        "name_speaker",
-                        json!({"meeting_id":id,"speaker_id":"S1","person":"synthetic"}),
-                    ),
-                    (
-                        "set_meeting_title",
-                        json!({"meeting_id":id,"title":"changed"}),
-                    ),
-                    (
-                        "update_action_status",
-                        json!({"meeting_id":id,"action_id":"synthetic","status":"done"}),
-                    ),
-                    (
-                        "speaker_voice_matches",
-                        json!({"meeting_id":id,"speaker_id":"S1"}),
-                    ),
-                    ("get_diagnostics", json!({})),
-                    ("tag_meeting", json!({"meeting_id":id,"add":["changed"]})),
-                    (
-                        "set_app_setting",
-                        json!({"setting":"visual_fallback","enabled":false}),
-                    ),
-                    (
-                        "set_app_setting",
-                        json!({"setting":"browser_calls","enabled":false}),
-                    ),
-                    ("get_app_setting", json!({"setting":"status_item"})),
-                    ("get_theme", json!({})),
-                ] {
-                    let result = call(&client, tool, arguments).await;
-                    assert_eq!(result.is_error, Some(true), "{tool}");
-                    assert_eq!(
-                        result.structured_content.unwrap()["error"]["code"],
-                        "maintenance",
-                        "{tool}"
-                    );
-                }
-                let text = resource_text(&client, &format!("meeting://{id}/transcript.md")).await;
-                assert!(text.contains("pricing memo"));
-
-                // Tool gating still applies in maintenance mode: Basic omits get_app_setting.
-                Config::update(&client_data, |config| {
-                    config.mcp.tools = Some(broscribe_core::config::McpToolsConfig::Preset(
-                        broscribe_core::config::McpToolsPreset::Basic,
-                    ));
-                    Ok(())
-                })
-                .unwrap();
-                for setting in ["visual_fallback", "browser_calls"] {
-                    let err = client
-                        .call_tool(
-                            CallToolRequestParams::new("get_app_setting").with_arguments(
-                                json!({"setting": setting}).as_object().cloned().unwrap(),
-                            ),
-                        )
-                        .await
-                        .expect_err("disabled tool must be refused in maintenance mode");
-                    assert!(
-                        err.to_string().contains("tool_not_enabled"),
-                        "setting={setting}: {err}"
-                    );
-                }
-                client.cancel().await.unwrap();
-            });
-    });
-    let (reader, writer) = tokio::io::split(server_io);
     opt_in(&data);
-    serve_on(&deps(&data), library.clone(), data.clone(), reader, writer).unwrap();
-    client.join().unwrap();
+    with_client(&deps(&data), &library, &data, move |client| async move {
+        assert!(
+            ModeChange::acquire(&client_data).is_err(),
+            "idle MCP must exclude offline changes"
+        );
+        assert_eq!(
+            ok(&client, "get_meeting", json!({"meeting_id":id})).await["title"],
+            "Pricing sync"
+        );
+        let transcript = ok(&client, "get_transcript", json!({"meeting_id":id})).await;
+        assert_eq!(
+            transcript["utterances"][0]["text"],
+            "We should ship the pricing memo"
+        );
+        assert_eq!(
+            ok(
+                &client,
+                "get_template_result",
+                json!({"meeting_id":id,"template_id":"bant"})
+            )
+            .await["template_name"],
+            "Budget check"
+        );
+        assert!(ok(&client, "list_templates", json!({})).await["templates"].is_array());
+        assert!(
+            ok(&client, "export_meeting", json!({"meeting_id":id})).await["content"]
+                .as_str()
+                .unwrap()
+                .contains("pricing memo")
+        );
+        assert!(
+            ok(
+                &client,
+                "get_app_setting",
+                json!({"setting":"visual_fallback"})
+            )
+            .await["visual_fallback"]
+                .is_boolean()
+        );
+        assert!(
+            ok(
+                &client,
+                "get_app_setting",
+                json!({"setting":"browser_calls"})
+            )
+            .await["browser_calls"]
+                .is_boolean()
+        );
+        for (tool, arguments) in [
+            ("search_meetings", json!({})),
+            (
+                "search_utterances",
+                json!({"query":"pricing","mode":"keyword"}),
+            ),
+            ("list_people", json!({})),
+            ("get_person", json!({"person":"synthetic"})),
+            ("speaker_duplicates", json!({"meeting_id":id})),
+            ("list_action_items", json!({})),
+            ("add_action_item", json!({"text":"Book the room"})),
+            ("delete_action_item", json!({"action_id":"ma-0123456789ab"})),
+            ("list_decisions", json!({})),
+            ("search_templates", json!({"query":"budget"})),
+            ("get_live_preview", json!({})),
+            ("enroll_voice", json!({"microphone":true})),
+            ("enroll_voice", json!({"microphone":"not a boolean"})),
+            ("add_words", json!({"words":["multiple\nlines"]})),
+            (
+                "replace_words",
+                json!({"baseline":[],"words":[],"confirm":true}),
+            ),
+            ("preview_import", json!({})),
+            ("forget_person", json!({"person":"synthetic"})),
+            ("forget_voice", json!({"person":"synthetic"})),
+            ("reject_speaker", json!({"meeting_id":id,"speaker_id":"S1"})),
+            (
+                "name_speaker",
+                json!({"meeting_id":id,"speaker_id":"S1","person":"synthetic"}),
+            ),
+            (
+                "set_meeting_title",
+                json!({"meeting_id":id,"title":"changed"}),
+            ),
+            (
+                "update_action_status",
+                json!({"meeting_id":id,"action_id":"synthetic","status":"done"}),
+            ),
+            (
+                "speaker_voice_matches",
+                json!({"meeting_id":id,"speaker_id":"S1"}),
+            ),
+            ("get_diagnostics", json!({})),
+            ("tag_meeting", json!({"meeting_id":id,"add":["changed"]})),
+            (
+                "set_app_setting",
+                json!({"setting":"visual_fallback","enabled":false}),
+            ),
+            (
+                "set_app_setting",
+                json!({"setting":"browser_calls","enabled":false}),
+            ),
+            ("get_app_setting", json!({"setting":"status_item"})),
+            ("get_theme", json!({})),
+        ] {
+            let result = call(&client, tool, arguments).await;
+            assert_eq!(result.is_error, Some(true), "{tool}");
+            assert_eq!(
+                result.structured_content.unwrap()["error"]["code"],
+                "maintenance",
+                "{tool}"
+            );
+        }
+        let text = resource_text(&client, &format!("meeting://{id}/transcript.md")).await;
+        assert!(text.contains("pricing memo"));
+
+        // Tool gating still applies in maintenance mode: Basic omits get_app_setting.
+        Config::update(&client_data, |config| {
+            config.mcp.tools = Some(broscribe_core::config::McpToolsConfig::Preset(
+                broscribe_core::config::McpToolsPreset::Basic,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        for setting in ["visual_fallback", "browser_calls"] {
+            let err = client
+                .call_tool(
+                    CallToolRequestParams::new("get_app_setting")
+                        .with_arguments(json!({"setting": setting}).as_object().cloned().unwrap()),
+                )
+                .await
+                .expect_err("disabled tool must be refused in maintenance mode");
+            assert!(
+                err.to_string().contains("tool_not_enabled"),
+                "setting={setting}: {err}"
+            );
+        }
+        client.cancel().await.unwrap();
+    });
     assert!(!library.join(".index").exists());
     assert!(!data.join("models").exists());
     ModeChange::acquire(&data)
@@ -969,46 +948,35 @@ fn corrected_line_reaches_cli_mcp_and_resource() {
     assert!(text.contains("] Bea Example: Agreed the roadmap"), "{text}");
     assert!(text.contains("] Voice 1: We should ship"), "{text}");
 
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let mcp_id = id.clone();
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                let id = mcp_id.as_str();
-                let t = ok(&client, "get_transcript", json!({ "meeting_id": id })).await;
-                let lines = t["utterances"].as_array().unwrap();
-                assert_eq!(lines[0]["attribution"], "speaker");
-                assert_eq!(lines[1]["attribution"], "line");
-                assert_eq!(lines[1]["person_id"], person_id.as_str());
-                assert_eq!(lines[1]["person_name"], "Bea Example");
-                assert_eq!(lines[1]["speaker_id"], "S2");
-                let only = ok(
-                    &client,
-                    "get_transcript",
-                    json!({ "meeting_id": id, "speaker": "bea example" }),
-                )
-                .await;
-                assert_eq!(only["utterances"].as_array().unwrap().len(), 1);
-                let by_id = ok(
-                    &client,
-                    "get_transcript",
-                    json!({ "meeting_id": id, "speaker": "S2" }),
-                )
-                .await;
-                assert_eq!(by_id["utterances"].as_array().unwrap().len(), 1);
-                let md = resource_text(&client, &format!("meeting://{id}/transcript.md")).await;
-                assert!(md.contains("Bea Example: Agreed the roadmap"), "{md}");
-                client.cancel().await.unwrap();
-            });
-    });
-    let (reader, writer) = tokio::io::split(server_io);
     opt_in(&data_dir);
-    serve_on(&deps, lib_dir.clone(), data_dir.clone(), reader, writer).unwrap();
-    client.join().unwrap();
+    with_client(&deps, &lib_dir, &data_dir, move |client| async move {
+        let id = mcp_id.as_str();
+        let t = ok(&client, "get_transcript", json!({ "meeting_id": id })).await;
+        let lines = t["utterances"].as_array().unwrap();
+        assert_eq!(lines[0]["attribution"], "speaker");
+        assert_eq!(lines[1]["attribution"], "line");
+        assert_eq!(lines[1]["person_id"], person_id.as_str());
+        assert_eq!(lines[1]["person_name"], "Bea Example");
+        assert_eq!(lines[1]["speaker_id"], "S2");
+        let only = ok(
+            &client,
+            "get_transcript",
+            json!({ "meeting_id": id, "speaker": "bea example" }),
+        )
+        .await;
+        assert_eq!(only["utterances"].as_array().unwrap().len(), 1);
+        let by_id = ok(
+            &client,
+            "get_transcript",
+            json!({ "meeting_id": id, "speaker": "S2" }),
+        )
+        .await;
+        assert_eq!(by_id["utterances"].as_array().unwrap().len(), 1);
+        let md = resource_text(&client, &format!("meeting://{id}/transcript.md")).await;
+        assert!(md.contains("Bea Example: Agreed the roadmap"), "{md}");
+        client.cancel().await.unwrap();
+    });
 
     let (code, v) = cli(
         &deps,
@@ -1072,18 +1040,18 @@ pub(super) struct EmbeddingServer {
 
 /// Keep the returned server alive while using its URL or embedding log.
 fn embedding_server() -> (String, EmbeddingServer) {
-    embedding_server_gated(None)
+    start_embedding_server(None)
 }
 
 /// Holds the first embedding request: `arrived` is signalled when it came
 /// in, and it is answered once `release` is.
-pub(super) struct Gate {
-    pub(super) arrived: std::sync::mpsc::Sender<()>,
-    pub(super) release: std::sync::mpsc::Receiver<()>,
+struct Gate {
+    arrived: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// [`embedding_server`], its first request held by `gate`.
-pub(super) fn embedding_server_gated(mut gate: Option<Gate>) -> (String, EmbeddingServer) {
+fn start_embedding_server(mut gate: Option<Gate>) -> (String, EmbeddingServer) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
@@ -1148,17 +1116,28 @@ pub(super) fn embedding_server_gated(mut gate: Option<Gate>) -> (String, Embeddi
     )
 }
 
-#[test]
-fn embedding_server_stops_even_while_a_request_waits_for_release() {
-    use std::io::Write;
+/// The first request signals arrival and waits for release. Keep the server alive through the test.
+pub(super) fn gated_embedding_server() -> (
+    String,
+    EmbeddingServer,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
     use std::sync::mpsc;
-
     let (arrived_tx, arrived) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
-    let (_, server) = embedding_server_gated(Some(Gate {
+    let (base, server) = start_embedding_server(Some(Gate {
         arrived: arrived_tx,
         release: release_rx,
     }));
+    (base, server, arrived, release)
+}
+
+#[test]
+fn embedding_server_stops_even_while_a_request_waits_for_release() {
+    use std::io::Write;
+
+    let (_, server, arrived, release) = gated_embedding_server();
     let mut client = std::net::TcpStream::connect(server.listener.addr).unwrap();
     let body = r#"{"input":["synthetic"]}"#;
     write!(
@@ -1237,12 +1216,7 @@ fn supersede_transcript_during_retention_search(
         Ok(())
     })
     .unwrap();
-    let (arrived_tx, arrived) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (base, server) = embedding_server_gated(Some(Gate {
-        arrived: arrived_tx,
-        release: release_rx,
-    }));
+    let (base, server, arrived, release) = gated_embedding_server();
     use_embedding_server(&data, base);
     let id = id.clone();
     let edit = std::thread::spawn(move || {
@@ -1403,27 +1377,16 @@ fn mcp_forget_embeds_windows_it_merges() {
     let (deps, data, id, log) = split_window_library(tmp.path());
     let lib_dir = tmp.path().join("library");
     opt_in(&data);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                let v = ok(
-                    &client,
-                    "forget_person",
-                    json!({ "person": "Pia Invented", "confirm": true }),
-                )
-                .await;
-                client.cancel().await.unwrap();
-                v
-            })
+    let v = with_client(&deps, &lib_dir, &data, |client| async move {
+        let v = ok(
+            &client,
+            "forget_person",
+            json!({ "person": "Pia Invented", "confirm": true }),
+        )
+        .await;
+        client.cancel().await.unwrap();
+        v
     });
-    let (reader, writer) = tokio::io::split(server_io);
-    serve_on(&deps, lib_dir.clone(), data.clone(), reader, writer).unwrap();
-    let v = client.join().unwrap();
     assert!(v.get("vectors_error").is_none(), "{v}");
     assert_eq!(v["meetings_changed"], json!([id.as_str()]), "{v}");
     assert!(log.texts.lock().unwrap().iter().any(|t| t == MERGED));
@@ -1453,111 +1416,96 @@ fn disabling_mcp_stops_a_running_server() {
     let id = seed(&lib_dir);
 
     opt_in(&data_dir);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let client_root = root.clone();
-    let client_lib = lib_dir.clone();
-    let client = std::thread::spawn(move || {
-        let deps = deps(&client_root);
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                let meeting = json!({ "meeting_id": id.as_str() });
-                let uri = format!("meeting://{}/transcript.md", id.as_str());
-                ok(&client, "get_meeting", meeting.clone()).await;
-
-                let (code, off) = cli(&deps, &client_lib, &["mcp", "disable"]);
-                assert_eq!(code, 0, "{off}");
-                assert_eq!(off["enabled"], false);
-                assert_eq!(off["agents"], json!([]));
-                assert!(chrono::DateTime::parse_from_rfc3339(off["at"].as_str().unwrap()).is_ok());
-                assert_disabled(&call(&client, "get_meeting", meeting.clone()).await);
-                for (tool, input) in [
-                    ("enroll_voice", json!({"microphone":true})),
-                    ("enroll_voice", json!({"microphone":"not a boolean"})),
-                    ("add_words", json!({"words":["multiple\nlines"]})),
-                    ("preview_import", json!({})),
-                ] {
-                    assert_disabled(&call(&client, tool, input).await);
-                }
-                assert_disabled(
-                    &call(&client, "search_utterances", json!({ "query": "pricing" })).await,
-                );
-                assert_disabled(&call(&client, "list_people", json!({})).await);
-                assert_disabled(
-                    &call(
-                        &client,
-                        "speaker_voice_matches",
-                        json!({ "meeting_id": id.as_str(), "speaker_id": "S1" }),
-                    )
-                    .await,
-                );
-                assert_disabled(
-                    &call(
-                        &client,
-                        "speaker_duplicates",
-                        json!({ "meeting_id": id.as_str() }),
-                    )
-                    .await,
-                );
-                assert_disabled(&call(&client, "list_templates", json!({})).await);
-                assert_disabled(
-                    &call(&client, "search_templates", json!({ "query": "memo" })).await,
-                );
-                assert_disabled(
-                    &call(
-                        &client,
-                        "get_template_result",
-                        json!({ "meeting_id": id.as_str(), "template_id": "bant" }),
-                    )
-                    .await,
-                );
-                assert_disabled(&call(&client, "export_meeting", meeting.clone()).await);
-                assert_disabled(
-                    &call(
-                        &client,
-                        "tag_meeting",
-                        json!({ "meeting_id": id.as_str(), "add": ["x"] }),
-                    )
-                    .await,
-                );
-                let refused = client
-                    .read_resource(ReadResourceRequestParams::new(uri.clone()))
-                    .await
-                    .unwrap_err();
-                assert!(
-                    format!("{refused:?}").contains("mcp_disabled"),
-                    "{refused:?}"
-                );
-                let (_, status) = cli(&deps, &client_lib, &["mcp", "status"]);
-                assert_eq!(status["enabled"], false);
-
-                let (code, on) = cli(&deps, &client_lib, &["mcp", "enable"]);
-                assert_eq!(code, 0, "{on}");
-                assert_eq!(on["enabled"], true);
-                let back = ok(&client, "get_meeting", meeting).await;
-                assert_eq!(
-                    back["tags"],
-                    json!(["decision"]),
-                    "the refused tag was not applied"
-                );
-                assert!(resource_text(&client, &uri).await.contains("## Transcript"));
-                client.cancel().await.unwrap();
-            });
-    });
-    let (reader, writer) = tokio::io::split(server_io);
     let server_deps = deps(&root);
-    serve_on(
+    let client_lib = lib_dir.clone();
+    let client_root = root.clone();
+    with_client(
         &server_deps,
-        lib_dir.clone(),
-        data_dir.clone(),
-        reader,
-        writer,
-    )
-    .unwrap();
-    client.join().unwrap();
+        &lib_dir,
+        &data_dir,
+        move |client| async move {
+            let deps = deps(&client_root);
+            let meeting = json!({ "meeting_id": id.as_str() });
+            let uri = format!("meeting://{}/transcript.md", id.as_str());
+            ok(&client, "get_meeting", meeting.clone()).await;
+
+            let (code, off) = cli(&deps, &client_lib, &["mcp", "disable"]);
+            assert_eq!(code, 0, "{off}");
+            assert_eq!(off["enabled"], false);
+            assert_eq!(off["agents"], json!([]));
+            assert!(chrono::DateTime::parse_from_rfc3339(off["at"].as_str().unwrap()).is_ok());
+            assert_disabled(&call(&client, "get_meeting", meeting.clone()).await);
+            for (tool, input) in [
+                ("enroll_voice", json!({"microphone":true})),
+                ("enroll_voice", json!({"microphone":"not a boolean"})),
+                ("add_words", json!({"words":["multiple\nlines"]})),
+                ("preview_import", json!({})),
+            ] {
+                assert_disabled(&call(&client, tool, input).await);
+            }
+            assert_disabled(
+                &call(&client, "search_utterances", json!({ "query": "pricing" })).await,
+            );
+            assert_disabled(&call(&client, "list_people", json!({})).await);
+            assert_disabled(
+                &call(
+                    &client,
+                    "speaker_voice_matches",
+                    json!({ "meeting_id": id.as_str(), "speaker_id": "S1" }),
+                )
+                .await,
+            );
+            assert_disabled(
+                &call(
+                    &client,
+                    "speaker_duplicates",
+                    json!({ "meeting_id": id.as_str() }),
+                )
+                .await,
+            );
+            assert_disabled(&call(&client, "list_templates", json!({})).await);
+            assert_disabled(&call(&client, "search_templates", json!({ "query": "memo" })).await);
+            assert_disabled(
+                &call(
+                    &client,
+                    "get_template_result",
+                    json!({ "meeting_id": id.as_str(), "template_id": "bant" }),
+                )
+                .await,
+            );
+            assert_disabled(&call(&client, "export_meeting", meeting.clone()).await);
+            assert_disabled(
+                &call(
+                    &client,
+                    "tag_meeting",
+                    json!({ "meeting_id": id.as_str(), "add": ["x"] }),
+                )
+                .await,
+            );
+            let refused = client
+                .read_resource(ReadResourceRequestParams::new(uri.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{refused:?}").contains("mcp_disabled"),
+                "{refused:?}"
+            );
+            let (_, status) = cli(&deps, &client_lib, &["mcp", "status"]);
+            assert_eq!(status["enabled"], false);
+
+            let (code, on) = cli(&deps, &client_lib, &["mcp", "enable"]);
+            assert_eq!(code, 0, "{on}");
+            assert_eq!(on["enabled"], true);
+            let back = ok(&client, "get_meeting", meeting).await;
+            assert_eq!(
+                back["tags"],
+                json!(["decision"]),
+                "the refused tag was not applied"
+            );
+            assert!(resource_text(&client, &uri).await.contains("## Transcript"));
+            client.cancel().await.unwrap();
+        },
+    );
 
     // Disabled: refused at startup, before the library is opened.
     let (code, _) = cli(&server_deps, &lib_dir, &["mcp", "disable"]);
@@ -1578,52 +1526,7 @@ fn disabling_mcp_stops_a_running_server() {
     assert_eq!(v["error"]["code"], "mcp_disabled");
 }
 
-/// A client speaking raw JSON-RPC (newline-delimited) to the server, so a
-/// test controls request IDs, progress tokens and cancellations exactly.
-struct RawClient {
-    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
-    /// Every message the server sent, in order.
-    seen: Vec<Value>,
-}
-
 impl RawClient {
-    async fn connect(io: tokio::io::DuplexStream) -> Self {
-        use tokio::io::AsyncBufReadExt;
-        let (reader, writer) = tokio::io::split(io);
-        let mut client = Self {
-            writer,
-            lines: tokio::io::BufReader::new(reader).lines(),
-            seen: Vec::new(),
-        };
-        client
-            .send(json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": { "name": "synthetic-client", "version": "0.0.0" },
-                },
-            }))
-            .await;
-        assert!(client.answer(0).await.get("result").is_some());
-        client
-            .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-            .await;
-        client
-    }
-
-    async fn send(&mut self, message: Value) {
-        use tokio::io::AsyncWriteExt;
-        self.writer
-            .write_all(format!("{message}\n").as_bytes())
-            .await
-            .unwrap();
-        self.writer.flush().await.unwrap();
-    }
-
     /// `tools/call` with request `id`, asking for progress under `token`.
     async fn call(&mut self, id: i64, tool: &str, arguments: Value, token: Option<&str>) {
         let mut params = json!({ "name": tool, "arguments": arguments });
@@ -1632,38 +1535,6 @@ impl RawClient {
         }
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }))
             .await;
-    }
-
-    async fn cancel(&mut self, id: i64) {
-        self.send(json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": { "requestId": id, "reason": "synthetic cancellation" },
-        }))
-        .await;
-    }
-
-    /// Reads messages until the answer to request `id`.
-    async fn answer(&mut self, id: i64) -> Value {
-        self.until(|m| m["id"] == id && m.get("method").is_none())
-            .await
-    }
-
-    /// Reads messages until one `wanted` accepts, and returns it.
-    async fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
-        loop {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(30), self.lines.next_line())
-                    .await
-                    .expect("the server answers in time")
-                    .unwrap()
-                    .expect("the server is still connected");
-            let message: Value = serde_json::from_str(&line).unwrap();
-            self.seen.push(message.clone());
-            if wanted(&message) {
-                return message;
-            }
-        }
     }
 
     /// `(progress, message)` of every progress notification for `token`.
@@ -1702,12 +1573,7 @@ fn progress_and_cancellation_follow_each_request() {
     let lib_dir = tmp.path().join("library");
     let data_dir = tmp.path().join("data");
     let id = seed(&lib_dir);
-    let (arrived_tx, arrived) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (base, embedded) = embedding_server_gated(Some(Gate {
-        arrived: arrived_tx,
-        release: release_rx,
-    }));
+    let (base, embedded, arrived, release) = gated_embedding_server();
     use_embedding_server(&data_dir, base);
 
     // A second client on the same library, started once the first one has
@@ -1757,7 +1623,7 @@ fn progress_and_cancellation_follow_each_request() {
             .build()
             .unwrap()
             .block_on(async move {
-                let mut c = RawClient::connect(client_io).await;
+                let mut c = RawClient::connect(client_io, std::time::Duration::from_secs(30)).await;
                 let meeting = json!({ "meeting_id": meeting.as_str() });
                 c.call(
                     1,
@@ -1873,61 +1739,49 @@ fn continued_search_pages_keep_their_mode() {
     assert!(rebuilt["vectors_error"].is_null(), "{rebuilt}");
 
     opt_in(&data_dir);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                for (mode, other) in [("semantic", "hybrid"), ("hybrid", "semantic")] {
-                    let first =
-                        ok(&client, "search_utterances", roadmap_page(Some(mode), None)).await;
-                    assert_eq!(first["mode"], mode, "{first}");
-                    assert_eq!(first["results"].as_array().unwrap().len(), 1, "{first}");
-                    let cursor = first["next_cursor"]
-                        .as_str()
-                        .expect("two windows: a next page")
-                        .to_owned();
+    with_client(&deps, &lib_dir, &data_dir, |client| async move {
+        for (mode, other) in [("semantic", "hybrid"), ("hybrid", "semantic")] {
+            let first = ok(&client, "search_utterances", roadmap_page(Some(mode), None)).await;
+            assert_eq!(first["mode"], mode, "{first}");
+            assert_eq!(first["results"].as_array().unwrap().len(), 1, "{first}");
+            let cursor = first["next_cursor"]
+                .as_str()
+                .expect("two windows: a next page")
+                .to_owned();
 
-                    let refused = call(
-                        &client,
-                        "search_utterances",
-                        roadmap_page(Some(other), Some(&cursor)),
-                    )
-                    .await;
-                    assert_eq!(refused.is_error, Some(true), "{mode} → {other}");
-                    assert_eq!(
-                        refused.structured_content.unwrap()["error"]["code"],
-                        "cursor_mismatch",
-                        "{mode} → {other}"
-                    );
+            let refused = call(
+                &client,
+                "search_utterances",
+                roadmap_page(Some(other), Some(&cursor)),
+            )
+            .await;
+            assert_eq!(refused.is_error, Some(true), "{mode} → {other}");
+            assert_eq!(
+                refused.structured_content.unwrap()["error"]["code"],
+                "cursor_mismatch",
+                "{mode} → {other}"
+            );
 
-                    let same = ok(
-                        &client,
-                        "search_utterances",
-                        roadmap_page(Some(mode), Some(&cursor)),
-                    )
-                    .await;
-                    let omitted = ok(
-                        &client,
-                        "search_utterances",
-                        roadmap_page(None, Some(&cursor)),
-                    )
-                    .await;
-                    assert_eq!(same["mode"], mode, "{same}");
-                    assert_eq!(omitted["mode"], mode, "{omitted}");
-                    assert_eq!(same["results"], omitted["results"]);
-                    assert_eq!(same["results"].as_array().unwrap().len(), 1, "{same}");
-                    assert_ne!(same["results"], first["results"]);
-                }
-                client.cancel().await.unwrap();
-            });
+            let same = ok(
+                &client,
+                "search_utterances",
+                roadmap_page(Some(mode), Some(&cursor)),
+            )
+            .await;
+            let omitted = ok(
+                &client,
+                "search_utterances",
+                roadmap_page(None, Some(&cursor)),
+            )
+            .await;
+            assert_eq!(same["mode"], mode, "{same}");
+            assert_eq!(omitted["mode"], mode, "{omitted}");
+            assert_eq!(same["results"], omitted["results"]);
+            assert_eq!(same["results"].as_array().unwrap().len(), 1, "{same}");
+            assert_ne!(same["results"], first["results"]);
+        }
+        client.cancel().await.unwrap();
     });
-    let (reader, writer) = tokio::io::split(server_io);
-    serve_on(&deps, lib_dir, data_dir, reader, writer).unwrap();
-    client.join().unwrap();
     assert_eq!(
         embedded
             .texts
@@ -1952,12 +1806,7 @@ fn a_write_cancelled_after_its_commit_still_runs_its_follow_ups() {
     let tmp = tempfile::tempdir().unwrap();
     let (deps, data, id, _prior_server) = split_window_library(tmp.path());
     let lib_dir = tmp.path().join("library");
-    let (arrived_tx, arrived) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (base, embedded) = embedding_server_gated(Some(Gate {
-        arrived: arrived_tx,
-        release: release_rx,
-    }));
+    let (base, embedded, arrived, release) = gated_embedding_server();
     use_embedding_server(&data, base);
     assert_ne!(pending(&lib_dir, &data, &id), 0);
 
@@ -1970,7 +1819,7 @@ fn a_write_cancelled_after_its_commit_still_runs_its_follow_ups() {
             .build()
             .unwrap()
             .block_on(async move {
-                let mut c = RawClient::connect(client_io).await;
+                let mut c = RawClient::connect(client_io, std::time::Duration::from_secs(30)).await;
                 c.call(
                     1,
                     "forget_person",
@@ -2067,35 +1916,22 @@ fn mcp_undo_live_name_refreshes_search_and_applies_retention() {
     assert_ne!(pending(&lib_dir, &data, &id), 0);
 
     opt_in(&data);
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let meeting = id.clone();
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                let undone = ok(
-                    &client,
-                    "undo_live_speaker_name",
-                    json!({ "meeting_id": format!(" {meeting} "), "speaker_id": "s1" }),
-                )
-                .await;
-                client.cancel().await.unwrap();
-                undone
-            })
-    });
-    let (reader, writer) = tokio::io::split(server_io);
-    serve_on(
+    let undone = with_client(
         &deps(tmp.path()),
-        lib_dir.clone(),
-        data.clone(),
-        reader,
-        writer,
-    )
-    .unwrap();
-    let undone = client.join().unwrap();
+        &lib_dir,
+        &data,
+        move |client| async move {
+            let undone = ok(
+                &client,
+                "undo_live_speaker_name",
+                json!({ "meeting_id": format!(" {meeting} "), "speaker_id": "s1" }),
+            )
+            .await;
+            client.cancel().await.unwrap();
+            undone
+        },
+    );
 
     assert_eq!(undone["speaker_id"], "S1", "{undone}");
     assert_eq!(
@@ -2126,22 +1962,10 @@ where
     let library = root.join("library");
     let id = seed(&library);
     opt_in(&data);
-
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let client_root = root.clone();
-    let client = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async move {
-                let client = ().serve(client_io).await.unwrap();
-                test(client, client_root, id).await;
-            });
+    let server_deps = deps(&root);
+    with_client(&server_deps, &library, &data, move |client| {
+        test(client, root, id)
     });
-    let (reader, writer) = tokio::io::split(server_io);
-    serve_on(&deps(&root), library, data, reader, writer).unwrap();
-    client.join().unwrap();
 }
 
 /// Naming reads no recording: the queue's voice job checks the file, and
@@ -2928,10 +2752,7 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
         let initial_text_size = cli(&deps(&root), &library, &["settings", "text-size"]).1;
         assert_eq!(initial_text_size["reading_size"], "standard");
         let initial_rev = initial_text_size["revision"].as_u64().unwrap();
-        let set_larger = call(&client, "set_text_size", json!({"size":"larger"}))
-            .await
-            .structured_content
-            .unwrap();
+        let set_larger = ok(&client, "set_text_size", json!({"size":"larger"})).await;
         assert_eq!(set_larger["reading_size"], "larger");
         assert_eq!(set_larger["scale"], 1.5);
         assert_eq!(set_larger["changed"], true);
@@ -3184,7 +3005,7 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             &["enrich", "instructions", "show"],
         )
         .await;
-        assert!(saved.to_string().contains(instructions));
+        assert_eq!(saved["instructions"], instructions);
 
         ok(
             &client,
@@ -3200,11 +3021,7 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             &["enrich", "instructions", "show"],
         )
         .await;
-        assert!(
-            saved
-                .to_string()
-                .contains("\"default_template\":\"meeting-notes\"")
-        );
+        assert_eq!(saved["default_template"], "meeting-notes");
         // Omitting the required `template` field is refused rather than silently clearing.
         let omitted = client
             .call_tool(
@@ -3266,7 +3083,7 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
             &["enrich", "instructions", "show"],
         )
         .await;
-        assert_eq!(cleared["default_template"], Value::Null);
+        assert_eq!(cleared.get("default_template"), Some(&Value::Null));
 
         ok(&client, "create_template", json!({"template_id":"synthetic","name":"Synthetic review","body":"Summarise the synthetic agenda."})).await;
         let original = same_cli(
@@ -3556,20 +3373,34 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
             .load_meeting(&meeting)
             .unwrap();
         let fingerprint = broscribe_core::ops::segment_fingerprint(&m.segments[1]);
+        let transcript = || {
+            let (code, value) = cli(&deps(&root), &library, &["transcript", id]);
+            assert_eq!(code, 0, "{value}");
+            value
+        };
+        let before = transcript();
+        assert_eq!(before["segments"][1].get("person_id"), Some(&Value::Null));
         let named = ok(
             &client,
             "attribute_transcript_lines",
             json!({"meeting_id":id,"fingerprints":[fingerprint],"person":"Pia Invented"}),
         )
         .await;
-        assert!(named.is_object());
+        assert_eq!(named["meeting_id"], id);
+        let after = transcript();
+        assert_eq!(after["segments"][0], before["segments"][0]);
+        let line = &after["segments"][1];
+        assert_eq!(line["attribution"], "line");
+        assert_eq!(line["person_name"], "Pia Invented");
+        assert_eq!(line["person_id"], named["person_id"].as_str().unwrap());
         let cleared = ok(
             &client,
             "attribute_transcript_lines",
             json!({"meeting_id":id,"fingerprints":[fingerprint],"clear":true}),
         )
         .await;
-        assert!(cleared.is_object());
+        assert_eq!(cleared["meeting_id"], id);
+        assert_eq!(transcript()["segments"], before["segments"]);
         assert_eq!(
             cli_with_input(
                 &root,
@@ -3591,15 +3422,18 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
             json!({"echo_handling":"full_aec","save":false}),
         )
         .await;
+        assert_eq!(audio_error.is_error, Some(true));
         assert_eq!(
             audio_error.structured_content.unwrap()["error"]["code"],
-            cli(
-                &deps(&root),
-                &library,
-                &["audio-check", "--echo-handling", "full_aec"]
-            )
-            .1["error"]["code"]
+            "invalid_input"
         );
+        let (code, error) = cli(
+            &deps(&root),
+            &library,
+            &["audio-check", "--echo-handling", "full_aec"],
+        );
+        assert_ne!(code, 0, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_input");
         let plan = ok(
             &client,
             "enroll_voice",
@@ -4163,7 +3997,9 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
             let same = data.parent().unwrap().join("library");
             // After the mismatches, the matching agent is idle. A preview
             // without a session also stops after the status check.
-            for library in std::iter::repeat_n(&other, refused_count).chain([&same]) {
+            for (library, start) in std::iter::repeat_n((&other, false), refused_count)
+                .chain([(&same, false), (&same, true)])
+            {
                 let connection = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                     .await
                     .unwrap()
@@ -4182,49 +4018,34 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
                     )
                     .await
                     .unwrap();
-                assert!(
-                    read.read_line().await.unwrap().is_none(),
-                    "refused request sent a follow-up"
-                );
-            }
-            let connection = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let (mut read, mut write) = connection.into_split();
-            let request = Request::parse(&read.read_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(request.call, Call::Status);
-            write
-                .write_line(
-                    Response {
-                        id: request.id,
-                        outcome: Ok(state(&same)),
-                    }
-                    .to_line()
-                    .unwrap(),
+                if !start {
+                    assert!(
+                        read.read_line().await.unwrap().is_none(),
+                        "refused request sent a follow-up"
+                    );
+                    continue;
+                }
+                let request = Request::parse(
+                    &read
+                        .read_line()
+                        .await
+                        .unwrap()
+                        .expect("record.start on verified connection"),
                 )
-                .await
                 .unwrap();
-            let request = Request::parse(
-                &read
-                    .read_line()
+                assert!(matches!(request.call, Call::RecordStart(_)));
+                write
+                    .write_line(
+                        Response {
+                            id: request.id,
+                            outcome: Ok(json!({"started":true})),
+                        }
+                        .to_line()
+                        .unwrap(),
+                    )
                     .await
-                    .unwrap()
-                    .expect("record.start on verified connection"),
-            )
-            .unwrap();
-            assert!(matches!(request.call, Call::RecordStart(_)));
-            write
-                .write_line(
-                    Response {
-                        id: request.id,
-                        outcome: Ok(json!({"started":true})),
-                    }
-                    .to_line()
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+                    .unwrap();
+            }
         });
         for (tool, input) in refused {
             let result = call(&client, tool, input).await;
@@ -4283,16 +4104,14 @@ fn mcp_meeting_and_transcript_search_filters_share_indexed_row_details() {
         assert_eq!(row["short_voice_count"], 1);
         assert_eq!(row["speakers_need_name"], 1);
         assert_eq!(row["has_summary"], true);
-        let reply = call(&client, "search_meetings", filters.clone()).await;
-        let meetings = reply.structured_content.unwrap();
+        let meetings = ok(&client, "search_meetings", filters.clone()).await;
         assert_eq!(
             meetings["results"][0]["unnamed_voice_count"], 1,
             "{meetings}"
         );
         assert_eq!(meetings["results"][0]["has_summary"], true);
         assert_eq!(meetings["results"][0]["short_voice_count"], 1);
-        let reply = call(&client, "search_utterances", filters).await;
-        let hits = reply.structured_content.unwrap();
+        let hits = ok(&client, "search_utterances", filters).await;
         assert_eq!(
             hits["results"][0]["meeting_details"]["unnamed_voice_count"], 1,
             "{hits}"
@@ -4302,8 +4121,7 @@ fn mcp_meeting_and_transcript_search_filters_share_indexed_row_details() {
             hits["results"][0]["meeting_details"]["short_voice_count"],
             1
         );
-        let reply = call(&client, "search_utterances", json!({"has_summary": false})).await;
-        let empty = reply.structured_content.unwrap();
+        let empty = ok(&client, "search_utterances", json!({"has_summary": false})).await;
         assert_eq!(empty["results"], json!([]), "{empty}");
 
         let data = root.join("data");
@@ -4835,7 +4653,6 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         })
         .unwrap();
 
-        // Verify destructive_hint contract on unconfirm_speaker, remove_voice_sample, and edit_meeting_session.
         let tools = client.list_all_tools().await.unwrap();
         for destructive_tool in [
             "unconfirm_speaker",
@@ -4864,9 +4681,8 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
             checks["alerts"][0]["closer_person"]["person_id"],
             other.id.as_str()
         );
-        let decision = checks["alerts"][0]["decision"].clone();
         // IDs as the CLI takes them: any case, spaces around them.
-        let mut typed = decision.clone();
+        let mut typed = checks["alerts"][0]["decision"].clone();
         typed["meeting_id"] = " m-009901 ".into();
         typed["speaker_id"] = "s1".into();
         let _ = ok(&client, "keep_identification", typed).await;
@@ -5042,13 +4858,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         m.duration_s = 12.0;
         let mut sp = Speaker::new(sid, "t0");
         sp.talk_s = 10.0;
-        sp.centroid = Some(Centroid {
-            model: model.clone(),
-            dim: 2,
-            vector_b64: encode_vector(&[1.0, 0.0]),
-            n_turns: 1,
-            ranges: Vec::new(),
-        });
+        sp.centroid = Some(Centroid::new(model.clone(), &[1.0, 0.0], 1));
         m.speakers.push(sp);
         lib.write(|tx| {
             tx.save_person(&ana)?;
@@ -5103,13 +4913,14 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         .await;
         assert_eq!(sample_preview["result"]["preview"], true);
         assert_eq!(sample_preview["can_undo"], false);
-        assert!(
+        let sample_exists = || {
             lib.load_voiceprints(&ana.id)
                 .unwrap()
                 .embeddings
                 .iter()
                 .any(|e| e.id == "vp-mcp-session-enroll")
-        );
+        };
+        assert!(sample_exists());
 
         // 2. remove_sample with confirm:true -> undo -> redo.
         let removed = ok(
@@ -5126,13 +4937,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         )
         .await;
         assert_eq!(removed["can_undo"], true);
-        assert!(
-            !lib.load_voiceprints(&ana.id)
-                .unwrap()
-                .embeddings
-                .iter()
-                .any(|e| e.id == "vp-mcp-session-enroll")
-        );
+        assert!(!sample_exists());
 
         let undone = ok(
             &client,
@@ -5141,13 +4946,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         )
         .await;
         assert_eq!(undone["result"], "undone");
-        assert!(
-            lib.load_voiceprints(&ana.id)
-                .unwrap()
-                .embeddings
-                .iter()
-                .any(|e| e.id == "vp-mcp-session-enroll")
-        );
+        assert!(sample_exists());
 
         let redone = ok(
             &client,
@@ -5156,13 +4955,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         )
         .await;
         assert_eq!(redone["result"], "redone");
-        assert!(
-            !lib.load_voiceprints(&ana.id)
-                .unwrap()
-                .embeddings
-                .iter()
-                .any(|e| e.id == "vp-mcp-session-enroll")
-        );
+        assert!(!sample_exists());
 
         // 3. unconfirm without confirm:true returns read-only preview; confirm:true -> undo -> redo.
         let unconfirm_preview = ok(
@@ -5179,14 +4972,14 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         )
         .await;
         assert_eq!(unconfirm_preview["result"]["preview"], true);
-        assert_eq!(
+        let assignment = || {
             lib.load_meeting(&mid)
                 .unwrap()
                 .speaker(sid)
                 .unwrap()
-                .assignment,
-            Assignment::Confirmed
-        );
+                .assignment
+        };
+        assert_eq!(assignment(), Assignment::Confirmed);
 
         let unconfirmed = ok(
             &client,
@@ -5203,14 +4996,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
         )
         .await;
         assert_eq!(unconfirmed["can_undo"], true);
-        assert_eq!(
-            lib.load_meeting(&mid)
-                .unwrap()
-                .speaker(sid)
-                .unwrap()
-                .assignment,
-            Assignment::None
-        );
+        assert_eq!(assignment(), Assignment::None);
 
         let _ = ok(
             &client,
@@ -5218,14 +5004,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
             json!({"edit": {"action": "undo"}}),
         )
         .await;
-        assert_eq!(
-            lib.load_meeting(&mid)
-                .unwrap()
-                .speaker(sid)
-                .unwrap()
-                .assignment,
-            Assignment::Confirmed
-        );
+        assert_eq!(assignment(), Assignment::Confirmed);
 
         let _ = ok(
             &client,
@@ -5233,14 +5012,7 @@ fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gat
             json!({"edit": {"action": "redo"}}),
         )
         .await;
-        assert_eq!(
-            lib.load_meeting(&mid)
-                .unwrap()
-                .speaker(sid)
-                .unwrap()
-                .assignment,
-            Assignment::None
-        );
+        assert_eq!(assignment(), Assignment::None);
         client.cancel().await.unwrap();
     });
 }
@@ -5271,24 +5043,12 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
         sp1.talk_s = 10.0;
         sp1.assignment = Assignment::Confirmed;
         sp1.person_id = Some(ana.id.clone());
-        sp1.centroid = Some(Centroid {
-            model: model.clone(),
-            dim: 2,
-            vector_b64: encode_vector(&[1.0, 0.0]),
-            n_turns: 1,
-            ranges: Vec::new(),
-        });
+        sp1.centroid = Some(Centroid::new(model.clone(), &[1.0, 0.0], 1));
         let mut sp2 = Speaker::new(s2, "t0");
         sp2.talk_s = 8.0;
         sp2.assignment = Assignment::Auto;
         sp2.person_id = Some(ana.id.clone());
-        sp2.centroid = Some(Centroid {
-            model: model.clone(),
-            dim: 2,
-            vector_b64: encode_vector(&[0.0, 1.0]),
-            n_turns: 1,
-            ranges: Vec::new(),
-        });
+        sp2.centroid = Some(Centroid::new(model.clone(), &[0.0, 1.0], 1));
         m.speakers.extend([sp1, sp2]);
         m.speaker_groups.push(SpeakerGroup {
             id: "G1".into(),
@@ -5367,37 +5127,24 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
         });
         std::fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
 
-        // 1. Preview with exact fence+revision reports `resuming_pending: true`.
-        let preview = ok(
-            &client,
-            "unconfirm_speaker",
+        let request = |revision: &str, confirm: bool| {
             json!({
                 "meeting_id": mid,
                 "speaker_id": "S1",
                 "person": ana.id,
                 "fence": original_fence,
-                "revision": rev_s1,
-                "confirm": false,
-            }),
-        )
-        .await;
+                "revision": revision,
+                "confirm": confirm,
+            })
+        };
+
+        // 1. Preview with exact fence+revision reports `resuming_pending: true`.
+        let preview = ok(&client, "unconfirm_speaker", request(&rev_s1, false)).await;
         assert_eq!(preview["preview"], true);
         assert_eq!(preview["resuming_pending"], true);
 
         // 2. Wrong revision is still rejected with `speaker_changed`.
-        let stale = call(
-            &client,
-            "unconfirm_speaker",
-            json!({
-                "meeting_id": mid,
-                "speaker_id": "S1",
-                "person": ana.id,
-                "fence": original_fence,
-                "revision": "wrong-rev",
-                "confirm": true,
-            }),
-        )
-        .await;
+        let stale = call(&client, "unconfirm_speaker", request("wrong-rev", true)).await;
         assert_eq!(stale.is_error, Some(true));
         assert_eq!(
             stale.structured_content.unwrap()["error"]["code"],
@@ -5405,19 +5152,7 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
         );
 
         // 3. Exact fenced retry completes cleanup and preserves `separated`.
-        let resumed = ok(
-            &client,
-            "unconfirm_speaker",
-            json!({
-                "meeting_id": mid,
-                "speaker_id": "S1",
-                "person": ana.id,
-                "fence": original_fence,
-                "revision": rev_s1,
-                "confirm": true,
-            }),
-        )
-        .await;
+        let resumed = ok(&client, "unconfirm_speaker", request(&rev_s1, true)).await;
         assert_eq!(resumed["samples_removed"], 1);
         assert_eq!(resumed["separated"].as_array().unwrap().len(), 1);
         assert_eq!(resumed["separated"][0]["speaker_id"], "S2");

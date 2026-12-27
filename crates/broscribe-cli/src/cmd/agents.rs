@@ -711,7 +711,7 @@ fn check_location(env: &AgentEnv) -> Result<()> {
 /// makes the link, the canonical folder and the agents' folders. Removal
 /// covers every agent in the registry, detected or not, in reverse: the
 /// agents' links and copies, then the canonical folder, then the link.
-fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
+pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
     let home = home(env)?;
     if install {
         check_location(env)?;
@@ -752,10 +752,6 @@ fn change(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
         results.push(item_row("link", &link, uninstall_link(&link, &env.cli)));
     }
     Ok(results)
-}
-
-pub(super) fn change_agent_tools(env: &AgentEnv, install: bool) -> Result<Vec<Value>> {
-    change(env, install)
 }
 
 pub(super) fn unregister_all(deps: &crate::Deps) -> Vec<(String, std::result::Result<(), String>)> {
@@ -817,7 +813,7 @@ pub(super) fn install(ctx: &mut Ctx<'_>, change_kind: Change) -> Result<()> {
             ));
         }
     }
-    let mut results = change(&ctx.deps.agents, install)?;
+    let mut results = change_agent_tools(&ctx.deps.agents, install)?;
     results.extend(setting);
     // The items above already changed the disk: a status that cannot be
     // read (an unreadable config or registration record) is reported beside
@@ -913,11 +909,7 @@ fn vendor(
         None => format!("exited with {}", out.status),
     };
     if message.len() > MESSAGE_MAX {
-        let mut end = MESSAGE_MAX;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
+        message.truncate(message.floor_char_boundary(MESSAGE_MAX));
         message.push('…');
     }
     Err(VendorFailure {
@@ -1590,12 +1582,17 @@ mod tests {
         // The real names are unique per call and hidden beside the link.
         let names: Vec<PathBuf> = temp_link_names(&link).collect();
         assert!(names.len() > 1);
-        assert!(names.iter().all(|n| n.parent() == Some(dir)));
-        assert_ne!(names[0], names[1]);
-        assert_ne!(
-            names[0],
-            link.with_file_name(format!(".broscribe.tmp-{}", std::process::id()))
-        );
+        let mut unique = std::collections::HashSet::new();
+        let legacy = link.with_file_name(format!(".broscribe.tmp-{}", std::process::id()));
+        for name in &names {
+            assert_ne!(name, &legacy);
+            assert_eq!(name.parent(), Some(dir));
+            assert!(
+                name.file_name().unwrap().to_string_lossy().starts_with('.'),
+                "{name:?}"
+            );
+            assert!(unique.insert(name), "duplicate temporary name {name:?}");
+        }
     }
 
     #[test]

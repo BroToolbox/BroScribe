@@ -1192,21 +1192,24 @@ fn enroll_passage(
         None => None,
     };
 
+    let superseded = |confirmation: Option<PhraseCheck>| {
+        json!({
+            "committed": false,
+            "reason": "session_superseded",
+            "model": model,
+            "voiceprints": 0,
+            "enrollment_file": null,
+            "checks": checks,
+            "confirmation": confirmation,
+        })
+    };
     if let Some(u) = unconfirmed {
         // Read-only: a session cancelled meanwhile reports its cancellation,
         // so a superseded run never offers to save its reading.
         if let Some(id) = input.session
             && Config::load(ctx.data_dir())?.setup.voice_session.as_deref() != Some(id)
         {
-            return Ok(json!({
-                "committed": false,
-                "reason": "session_superseded",
-                "model": model,
-                "voiceprints": 0,
-                "enrollment_file": null,
-                "checks": checks,
-                "confirmation": u.check,
-            }));
+            return Ok(superseded(u.check));
         }
         return Ok(json!({
             "committed": false,
@@ -1299,15 +1302,7 @@ fn enroll_passage(
                 "confirmation": confirmation,
             })
         }
-        None => json!({
-            "committed": false,
-            "reason": "session_superseded",
-            "model": model,
-            "voiceprints": 0,
-            "enrollment_file": null,
-            "checks": checks,
-            "confirmation": confirmation,
-        }),
+        None => superseded(confirmation),
     })
 }
 
@@ -1996,9 +1991,7 @@ mod tests {
         let lib = Library::open(tmp.path().join("library")).unwrap();
         lib.write(|tx| tx.save_person(&schema::Person::new(lib.new_person_id(), "Ana Synthetic")))
             .unwrap();
-        let samples: Vec<f32> = (0..32_000)
-            .map(|i| 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin())
-            .collect();
+        let samples = broscribe_models::fakes::sine(440.0, 2.0, 0.5);
         recognise_unsaved(
             &mut models,
             &samples,

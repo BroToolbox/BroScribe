@@ -34,6 +34,15 @@ fn snapshot_with_clips(
     })
 }
 
+fn closer_suffix(closer: Option<&ops::CloserPerson>) -> String {
+    closer.map_or_else(String::new, |c| {
+        format!(
+            " · sounds closer to {} (voice similarity {:.2})",
+            c.person_name, c.score
+        )
+    })
+}
+
 /// Both ends of a stretch, with tenths when they fall in the same second.
 fn clock(stretch: [f64; 2]) -> [String; 2] {
     let [from, to] = stretch.map(render::format_hms);
@@ -90,12 +99,7 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
             )?;
             for &index in &group.alert_indices {
                 let alert = &checks.alerts[index];
-                let closer = alert.closer_person.as_ref().map_or_else(String::new, |c| {
-                    format!(
-                        " · sounds closer to {} (voice similarity {:.2})",
-                        c.person_name, c.score
-                    )
-                });
+                let closer = closer_suffix(alert.closer_person.as_ref());
                 writeln!(
                     out,
                     "  {} {} · voice similarity {:.2} · {} of {} reference recordings below {:.2}{closer}",
@@ -109,12 +113,7 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
             }
             for &index in &group.sample_outlier_indices {
                 let sample = &checks.sample_outliers[index];
-                let closer = sample.closer_person.as_ref().map_or_else(String::new, |c| {
-                    format!(
-                        " · sounds closer to {} (voice similarity {:.2})",
-                        c.person_name, c.score
-                    )
-                });
+                let closer = closer_suffix(sample.closer_person.as_ref());
                 writeln!(
                     out,
                     "  sample {} ({}) · voice similarity {:.2} · {} of {} reference recordings below {:.2}{closer}",
@@ -306,7 +305,6 @@ pub(crate) fn reopen_locked(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn reopen(
     ctx: &mut Ctx<'_>,
     person: Option<&str>,

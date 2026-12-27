@@ -159,10 +159,8 @@ pub(super) fn about(ctx: &mut Ctx<'_>) -> Result<()> {
         .find(|doc| doc.kind == broscribe_platform::about::AboutDocumentKind::ThirdPartyNotices)
         .map(|doc| doc.path());
     let mismatches = facts.mismatches();
-    let mut value =
-        serde_json::to_value(&facts).map_err(|e| broscribe_core::Error::Internal(e.to_string()))?;
-    value["mismatches"] = serde_json::to_value(&mismatches)
-        .map_err(|e| broscribe_core::Error::Internal(e.to_string()))?;
+    let mut value = crate::to_value(&facts)?;
+    value["mismatches"] = crate::to_value(&mismatches)?;
     value["third_party_notices_path"] = json!(notices);
     ctx.emit(value, |out| {
         for line in about_lines(&facts) {

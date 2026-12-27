@@ -916,16 +916,11 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             } else {
                 None
             };
-            let speech_role = matches!(
-                role,
-                Role::Vad | Role::Asr | Role::Diarization | Role::SpeakerEmbedding
-            );
-            let reconcile_models_step = speech_role
-                && config
-                    .setup
-                    .completed_steps
-                    .iter()
-                    .any(|step| step == "models");
+            let reconcile_models_step = config
+                .setup
+                .completed_steps
+                .iter()
+                .any(|step| step == "models");
             if role == Role::Asr
                 || previous != id
                 || library.is_some()
@@ -953,7 +948,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     // Report what this write replaced, even if another writer
                     // changed the selection after preflight.
                     previous = std::mem::replace(role_slot(c, role)?, id.clone());
-                    if speech_role && c.setup.completed_steps.iter().any(|step| step == "models") {
+                    if c.setup.completed_steps.iter().any(|step| step == "models") {
                         c.setup.completed_steps.retain(|step| step != "models");
                         let effective = c.effective_profile(&data_dir);
                         let all_installed =

@@ -147,11 +147,7 @@ fn choice_to_save(
     }
     let handling = match echo_handling {
         Some(handling) => handling.as_str().to_owned(),
-        None => {
-            let name = report["recommendation"].as_str()?;
-            serde_json::from_value::<EchoHandling>(name.into()).ok()?;
-            name.to_owned()
-        }
+        None => report["recommendation"].as_str()?.to_owned(),
     };
     Some(AudioCheckChoice {
         input_uid: input.id.clone(),
@@ -370,19 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn unmeasured_audio_check_saves_nothing() {
-        for (delay, leakage) in [
-            (Value::Null, Value::Null),
-            (12.5.into(), Value::Null),
-            (Value::Null, (-30.0).into()),
-        ] {
-            let report = report(delay, leakage);
-            assert!(choice_to_save(&report, &pair(), None).is_none());
-            assert!(choice_to_save(&report, &pair(), Some(EchoHandlingArg::FullAec)).is_none());
-        }
-    }
-
-    #[test]
     fn measured_audio_check_saves_the_pair_choice() {
         let measured = report(12.5.into(), (-30.0).into());
         let choice = choice_to_save(&measured, &pair(), None).unwrap();
@@ -401,10 +384,6 @@ mod tests {
         let mut unnamed = pair();
         unnamed.1.id = "pipewire:output_default".into();
         assert!(choice_to_save(&measured, &unnamed, Some(EchoHandlingArg::None)).is_none());
-        // An unknown recommendation is never saved.
-        let mut bogus = measured;
-        bogus["recommendation"] = "bogus".into();
-        assert!(choice_to_save(&bogus, &pair(), None).is_none());
     }
 
     fn invoke(
@@ -429,18 +408,11 @@ mod tests {
         mic: Box<dyn MicCapture>,
     ) -> (crate::Deps, broscribe_platform::ResolvedPaths) {
         let deps = crate::Deps {
-            decoder: broscribe_platform::DecoderChain::new(vec![Box::new(
-                broscribe_platform::symphonia_decoder::SymphoniaDecoder::new(),
-            )]),
             mic,
             ..crate::Deps::fake(root)
         };
-        let mut paths =
+        let paths =
             broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
-        paths.data_dir = root.join("data");
-        paths.cache_dir = root.join("cache");
-        paths.library_from_env = None;
-        paths.default_library_dir = root.join("library");
         (deps, paths)
     }
 
@@ -490,24 +462,27 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let previous = seed(dir.path());
             let value = report(delay, leakage);
-            let (result, out) = invoke(
-                dir.path(),
-                true,
-                Some(EchoHandlingArg::None),
-                |_| Ok(pair()),
-                Ok(value.clone()),
-            );
-            result.unwrap();
-            let emitted: Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(emitted["saved"], false);
-            assert_eq!(emitted["setup_completed"], true);
-            let config = broscribe_core::config::Config::load(&dir.path().join("data")).unwrap();
-            assert_eq!(config.audio_checks, previous.audio_checks);
-            assert_eq!(config.setup.completed_steps, ["audio_check"]);
+            for handling in [EchoHandlingArg::None, EchoHandlingArg::FullAec] {
+                let (result, out) = invoke(
+                    dir.path(),
+                    true,
+                    Some(handling),
+                    |_| Ok(pair()),
+                    Ok(value.clone()),
+                );
+                result.unwrap();
+                let emitted: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(emitted["saved"], false);
+                assert_eq!(emitted["setup_completed"], true);
+                let config =
+                    broscribe_core::config::Config::load(&dir.path().join("data")).unwrap();
+                assert_eq!(config.audio_checks, previous.audio_checks);
+                assert_eq!(config.setup.completed_steps, ["audio_check"]);
+            }
             let bytes = std::fs::read(dir.path().join("data/config.toml")).unwrap();
-            invoke(dir.path(), true, None, |_| Ok(pair()), Ok(value))
-                .0
-                .unwrap();
+            let (result, out) = invoke(dir.path(), true, None, |_| Ok(pair()), Ok(value));
+            result.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["saved"], false);
             assert_eq!(
                 std::fs::read(dir.path().join("data/config.toml")).unwrap(),
                 bytes

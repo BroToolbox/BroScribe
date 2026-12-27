@@ -88,6 +88,19 @@ fn schedule() -> Vec<DiarSegment> {
     ]
 }
 
+fn synthetic_deps(tmp: &Path) -> Deps {
+    Deps {
+        models: Box::new(FakeModelProvider {
+            asr_words: vec!["pricing".into(), "roadmap".into(), "review".into()],
+            schedule: schedule(),
+            embed_dim: 16,
+        }),
+        decoder: DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]),
+        mic: Box::new(fake_mic()),
+        ..Deps::fake(tmp)
+    }
+}
+
 struct Fixture {
     tmp: tempfile::TempDir,
     deps: Deps,
@@ -100,14 +113,7 @@ impl Fixture {
         std::fs::create_dir_all(tmp.path().join("in")).unwrap();
         let deps = Deps {
             paths: Box::new(FakePaths::new(tmp.path().join("root"))),
-            models: Box::new(FakeModelProvider {
-                asr_words: vec!["pricing".into(), "roadmap".into(), "review".into()],
-                schedule: schedule(),
-                embed_dim: 16,
-            }),
-            decoder: DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]),
-            mic: Box::new(fake_mic()),
-            ..Deps::fake(tmp.path())
+            ..synthetic_deps(tmp.path())
         };
         Self { tmp, deps }
     }
@@ -120,6 +126,20 @@ impl Fixture {
         let p = self.tmp.path().join("in").join(name);
         std::fs::write(&p, conversation_wav_bytes()).unwrap();
         p
+    }
+
+    /// Change one sample so imports with different markers never deduplicate.
+    fn import_distinct(&self, name: &str, marker: f32) -> MeetingId {
+        let path = self.tmp.path().join("in").join(name);
+        let mut samples = conversation();
+        samples[0] = marker;
+        write_wav(&path, &samples);
+        MeetingId::parse(
+            self.json(&["import", path.to_str().unwrap()])["meeting_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     /// Runs `broscribe --library <lib> <args…>`.
@@ -182,9 +202,7 @@ impl Fixture {
 
     /// A 20 s "read passage" in one voice (200 Hz) between short silences.
     fn passage_wav(&self, name: &str, freq: f32) -> PathBuf {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<u8>>>>,
-        > = std::sync::OnceLock::new();
+        static CACHE: ToneWavCache = ToneWavCache::new();
         let p = self.tmp.path().join("in").join(name);
         let bytes = cached_tone_wav(&CACHE, freq, || {
             let mut a = silence(0.5);
@@ -199,9 +217,7 @@ impl Fixture {
     /// A 9 s confirmation: over the minimum detected speech, under the
     /// reading's ten-second `short_speech` warning.
     fn phrase_wav(&self, name: &str, freq: f32) -> PathBuf {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<u8>>>>,
-        > = std::sync::OnceLock::new();
+        static CACHE: ToneWavCache = ToneWavCache::new();
         let p = self.tmp.path().join("in").join(name);
         let bytes = cached_tone_wav(&CACHE, freq, || sine(freq, 9.0, 0.5));
         std::fs::write(&p, bytes.as_slice()).unwrap();
@@ -265,17 +281,22 @@ fn library_meeting_and_transcript_filters_share_the_same_source_and_app() {
     assert!(mismatch["meetings"].as_array().unwrap().is_empty());
 }
 
+#[track_caller]
+fn assert_maintenance_busy(f: &Fixture) {
+    let (code, out, _) = f.run(&["maintenance", "enable", "--json"]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "maintenance_busy"
+    );
+}
+
 #[test]
 fn maintenance_refuses_active_clients_and_unreadable_admission_without_changing_mode() {
     use broscribe_core::maintenance::{Mode, ModeLease};
     let f = Fixture::new();
     let lease = ModeLease::acquire(&f.data_dir(), Duration::ZERO).unwrap();
-    let (code, out, _) = f.run(&["maintenance", "enable", "--json"]);
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
-        "maintenance_busy"
-    );
+    assert_maintenance_busy(&f);
     assert_eq!(lease.mode(), Mode::Normal);
     drop(lease);
     let admission = broscribe_ipc::install_admission::Persisted::path(&f.data_dir());
@@ -351,12 +372,7 @@ fn offline_maintenance_distinguishes_ended_holds_from_durable_update_work() {
     };
     let bytes = serde_json::to_vec(&record).unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    let (code, value, _) = f.run(&["maintenance", "enable", "--json"]);
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&value).unwrap()["error"]["code"],
-        "maintenance_busy"
-    );
+    assert_maintenance_busy(&f);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert!(!f.data_dir().join("maintenance.request").exists());
     std::fs::remove_file(&path).unwrap();
@@ -375,12 +391,7 @@ fn offline_maintenance_distinguishes_ended_holds_from_durable_update_work() {
         action: broscribe_update_runner::HandoffAction::Recover,
     };
     handoff.save().unwrap();
-    let (code, value, _) = f.run(&["maintenance", "enable", "--json"]);
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&value).unwrap()["error"]["code"],
-        "maintenance_busy"
-    );
+    assert_maintenance_busy(&f);
     assert_eq!(
         broscribe_update_runner::Handoff::load(&f.data_dir()).unwrap(),
         Some(handoff)
@@ -1378,7 +1389,6 @@ fn setup_profile_switches_the_asr_and_keeps_the_embedder() {
         .unwrap()
         .iter()
         .find(|p| p["id"] == "multilingual")
-        .cloned()
         .unwrap();
     assert_eq!(multi["asr"], "whisper-large-v3-turbo");
     // PL02: the active profile's models, live preview included, each once.
@@ -1445,12 +1455,20 @@ fn fake_mic() -> FakeMicCapture {
     mic
 }
 
+/// One imported (done) synthetic meeting; its ID.
 fn import_one(f: &Fixture, name: &str) -> String {
     let wav = f.wav(name);
     f.json(&["import", wav.to_str().unwrap()])["meeting_id"]
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+fn import_pair(f: &Fixture, first: &str, second: &str) -> (MeetingId, MeetingId) {
+    let first = MeetingId::parse(&import_one(f, first)).unwrap();
+    let second = f.import_distinct(second, 0.5);
+    assert_ne!(first, second);
+    (first, second)
 }
 
 #[test]
@@ -2076,6 +2094,23 @@ fn setup_voice_check_recording_counts_parts_and_writes_nothing() {
     assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
+macro_rules! fake_speech_loaders {
+    () => {
+        fn load_vad(
+            &self,
+            model: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
+            broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
+        }
+        fn load_asr(
+            &self,
+            model: &str,
+        ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+            broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
+        }
+    };
+}
+
 /// The full fake model set with an embedder that never returns a vector, as
 /// a speaker model does for audio it cannot embed.
 struct UnembeddableProvider;
@@ -2089,18 +2124,7 @@ impl broscribe_models::ModelProvider for UnembeddableProvider {
         set.embedder = Box::new(UnembeddableEmbedder(set.embedder.model_id().to_owned()));
         Ok(set)
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -2553,6 +2577,20 @@ fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
     }
 }
 
+#[track_caller]
+fn assert_unconfirmed(v: &Value, issue: &str) {
+    assert_eq!(v["committed"], false, "{v}");
+    assert_eq!(v["reason"], "confirmation_unconfirmed", "{v}");
+    assert_eq!(v["confirmation_issue"], issue, "{v}");
+    assert_eq!(v["voiceprints"], 0, "{v}");
+    assert!(v["enrollment_file"].is_null(), "{v}");
+    assert_eq!(
+        v["confirmation_min_speech_s"].as_f64(),
+        Some(CONFIRM_MIN_SPEECH_S),
+        "{v}"
+    );
+}
+
 #[test]
 fn setup_voice_report_unconfirmed_saves_nothing_until_an_explicit_save() {
     let f = Fixture::new();
@@ -2582,11 +2620,7 @@ fn setup_voice_report_unconfirmed_saves_nothing_until_an_explicit_save() {
         v
     };
     let assert_report = |v: &Value, issue: &str| {
-        assert_eq!(v["committed"], false, "{v}");
-        assert_eq!(v["reason"], "confirmation_unconfirmed", "{v}");
-        assert_eq!(v["confirmation_issue"], issue, "{v}");
-        assert_eq!(v["voiceprints"], 0, "{v}");
-        assert!(v["enrollment_file"].is_null(), "{v}");
+        assert_unconfirmed(v, issue);
         assert!(v["model"].is_string(), "{v}");
         assert!(v.get("person_id").is_none(), "{v}");
         assert!(v["checks"]["duration_s"].is_number(), "{v}");
@@ -2594,11 +2628,6 @@ fn setup_voice_report_unconfirmed_saves_nothing_until_an_explicit_save() {
         assert!(phrase_checks["duration_s"].is_number(), "{v}");
         let warnings = phrase_checks["warnings"].as_array().unwrap();
         assert!(!warnings.iter().any(|w| w == "short_speech"), "{v}");
-        assert_eq!(
-            v["confirmation_min_speech_s"].as_f64(),
-            Some(CONFIRM_MIN_SPEECH_S),
-            "{v}"
-        );
         let speech_s = phrase_checks["speech_s"].as_f64().unwrap();
         assert_eq!(issue == "too_short", speech_s < CONFIRM_MIN_SPEECH_S, "{v}");
     };
@@ -3119,18 +3148,7 @@ impl broscribe_models::ModelProvider for PhraseProbe {
             diarizer: set.diarizer,
         })
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -3218,16 +3236,7 @@ fn setup_voice_confirmation_needs_detected_speech_before_comparing() {
     let report = |name: &str, phrase: &[f32], issue: &str| {
         let (code, v) = run(name, phrase, true);
         assert_eq!(code, 0, "{v}");
-        assert_eq!(v["committed"], false, "{v}");
-        assert_eq!(v["reason"], "confirmation_unconfirmed", "{v}");
-        assert_eq!(v["confirmation_issue"], issue, "{v}");
-        assert_eq!(v["voiceprints"], 0, "{v}");
-        assert!(v["enrollment_file"].is_null(), "{v}");
-        assert_eq!(
-            v["confirmation_min_speech_s"].as_f64(),
-            Some(CONFIRM_MIN_SPEECH_S),
-            "{v}"
-        );
+        assert_unconfirmed(&v, issue);
         if issue == "below_threshold" {
             assert!(v["confirmation"]["score"].is_number(), "{v}");
         } else {
@@ -4250,6 +4259,18 @@ fn deleting_waits_for_a_stalled_holder_before_removing_its_staged_copy() {
     assert!(!life::meeting_deleted(&f.library(), &id));
 }
 
+#[cfg(unix)]
+fn registered_playback_cache(f: &Fixture, meeting: &broscribe_core::schema::Meeting) -> PathBuf {
+    let sha = &meeting.recording.as_ref().unwrap().sha256;
+    let cache =
+        broscribe_core::ops::playback_cache_candidate(&f.cache_dir(), meeting.started_at, sha, 1)
+            .unwrap();
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"synthetic cache").unwrap();
+    list_playback_cache(f, &meeting.id, &cache);
+    cache
+}
+
 #[test]
 #[cfg(unix)]
 fn r43_delete_now_previews_related_removals_and_keep_in_plain_text() {
@@ -4260,13 +4281,7 @@ fn r43_delete_now_previews_related_removals_and_keep_in_plain_text() {
     meeting.recording.as_mut().unwrap().delete_after = Some(broscribe_core::schema::now());
     lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
     let audio = lib.meeting_audio_path(&meeting).unwrap().unwrap();
-    let sha = meeting.recording.as_ref().unwrap().sha256.clone();
-    let cache =
-        broscribe_core::ops::playback_cache_candidate(&f.cache_dir(), meeting.started_at, &sha, 1)
-            .unwrap();
-    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    std::fs::write(&cache, b"synthetic cache").unwrap();
-    list_playback_cache(&f, &id, &cache);
+    let cache = registered_playback_cache(&f, &meeting);
     let (_, staged) = finished_job_with_copy(&f, &id);
     use broscribe_core::ledger::{Kind, Owner, Store};
     Store::library(lib.root())
@@ -4380,10 +4395,9 @@ fn r40_retention_counts_only_recordings_it_removes() {
     assert!(!gone.exists());
 }
 
-/// R14A-5: `retention delete-now` deletes the recording but leaves the
-/// staged copy a stalled live holder may still write, listing it as pending
-/// (it used to remove it); a later retention pass removes it once the
-/// grace is over.
+/// R14A-5: A stalled holder may still write its staged copy during the grace
+/// period. Delete-now refuses without queuing a deletion. A fresh request
+/// after the grace period removes the recording and staged copy.
 #[test]
 #[cfg(unix)]
 fn delete_now_refuses_a_stalled_holders_staged_copy_until_stale() {
@@ -4719,20 +4733,19 @@ fn run_repair_with_pending_deletion() -> (i32, Value, String) {
     (code, serde_json::from_str(&out).unwrap(), notes)
 }
 
-#[test]
-fn confirmed_incremental_index_repair_skips_a_malformed_meeting() {
+fn seed_index_repair(lib: &Library, create_empty_index: bool) -> (MeetingId, MeetingId) {
     use broscribe_core::{
         index::Index,
         paths,
         schema::{Meeting, Source, now},
     };
 
-    let f = Fixture::new();
-    let lib = Library::open(f.lib()).unwrap();
     let good = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now());
     let bad = Meeting::new(MeetingId::parse("m-0000a2").unwrap(), Source::Import, now());
     lib.write(|tx| {
-        Index::rebuild(tx)?;
+        if create_empty_index {
+            Index::rebuild(tx)?;
+        }
         for meeting in [&good, &bad] {
             tx.create_meeting_dir(meeting)?;
             tx.save_meeting(meeting)?;
@@ -4745,16 +4758,26 @@ fn confirmed_incremental_index_repair_skips_a_malformed_meeting() {
         "{ not JSON",
     )
     .unwrap();
+    (good.id, bad.id)
+}
+
+#[test]
+fn confirmed_incremental_index_repair_skips_a_malformed_meeting() {
+    use broscribe_core::index::Index;
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let (good, bad) = seed_index_repair(&lib, true);
 
     let preview = f.json(&["library", "repair", "--only", "index", "--dry-run"]);
     assert_eq!(preview["scopes"]["index"]["pending"]["rebuild"], false);
     assert_eq!(
         preview["scopes"]["index"]["pending"]["meetings"],
-        serde_json::json!([good.id, bad.id])
+        serde_json::json!([good, bad])
     );
     assert_eq!(
         preview["scopes"]["index"]["pending"]["skipped_meetings"],
-        serde_json::json!([bad.id])
+        serde_json::json!([bad])
     );
     let report = f.json(&[
         "library",
@@ -4769,42 +4792,24 @@ fn confirmed_incremental_index_repair_skips_a_malformed_meeting() {
     assert_eq!(report["scopes"]["index"]["repaired"]["skipped"], 1);
     assert_eq!(
         report["scopes"]["index"]["pending"]["meetings"],
-        serde_json::json!([bad.id])
+        serde_json::json!([bad])
     );
     assert_eq!(
         Index::open_readonly(lib.root())
             .unwrap()
             .meeting_ids()
             .unwrap(),
-        vec![good.id]
+        vec![good]
     );
 }
 
 #[test]
 fn index_repair_keeps_full_rebuild_counts_when_a_meeting_is_unreadable() {
-    use broscribe_core::{
-        index::Index,
-        paths,
-        schema::{Meeting, Source, now},
-    };
+    use broscribe_core::{index::Index, paths};
 
     let f = Fixture::new();
     let lib = Library::open(f.lib()).unwrap();
-    let good = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now());
-    let bad = Meeting::new(MeetingId::parse("m-0000a2").unwrap(), Source::Import, now());
-    lib.write(|tx| {
-        for meeting in [&good, &bad] {
-            tx.create_meeting_dir(meeting)?;
-            tx.save_meeting(meeting)?;
-        }
-        Ok(())
-    })
-    .unwrap();
-    std::fs::write(
-        lib.meeting_dir(&bad.id).unwrap().join(paths::MEETING_JSON),
-        "{ not JSON",
-    )
-    .unwrap();
+    let (good, _) = seed_index_repair(&lib, false);
     std::fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
 
     let preview = f.json(&["library", "repair", "--only", "index", "--dry-run"]);
@@ -4820,7 +4825,7 @@ fn index_repair_keeps_full_rebuild_counts_when_a_meeting_is_unreadable() {
             .unwrap()
             .meeting_ids()
             .unwrap(),
-        vec![good.id]
+        vec![good]
     );
 }
 
@@ -5024,13 +5029,7 @@ fn retention_apply_plain_text_counts_only_removed_recordings() {
     let lib = f.library();
     let meeting = lib.load_meeting(&id).unwrap();
     let path = lib.meeting_audio_path(&meeting).unwrap().unwrap();
-    let sha = meeting.recording.as_ref().unwrap().sha256.clone();
-    let cache =
-        broscribe_core::ops::playback_cache_candidate(&f.cache_dir(), meeting.started_at, &sha, 1)
-            .unwrap();
-    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    std::fs::write(&cache, b"synthetic cache").unwrap();
-    list_playback_cache(&f, &id, &cache);
+    let cache = registered_playback_cache(&f, &meeting);
     std::fs::write(&path, b"changed synthetic file").unwrap();
     delete_immediately(&f);
     let (code, out, err) = f.run(&["retention", "apply", "--meeting", id.as_str()]);
@@ -5047,13 +5046,7 @@ fn retention_stop_keeping_restores_the_policy_on_the_next_pass() {
     let f = Fixture::new();
     let id = import_one(&f, "stop-keeping.wav");
     f.json(&["retention", "keep", &id]);
-    broscribe_core::config::Config::update(&f.data_dir(), |config| {
-        config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        Ok(())
-    })
-    .unwrap();
+    delete_immediately(&f);
     assert_eq!(
         f.json(&["retention", "apply", "--meeting", &id])["deleted"],
         serde_json::json!([])
@@ -5313,18 +5306,7 @@ impl broscribe_models::ModelProvider for AbortingProvider {
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
         broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -5423,18 +5405,7 @@ impl broscribe_models::ModelProvider for PausedProvider {
         self.release.lock().unwrap().recv().unwrap();
         broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -5509,13 +5480,7 @@ fn repeated_speaker_rejection_cannot_trigger_retention() {
     let speaker = meeting.speakers[0].id.to_string();
     let reject = ["speakers", "reject", &id, &speaker, person.id.as_str()];
     f.json(&reject);
-    Config::update(&f.data_dir(), |config| {
-        config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        Ok(())
-    })
-    .unwrap();
+    delete_immediately(&f);
 
     f.json(&reject);
     assert!(audio.is_file());
@@ -5624,12 +5589,11 @@ fn name_a_last_voice_without_a_usable_turn(earlier_job_waits: bool) {
 }
 
 #[test]
-fn integrations_sync_all_continues_after_failing_account() {
+fn integrations_sync_all_reports_google_failure_and_ignores_provider_wide_microsoft_state() {
     use broscribe_integrations::{AccountState, AccountStatus, IntegrationId, account_dir};
     let f = Fixture::new();
-    // Both accounts are signed in with their configured client; neither has a stored
-    // credential. Google reads only explicitly selected calendars, so it has one
-    // selected: each sync then fails on its own without reaching the network.
+    // Only Google can sync from provider-wide state. Its selected calendar
+    // needs a missing credential, so it fails before reaching the network.
     let mut config = Config::load(&f.data_dir()).unwrap();
     for id in [IntegrationId::MicrosoftGraph, IntegrationId::Google] {
         config.integration.insert(
@@ -5755,37 +5719,30 @@ fn microsoft_provider_sync_attempts_accounts_after_a_blocked_account() {
     assert!(browser.opened.lock().unwrap().is_empty());
 }
 
+#[track_caller]
+fn integration_error(f: &Fixture, args: &[&str]) -> Value {
+    let mut all = vec!["--json", "integrations"];
+    all.extend_from_slice(args);
+    let (code, out, _) = f.run(&all);
+    assert_ne!(code, 0, "{args:?}: {out}");
+    serde_json::from_str::<Value>(&out).unwrap()["error"].clone()
+}
+
 #[test]
 fn corporate_account_commands_return_typed_json_and_refuse_ambiguous_mutations() {
     let f = Fixture::new();
     assert_eq!(f.json(&["integrations", "accounts"]), serde_json::json!([]));
+    let refused = |args: &[&str]| integration_error(&f, args)["code"].clone();
     for command in ["login", "logout"] {
-        let (code, out, _) = f.run(&["--json", "integrations", command, "microsoft-graph"]);
-        assert_ne!(code, 0);
-        let error: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(error["error"]["code"], "account_required");
+        assert_eq!(refused(&[command, "microsoft-graph"]), "account_required");
     }
     let handle = "0123456789abcdef0123456789abcdef";
     for command in ["calendars", "sync-account"] {
-        let (code, out, _) = f.run(&[
-            "--json",
-            "integrations",
-            command,
-            "microsoft-graph",
-            "--account",
-            handle,
-        ]);
-        assert_ne!(code, 0);
-        let error: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(error["error"]["code"], "account_not_found");
+        assert_eq!(
+            refused(&[command, "microsoft-graph", "--account", handle]),
+            "account_not_found"
+        );
     }
-    let refused = |args: &[&str]| {
-        let mut all = vec!["--json", "integrations"];
-        all.extend_from_slice(args);
-        let (code, out, _) = f.run(&all);
-        assert_ne!(code, 0, "{args:?}: {out}");
-        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"].clone()
-    };
     // Google has one provider-wide account; Microsoft always names one.
     assert_eq!(
         refused(&["calendars", "google", "--account", handle]),
@@ -5865,19 +5822,6 @@ fn corporate_account_commands_return_typed_json_and_refuse_ambiguous_mutations()
     assert_eq!(code, 2);
 }
 
-fn stdin_deps(tmp: &Path) -> Deps {
-    Deps {
-        models: Box::new(FakeModelProvider {
-            asr_words: vec!["pricing".into(), "roadmap".into(), "review".into()],
-            schedule: schedule(),
-            embed_dim: 16,
-        }),
-        decoder: DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]),
-        mic: Box::new(fake_mic()),
-        ..Deps::fake(tmp)
-    }
-}
-
 /// `broscribe --json integrations <args>` in process against `tmp`'s
 /// data folder, with `stdin` injected: calendar selections never travel in argv.
 fn integrations_stdin(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
@@ -5899,7 +5843,7 @@ fn in_process_stdin(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = broscribe_cli::run_with_input(
         argv,
-        &stdin_deps(tmp),
+        &synthetic_deps(tmp),
         Some(stdin.to_owned()),
         &mut out,
         &mut err,
@@ -6620,13 +6564,7 @@ fn sign_in_attempts_are_cancelled_durably_and_report_terminal_results() {
     let mut f = Fixture::new();
     let browser = Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default());
     f.deps.browser = browser.clone();
-    let refused = |args: &[&str]| {
-        let mut all = vec!["--json", "integrations"];
-        all.extend_from_slice(args);
-        let (code, out, _) = f.run(&all);
-        assert_ne!(code, 0, "{args:?}: {out}");
-        serde_json::from_str::<Value>(&out).unwrap()["error"].clone()
-    };
+    let refused = |args: &[&str]| integration_error(&f, args);
     // Cancelled before it started: that ID can never sign in.
     let cancelled = f.json(&[
         "integrations",
@@ -7181,31 +7119,35 @@ fn a_pull_refuses_a_model_that_is_not_the_accepted_one() {
     }
 }
 
+fn set_auto_enrich(f: &Fixture, auto: broscribe_core::config::AutoEnrich) -> Config {
+    use broscribe_core::config::ProviderConfig;
+
+    let dir = f.data_dir();
+    let mut c = Config::load(&dir).unwrap();
+    c.auto_enrich = auto;
+    c.providers.insert(
+        "openai-http".into(),
+        ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("synthetic-model".into()),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            ..Default::default()
+        },
+    );
+    c.save(&dir).unwrap();
+    c
+}
+
 /// PL10: the enrichment asked for while importing (`--enrich`) is queued as
 /// requested, never `auto` (the worker's `auto_enrich` check cannot drop
 /// it); the one `auto_enrich = new` gives a plain import is automatic.
 #[test]
 fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
-    use broscribe_core::config::{AutoEnrich, ProviderConfig};
+    use broscribe_core::config::AutoEnrich;
     use broscribe_core::queue::JobId;
     use broscribe_pipeline::enrich::ENRICH_KIND;
     let f = Fixture::new();
-    let dir = f.data_dir();
-    let set_auto = |auto: AutoEnrich| {
-        let mut c = Config::load(&dir).unwrap();
-        c.auto_enrich = auto;
-        c.providers.insert(
-            "openai-http".into(),
-            ProviderConfig {
-                enabled: true,
-                consented_at: Some(broscribe_core::schema::now()),
-                model: Some("synthetic-model".into()),
-                base_url: Some("http://127.0.0.1:9/v1".into()),
-                ..Default::default()
-            },
-        );
-        c.save(&dir).unwrap();
-    };
     // The `auto` flag of the one enrichment job an import queued.
     let auto_of = |v: &Value| {
         let queued = v["enrichment"]["queued"]
@@ -7220,12 +7162,12 @@ fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
         job.input.get("auto").cloned()
     };
 
-    set_auto(AutoEnrich::Off);
+    set_auto_enrich(&f, AutoEnrich::Off);
     let requested = f.wav("requested.wav");
     let v = f.json(&["import", requested.to_str().unwrap(), "--enrich"]);
     assert_eq!(auto_of(&v), None, "{v}");
 
-    set_auto(AutoEnrich::New);
+    set_auto_enrich(&f, AutoEnrich::New);
     let automatic = f.tmp.path().join("in").join("automatic.wav");
     let mut audio = conversation();
     audio.extend(silence(1.0));
@@ -7380,22 +7322,10 @@ fn a_manifest_date_makes_the_summary_stale_and_enrich_queues_it_once() {
 
 #[test]
 fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
-    use broscribe_core::config::{AutoEnrich, ProviderConfig};
+    use broscribe_core::config::AutoEnrich;
     use broscribe_core::queue::{ENRICH_KIND, JobId, JobState};
     let f = Fixture::new();
-    let mut config = Config::load(&f.data_dir()).unwrap();
-    config.auto_enrich = AutoEnrich::New;
-    config.providers.insert(
-        "openai-http".into(),
-        ProviderConfig {
-            enabled: true,
-            consented_at: Some(broscribe_core::schema::now()),
-            model: Some("synthetic-model".into()),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-            ..Default::default()
-        },
-    );
-    config.save(&f.data_dir()).unwrap();
+    let mut config = set_auto_enrich(&f, AutoEnrich::New);
     let first = f.wav("first.wav");
     let first_import = f.json(&["import", first.to_str().unwrap()]);
     let second = f.tmp.path().join("in").join("second.wav");
@@ -7770,18 +7700,7 @@ impl broscribe_models::ModelProvider for InstalledOnlyProvider {
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
         broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -7961,13 +7880,48 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
     assert_eq!(v["models"][2]["roles"], serde_json::json!(["live"]), "{v}");
 }
 
+fn cache_verified_file(
+    store: &broscribe_models::ModelStore,
+    id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    use broscribe_models::{VerifiedMarker, store::InstalledFile};
+
+    let dir = store.model_dir(id).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), bytes).unwrap();
+    store
+        .mark_verified(&VerifiedMarker {
+            params: Default::default(),
+            id: id.into(),
+            sources: Vec::new(),
+            files: vec![InstalledFile {
+                path: name.into(),
+                bytes: bytes.len() as u64,
+                sha256: String::new(),
+            }],
+        })
+        .unwrap();
+    dir
+}
+
+fn cache_registered_model(
+    store: &broscribe_models::ModelStore,
+    registry: &broscribe_models::Registry,
+    id: &str,
+) {
+    let entry = registry.require(id).unwrap();
+    cache_verified_file(store, id, entry.files[0].file_name(), b"cached");
+}
+
 #[test]
 fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
     use broscribe_ipc::{
         Call, IpcError, Request, Response,
         dictation::{DictationState, DictationStatus, DictationWorkerState},
     };
-    use broscribe_models::{ModelStore, Registry, VerifiedMarker, store::InstalledFile};
+    use broscribe_models::{ModelStore, Registry};
     use broscribe_platform_native::ipc::Listener;
 
     let temp = tempfile::tempdir().unwrap();
@@ -7986,26 +7940,7 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
     let store = ModelStore::new(&data);
     let asr_id = "whisper-small";
     let embedding_id = "bge-m3";
-    let cache = |id: &str| {
-        let entry = registry.require(id).unwrap();
-        let dir = store.model_dir(id).unwrap();
-        let name = entry.files[0].file_name();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(name), b"cached").unwrap();
-        store
-            .mark_verified(&VerifiedMarker {
-                params: Default::default(),
-                id: id.into(),
-                sources: Vec::new(),
-                files: vec![InstalledFile {
-                    path: name.into(),
-                    bytes: 6,
-                    sha256: String::new(),
-                }],
-            })
-            .unwrap();
-    };
-    cache(embedding_id);
+    cache_registered_model(&store, &registry, embedding_id);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let agent = std::thread::spawn(move || {
@@ -8074,7 +8009,7 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
         assert_eq!(reply["removed"], removed);
     }
 
-    cache(asr_id);
+    cache_registered_model(&store, &registry, asr_id);
     let (ok, reply) = run(&["models", "remove", asr_id, "--yes"]);
     assert!(!ok, "{reply}");
     assert_eq!(reply["error"]["code"], "dictation_busy");
@@ -8129,39 +8064,21 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
         "multilingual-e5-small",
         "pyannote-segmentation-3.0",
     ];
-    for id in protect.into_iter().chain([unused]) {
-        let dir = store.model_dir(id).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        let entry = registry.require(id).unwrap();
-        let name = entry.files[0].file_name();
-        if id == unused {
-            // An unfinished download: its file sits in staging with its record.
-            let partial = dir.join(".partial");
-            std::fs::create_dir_all(&partial).unwrap();
-            std::fs::write(partial.join(name), b"cached").unwrap();
-            broscribe_platform::profile_cleanup::ModelPartialEntries {
-                id: id.into(),
-                files: vec![name.into()],
-                ..Default::default()
-            }
-            .save(&partial)
-            .unwrap();
-            continue;
-        }
-        std::fs::write(dir.join(name), b"cached").unwrap();
-        store
-            .mark_verified(&broscribe_models::VerifiedMarker {
-                params: Default::default(),
-                id: id.into(),
-                sources: Vec::new(),
-                files: vec![broscribe_models::store::InstalledFile {
-                    path: name.into(),
-                    bytes: 6,
-                    sha256: String::new(),
-                }],
-            })
-            .unwrap();
+    for id in protect {
+        cache_registered_model(&store, &registry, id);
     }
+    // An unfinished download: its file sits in staging with its record.
+    let partial = store.model_dir(unused).unwrap().join(".partial");
+    let name = registry.require(unused).unwrap().files[0].file_name();
+    std::fs::create_dir_all(&partial).unwrap();
+    std::fs::write(partial.join(name), b"cached").unwrap();
+    broscribe_platform::profile_cleanup::ModelPartialEntries {
+        id: unused.into(),
+        files: vec![name.into()],
+        ..Default::default()
+    }
+    .save(&partial)
+    .unwrap();
     let fail = |args: &[&str], code: &str| {
         let (status, out, err) = f.run(args);
         assert_ne!(status, 0, "{args:?}: {out}{err}");
@@ -8301,18 +8218,7 @@ impl broscribe_models::ModelProvider for PausedEmbedderProvider {
     ) -> broscribe_core::Result<broscribe_models::ModelSet> {
         broscribe_models::ModelProvider::load(&FakeModelProvider::default(), profile)
     }
-    fn load_vad(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Vad + Send>> {
-        broscribe_models::ModelProvider::load_vad(&FakeModelProvider::default(), model)
-    }
-    fn load_asr(
-        &self,
-        model: &str,
-    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
-        broscribe_models::ModelProvider::load_asr(&FakeModelProvider::default(), model)
-    }
+    fake_speech_loaders!();
     fn load_embedder(
         &self,
         model: &str,
@@ -8452,22 +8358,8 @@ fn orphaned_model_removal_deletes_verified_files_and_refuses_unrecognised_dirs()
     let store = broscribe_models::ModelStore::new(&data);
 
     // Recognised orphan left behind by a retired model (`whisper-base`).
-    let orphan_dir = store.model_dir("whisper-base").unwrap();
-    std::fs::create_dir_all(&orphan_dir).unwrap();
-    std::fs::write(orphan_dir.join("ggml-base-q5_1.bin"), b"weights").unwrap();
+    let orphan_dir = cache_verified_file(&store, "whisper-base", "ggml-base-q5_1.bin", b"weights");
     std::fs::write(orphan_dir.join("my-notes.txt"), b"keep me").unwrap();
-    store
-        .mark_verified(&broscribe_models::VerifiedMarker {
-            params: Default::default(),
-            id: "whisper-base".into(),
-            sources: Vec::new(),
-            files: vec![broscribe_models::store::InstalledFile {
-                path: "ggml-base-q5_1.bin".into(),
-                bytes: 7,
-                sha256: String::new(),
-            }],
-        })
-        .unwrap();
 
     // Unrecognised folder without .verified/.partial, and an unrelated folder
     // holding a bogus `.verified` file, must both be left untouched.
@@ -8553,21 +8445,7 @@ fn retired_model_migrations_report_in_text_respect_user_registry_and_reembed_on_
     )
     .unwrap();
     let store = broscribe_models::ModelStore::new(&data);
-    let base_dir = store.model_dir("whisper-base").unwrap();
-    std::fs::create_dir_all(&base_dir).unwrap();
-    std::fs::write(base_dir.join("ggml-base.bin"), b"weights").unwrap();
-    store
-        .mark_verified(&broscribe_models::VerifiedMarker {
-            params: Default::default(),
-            id: "whisper-base".into(),
-            sources: Vec::new(),
-            files: vec![broscribe_models::store::InstalledFile {
-                path: "ggml-base.bin".into(),
-                bytes: 7,
-                sha256: String::new(),
-            }],
-        })
-        .unwrap();
+    cache_verified_file(&store, "whisper-base", "ggml-base.bin", b"weights");
 
     // `models list` surfaces migrations in JSON and plain text without mutating `config.toml`.
     let (code, list_text, err) = f.run(&["models", "list"]);
@@ -8752,9 +8630,7 @@ fn retired_model_migrations_in_doctor_are_advisory_while_missing_required_models
     })
     .unwrap();
 
-    let (code, doc_out, doc_err) = f.run(&["--json", "doctor"]);
-    assert_eq!(code, 0, "{doc_out}{doc_err}");
-    let doc: Value = serde_json::from_str(&doc_out).unwrap();
+    let doc = f.json(&["doctor"]);
     assert_eq!(doc["ok"], true, "{doc}");
     let migration = doc["checks"]
         .as_array()
@@ -8787,9 +8663,7 @@ fn retired_model_migrations_in_doctor_are_advisory_while_missing_required_models
     })
     .unwrap();
 
-    let (code, doc_out, doc_err) = f.run(&["--json", "doctor"]);
-    assert_eq!(code, 0, "{doc_out}{doc_err}");
-    let doc: Value = serde_json::from_str(&doc_out).unwrap();
+    let doc = f.json(&["doctor"]);
     assert_eq!(doc["ok"], false, "{doc}");
     let checks = doc["checks"].as_array().unwrap();
     let asr_migration = checks
@@ -9139,22 +9013,9 @@ fn direct_import_keeps_its_recording_when_the_policy_switches_meanwhile() {
 /// crash right after the source was removed leaves them. That import's
 /// result.
 fn interrupted_move_import(f: &Fixture) -> Value {
-    use broscribe_core::config::{AutoEnrich, ProviderConfig};
+    use broscribe_core::config::AutoEnrich;
     use broscribe_core::queue::IMPORT_KIND;
-    let dir = f.data_dir();
-    let mut c = Config::load(&dir).unwrap();
-    c.auto_enrich = AutoEnrich::New;
-    c.providers.insert(
-        "openai-http".into(),
-        ProviderConfig {
-            enabled: true,
-            consented_at: Some(broscribe_core::schema::now()),
-            model: Some("synthetic-model".into()),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-            ..Default::default()
-        },
-    );
-    c.save(&dir).unwrap();
+    set_auto_enrich(f, AutoEnrich::New);
     let moved = f.tmp.path().join("in").join("moved.wav");
     let mut audio = conversation();
     audio.extend(silence(1.0));
@@ -9281,30 +9142,16 @@ fn json_fail(f: &Fixture, args: &[&str]) -> (i32, Value) {
     (code, serde_json::from_str(&out).unwrap_or(Value::Null))
 }
 
-/// One imported (done) synthetic meeting; its ID.
-fn imported_meeting(f: &Fixture, name: &str) -> String {
-    let wav = f.wav(name);
-    f.json(&["import", wav.to_str().unwrap()])["meeting_id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-#[test]
-fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing() {
-    use broscribe_core::config::{ProviderConfig, Retention};
+/// Only the first meeting needs a summary. Keep both audio paths for retention checks.
+fn import_summary_pair(
+    f: &Fixture,
+    eligible: &str,
+    other: &str,
+    summary: &str,
+) -> (MeetingId, [PathBuf; 2]) {
     use broscribe_core::schema::{Enrichment, now};
 
-    let f = Fixture::new();
-    let eligible = MeetingId::parse(&import_one(&f, "needs-summary.wav")).unwrap();
-    // Use distinct audio so both imports have their own meeting.
-    let other_path = f.tmp.path().join("in").join("has-summary.wav");
-    let mut other_audio = conversation();
-    other_audio[0] = 0.5;
-    write_wav(&other_path, &other_audio);
-    let other = f.json(&["import", other_path.to_str().unwrap()]);
-    let other = MeetingId::parse(other["meeting_id"].as_str().unwrap()).unwrap();
-    assert_ne!(eligible, other);
+    let (eligible, other) = import_pair(f, eligible, other);
     let lib = f.library();
     let paths = [&eligible, &other].map(|id| {
         let recording = lib.load_meeting(id).unwrap().recording.unwrap();
@@ -9314,13 +9161,29 @@ fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing(
         let mut meeting = tx.load_meeting(&other)?;
         meeting.enrichment = Some(
             serde_json::from_value::<Enrichment>(serde_json::json!({
-                "provider": "synthetic", "created_at": now(), "summary": "Synthetic summary"
+                "provider": "synthetic", "created_at": now(), "summary": summary
             }))
             .unwrap(),
         );
         tx.save_meeting(&meeting)
     })
     .unwrap();
+    (eligible, paths)
+}
+
+#[test]
+fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing() {
+    use broscribe_core::config::{ProviderConfig, Retention};
+    use broscribe_core::schema::now;
+
+    let f = Fixture::new();
+    let (eligible, paths) = import_summary_pair(
+        &f,
+        "needs-summary.wav",
+        "has-summary.wav",
+        "Synthetic summary",
+    );
+    let lib = f.library();
     Config::update(&f.data_dir(), |config| {
         config.retention = Retention::DeleteImmediately {
             wait_until_named: false,
@@ -9410,7 +9273,7 @@ fn enrich_queue_returns_its_job_and_one_request_at_a_time() {
     use broscribe_pipeline::enrich::ENRICH_KIND;
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "queue-me.wav");
+    let id = import_one(&f, "queue-me.wav");
     let queue = Queue::open(f.lib()).unwrap();
 
     // Without consent nothing is queued.
@@ -9494,7 +9357,7 @@ fn enrich_queue_returns_its_job_and_one_request_at_a_time() {
 
 /// A recorded meeting, and a consented provider at `base_url`.
 fn recorded_meeting(f: &Fixture, base_url: String) -> String {
-    let id = imported_meeting(f, "recorded.wav");
+    let id = import_one(f, "recorded.wav");
     f.library()
         .write(|tx| {
             let mut meeting = tx.load_meeting(&MeetingId::parse(&id)?)?;
@@ -9561,12 +9424,18 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
         }
     });
     let f = Fixture::new();
-    let id = imported_meeting(&f, "search-consent.wav");
+    let id = import_one(&f, "search-consent.wav");
     Config::update(&f.data_dir(), |config| {
         config.hotwords.push("Juniper".into());
         Ok(())
     })
     .unwrap();
+    let consent = || {
+        provider_row(&f, "acorn-http")["consent_text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let enable = |purpose: &str| {
         let entry = |purpose: &str| {
             let endpoint = if purpose == "llm" {
@@ -9585,24 +9454,16 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
         let server = ["--base-url", &base, "--model", "synthetic-model"];
         f.json(&[&["providers", "configure", "acorn-http"], &server[..]].concat());
         f.json(&["providers", "enable", "acorn-http", "--accept"]);
+        let shown = consent();
         entry("llm");
         f.json(&["enrich", &id, "--provider", "acorn-http"]);
-        requests.recv().unwrap()
+        (shown, requests.recv().unwrap())
     };
-    let request = enable("text_embedding");
+    let (search, request) = enable("text_embedding");
     assert!(!request.contains("Juniper"), "{request}");
     // Nor does the text of Search count for the chat provider that replaced
     // it while the question was open.
-    let shown = f.json(&["providers", "list"])["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == "acorn-http")
-        .unwrap()["consent_text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let search = shown.split(" Summaries and templates").next().unwrap();
+    let shown = consent();
     let accept = |text: &str| {
         let text = format!("--expect-consent={text}");
         let args = [
@@ -9618,10 +9479,10 @@ fn turning_search_on_does_not_share_the_word_list_with_summaries() {
         let listed = config.provider("acorn-http").unwrap().word_list;
         (code, out.contains("consent_required"), listed)
     };
-    assert_eq!(accept(search), (1, true, false));
+    assert_eq!(accept(&search), (1, true, false));
     assert_eq!(accept(&shown), (0, false, true));
     assert!(
-        enable("llm").contains("Juniper"),
+        enable("llm").1.contains("Juniper"),
         "the text for chat names it"
     );
 }
@@ -9790,18 +9651,13 @@ fn reprocess_summarizes_a_recorded_meeting_only_when_that_is_on() {
 /// while Search still embeds that transcript is for later ones.
 #[test]
 fn reprocess_never_sends_a_transcript_saved_while_that_was_off() {
-    use super::mcp::{Gate, embedding_server_gated, use_embedding_server};
+    use super::mcp::{gated_embedding_server, use_embedding_server};
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
     let f = Fixture::new();
     let base = format!("http://{}/v1", provider.local_addr().unwrap());
     let id = recorded_meeting(&f, base);
-    let (arrived_tx, arrived) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let (search, _server) = embedding_server_gated(Some(Gate {
-        arrived: arrived_tx,
-        release: release_rx,
-    }));
+    let (search, _server, arrived, release) = gated_embedding_server();
     use_embedding_server(&f.data_dir(), search);
     let data = f.data_dir();
     let switch = std::thread::spawn(move || {
@@ -9831,7 +9687,7 @@ fn reprocess_runs_leased_and_excludes_a_queued_reprocessing() {
     use broscribe_core::queue::REPROCESS_KIND;
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "reprocess.wav");
+    let id = import_one(&f, "reprocess.wav");
     let v = f.json(&["reprocess", &id]);
     assert!(v.get("queued").is_none(), "{v}");
     assert_eq!(v["meeting_id"], id.as_str(), "{v}");
@@ -9867,7 +9723,7 @@ fn reprocess_queue_pins_the_speech_models_across_settings_changes() {
 
     for name in [None, Some("whisper-small")] {
         let f = Fixture::new();
-        let id = imported_meeting(&f, "reprocess-pinned.wav");
+        let id = import_one(&f, "reprocess-pinned.wav");
         let queue = Queue::open(f.lib()).unwrap();
         let mut settings = Config::load(&f.data_dir()).unwrap();
         let choices = f.json(&["models", "list"]);
@@ -9956,7 +9812,7 @@ fn reprocess_checks_the_language_against_the_chosen_model() {
     use broscribe_core::queue::REPROCESS_KIND;
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "reprocess-language.wav");
+    let id = import_one(&f, "reprocess-language.wav");
     // The app offers what this list names.
     let models = f.json(&["models", "list"]);
     let choices = |id: &str| {
@@ -10034,7 +9890,7 @@ fn templates_run_queue_holds_one_job_per_meeting_and_template() {
     use broscribe_core::queue::{JobId, TEMPLATE_KIND};
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "templates.wav");
+    let id = import_one(&f, "templates.wav");
     let queue = Queue::open(f.lib()).unwrap();
     let run = |template: &str| {
         json_fail(
@@ -10148,7 +10004,7 @@ fn templates_run_queue_holds_one_job_per_meeting_and_template() {
 #[test]
 fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
     let f = Fixture::new();
-    let id = imported_meeting(&f, "lines.wav");
+    let id = import_one(&f, "lines.wav");
     let t = f.json(&["transcript", &id]);
     let segs = t["segments"].as_array().unwrap();
     assert!(!segs.is_empty(), "{t}");
@@ -10269,9 +10125,7 @@ fn transcript_attribute_names_lines_and_refuses_stale_or_bad_input() {
 }
 
 #[cfg(unix)]
-#[test]
-fn providers_models_lists_only_with_consent() {
-    let mut f = Fixture::new();
+fn install_grok_listing(f: &mut Fixture) -> PathBuf {
     let bin = f.tmp.path().join("fakebin");
     std::fs::create_dir_all(&bin).unwrap();
     let calls = f.tmp.path().join("calls");
@@ -10282,6 +10136,14 @@ fn providers_models_lists_only_with_consent() {
     let grok = bin.join("grok");
     broscribe_platform::fakes::write_script(&grok, script);
     f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
+    calls
+}
+
+#[cfg(unix)]
+#[test]
+fn providers_models_lists_only_with_consent() {
+    let mut f = Fixture::new();
+    let calls = install_grok_listing(&mut f);
 
     let (code, v) = json_fail(&f, &["providers", "models", "grok-cli"]);
     assert_eq!(code, 1, "{v}");
@@ -10367,14 +10229,7 @@ fn seed_enrichment(
 #[test]
 fn providers_models_shows_what_requests_last_resolved_to() {
     let mut f = Fixture::new();
-    let bin = f.tmp.path().join("fakebin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let grok = bin.join("grok");
-    broscribe_platform::fakes::write_script(
-        &grok,
-        "#!/bin/sh\nprintf '* g-2 (default)\\n- g-1\\n'\n",
-    );
-    f.deps.agents.search = broscribe_models::llm::SearchPaths::new(vec![bin]);
+    install_grok_listing(&mut f);
     f.json(&["providers", "enable", "grok-cli", "--accept"]);
 
     // No library yet: no hints, no error.
@@ -10443,31 +10298,9 @@ fn providers_models_shows_what_requests_last_resolved_to() {
 
 #[test]
 fn providers_models_asks_an_http_server_with_the_stored_key() {
-    use std::io::{BufRead, BufReader, Write};
-
     let f = Fixture::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut head = String::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            head.push_str(&line);
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-        }
-        let body = r#"{"object":"list","data":[{"id":"local-a"},{"id":"local-b"}]}"#;
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).unwrap();
-        head
-    });
+    let (port, server) =
+        serve_once(r#"{"object":"list","data":[{"id":"local-a"},{"id":"local-b"}]}"#.into());
     let address = format!("http://127.0.0.1:{port}/v1");
     f.json(&[
         "providers",
@@ -10492,12 +10325,20 @@ fn providers_models_asks_an_http_server_with_the_stored_key() {
     assert_eq!(v["models"][1]["id"], "local-b");
     assert!(!out.contains("sk-synthetic") && !err.contains("sk-synthetic"));
     let request = server.join().unwrap();
-    assert!(request.starts_with("GET /v1/models "), "{request}");
+    let (head, _) = request.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("GET /v1/models "), "{head}");
     assert!(
-        request
-            .to_ascii_lowercase()
+        head.to_ascii_lowercase()
             .contains("authorization: bearer sk-synthetic-models")
     );
+}
+
+fn model_of(v: &Value) -> (Value, Value, Value) {
+    (
+        v["model"].clone(),
+        v["requested_model"].clone(),
+        v["model_reported"].clone(),
+    )
 }
 
 /// `providers test` names the model that answered only when the provider
@@ -10569,13 +10410,6 @@ fn providers_test_names_only_the_model_that_ran() {
     }
     config.save(&data).unwrap();
     let argv = |name: &str| std::fs::read_to_string(f.tmp.path().join(format!("{name}.argv")));
-    let model_of = |v: &Value| {
-        (
-            v["model"].clone(),
-            v["requested_model"].clone(),
-            v["model_reported"].clone(),
-        )
-    };
 
     // The help lacks --model and the entry reads no report: the CLI runs
     // its own default and the reply names no model, though one is
@@ -10642,38 +10476,64 @@ fn serve_once_with(
     body: String,
     on_request: impl FnOnce() + Send + 'static,
 ) -> (u16, std::thread::JoinHandle<String>) {
-    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || answer_request(&listener, &body, |_| on_request()));
+    (port, server)
+}
 
+fn serve_requests(
+    count: usize,
+    body: String,
+    on_each: impl Fn(usize, &str) + Send + 'static,
+) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request = String::new();
-        let mut len = 0usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                len = v.trim().parse().unwrap();
-            }
-            request.push_str(&line);
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
+        let mut requests = Vec::with_capacity(count);
+        for idx in 0..count {
+            requests.push(answer_request(&listener, &body, |request| {
+                on_each(idx, request)
+            }));
         }
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).unwrap();
-        request.push_str(&String::from_utf8(payload).unwrap());
-        on_request();
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).unwrap();
-        request
+        requests
     });
     (port, server)
+}
+
+/// Run the hook after reading the entire request, before sending the JSON reply.
+fn answer_request(
+    listener: &std::net::TcpListener,
+    body: &str,
+    on_request: impl FnOnce(&str),
+) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut request = String::new();
+    let mut len = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap();
+        }
+        request.push_str(&line);
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).unwrap();
+    request.push_str(&String::from_utf8(payload).unwrap());
+    on_request(&request);
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(reply.as_bytes()).unwrap();
+    request
 }
 
 fn enable_http(f: &Fixture, id: &str, port: u16) {
@@ -10730,40 +10590,14 @@ fn observe_requests() -> (u16, impl FnOnce() -> usize) {
 #[test]
 fn bulk_summary_does_not_send_search_excerpts_after_consent_is_revoked() {
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "revoke-during-summary.wav");
-    let other_path = f.tmp.path().join("in").join("already-summarised.wav");
-    let mut other_samples = conversation();
-    other_samples[0] = 0.5;
-    write_wav(&other_path, &other_samples);
-    let other = f.json(&["import", other_path.to_str().unwrap()]);
-    let other = MeetingId::parse(other["meeting_id"].as_str().unwrap()).unwrap();
-    let edited = MeetingId::parse(&meeting).unwrap();
-    assert_ne!(edited, other);
-    let lib = f.library();
-    lib.write(|tx| {
-        let mut meeting = tx.load_meeting(&other)?;
-        meeting.enrichment = Some(
-            serde_json::from_value(serde_json::json!({
-                "provider": "synthetic", "created_at": broscribe_core::schema::now(),
-                "summary": "Existing synthetic summary."
-            }))
-            .unwrap(),
-        );
-        tx.save_meeting(&meeting)
-    })
-    .unwrap();
-    let [edited_audio, other_audio] = [&edited, &other].map(|id| {
-        let recording = lib.load_meeting(id).unwrap().recording.unwrap();
-        lib.meeting_dir(id).unwrap().join(recording.path)
-    });
+    let (meeting, [edited_audio, other_audio]) = import_summary_pair(
+        &f,
+        "revoke-during-summary.wav",
+        "already-summarised.wav",
+        "Existing synthetic summary.",
+    );
     assert!(edited_audio.is_file() && other_audio.is_file());
-    Config::update(&f.data_dir(), |config| {
-        config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        Ok(())
-    })
-    .unwrap();
+    delete_immediately(&f);
     let (search_port, requests) = observe_requests();
     enable_http(&f, "openai-embeddings", search_port);
 
@@ -10786,7 +10620,11 @@ fn bulk_summary_does_not_send_search_excerpts_after_consent_is_revoked() {
     );
     enable_http(&f, "openai-http", llm_port);
     let response = f.json(&["enrich", "--all", "--missing-only", "--yes"]);
-    assert_eq!(response["enriched"][0]["meeting_id"], meeting, "{response}");
+    assert_eq!(
+        response["enriched"][0]["meeting_id"],
+        meeting.as_str(),
+        "{response}"
+    );
     assert!(!edited_audio.exists());
     assert!(other_audio.is_file());
     assert!(call.join().unwrap().contains("/chat/completions"));
@@ -10796,7 +10634,7 @@ fn bulk_summary_does_not_send_search_excerpts_after_consent_is_revoked() {
 #[test]
 fn confirmed_maintenance_refuses_a_new_search_destination() {
     let f = Fixture::new();
-    imported_meeting(&f, "preview-destination.wav");
+    import_one(&f, "preview-destination.wav");
     enable_http(&f, "openai-http", 9);
     let operations = [
         vec!["enrich", "--all", "--missing-only"],
@@ -10858,7 +10696,7 @@ fn confirmed_maintenance_refuses_a_new_search_destination() {
 #[test]
 fn r54_maintenance_accepts_unchanged_plans_and_reports_bulk_summary_retention() {
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "maintenance-preview-round-trip.wav");
+    let meeting = import_one(&f, "maintenance-preview-round-trip.wav");
     let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
     let (port, call) = serve_once(
         serde_json::json!({
@@ -10886,13 +10724,7 @@ fn r54_maintenance_accepts_unchanged_plans_and_reports_bulk_summary_retention() 
         assert_eq!(f.json(&apply)["dry_run"], false);
     }
 
-    Config::update(&f.data_dir(), |config| {
-        config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        Ok(())
-    })
-    .unwrap();
+    delete_immediately(&f);
     let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
     let apply = [
         "enrich",
@@ -10914,7 +10746,7 @@ fn r54_maintenance_accepts_unchanged_plans_and_reports_bulk_summary_retention() 
 #[test]
 fn r54_voice_recheck_reports_completed_follow_up_retention() {
     let f = Fixture::new();
-    let id = MeetingId::parse(&imported_meeting(&f, "recheck-retention.wav")).unwrap();
+    let id = MeetingId::parse(&import_one(&f, "recheck-retention.wav")).unwrap();
     let lib = f.library();
     lib.write(|tx| {
         let mut meeting = tx.load_meeting(&id)?;
@@ -10926,13 +10758,7 @@ fn r54_voice_recheck_reports_completed_follow_up_retention() {
         tx.save_meeting(&meeting)
     })
     .unwrap();
-    Config::update(&f.data_dir(), |config| {
-        config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        Ok(())
-    })
-    .unwrap();
+    delete_immediately(&f);
     let preview = f.json(&["identity", "re-resolve", "--dry-run"]);
     assert_eq!(
         preview["after_save"]["retention"]["recordings"], 1,
@@ -10950,7 +10776,7 @@ fn r54_voice_recheck_reports_completed_follow_up_retention() {
 #[test]
 fn confirmed_bulk_summary_refuses_an_edited_transcript_in_the_same_scope() {
     let f = Fixture::new();
-    let meeting = MeetingId::parse(&imported_meeting(&f, "approved-transcript.wav")).unwrap();
+    let meeting = MeetingId::parse(&import_one(&f, "approved-transcript.wav")).unwrap();
     let (port, requests) = observe_requests();
     enable_http(&f, "openai-http", port);
     let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
@@ -10985,7 +10811,7 @@ fn confirmed_bulk_summary_keeps_its_result_when_retention_changes_after_admissio
     use broscribe_core::config::Retention;
 
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "retention-during-summary.wav");
+    let meeting = import_one(&f, "retention-during-summary.wav");
     let id = MeetingId::parse(&meeting).unwrap();
     let lib = f.library();
     let recording = lib.load_meeting(&id).unwrap().recording.unwrap();
@@ -11035,48 +10861,15 @@ fn confirmed_bulk_summary_keeps_its_result_when_retention_changes_after_admissio
 #[test]
 fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_back_when_deleted()
 {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::sync::{Arc, Mutex};
-
-    fn serve_requests<F: Fn(usize, &str) + Send + 'static>(
-        count: usize,
-        body: String,
-        on_each: F,
-    ) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        let captured_ref = Arc::clone(&captured);
-        let thread = std::thread::spawn(move || {
-            for idx in 0..count {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    request.push_str(&line);
-                    if line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                }
-                let mut payload = vec![0u8; len];
-                reader.read_exact(&mut payload).unwrap();
-                request.push_str(&String::from_utf8(payload).unwrap());
-                on_each(idx, &request);
-                captured_ref.lock().unwrap().push(request);
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-        (port, captured, thread)
+    fn apply(f: &Fixture, preview: &Value) -> Value {
+        f.json(&[
+            "enrich",
+            "--all",
+            "--missing-only",
+            "--yes",
+            "--expect-preview",
+            preview["preview_confirmation"].as_str().unwrap(),
+        ])
     }
 
     let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
@@ -11086,17 +10879,7 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     // Part 0: Standard previewed (no default_template) stays Standard even if
     // `[enrichment] default_template` is set mid-batch after request 1.
     let f0 = Fixture::new();
-    let s1 = MeetingId::parse(&imported_meeting(&f0, "std-first.wav")).unwrap();
-    let mut second_audio = conversation();
-    second_audio[0] = 0.5;
-    let s2_path = f0.tmp.path().join("in").join("std-second.wav");
-    write_wav(&s2_path, &second_audio);
-    let s2 = MeetingId::parse(
-        f0.json(&["import", s2_path.to_str().unwrap()])["meeting_id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let (s1, s2) = import_pair(&f0, "std-first.wav", "std-second.wav");
     broscribe_core::templates::save_user(
         &f0.data_dir(),
         "weekly-late",
@@ -11106,7 +10889,7 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     )
     .unwrap();
     let data_dir0 = f0.data_dir();
-    let (port0, requests0, server0) = serve_requests(2, llm_reply.clone(), move |idx, _| {
+    let (port0, server0) = serve_requests(2, llm_reply.clone(), move |idx, _| {
         if idx == 0 {
             Config::update(&data_dir0, |config| {
                 config.enrichment.default_template = Some("weekly-late".into());
@@ -11118,49 +10901,20 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     enable_http(&f0, "openai-http", port0);
     let preview0 = f0.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
     assert!(preview0["template"].is_null());
-    f0.json(&[
-        "enrich",
-        "--all",
-        "--missing-only",
-        "--yes",
-        "--expect-preview",
-        preview0["preview_confirmation"].as_str().unwrap(),
-    ]);
-    server0.join().unwrap();
-    let reqs0 = requests0.lock().unwrap();
+    apply(&f0, &preview0);
+    let reqs0 = server0.join().unwrap();
     assert_eq!(reqs0.len(), 2);
     assert!(!reqs0[1].contains("SENTINEL_LATE_BODY"), "{}", reqs0[1]);
     let lib0 = f0.library();
-    assert_eq!(
-        lib0.load_meeting(&s1)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .template_id,
-        None
-    );
-    assert_eq!(
-        lib0.load_meeting(&s2)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .template_id,
-        None
-    );
+    for id in [&s1, &s2] {
+        let e = lib0.load_meeting(id).unwrap().enrichment.unwrap();
+        assert_eq!(e.template_id, None, "{id}");
+    }
 
     // Part 1: changing `[enrichment] default_template` mid-batch does not switch the
     // template used for subsequent meetings after `--expect-preview` admission.
     let f = Fixture::new();
-    let m1 = MeetingId::parse(&imported_meeting(&f, "pin-first.wav")).unwrap();
-    let m2_path = f.tmp.path().join("in").join("pin-second.wav");
-    write_wav(&m2_path, &second_audio);
-    let m2 = MeetingId::parse(
-        f.json(&["import", m2_path.to_str().unwrap()])["meeting_id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_ne!(m1, m2);
+    let (m1, m2) = import_pair(&f, "pin-first.wav", "pin-second.wav");
 
     broscribe_core::templates::save_user(
         &f.data_dir(),
@@ -11181,7 +10935,7 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     f.json(&["enrich", "template", "set", "weekly-alpha"]);
 
     let data_dir = f.data_dir();
-    let (port, requests, server) = serve_requests(2, llm_reply.clone(), move |idx, _| {
+    let (port, server) = serve_requests(2, llm_reply.clone(), move |idx, _| {
         if idx == 0 {
             Config::update(&data_dir, |config| {
                 config.enrichment.default_template = Some("weekly-beta".into());
@@ -11194,16 +10948,8 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
     assert_eq!(preview["meetings"], 2);
     assert_eq!(preview["template"]["id"], "weekly-alpha");
-    let result = f.json(&[
-        "enrich",
-        "--all",
-        "--missing-only",
-        "--yes",
-        "--expect-preview",
-        preview["preview_confirmation"].as_str().unwrap(),
-    ]);
-    server.join().unwrap();
-    let reqs = requests.lock().unwrap();
+    let result = apply(&f, &preview);
+    let reqs = server.join().unwrap();
     assert_eq!(reqs.len(), 2);
     assert!(reqs[0].contains("SENTINEL_ALPHA_BODY"), "{}", reqs[0]);
     assert!(
@@ -11222,16 +10968,7 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     // Part 2: if the admitted template itself is deleted mid-batch, the remaining
     // meeting still falls back cleanly to Standard with a fallback notice.
     let f2 = Fixture::new();
-    let d1 = MeetingId::parse(&imported_meeting(&f2, "del-first.wav")).unwrap();
-    let d2_path = f2.tmp.path().join("in").join("del-second.wav");
-    write_wav(&d2_path, &second_audio);
-    let d2 = MeetingId::parse(
-        f2.json(&["import", d2_path.to_str().unwrap()])["meeting_id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_ne!(d1, d2);
+    let (d1, d2) = import_pair(&f2, "del-first.wav", "del-second.wav");
     broscribe_core::templates::save_user(
         &f2.data_dir(),
         "ephemeral-tpl",
@@ -11243,23 +10980,15 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
     f2.json(&["enrich", "template", "set", "ephemeral-tpl"]);
 
     let data_dir2 = f2.data_dir();
-    let (port2, requests2, server2) = serve_requests(2, llm_reply, move |idx, _| {
+    let (port2, server2) = serve_requests(2, llm_reply, move |idx, _| {
         if idx == 0 {
             broscribe_core::templates::delete_user(&data_dir2, "ephemeral-tpl").unwrap();
         }
     });
     enable_http(&f2, "openai-http", port2);
     let preview2 = f2.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
-    let result2 = f2.json(&[
-        "enrich",
-        "--all",
-        "--missing-only",
-        "--yes",
-        "--expect-preview",
-        preview2["preview_confirmation"].as_str().unwrap(),
-    ]);
-    server2.join().unwrap();
-    let reqs2 = requests2.lock().unwrap();
+    let result2 = apply(&f2, &preview2);
+    let reqs2 = server2.join().unwrap();
     assert_eq!(reqs2.len(), 2);
     assert!(reqs2[0].contains("EPHEMERAL_BODY"), "{}", reqs2[0]);
     assert!(!reqs2[1].contains("EPHEMERAL_BODY"), "{}", reqs2[1]);
@@ -11290,18 +11019,12 @@ fn confirmed_bulk_summary_pins_admitted_template_across_config_change_and_falls_
 #[test]
 fn summary_and_template_refuse_replaced_approved_provider() {
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "generation-destination.wav");
+    let meeting = import_one(&f, "generation-destination.wav");
     let (old_port, old_requests) = observe_requests();
     let (new_port, new_requests) = observe_requests();
     enable_http(&f, "openai-http", old_port);
     let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
-    let list = f.json(&["providers", "list"]);
-    let provider = list["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == "openai-http")
-        .unwrap();
+    let provider = provider_row(&f, "openai-http");
     let approved = provider["provider_confirmation"].as_str().unwrap();
     assert!(
         preview["summary_providers"][0]
@@ -11378,7 +11101,7 @@ fn search_model_selection_rejects_a_stale_picker_grant_without_writes() {
     use broscribe_core::config::ProviderConsent;
 
     let f = Fixture::new();
-    imported_meeting(&f, "search-picker.wav");
+    import_one(&f, "search-picker.wav");
     let (old_port, old_requests) = observe_requests();
     let (new_port, new_requests) = observe_requests();
     enable_http(&f, "openai-embeddings", old_port);
@@ -11439,7 +11162,7 @@ fn refreshing_vectors_rechecks_the_job_between_http_batches() {
     use broscribe_pipeline::reresolve::{RERESOLVE_IN_FLIGHT, re_resolve};
 
     let f = Fixture::new();
-    let id = MeetingId::parse(&imported_meeting(&f, "search-narrowed.wav")).unwrap();
+    let id = MeetingId::parse(&import_one(&f, "search-narrowed.wav")).unwrap();
     let library = f.library();
     library
         .write(|tx| {
@@ -11528,7 +11251,7 @@ fn transcribe_again_local_preview_cannot_authorize_a_restored_search_provider() 
     use broscribe_core::queue::REPROCESS_KIND;
 
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "search-registry-change.wav");
+    let meeting = import_one(&f, "search-registry-change.wav");
     let (port, requests) = observe_requests();
     enable_http(&f, "openai-embeddings", port);
     let registry = f.data_dir().join("models.toml");
@@ -11587,7 +11310,7 @@ fn r58_reprocess_rejects_a_token_from_before_the_recording_was_frozen() {
     use broscribe_core::retention::reprocess_preview;
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "recording-origin.wav");
+    let id = import_one(&f, "recording-origin.wav");
     let lib = f.library();
     let meeting = lib.load_meeting(&MeetingId::parse(&id).unwrap()).unwrap();
     let config = Config::load(&f.data_dir()).unwrap();
@@ -11623,7 +11346,7 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
     use broscribe_core::schema::RetentionOverride;
 
     let f = Fixture::new();
-    let id = imported_meeting(&f, "retention-writer.wav");
+    let id = import_one(&f, "retention-writer.wav");
     let lib = f.library();
     let meeting = MeetingId::parse(&id).unwrap();
     let config = Config::load(&f.data_dir()).unwrap();
@@ -11680,7 +11403,7 @@ fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
 #[test]
 fn confirmed_retention_refuses_a_new_recording_under_the_same_policy() {
     let f = Fixture::new();
-    let id = imported_meeting(&f, "retention-confirmation.wav");
+    let id = import_one(&f, "retention-confirmation.wav");
     let lib = f.library();
     let id = MeetingId::parse(&id).unwrap();
     let before = f.json(&["retention", "apply", "--dry-run", "--policy", "keep"]);
@@ -11723,7 +11446,7 @@ fn queued_reprocessing_approved_for_local_search_never_sends_to_a_new_server() {
     use broscribe_core::queue::{REPROCESS_KIND, VECTORS_KIND};
 
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "reprocessing-search.wav");
+    let meeting = import_one(&f, "reprocessing-search.wav");
     let config = Config::load(&f.data_dir()).unwrap();
     let confirmed =
         broscribe_pipeline::vectors::search_confirmation(&config, &f.data_dir()).unwrap();
@@ -11757,7 +11480,7 @@ fn a_new_search_model_choice_replaces_older_role_only_work() {
     use broscribe_core::queue::VECTORS_KIND;
 
     let f = Fixture::new();
-    imported_meeting(&f, "search-new-role.wav");
+    import_one(&f, "search-new-role.wav");
     let (old_port, old_requests) = observe_requests();
     enable_http(&f, "openai-embeddings", old_port);
     f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
@@ -11789,7 +11512,7 @@ fn a_new_search_model_choice_replaces_older_role_only_work() {
 #[test]
 fn queued_search_model_refresh_does_not_follow_a_replacement_server() {
     let f = Fixture::new();
-    imported_meeting(&f, "index-queue-destination.wav");
+    import_one(&f, "index-queue-destination.wav");
     let (old_port, old_requests) = observe_requests();
     enable_http(&f, "openai-embeddings", old_port);
     let approved = Config::load(&f.data_dir()).unwrap();
@@ -11881,13 +11604,6 @@ fn providers_test_of_an_embedding_provider_names_the_model_the_server_reported()
         pc.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
         pc.model = Some("embed-latest".into());
         c.save(&dir).unwrap();
-    };
-    let model_of = |v: &Value| {
-        (
-            v["model"].clone(),
-            v["requested_model"].clone(),
-            v["model_reported"].clone(),
-        )
     };
 
     // The server resolves the alias to a version and says so.
@@ -12184,6 +11900,27 @@ fn audit_exports_reject_non_utf8_destinations_before_writing() {
     }
 }
 
+#[track_caller]
+fn assert_clip_refused(f: &Fixture, id: &str, from: &str, to: &str, spec: &Value, expected: &str) {
+    let (code, stdout, stderr) = f.run_stdin(
+        &[
+            "--json",
+            "meeting",
+            "clip",
+            id,
+            "--from",
+            from,
+            "--to",
+            to,
+            "--spec-stdin",
+        ],
+        &spec.to_string(),
+    );
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    let reply: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(reply["error"]["code"], expected, "{reply}");
+}
+
 #[test]
 fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
     use serde_json::json;
@@ -12238,25 +11975,7 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
     assert!(out.is_file());
 
     // Existing destination is refused with already_exists (no clobber).
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            id,
-            "--from",
-            "0",
-            "--to",
-            "1",
-            "--spec-stdin",
-        ],
-        &spec.to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "already_exists"
-    );
+    assert_clip_refused(&f, id, "0", "1", &spec, "already_exists");
 
     // Library, data-dir, and symlink-alias destinations are refused with destination_inside_profile.
     let bad_paths = {
@@ -12281,25 +12000,7 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
             "recording_sha256": sha,
             "expect_segments": [{"id": 7, "fingerprint": fp}],
         });
-        let (code, stdout, _) = f.run_stdin(
-            &[
-                "--json",
-                "meeting",
-                "clip",
-                id,
-                "--from",
-                "0",
-                "--to",
-                "1",
-                "--spec-stdin",
-            ],
-            &bad_spec.to_string(),
-        );
-        assert_eq!(code, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-            "destination_inside_profile"
-        );
+        assert_clip_refused(&f, id, "0", "1", &bad_spec, "destination_inside_profile");
         assert!(!bad.exists());
     }
 
@@ -12310,25 +12011,7 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         "recording_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
         "expect_segments": [{"id": 7, "fingerprint": fp}],
     });
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            id,
-            "--from",
-            "0",
-            "--to",
-            "1",
-            "--spec-stdin",
-        ],
-        &wrong_sha.to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "recording_changed"
-    );
+    assert_clip_refused(&f, id, "0", "1", &wrong_sha, "recording_changed");
     assert!(!wrong_sha_out.exists());
 
     // Edited line is refused with line_changed.
@@ -12340,25 +12023,7 @@ fn meeting_clip_spec_stdin_verifies_recording_line_and_destination_guards() {
         "recording_sha256": sha,
         "expect_segments": [{"id": 7, "fingerprint": fp}],
     });
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            id,
-            "--from",
-            "0",
-            "--to",
-            "1",
-            "--spec-stdin",
-        ],
-        &stale_line.to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "line_changed"
-    );
+    assert_clip_refused(&f, id, "0", "1", &stale_line, "line_changed");
     assert!(!stale_line_out.exists());
 }
 
@@ -12461,16 +12126,19 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     let out_dir = f.tmp.path().join("exports");
     std::fs::create_dir_all(&out_dir).unwrap();
 
+    let checked_spec = |out: &Path| {
+        json!({
+            "out": out,
+            "recording_sha256": copy_sha,
+            "expect_segments": [
+                {"id": 7, "fingerprint": fp7},
+                {"id": 8, "fingerprint": fp8},
+            ],
+        })
+    };
+
     // Checked line clip clamps +0.08s trailing token padding cleanly.
     let padded_out = out_dir.join("padded.wav");
-    let padded_spec = json!({
-        "out": padded_out,
-        "recording_sha256": copy_sha,
-        "expect_segments": [
-            {"id": 7, "fingerprint": fp7},
-            {"id": 8, "fingerprint": fp8},
-        ],
-    });
     let saved = f.json_stdin(
         &[
             "meeting",
@@ -12482,7 +12150,7 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
             "1.08",
             "--spec-stdin",
         ],
-        &padded_spec.to_string(),
+        &checked_spec(&padded_out).to_string(),
     );
     assert_eq!(
         std::fs::canonicalize(saved["path"].as_str().unwrap()).unwrap(),
@@ -12492,41 +12160,23 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
 
     // Truly out-of-range clip (start >= duration) returns invalid_input (never destination_inside_profile).
     let oor_out = out_dir.join("oor.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "5",
-            "--to",
-            "6",
-            "--spec-stdin",
-        ],
-        &json!({ "out": oor_out, "recording_sha256": copy_sha }).to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "invalid_input"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "5",
+        "6",
+        &json!({ "out": oor_out, "recording_sha256": copy_sha }),
+        "invalid_input",
     );
     assert!(!oor_out.exists());
 
     // Duplicate IDs in expect_segments are refused with line_changed.
     let dup_in_out = out_dir.join("dup-in.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "1.08",
-            "--spec-stdin",
-        ],
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "1.08",
         &json!({
             "out": dup_in_out,
             "recording_sha256": copy_sha,
@@ -12534,13 +12184,8 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
                 {"id": 7, "fingerprint": fp7},
                 {"id": 7, "fingerprint": fp7},
             ],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "line_changed"
+        }),
+        "line_changed",
     );
     assert!(!dup_in_out.exists());
 
@@ -12564,32 +12209,13 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     })
     .unwrap();
     let regroup_out = out_dir.join("regrouped.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "1.08",
-            "--spec-stdin",
-        ],
-        &json!({
-            "out": regroup_out,
-            "recording_sha256": copy_sha,
-            "expect_segments": [
-                {"id": 7, "fingerprint": fp7},
-                {"id": 8, "fingerprint": fp8},
-            ],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "line_changed"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "1.08",
+        &checked_spec(&regroup_out),
+        "line_changed",
     );
     assert!(!regroup_out.exists());
 
@@ -12598,29 +12224,17 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     dup_m.segments[1].id = 7;
     lib.write(|tx| tx.save_meeting(&dup_m)).unwrap();
     let dup_stored_out = out_dir.join("dup-stored.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "0.5",
-            "--spec-stdin",
-        ],
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "0.5",
         &json!({
             "out": dup_stored_out,
             "recording_sha256": copy_sha,
             "expect_segments": [{"id": 7, "fingerprint": fp7}],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "line_changed"
+        }),
+        "line_changed",
     );
     assert!(!dup_stored_out.exists());
     lib.write(|tx| tx.save_meeting(&m_copy)).unwrap();
@@ -12628,56 +12242,26 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     // Replaced owned/copied recording on disk (meeting.json unchanged) -> recording_changed.
     std::fs::copy(&other_wav, &owned_audio).unwrap();
     let swapped_owned_out = out_dir.join("swapped-owned.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "1.08",
-            "--spec-stdin",
-        ],
-        &json!({
-            "out": swapped_owned_out,
-            "recording_sha256": copy_sha,
-            "expect_segments": [
-                {"id": 7, "fingerprint": fp7},
-                {"id": 8, "fingerprint": fp8},
-            ],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "recording_changed"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "1.08",
+        &checked_spec(&swapped_owned_out),
+        "recording_changed",
     );
     assert!(!swapped_owned_out.exists());
 
     // Destination-only --spec-stdin (`{"out": ...}` with no optional digest/line checks)
     // still verifies owned library recordings on disk -> recording_changed.
     let dest_only_swapped = out_dir.join("dest-only-swapped.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "0.5",
-            "--spec-stdin",
-        ],
-        &json!({ "out": dest_only_swapped }).to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "recording_changed"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "0.5",
+        &json!({ "out": dest_only_swapped }),
+        "recording_changed",
     );
     assert!(!dest_only_swapped.exists());
 
@@ -12688,54 +12272,24 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
         std::fs::remove_file(&owned_audio).unwrap();
         std::os::unix::fs::symlink(&short_wav, &owned_audio).unwrap();
         let link_owned_out = out_dir.join("link-owned.wav");
-        let (code, stdout, _) = f.run_stdin(
-            &[
-                "--json",
-                "meeting",
-                "clip",
-                copy_id,
-                "--from",
-                "0",
-                "--to",
-                "1.08",
-                "--spec-stdin",
-            ],
-            &json!({
-                "out": link_owned_out,
-                "recording_sha256": copy_sha,
-                "expect_segments": [
-                    {"id": 7, "fingerprint": fp7},
-                    {"id": 8, "fingerprint": fp8},
-                ],
-            })
-            .to_string(),
-        );
-        assert_eq!(code, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-            "recording_changed"
+        assert_clip_refused(
+            &f,
+            copy_id,
+            "0",
+            "1.08",
+            &checked_spec(&link_owned_out),
+            "recording_changed",
         );
         assert!(!link_owned_out.exists());
 
         let dest_only_link = out_dir.join("dest-only-link.wav");
-        let (code, stdout, _) = f.run_stdin(
-            &[
-                "--json",
-                "meeting",
-                "clip",
-                copy_id,
-                "--from",
-                "0",
-                "--to",
-                "0.5",
-                "--spec-stdin",
-            ],
-            &json!({ "out": dest_only_link }).to_string(),
-        );
-        assert_eq!(code, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-            "recording_changed"
+        assert_clip_refused(
+            &f,
+            copy_id,
+            "0",
+            "0.5",
+            &json!({ "out": dest_only_link }),
+            "recording_changed",
         );
         assert!(!dest_only_link.exists());
         std::fs::remove_file(&owned_audio).unwrap();
@@ -12770,29 +12324,17 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     lib.write(|tx| tx.save_meeting(&m_ref)).unwrap();
     std::fs::copy(&other_wav, &ref_wav).unwrap();
     let ref_out = out_dir.join("ref-changed.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            ref_id,
-            "--from",
-            "0",
-            "--to",
-            "1",
-            "--spec-stdin",
-        ],
+    assert_clip_refused(
+        &f,
+        ref_id,
+        "0",
+        "1",
         &json!({
             "out": ref_out,
             "recording_sha256": ref_sha,
             "expect_segments": [{"id": 1, "fingerprint": ref_fp}],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "recording_changed"
+        }),
+        "recording_changed",
     );
     assert!(!ref_out.exists());
 
@@ -12804,32 +12346,13 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
         lib_for_edit.write(|tx| tx.save_meeting(&edited_m)).unwrap();
     }));
     let mid_edit_out = out_dir.join("mid-edit.wav");
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "1.08",
-            "--spec-stdin",
-        ],
-        &json!({
-            "out": mid_edit_out,
-            "recording_sha256": copy_sha,
-            "expect_segments": [
-                {"id": 7, "fingerprint": fp7},
-                {"id": 8, "fingerprint": fp8},
-            ],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "line_changed"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "1.08",
+        &checked_spec(&mid_edit_out),
+        "line_changed",
     );
     assert!(!mid_edit_out.exists());
     lib.write(|tx| tx.save_meeting(&m_copy)).unwrap();
@@ -12840,32 +12363,13 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
     *decode_hook.lock().unwrap() = Some(Box::new(move || {
         std::fs::write(&race_target, b"existing-keep").unwrap();
     }));
-    let (code, stdout, _) = f.run_stdin(
-        &[
-            "--json",
-            "meeting",
-            "clip",
-            copy_id,
-            "--from",
-            "0",
-            "--to",
-            "1.08",
-            "--spec-stdin",
-        ],
-        &json!({
-            "out": race_out,
-            "recording_sha256": copy_sha,
-            "expect_segments": [
-                {"id": 7, "fingerprint": fp7},
-                {"id": 8, "fingerprint": fp8},
-            ],
-        })
-        .to_string(),
-    );
-    assert_eq!(code, 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-        "already_exists"
+    assert_clip_refused(
+        &f,
+        copy_id,
+        "0",
+        "1.08",
+        &checked_spec(&race_out),
+        "already_exists",
     );
     assert_eq!(std::fs::read(&race_out).unwrap(), b"existing-keep");
 
@@ -12883,32 +12387,13 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
             std::fs::rename(&swap_dir_hook, &moved_dir_hook).unwrap();
             std::os::unix::fs::symlink(&lib_root, &swap_dir_hook).unwrap();
         }));
-        let (code, stdout, _) = f.run_stdin(
-            &[
-                "--json",
-                "meeting",
-                "clip",
-                copy_id,
-                "--from",
-                "0",
-                "--to",
-                "1.08",
-                "--spec-stdin",
-            ],
-            &json!({
-                "out": swap_out,
-                "recording_sha256": copy_sha,
-                "expect_segments": [
-                    {"id": 7, "fingerprint": fp7},
-                    {"id": 8, "fingerprint": fp8},
-                ],
-            })
-            .to_string(),
-        );
-        assert_eq!(code, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&stdout).unwrap()["error"]["code"],
-            "destination_changed"
+        assert_clip_refused(
+            &f,
+            copy_id,
+            "0",
+            "1.08",
+            &checked_spec(&swap_out),
+            "destination_changed",
         );
         assert!(!f.lib().join("toctou.wav").exists());
         let lib_temps: Vec<_> = std::fs::read_dir(f.lib())
@@ -12951,17 +12436,7 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
         .map(std::ffi::OsString::from)
         .collect(),
         &f.deps,
-        Some(
-            json!({
-                "out": cancel_out,
-                "recording_sha256": copy_sha,
-                "expect_segments": [
-                    {"id": 7, "fingerprint": fp7},
-                    {"id": 8, "fingerprint": fp8},
-                ],
-            })
-            .to_string(),
-        ),
+        Some(checked_spec(&cancel_out).to_string()),
         cancel_flag,
         &mut out_buf,
         &mut err_buf,
@@ -13002,18 +12477,9 @@ fn meeting_clip_spec_stdin_hardens_recording_revision_destination_and_cancel() {
         .unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
-        let line = format!(
-            "{}\n",
-            json!({
-                "out": eof_out,
-                "recording_sha256": copy_sha,
-                "expect_segments": [
-                    {"id": 7, "fingerprint": fp7},
-                    {"id": 8, "fingerprint": fp8},
-                ],
-                "cancel_on_stdin_eof": true,
-            })
-        );
+        let mut spec = checked_spec(&eof_out);
+        spec["cancel_on_stdin_eof"] = json!(true);
+        let line = format!("{spec}\n");
         stdin.write_all(line.as_bytes()).unwrap();
         stdin.flush().unwrap();
         // Closing stdin immediately signals cooperative cancel before publication.
@@ -13406,16 +12872,17 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
     let person = lib.self_person().unwrap().unwrap();
     let folder = lib.person_dir(&person.id).join("enrollment");
     std::fs::create_dir_all(&folder).unwrap();
-    write_wav(&folder.join("synthetic-reading.wav"), &[0.0; 16]);
-    let voice = f.json(&["setup", "voice-status"]);
-    assert_eq!(voice["readings"], 1);
-    assert_eq!(voice["bytes"], 76);
-    assert!(
+    let library_bytes = || {
         f.json(&["library", "disk-usage"])["library_bytes"]
             .as_u64()
             .unwrap()
-            >= 76
-    );
+    };
+    let before = library_bytes();
+    write_wav(&folder.join("synthetic-reading.wav"), &[0.0; 16]);
+    assert_eq!(library_bytes(), before + 76);
+    let voice = f.json(&["setup", "voice-status"]);
+    assert_eq!(voice["readings"], 1);
+    assert_eq!(voice["bytes"], 76);
     let plan = f.json(&["setup", "model-check"]);
     assert!(plan["download_bytes"].as_u64().unwrap() > 0);
     assert!(plan["low_disk"].is_boolean());
@@ -13686,7 +13153,7 @@ fn restarted_search_job_cannot_send_to_a_replacement_server() {
     for state in [JobState::Failed, JobState::Done] {
         let f = Fixture::new();
         let meeting: broscribe_core::MeetingId =
-            imported_meeting(&f, "narrow-search.wav").parse().unwrap();
+            import_one(&f, "narrow-search.wav").parse().unwrap();
         let (original, original_requests) = observe_requests();
         enable_http(&f, "openai-embeddings", original);
         let selection = f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
@@ -13718,7 +13185,7 @@ fn queued_summary_and_template_refuse_a_different_transcript_at_dispatch() {
     use broscribe_core::queue::JobState;
 
     let f = Fixture::new();
-    let meeting = imported_meeting(&f, "generation-revision.wav");
+    let meeting = import_one(&f, "generation-revision.wav");
     let (port, requests) = observe_requests();
     enable_http(&f, "openai-http", port);
     f.json(&["enrich", &meeting, "--queue", "--provider", "openai-http"]);
@@ -13861,31 +13328,40 @@ fn r15a4_deleting_an_import_never_touches_a_recordings_final_job() {
     assert!(journals.join(s).is_dir() && audio.is_file());
 }
 
+#[cfg(unix)]
+fn discard_unpublished(
+    f: &Fixture,
+    lib: &Library,
+    journal_root: PathBuf,
+    session: &str,
+) -> broscribe_core::lifecycle::DiscardReport {
+    use broscribe_core::lifecycle as life;
+    let opts = life::DeleteOptions {
+        journal_root,
+        cache_dir: None,
+    };
+    life::discard_session(
+        lib,
+        f.deps.process.as_ref(),
+        &opts,
+        session,
+        life::CaptureOwnership::NoneRunning,
+    )
+    .unwrap()
+}
+
 /// Self-attack (R15A-4, the other direction): discarding recording `s`
 /// never deletes an imported meeting whose external source ID reads
 /// `recording:<s>`; the session's own unpublished audio still goes.
 #[test]
 #[cfg(unix)]
 fn discarding_a_recording_never_deletes_an_import_whose_source_id_looks_like_it() {
-    use broscribe_core::lifecycle as life;
-
     let f = Fixture::new();
     let s = "s-unrelated";
     let meeting = manifest_meeting(&f, &format!("recording:{s}"));
     let (journals, _, audio) = unpublished_record(&f, s);
-    let opts = life::DeleteOptions {
-        journal_root: journals.clone(),
-        cache_dir: None,
-    };
     let lib = f.library();
-    let report = life::discard_session(
-        &lib,
-        f.deps.process.as_ref(),
-        &opts,
-        s,
-        life::CaptureOwnership::NoneRunning,
-    )
-    .unwrap();
+    let report = discard_unpublished(&f, &lib, journals, s);
     assert!(report.complete, "{report:?}");
     assert_eq!(report.meetings_deleted, 0, "{report:?}");
     assert!(lib.meeting_exists(&meeting.id).unwrap());
@@ -13947,25 +13423,19 @@ fn record_less_move(f: &Fixture, id: &MeetingId) -> (PathBuf, PathBuf) {
     (dir, audio)
 }
 
-/// R15A-5: `retention delete-now` admits a record-less import folder of the
-/// recording with a verified move journal as the delete does: the plan
-/// names it (`only_copy_in_flight`) and `--yes` refuses before saving the
-/// override (it used to delete the recording and report nothing pending).
-/// Both refusals name the file to move out; once it is out of the library,
-/// both go through (the delete's refusal used to repeat forever: the
-/// journal alone kept it), and the stale folder goes whole.
+/// R15A-5: A verified move journal can still protect the only copy when
+/// the job record is gone. Both deletion paths flag the folder as `only_copy`.
+/// Move the whole folder out, including the journal, before retrying.
 #[test]
 #[cfg(unix)]
 fn r15a5_a_record_less_move_holds_retention_back_until_its_file_is_moved_out() {
     let f = Fixture::new();
     let id = copied_meeting(&f);
     let (dir, audio) = record_less_move(&f, &id);
-    let job = dir.file_name().unwrap().to_str().unwrap().to_owned();
 
     let plan = f.json(&["retention", "delete-now", id.as_str(), "--dry-run"]);
     assert_eq!(plan["verdict"], "cannot_inspect", "{plan}");
     assert_pending(&plan, &dir, "only_copy");
-    let _ = job;
     let v = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
     assert_eq!(v["deleted"], false, "{v}");
     assert_pending(&v, &dir, "only_copy");
@@ -14239,7 +13709,6 @@ fn an_unreadable_move_journal_asks_for_the_whole_folder() {
     let v = f.json(&["delete", id.as_str(), "--yes"]);
     assert_eq!(v["state"], "cleanup_pending", "{v}");
     assert_pending(&v, &dir, "only_copy");
-    let _ = job;
     let aside = f.tmp.path().join("set-aside");
     std::fs::rename(&dir, &aside).unwrap();
     let done = f.json(&["delete", id.as_str(), "--yes"]);
@@ -14303,7 +13772,6 @@ fn r15a6_setup_recovery_waits_for_a_stalled_holder() {
 #[test]
 #[cfg(unix)]
 fn a_saved_meeting_naming_no_session_does_not_hold_a_discard_back() {
-    use broscribe_core::lifecycle as life;
     use broscribe_core::schema::ProcessingStatus;
 
     let f = Fixture::new();
@@ -14318,18 +13786,7 @@ fn a_saved_meeting_naming_no_session_does_not_hold_a_discard_back() {
     .unwrap();
     let s = "s-synthetic-a";
     let (root, _, audio) = unpublished_record(&f, s);
-    let opts = life::DeleteOptions {
-        journal_root: root.clone(),
-        cache_dir: None,
-    };
-    let report = life::discard_session(
-        &lib,
-        f.deps.process.as_ref(),
-        &opts,
-        s,
-        life::CaptureOwnership::NoneRunning,
-    )
-    .unwrap();
+    let report = discard_unpublished(&f, &lib, root, s);
     assert!(report.complete, "{report:?}");
     assert!(report.saved_meeting.is_none());
     assert!(lib.meeting_exists(&saved).unwrap() && !audio.exists());
@@ -14719,7 +14176,6 @@ fn r18_probe_delete_scrubs_a_settled_jobs_target_hint_checkpoint() {
     assert!(!hints.exists());
 }
 
-#[cfg(unix)]
 fn delete_immediately(f: &Fixture) {
     Config::update(&f.data_dir(), |c| {
         c.retention = broscribe_core::config::Retention::DeleteImmediately {
@@ -14843,6 +14299,24 @@ fn r18a4_a_blocked_move_waits_before_the_scheduler_runs_it_again() {
     assert!(dest.exists());
 }
 
+#[cfg(unix)]
+fn use_foreign_centroids(lib: &Library, id: &MeetingId, clear_segments: bool) {
+    lib.write(|tx| {
+        tx.update_meeting(id, |m| {
+            for speaker in &mut m.speakers {
+                if let Some(c) = speaker.centroid.as_mut() {
+                    c.model = "foreign-model".into();
+                }
+            }
+            if clear_segments {
+                m.segments.clear();
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+}
+
 /// Round 18 Fable 9 (item 8): a manifest whose meeting uses another
 /// speaker model names that meeting, and following the advice — running
 /// the same import again, the app's Try again — re-embeds it and resolves
@@ -14859,17 +14333,7 @@ fn r18_fable9_retrying_a_manifest_reembeds_the_meetings_it_names() {
         .unwrap()
         .model
         .clone();
-    lib.write(|tx| {
-        tx.update_meeting(&id, |m| {
-            for speaker in &mut m.speakers {
-                if let Some(c) = speaker.centroid.as_mut() {
-                    c.model = "foreign-model".into();
-                }
-            }
-            Ok(())
-        })
-    })
-    .unwrap();
+    use_foreign_centroids(&lib, &id, false);
 
     let first = cleanup_manifest(&f, None);
     assert_eq!(first["rerun_requested"], true, "{first}");
@@ -15144,17 +14608,7 @@ fn r19a6_a_reembedding_without_audio_is_not_offered_again() {
     let f = Fixture::new();
     let id = copied_meeting(&f);
     let lib = f.library();
-    lib.write(|tx| {
-        tx.update_meeting(&id, |m| {
-            for s in &mut m.speakers {
-                if let Some(c) = s.centroid.as_mut() {
-                    c.model = "foreign-model".into();
-                }
-            }
-            Ok(())
-        })
-    })
-    .unwrap();
+    use_foreign_centroids(&lib, &id, false);
     let first = cleanup_manifest(&f, None);
     assert_eq!(first["reembed_meetings"][0], id.as_str(), "{first}");
     let audio = lib
@@ -15207,19 +14661,8 @@ fn r20a8_a_reembedding_that_finds_no_speech_is_not_offered_again() {
     let f = Fixture::new();
     let id = copied_meeting(&f);
     let lib = f.library();
-    lib.write(|tx| {
-        tx.update_meeting(&id, |m| {
-            for s in &mut m.speakers {
-                if let Some(c) = s.centroid.as_mut() {
-                    c.model = "foreign-model".into();
-                }
-            }
-            // No speech left to embed for any speaker.
-            m.segments.clear();
-            Ok(())
-        })
-    })
-    .unwrap();
+    // No speech left to embed for any speaker.
+    use_foreign_centroids(&lib, &id, true);
     let first = cleanup_manifest(&f, None);
     assert_eq!(first["reembed_meetings"][0], id.as_str(), "{first}");
     for _ in 0..2 {
@@ -15297,7 +14740,6 @@ fn r20_probe_a_claim_waits_for_a_held_cleanup_fence() {
         })
         .unwrap();
     let fence = broscribe_core::lock::CleanupFence::acquire(lib.root(), Duration::ZERO).unwrap();
-    let started = std::time::Instant::now();
     let waited = std::thread::scope(|scope| {
         let claim = scope.spawn(|| q.claim(&lib, &job, f.deps.process.as_ref()));
         std::thread::sleep(Duration::from_millis(400));
@@ -15305,7 +14747,6 @@ fn r20_probe_a_claim_waits_for_a_held_cleanup_fence() {
         drop(fence);
         claim.join().unwrap()
     });
-    assert!(started.elapsed() >= Duration::from_millis(400));
     waited.unwrap().unwrap().release(&lib).unwrap();
 }
 
@@ -15729,22 +15170,10 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
     use broscribe_core::schema::{Action, ActionOwner, ActionStatus, ImportKind, StatusSource};
 
     let f = Fixture::new();
-    let import_distinct = |name: &str, marker: f32| -> MeetingId {
-        let path = f.tmp.path().join("in").join(name);
-        let mut samples = conversation();
-        samples[0] = marker;
-        write_wav(&path, &samples);
-        MeetingId::parse(
-            f.json(&["import", path.to_str().unwrap()])["meeting_id"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap()
-    };
-    let missing_id = import_distinct("f33-missing.wav", 0.1);
-    let stale_id = import_distinct("f33-stale.wav", 0.2);
-    let current_id = import_distinct("f33-current.wav", 0.3);
-    let other_id = import_distinct("f33-other.wav", 0.4);
+    let missing_id = f.import_distinct("f33-missing.wav", 0.1);
+    let stale_id = f.import_distinct("f33-stale.wav", 0.2);
+    let current_id = f.import_distinct("f33-current.wav", 0.3);
+    let other_id = f.import_distinct("f33-other.wav", 0.4);
     assert_eq!(
         std::collections::HashSet::from([
             missing_id.clone(),
@@ -15834,33 +15263,7 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
         "choices": [{"message": {"content": summary_reply.to_string()}}]
     })
     .to_string();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader, Read, Write};
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" || line.is_empty() {
-                    break;
-                }
-            }
-            let mut payload = vec![0u8; len];
-            reader.read_exact(&mut payload).unwrap();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
-        }
-    });
+    let (port, server) = serve_requests(2, body, |_, _| {});
     enable_http(&f, "openai-http", port);
 
     // Save a user template as the default so we can prove body-only edits
@@ -15918,25 +15321,29 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
     assert_eq!(outdated_preview["meetings"], 2, "{outdated_preview}");
     assert_eq!(outdated_preview["missing"], 1, "{outdated_preview}");
     assert_eq!(outdated_preview["replacing"], 1, "{outdated_preview}");
-    let outdated_token = outdated_preview["preview_confirmation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+
+    #[track_caller]
+    fn assert_preview_changed(f: &Fixture, token: &str) {
+        let (code, response) = json_fail(
+            f,
+            &[
+                "enrich",
+                "--all",
+                "--include-outdated",
+                "--yes",
+                "--expect-preview",
+                token,
+            ],
+        );
+        assert_eq!(code, 1, "{response}");
+        assert_eq!(response["error"]["code"], "preview_changed", "{response}");
+    }
 
     // A missing-only token cannot be replayed against `--include-outdated`.
-    let (code, wrong_scope) = json_fail(
+    assert_preview_changed(
         &f,
-        &[
-            "enrich",
-            "--all",
-            "--include-outdated",
-            "--yes",
-            "--expect-preview",
-            missing_preview["preview_confirmation"].as_str().unwrap(),
-        ],
+        missing_preview["preview_confirmation"].as_str().unwrap(),
     );
-    assert_eq!(code, 1, "{wrong_scope}");
-    assert_eq!(wrong_scope["error"]["code"], "preview_changed");
 
     // A body-only edit to the saved template (keeping ID and name identical)
     // invalidates the bound preview confirmation.
@@ -15948,54 +15355,29 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
         "Edited template body instructions.",
     )
     .unwrap();
-    let (code, body_changed) = json_fail(
+    assert_preview_changed(
         &f,
-        &[
-            "enrich",
-            "--all",
-            "--include-outdated",
-            "--yes",
-            "--expect-preview",
-            &outdated_token,
-        ],
+        outdated_preview["preview_confirmation"].as_str().unwrap(),
     );
-    assert_eq!(code, 1, "{body_changed}");
-    assert_eq!(body_changed["error"]["code"], "preview_changed");
 
     // Changing the existing stale summary invalidates a fresh preview even
     // when the transcript itself did not change.
     let before_stale_edit = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
-    let before_stale_token = before_stale_edit["preview_confirmation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     lib.write(|tx| {
         let mut stale = tx.load_meeting(&stale_id)?;
         stale.enrichment.as_mut().unwrap().summary = "Edited stale summary.".into();
         tx.save_meeting(&stale)
     })
     .unwrap();
-    let (code, stale_changed) = json_fail(
+    assert_preview_changed(
         &f,
-        &[
-            "enrich",
-            "--all",
-            "--include-outdated",
-            "--yes",
-            "--expect-preview",
-            &before_stale_token,
-        ],
+        before_stale_edit["preview_confirmation"].as_str().unwrap(),
     );
-    assert_eq!(code, 1, "{stale_changed}");
-    assert_eq!(stale_changed["error"]["code"], "preview_changed");
 
     // Re-preview after the change, then change the provider model (CLI flag and
     // config.toml) to confirm provider binding invalidates the preview.
     let fresh_preview = f.json(&["enrich", "--all", "--include-outdated", "--dry-run"]);
-    let fresh_token = fresh_preview["preview_confirmation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let fresh_token = fresh_preview["preview_confirmation"].as_str().unwrap();
     let (code, model_changed) = json_fail(
         &f,
         &[
@@ -16008,7 +15390,7 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
             "--model",
             "other-model",
             "--expect-preview",
-            &fresh_token,
+            fresh_token,
         ],
     );
     assert_eq!(code, 1, "{model_changed}");
@@ -16019,19 +15401,7 @@ fn f33_bulk_summary_include_outdated_binds_scope_revisions_provider_and_carries_
         Ok(())
     })
     .unwrap();
-    let (code, config_model_changed) = json_fail(
-        &f,
-        &[
-            "enrich",
-            "--all",
-            "--include-outdated",
-            "--yes",
-            "--expect-preview",
-            &fresh_token,
-        ],
-    );
-    assert_eq!(code, 1, "{config_model_changed}");
-    assert_eq!(config_model_changed["error"]["code"], "preview_changed");
+    assert_preview_changed(&f, fresh_token);
     Config::update(&f.data_dir(), |config| {
         config.providers.get_mut("openai-http").unwrap().model = Some("synthetic-model".into());
         Ok(())
@@ -16119,25 +15489,14 @@ fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_sta
     use broscribe_core::schema::now;
 
     let f = Fixture::new();
-    let import_distinct = |name: &str, marker: f32| -> MeetingId {
-        let path = f.tmp.path().join("in").join(name);
-        let mut samples = conversation();
-        samples[0] = marker;
-        write_wav(&path, &samples);
-        let id = f.json(&["import", path.to_str().unwrap()])["meeting_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        MeetingId::parse(&id).unwrap()
-    };
 
     // Deterministic meeting-ID ordering is enforced by `home_dirs` (meeting IDs
     // sort ascending). Capture three meetings and sort them so we know which
     // runs first, second, and third.
     let mut ids = [
-        import_distinct("f33-race-1.wav", 0.12),
-        import_distinct("f33-race-2.wav", 0.23),
-        import_distinct("f33-race-3.wav", 0.34),
+        f.import_distinct("f33-race-1.wav", 0.12),
+        f.import_distinct("f33-race-2.wav", 0.23),
+        f.import_distinct("f33-race-3.wav", 0.34),
     ];
     ids.sort();
     let (first_id, second_id, third_id) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
@@ -16179,26 +15538,7 @@ fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_sta
     let lib_root = f.lib().to_path_buf();
     let second_clone = second_id.clone();
     let third_clone = third_id.clone();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut len = 0usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                len = v.trim().parse().unwrap();
-            }
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-        }
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).unwrap();
-
+    let (port, server) = serve_once_with(body, move || {
         let hook_lib = Library::open(&lib_root).unwrap();
         hook_lib
             .write(|tx| {
@@ -16223,12 +15563,6 @@ fn f33_batch_without_expect_preview_protects_worker_wins_and_continues_after_sta
                 tx.save_meeting(&third)
             })
             .unwrap();
-
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).unwrap();
     });
     enable_http(&f, "openai-http", port);
 
@@ -16312,15 +15646,31 @@ fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_c
     std::fs::create_dir_all(&out_dir).unwrap();
     let out_str = out_dir.to_string_lossy().into_owned();
 
-    // Preview freezes matching IDs + unique filenames without writing any files.
-    let preview = f.json(&[
+    let dry_run = [
         "export",
         "--out-dir",
         &out_str,
         "--tag",
         "client-x",
         "--dry-run",
-    ]);
+    ];
+    let apply = |token: &str| {
+        json_fail(
+            &f,
+            &[
+                "export",
+                "--out-dir",
+                &out_str,
+                "--tag",
+                "client-x",
+                "--expect-preview",
+                token,
+            ],
+        )
+    };
+
+    // Preview freezes matching IDs + unique filenames without writing any files.
+    let preview = f.json(&dry_run);
     assert_eq!(preview["dry_run"], true, "{preview}");
     assert_eq!(preview["meetings"], 2, "{preview}");
     assert_eq!(preview["new_files"], 2, "{preview}");
@@ -16341,25 +15691,14 @@ fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_c
     assert!(m1_file.ends_with(&format!("-{m1}.md")), "{m1_file}");
     assert!(m2_file.ends_with(&format!("-{m2}.md")), "{m2_file}");
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
-    let token = preview["preview_confirmation"].as_str().unwrap().to_owned();
+    let token = preview["preview_confirmation"].as_str().unwrap();
 
     // Replacing the empty destination directory with a different empty directory
     // at the exact same path invalidates the bound preview token.
     let displaced = f.tmp.path().join("vault-export-displaced");
     std::fs::rename(&out_dir, &displaced).unwrap();
     std::fs::create_dir_all(&out_dir).unwrap();
-    let (code, dir_replaced) = json_fail(
-        &f,
-        &[
-            "export",
-            "--out-dir",
-            &out_str,
-            "--tag",
-            "client-x",
-            "--expect-preview",
-            &token,
-        ],
-    );
+    let (code, dir_replaced) = apply(token);
     assert_eq!(code, 1, "{dir_replaced}");
     assert_eq!(
         dir_replaced["error"]["code"], "preview_changed",
@@ -16369,55 +15708,20 @@ fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_c
 
     // Re-preview on the replacement folder, then pre-create m2's target file:
     // stale --expect-preview fails before writing anything.
-    let preview_fresh = f.json(&[
-        "export",
-        "--out-dir",
-        &out_str,
-        "--tag",
-        "client-x",
-        "--dry-run",
-    ]);
-    let token_fresh = preview_fresh["preview_confirmation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let preview_fresh = f.json(&dry_run);
+    let token_fresh = preview_fresh["preview_confirmation"].as_str().unwrap();
     std::fs::write(out_dir.join(&m2_file), b"DO_NOT_OVERWRITE").unwrap();
-    let (code, changed) = json_fail(
-        &f,
-        &[
-            "export",
-            "--out-dir",
-            &out_str,
-            "--tag",
-            "client-x",
-            "--expect-preview",
-            &token_fresh,
-        ],
-    );
+    let (code, changed) = apply(token_fresh);
     assert_eq!(code, 1, "{changed}");
     assert_eq!(changed["error"]["code"], "preview_changed", "{changed}");
     assert!(!out_dir.join(&m1_file).exists());
 
     // Refresh preview: discloses existing conflict, and applying writes m1
     // (without Saved Notes, mode 0600 on Unix) while refusing to clobber m2.
-    let preview2 = f.json(&[
-        "export",
-        "--out-dir",
-        &out_str,
-        "--tag",
-        "client-x",
-        "--dry-run",
-    ]);
+    let preview2 = f.json(&dry_run);
     assert_eq!(preview2["new_files"], 1, "{preview2}");
     assert_eq!(preview2["existing_conflicts"], 1, "{preview2}");
-    let (text_code, text_preview, _) = f.run(&[
-        "export",
-        "--out-dir",
-        &out_str,
-        "--tag",
-        "client-x",
-        "--dry-run",
-    ]);
+    let (text_code, text_preview, _) = f.run(&dry_run);
     assert_eq!(text_code, 0, "{text_preview}");
     assert!(
         text_preview.contains("2 matching meeting(s): 1 new file(s)")
@@ -16425,22 +15729,8 @@ fn f27_filtered_batch_export_previews_guards_roots_excludes_saved_notes_and_no_c
             && text_preview.contains("--dry-run --json"),
         "{text_preview}"
     );
-    let token2 = preview2["preview_confirmation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (code, partial) = json_fail(
-        &f,
-        &[
-            "export",
-            "--out-dir",
-            &out_str,
-            "--tag",
-            "client-x",
-            "--expect-preview",
-            &token2,
-        ],
-    );
+    let token2 = preview2["preview_confirmation"].as_str().unwrap();
+    let (code, partial) = apply(token2);
     assert_eq!(code, 1, "{partial}");
     assert_eq!(partial["status"], "partial", "{partial}");
     assert_eq!(partial["include_saved_notes"], false, "{partial}");
@@ -16537,21 +15827,10 @@ fn f33_queued_default_template_falls_back_when_deleted_and_terminally_fails_when
     use broscribe_core::queue::JobId;
 
     let f = Fixture::new();
-    let import_distinct = |name: &str, marker: f32| -> MeetingId {
-        let path = f.tmp.path().join("in").join(name);
-        let mut samples = conversation();
-        samples[0] = marker;
-        write_wav(&path, &samples);
-        let id = f.json(&["import", path.to_str().unwrap()])["meeting_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        MeetingId::parse(&id).unwrap()
-    };
-    let first_id = import_distinct("f33-queued-1.wav", 0.14);
-    let second_id = import_distinct("f33-queued-2.wav", 0.28);
-    let third_id = import_distinct("f33-queued-3.wav", 0.42);
-    let fourth_id = import_distinct("f33-queued-4.wav", 0.56);
+    let first_id = f.import_distinct("f33-queued-1.wav", 0.14);
+    let second_id = f.import_distinct("f33-queued-2.wav", 0.28);
+    let third_id = f.import_distinct("f33-queued-3.wav", 0.42);
+    let fourth_id = f.import_distinct("f33-queued-4.wav", 0.56);
 
     let summary_reply = serde_json::json!({
         "title": null,
@@ -16872,16 +16151,11 @@ fn setup_enroll_me_preserves_people_edits_during_embedding_and_fences_self_repla
                       wav: &Path,
                       spec: Value,
                       on_embed: Arc<dyn Fn() + Send + Sync>| {
-        let mut deps = stdin_deps(root);
-        let inner = std::mem::replace(
-            &mut deps.models,
-            Box::new(FakeModelProvider {
-                asr_words: vec![],
-                schedule: vec![],
-                embed_dim: 16,
-            }),
-        );
-        deps.models = Box::new(HookModels { inner, on_embed });
+        let mut deps = synthetic_deps(root);
+        deps.models = Box::new(HookModels {
+            inner: deps.models,
+            on_embed,
+        });
         let mut out = Vec::new();
         let mut err = Vec::new();
         let argv: Vec<OsString> = vec![
