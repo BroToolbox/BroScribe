@@ -34,7 +34,7 @@ class ReleaseWorkflow(unittest.TestCase):
             seen.add(match.group(1))
         self.assertEqual(allowed, seen)
         self.assertIn('RUST_TOOLCHAIN: "1.100.0"', self.header)
-        for job in ("preflight", "build", "verify", "draft", "publish_nightly"):
+        for job in ("build", "verify", "draft", "publish_nightly"):
             self.assertIn("          scripts/install-rust.sh", self.jobs[job])
         self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
         self.assertNotIn("private-signer-linux-x86_64", self.workflow)
@@ -364,12 +364,40 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertFalse(passes("push", "reuse", linux="skipped", **native_skips))
         self.assertFalse(passes("pull_request", "docs", linux="skipped", **native_skips, **{"supply-chain": "failure"}))
 
-    def test_parallel_script_tests_run_every_file_that_discovery_would(self):
-        tests = REPO / "scripts/tests"
-        for name in ("ci.yml", "release.yml"):
-            workflow = (REPO / ".github/workflows" / name).read_text(encoding="utf-8")
-            pattern = re.search(r"run: cd scripts/tests && ls -S (\S+) \| xargs ", workflow).group(1)
-            self.assertEqual(sorted(tests.rglob("test*.py")), sorted(tests.glob(pattern)))
+    @unittest.skipUnless(os.name == "posix", "uses executable shell stubs")
+    def test_preflight_runs_all_checks_and_propagates_each_failure(self):
+        ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for job in (ci.split("\n  supply-chain:\n")[1].split("\n  macos:\n")[0], self.jobs["preflight"]):
+            self.assertIn("run: scripts/ci-preflight.sh", job)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "scripts/tests"
+            tests.mkdir(parents=True)
+            script = root / "scripts/ci-preflight.sh"
+            script.write_bytes((REPO / "scripts/ci-preflight.sh").read_bytes())
+            source = REPO / "scripts/tests"
+            expected = {str(p.relative_to(source)) for p in source.rglob("test*.py")}
+            for name in expected:
+                (tests / name).parent.mkdir(exist_ok=True, parents=True)
+                (tests / name).touch()
+            for tool in ("python3", "scripts/install-rust.sh", "cargo"):
+                stub = root / tool
+                stub.write_text('#!/bin/sh\nif [ "$1" = -c ]; then exec "$PYTHON" "$@"; fi\n'
+                                'echo "$*" >> "$LOG"\n[ "$*" != "$FAIL" ]\n')
+                stub.chmod(0o755)
+            log = root / "called"
+            commands = {"rustfmt", "fmt --all --check", "scripts/check-publish-age.py Cargo.lock"}
+            commands.update(f"-m unittest {name}" for name in expected)
+            for fail in ("", "rustfmt", "fmt --all --check", "scripts/check-publish-age.py Cargo.lock",
+                         "-m unittest test_release_workflow.py"):
+                log.write_text("")
+                env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", LOG=str(log), FAIL=fail,
+                           PYTHON=sys.executable)
+                result = subprocess.run(["bash", str(script)], env=env, capture_output=True)
+                self.assertEqual(result.returncode == 0, not fail, result.stderr)
+                skipped = {"fmt --all --check"} if fail == "rustfmt" else set()
+                self.assertCountEqual(log.read_text().splitlines(), commands - skipped)
 
     def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
         refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
