@@ -466,6 +466,12 @@ class ReleaseWorkflow(unittest.TestCase):
                 bin_dir.mkdir()
                 (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (bin_dir / "sleep").chmod(0o755)
+                # The digest fallback retries inside Python, beyond the shell
+                # sleep stub. Record that backoff in the synthetic child only.
+                (bin_dir / "sitecustomize.py").write_text(
+                    'import sys, time\ntime.sleep = lambda seconds: print(f"retry delay {seconds}s", file=sys.stderr)\n',
+                    encoding="utf-8",
+                )
                 (bin_dir / "gh").write_text(
                     f"#!{sys.executable}\n"
                     "import base64, hashlib, json, os, sys\n"
@@ -569,6 +575,7 @@ class ReleaseWorkflow(unittest.TestCase):
                 env = {
                     **os.environ,
                     "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "PYTHONPATH": str(bin_dir),
                     "RUNNER_TEMP": str(runner_temp),
                     "GITHUB_REF_NAME": "v1.2.3",
                     "GH_TOKEN": "synthetic",
@@ -590,6 +597,7 @@ class ReleaseWorkflow(unittest.TestCase):
         })
         self.assertEqual(rc, 0, out)
         self.assertNotIn("stale-old.zip", final["assets"])
+        self.assertIn("retry delay 5s", out)
         self.assertIn("verified 13 staged release assets", out)
 
         # 2. Missing remote digest with tampered fallback download fails closed.
