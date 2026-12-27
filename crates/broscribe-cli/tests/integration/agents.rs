@@ -251,7 +251,18 @@ fn uninstall_reports_unreadable_skills_without_touching_them() {
     std::fs::write(&file, &contents).unwrap();
     // A non-directory parent also prevents inspection of this agent's skill.
     std::fs::write(f.home().join(".claude"), b"keep").unwrap();
+    let status = f.json(&["agents", "status"]);
+    assert_eq!(status["mcp"]["enabled"], false);
+    assert_eq!(
+        skill_states(&status),
+        [pair("agents", "unreadable"), pair("claude", "unreadable")]
+    );
+    for row in status["skills"].as_array().unwrap() {
+        assert_eq!(row["error_code"], "io");
+        assert!(row["error"].is_string());
+    }
     let removed = f.json(&["agents", "uninstall"]);
+    assert_eq!(removed["status"]["skills"], status["skills"]);
     for item in ["skill:agents", "skill:claude"] {
         assert!(
             results(&removed).contains(&(item.to_owned(), false)),

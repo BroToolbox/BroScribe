@@ -6288,6 +6288,7 @@
   "settings.ai_tools.mcp_last_change": "Dernière modification · {date}",
   "settings.ai_tools.mcp_off_install_pending": "MCP est désactivé. L’installation automatique de la skill reste activée.",
   "settings.ai_tools.mcp_off_none": "MCP et la skill BroScribe sont désactivés. D’autres outils locaux peuvent encore avoir accès à vos réunions.",
+  "settings.ai_tools.mcp_off_unreadable": "MCP est désactivé. BroScribe n’a pas pu vérifier si la skill est installée.",
   "settings.ai_tools.mcp_off_with_command": "MCP est désactivé. Le lien vers la commande du terminal est toujours installé. Désactivez la skill ci-dessus pour supprimer ce lien.",
   "settings.ai_tools.mcp_off_with_skill": "MCP est désactivé. La skill BroScribe est toujours installée. Désactivez-la ci-dessus pour la supprimer.",
   "settings.ai_tools.mcp_scope": "Avec l’accès MCP de base, les applications connectées peuvent consulter les transcriptions, les résumés, les événements à venir du calendrier et tous les profils de la bibliothèque, y compris les adresses e-mail, les entreprises et les postes (et davantage si vous activez d’autres outils). Chaque application décide quelles données envoyer à son propre service d’IA.",
@@ -6324,6 +6325,7 @@
   "settings.ai_tools.skill_removal_incomplete": "Certains éléments sont encore installés. Désactivez à nouveau la skill pour réessayer de les supprimer.",
   "settings.ai_tools.skill_removing": "Retrait des agents…",
   "settings.ai_tools.skill_subtitle": "Les agents d’IA de cet ordinateur utilisent la skill pour chercher et lire vos réunions. Elle coûte peu de jetons : l’agent ne la charge que quand il en a besoin.",
+  "settings.ai_tools.skill_unreadable": "BroScribe n’a pas pu vérifier certains dossiers de skills. Vérifiez les autorisations des dossiers et réessayez.",
   "settings.ai_tools.skill_use": "Utiliser la skill dans les agents de cet ordinateur",
   "settings.ai_tools.timed_out": "Le délai d’attente a expiré."
 }

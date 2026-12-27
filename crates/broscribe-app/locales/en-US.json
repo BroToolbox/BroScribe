@@ -6494,6 +6494,7 @@
   "settings.ai_tools.mcp_last_change": "Last change · {date}",
   "settings.ai_tools.mcp_off_install_pending": "MCP is off. Automatic skill installation is still on.",
   "settings.ai_tools.mcp_off_none": "MCP and the BroScribe skill are off. Other local tools may still have access to your meetings.",
+  "settings.ai_tools.mcp_off_unreadable": "MCP is off. BroScribe couldn’t verify whether the skill is installed.",
   "settings.ai_tools.mcp_off_with_command": "MCP is off. The terminal command link is still installed. Turn off the skill above to remove the link.",
   "settings.ai_tools.mcp_off_with_skill": "MCP is off. The BroScribe skill is still installed. Turn it off above to remove it.",
   "settings.ai_tools.mcp_scope": "With basic MCP access, connected apps can read transcripts, summaries, upcoming calendar events and all profiles in your library, including email addresses, companies and roles (and more if you turn on additional tools). Each app decides what data it sends to its own AI service.",
@@ -6530,6 +6531,7 @@
   "settings.ai_tools.skill_removal_incomplete": "Some items are still installed. Turn the switch off again to retry removal.",
   "settings.ai_tools.skill_removing": "Removing from the agents…",
   "settings.ai_tools.skill_subtitle": "AI tools on this computer use the skill to search and read your meetings. It costs few tokens: the AI tool loads the skill only when it needs it.",
+  "settings.ai_tools.skill_unreadable": "BroScribe couldn’t check one or more skill folders. Check folder permissions and try again.",
   "settings.ai_tools.skill_use": "Use the skill in this computer's agents",
   "settings.ai_tools.timed_out": "Timed out.",
   "settings.ai_tools.check_tool": "Check the tool’s MCP settings and try again."

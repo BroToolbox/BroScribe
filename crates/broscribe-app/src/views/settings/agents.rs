@@ -53,6 +53,7 @@ const SKILL_CURRENT: &str = "current";
 const SKILL_OUTDATED: &str = "outdated";
 const SKILL_FOREIGN: &str = "foreign";
 const SKILL_MISSING: &str = "missing";
+const SKILL_UNREADABLE: &str = "unreadable";
 
 const LAYOUT_LINK: &str = "link";
 const LAYOUT_COPY: &str = "copy";
@@ -809,10 +810,17 @@ fn skill_needs_update(status: &AgentsStatus) -> bool {
     status.skills.iter().any(|s| s.state == SKILL_OUTDATED)
 }
 
+fn skill_unreadable(status: &AgentsStatus) -> bool {
+    status.skills.iter().any(|s| s.state == SKILL_UNREADABLE)
+}
+
 fn skill_switch_on(status: &AgentsStatus) -> bool {
     // Uninstall can fail to save the opt-out or to remove individual items.
     // In either case the next switch action must retry uninstall.
-    status.skill_enabled || any_skill_installed(status) || status.link_state == LINK_OURS
+    status.skill_enabled
+        || any_skill_installed(status)
+        || status.link_state == LINK_OURS
+        || skill_unreadable(status)
 }
 
 fn foreign_item(status: &AgentsStatus, item: &str) -> bool {
@@ -1115,6 +1123,9 @@ impl AgentsView {
                 }
                 let has_link = status.link_state == LINK_OURS;
                 let has_skill = any_skill_installed(status);
+                if !has_skill && skill_unreadable(status) {
+                    return AiToolsPrivacyState::Unknown;
+                }
                 match (has_link, has_skill) {
                     (true, true) => AiToolsPrivacyState::CommandAndSkill,
                     (true, false) => AiToolsPrivacyState::CommandOnly,
@@ -1631,6 +1642,15 @@ impl AgentsView {
                 cx,
             );
         }
+        if skill_unreadable(status) {
+            return kit::status_line_role(
+                "agents-skill-status",
+                StatusKind::Attention,
+                Role::Alert,
+                i18n::t_in(locale, Key::SettingsAiToolsSkillUnreadable),
+                cx,
+            );
+        }
         if skill_switch_on(status) {
             if !status.skill_enabled {
                 return kit::status_line_role(
@@ -1776,6 +1796,10 @@ impl AgentsView {
                 BadgeTone::Attention,
                 i18n::t_in(locale, Key::SettingsAiToolsBadgeOutOfDate),
             ),
+            SKILL_UNREADABLE => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsPrivacyBadgeUnknown),
+            ),
             SKILL_FOREIGN => (
                 BadgeTone::Attention,
                 i18n::t_in(locale, Key::SettingsAiToolsBadgeNameInUse),
@@ -1809,6 +1833,10 @@ impl AgentsView {
             Some(SKILL_OUTDATED) => (
                 BadgeTone::Attention,
                 i18n::t_in(locale, Key::SettingsAiToolsBadgeOutOfDate),
+            ),
+            Some(SKILL_UNREADABLE) => (
+                BadgeTone::Attention,
+                i18n::t_in(locale, Key::SettingsPrivacyBadgeUnknown),
             ),
             Some(SKILL_FOREIGN) => (
                 BadgeTone::Attention,
@@ -2162,6 +2190,8 @@ impl AgentsView {
                 Key::SettingsAiToolsMcpOffWithSkill
             } else if status.link_state == LINK_OURS {
                 Key::SettingsAiToolsMcpOffWithCommand
+            } else if skill_unreadable(status) {
+                Key::SettingsAiToolsMcpOffUnreadable
             } else if status.skill_enabled {
                 Key::SettingsAiToolsMcpOffInstallPending
             } else {
@@ -3783,8 +3813,28 @@ pub mod tests {
             AiToolsPrivacyState::Off
         );
 
-        // The inverse failure removes the link but leaves automatic installation on.
+        // An unreadable folder leaves removal uncertain. MCP stays usable.
         status["cli"]["link"]["state"] = "missing".into();
+        status["skills"][0]["state"] = "unreadable".into();
+        std::fs::write(&path, status.to_string()).unwrap();
+        view.update(visual, |v, cx| v.reload(cx));
+        visual.run_until_parked();
+        assert_eq!(
+            view.read_with(visual, |v, _| v.privacy_summary()),
+            AiToolsPrivacyState::Unknown
+        );
+        assert!(has_node(visual, "mcp-switch"));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes[tree.find("mcp-off-note")]
+                .name
+                .contains("couldn’t verify")
+        );
+        click_id(visual, "agents-skill-switch");
+        assert_eq!(commands(dir.path()).last().unwrap(), "agents uninstall");
+
+        // The inverse failure removes the link but leaves automatic installation on.
+        status["skills"][0]["state"] = "missing".into();
         status["skill_enabled"] = true.into();
         std::fs::write(&path, status.to_string()).unwrap();
         view.update(visual, |v, cx| v.reload(cx));

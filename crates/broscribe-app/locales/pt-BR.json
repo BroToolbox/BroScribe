@@ -6287,6 +6287,7 @@
   "settings.ai_tools.mcp_last_change": "Última alteração · {date}",
   "settings.ai_tools.mcp_off_install_pending": "O MCP está desligado. A instalação automática da skill continua ligada.",
   "settings.ai_tools.mcp_off_none": "O MCP e a skill do BroScribe estão desligados. Outras ferramentas locais ainda podem ter acesso às suas reuniões.",
+  "settings.ai_tools.mcp_off_unreadable": "O MCP está desligado. O BroScribe não conseguiu verificar se a skill está instalada.",
   "settings.ai_tools.mcp_off_with_command": "O MCP está desligado. O link para o comando do terminal continua instalado. Desligue a skill acima para remover o link.",
   "settings.ai_tools.mcp_off_with_skill": "O MCP está desligado. A skill do BroScribe continua instalada. Desligue a skill acima para removê-la.",
   "settings.ai_tools.mcp_scope": "Com o acesso básico do MCP, os apps conectados podem consultar transcrições, resumos, próximos eventos do calendário e todos os perfis da biblioteca, incluindo endereços de e-mail, empresas e cargos (e mais se você ativar outras ferramentas). Cada app decide quais dados envia ao próprio serviço de IA.",
@@ -6323,6 +6324,7 @@
   "settings.ai_tools.skill_removal_incomplete": "Alguns itens continuam instalados. Desligue a skill de novo para tentar removê-los.",
   "settings.ai_tools.skill_removing": "Removendo dos agentes…",
   "settings.ai_tools.skill_subtitle": "Os agentes de IA deste computador usam a skill para buscar e ler suas reuniões. Gasta poucos tokens: o agente só carrega a skill quando precisa.",
+  "settings.ai_tools.skill_unreadable": "O BroScribe não conseguiu verificar uma ou mais pastas de skills. Confira as permissões das pastas e tente de novo.",
   "settings.ai_tools.skill_use": "Usar a skill nos agentes deste computador",
   "settings.ai_tools.timed_out": "O tempo de espera acabou.",
   "settings.ai_tools.check_tool": "Verifique as configurações de MCP da ferramenta e tente de novo."

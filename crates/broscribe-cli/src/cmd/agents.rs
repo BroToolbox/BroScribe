@@ -606,15 +606,19 @@ fn status_value(ctx: &Ctx<'_>) -> Result<Value> {
     let skills: Vec<Value> = skill_targets(home, env.links.as_ref(), &agents)
         .into_iter()
         .map(|t| {
-            let (state, layout) = skill_state(env.links.as_ref(), &t, &canonical, &rendered)?;
-            Ok(json!({
-                "target": t.target,
-                "path": text(&t.dir.join("SKILL.md")),
-                "state": state.as_str(),
-                "layout": layout.map(Layout::as_str),
-            }))
+            let path = text(&t.dir.join("SKILL.md"));
+            match skill_state(env.links.as_ref(), &t, &canonical, &rendered) {
+                Ok((state, layout)) => json!({
+                    "target": t.target, "path": path,
+                    "state": state.as_str(), "layout": layout.map(Layout::as_str),
+                }),
+                Err(e) => json!({
+                    "target": t.target, "path": path, "state": "unreadable",
+                    "layout": null, "error_code": e.code(), "error": e.to_string(),
+                }),
+            }
         })
-        .collect::<Result<_>>()?;
+        .collect();
     let config = ctx.config()?;
     Ok(json!({
         "cli": {
@@ -650,6 +654,10 @@ fn write_status(out: &mut dyn std::io::Write, status: &Value) -> std::io::Result
         writeln!(out, "Skill: turned off")?;
     }
     for s in status["skills"].as_array().into_iter().flatten() {
+        if let Some(error) = s["error"].as_str() {
+            writeln!(out, "Skill {}: {error}", text(&s["path"]))?;
+            continue;
+        }
         match s["layout"].as_str() {
             Some(layout @ ("link" | "copy")) => writeln!(
                 out,
