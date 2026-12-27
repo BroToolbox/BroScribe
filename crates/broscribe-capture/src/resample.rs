@@ -580,7 +580,7 @@ pub const TARGET_RATE: u32 = 16_000;
 
 /// Upper bound on input sample rates accepted by [`Resample16k`] so a malformed
 /// media header cannot force a multi-gigabyte polyphase table.
-const MAX_RESAMPLE_RATE: u32 = 768_000;
+pub const MAX_RESAMPLE_RATE: u32 = 768_000;
 
 /// Cap on upfront `reserve_hint` pre-allocation (2 hours @ 16 kHz ≈ 440 MiB)
 /// so a malformed duration header cannot trigger an OOM before decode starts,

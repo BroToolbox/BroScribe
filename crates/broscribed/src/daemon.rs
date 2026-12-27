@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use broscribe_capture::disk::{DiskGuard, journal_bytes_per_second};
 use broscribe_capture::journal;
+use broscribe_capture::resample::MAX_RESAMPLE_RATE;
 use broscribe_core::activity::{FINAL_SAVE_FAILED, final_save_recovery};
 use broscribe_core::config::Config;
 use broscribe_core::library::{MeetingCandidateCache, TolerantMeetingLookup};
@@ -1413,16 +1415,19 @@ impl Daemon {
                     &s.cfg.cache_dir,
                 );
                 maintain_lifecycle(s);
-                // Automatic starts do not retry a low-disk refusal. Keep the
-                // original early sweep when journal space is tight or unreadable.
+                // Device rates are unknown until capture starts. Allow for both
+                // tracks at the resampler limit so a high-rate session won't hit
+                // the time-based disk stop while waiting for housekeeping.
                 let info = lock(&s.system_info).clone();
-                if let Some(info) = info
-                    && info
+                if let Some(info) = info {
+                    let free = info
                         .immediate_free_disk_bytes(&s.cfg.journal_root())
-                        .unwrap_or(0)
-                        < broscribe_capture::disk::DiskGuard::default().warn_free_bytes
-                {
-                    sweep_orphan_temps(s);
+                        .unwrap_or(0);
+                    let rate = journal_bytes_per_second(&[MAX_RESAMPLE_RATE; 2]);
+                    if DiskGuard::default().check(free, rate).level != broscribe_ipc::DiskLevel::Ok
+                    {
+                        sweep_orphan_temps(s);
+                    }
                 }
                 recover_sessions(s);
                 rebuild_stopped(s);
@@ -15284,7 +15289,8 @@ pub(crate) mod tests {
         );
         let stale = abandoned_temp(d.shared.lib.root());
         d.set_system_info(Arc::new(broscribe_platform::fakes::FakeSystemInfo {
-            free_disk_bytes: broscribe_ipc::recording_words::MIN_FREE_BYTES - 1,
+            // Above 1 GiB, but two 192 kHz tracks would hit the 15-minute stop.
+            free_disk_bytes: 1300 * 1024 * 1024,
             ..Default::default()
         }));
         d.finish_startup();
