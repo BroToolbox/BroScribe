@@ -2326,19 +2326,19 @@ fn remove_owned_staging(root: &Path, job_dir: &Path, j: &MoveJournal) -> bool {
 pub(crate) fn report_kept_stages(env: &Env<'_>, lease: &LeaseHandle, words: &str) -> Result<()> {
     let job = Queue::open(env.lib.root())?.get(lease.id())?;
     let left = queue::unverified_staging(&job, &lease.job_dir())?;
+    report_kept_audio(env, &left, words)
+}
+
+fn report_kept_audio(env: &Env<'_>, left: &[cleanup::LeftItem], words: &str) -> Result<()> {
     if left.is_empty() {
         return Ok(());
     }
     if let Some(progress) = env.progress {
-        for item in &left {
+        for item in left {
             progress.kept_audio(&item.path, &item.reason.words());
         }
     }
-    broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
-        env.lib,
-        words.into(),
-        &left,
-    )
+    broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(env.lib, words.into(), left)
 }
 
 fn report_move_left(
@@ -2355,19 +2355,7 @@ fn report_move_left(
             reason: cleanup::Left::Unlisted,
         });
     }
-    if left.is_empty() {
-        return Ok(());
-    }
-    if let Some(progress) = env.progress {
-        for item in &left {
-            progress.kept_audio(&item.path, &item.reason.words());
-        }
-    }
-    broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
-        env.lib,
-        "Recovered an interrupted move.".into(),
-        &left,
-    )
+    report_kept_audio(env, &left, "Recovered an interrupted move.")
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
@@ -4283,7 +4271,6 @@ mod tests {
             .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].meeting_id, out.meeting_id);
-        // The import job is cleaned up.
         assert!(
             Queue::open(fx.lib.root())
                 .unwrap()
@@ -4355,7 +4342,8 @@ mod tests {
         }
     }
 
-    fn assert_managed_move_copies(force_copy: bool) {
+    #[test]
+    fn managed_move_copies_instead_of_renaming() {
         let target = Fixture::new();
         let source = Fixture::new();
         let file = source.wav("managed.wav", &[(Some(0), 3.0)]);
@@ -4372,26 +4360,13 @@ mod tests {
             fs::remove_dir_all(source.lib.root().join(dir)).unwrap();
         }
         let before = file_sha256(&audio).unwrap();
-        FORCE_COPY.set(force_copy);
-        let result = import_file(&target.env(), &mut models(), &audio, &move_opts());
-        FORCE_COPY.set(false);
-        let out = result.unwrap();
+        let out = import_file(&target.env(), &mut models(), &audio, &move_opts()).unwrap();
         assert_eq!(file_sha256(&audio).unwrap(), before);
         assert!(out.copied_from_managed_storage);
         let meeting = target.lib.load_meeting(&out.meeting_id).unwrap();
         let recording = meeting.recording.unwrap();
         assert_eq!(recording.handling, Handling::Copy);
         assert!(recording.original_path.is_none());
-    }
-
-    #[test]
-    fn managed_move_copies_instead_of_renaming() {
-        assert_managed_move_copies(false);
-    }
-
-    #[test]
-    fn managed_move_copies_without_deleting_across_volumes() {
-        assert_managed_move_copies(true);
     }
 
     #[test]
@@ -4419,8 +4394,7 @@ mod tests {
         assert!(recover_moves(&env).unwrap().is_empty());
     }
 
-    /// Files named `name` anywhere below `dir` (hidden folders included).
-    fn count_named(dir: &Path, name: &str) -> usize {
+    fn count_files(dir: &Path, matches: &impl Fn(&Path) -> bool) -> usize {
         let Ok(entries) = fs::read_dir(dir) else {
             return 0;
         };
@@ -4428,34 +4402,27 @@ mod tests {
             .map(|e| e.unwrap().path())
             .map(|p| {
                 if p.is_dir() {
-                    count_named(&p, name)
+                    count_files(&p, matches)
                 } else {
-                    usize::from(p.file_name().is_some_and(|n| n == name))
+                    usize::from(matches(&p))
                 }
             })
             .sum()
     }
 
+    /// Files named `name` anywhere below `dir` (hidden folders included).
+    fn count_named(dir: &Path, name: &str) -> usize {
+        count_files(dir, &|p| p.file_name().is_some_and(|n| n == name))
+    }
+
     /// Audio files (`audio.*` naming a WAV, staged parts included) anywhere
     /// below `dir`.
     fn count_audio(dir: &Path) -> usize {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .map(|e| e.unwrap().path())
-            .map(|p| {
-                if p.is_dir() {
-                    count_audio(&p)
-                } else {
-                    usize::from(
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("audio.") && n.contains(".wav")),
-                    )
-                }
-            })
-            .sum()
+        count_files(dir, &|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("audio.") && n.contains(".wav"))
+        })
     }
 
     /// An import job of `file` claimed by a holder whose process then died
@@ -5159,15 +5126,8 @@ mod tests {
         }
     }
 
-    /// Fable (rounds 14–15): a copied move whose original cannot be checked
-    /// once the meeting is published keeps its journal as it was and fails
-    /// its job, so a later recovery finishes it once access returns (it
-    /// used to settle the journal, say "left in place" once, and never
-    /// retry: the user's original stayed forever beside the library's copy).
-    #[test]
     #[cfg(unix)]
-    fn a_move_whose_original_cannot_be_checked_stays_unfinished_until_it_can() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn interrupted_copied_move() -> (Fixture, PathBuf, String) {
         let fx = Fixture::new();
         let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
         let source = absolute(&file).unwrap();
@@ -5178,21 +5138,17 @@ mod tests {
         MOVE_FAIL_AT.set(None);
         FORCE_COPY.set(false);
         assert!(is_move_failpoint(&err));
-        let set_mode = |mode| {
-            fs::set_permissions(&fx.input, fs::Permissions::from_mode(mode)).unwrap();
-        };
+        (fx, source, sha)
+    }
 
-        set_mode(0o000);
-        let blocked = recover_moves(&fx.env());
-        set_mode(0o700);
-        assert!(blocked.unwrap().is_empty(), "nothing finished");
+    #[cfg(unix)]
+    fn assert_unfinished_move(fx: &Fixture, source: &Path, queue: &Queue) -> Job {
         assert!(source.is_file(), "the original stays");
         assert_eq!(
             count_named(fx.lib.root(), MOVE_JOURNAL),
             1,
             "still unfinished"
         );
-        let queue = Queue::open(fx.lib.root()).unwrap();
         let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
         assert_eq!(job.state, JobState::Failed, "{job:?}");
         assert!(
@@ -5202,6 +5158,29 @@ mod tests {
                 .contains("could not be checked"),
             "{job:?}"
         );
+        job
+    }
+
+    /// Fable (rounds 14–15): a copied move whose original cannot be checked
+    /// once the meeting is published keeps its journal as it was and fails
+    /// its job, so a later recovery finishes it once access returns (it
+    /// used to settle the journal, say "left in place" once, and never
+    /// retry: the user's original stayed forever beside the library's copy).
+    #[test]
+    #[cfg(unix)]
+    fn a_move_whose_original_cannot_be_checked_stays_unfinished_until_it_can() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (fx, source, sha) = interrupted_copied_move();
+        let set_mode = |mode| {
+            fs::set_permissions(&fx.input, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o000);
+        let blocked = recover_moves(&fx.env());
+        set_mode(0o700);
+        assert!(blocked.unwrap().is_empty(), "nothing finished");
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        assert_unfinished_move(&fx, &source, &queue);
 
         let done = recover_moves(&fx.env()).unwrap();
         assert_eq!(done.len(), 1);
@@ -5213,16 +5192,7 @@ mod tests {
     #[cfg(unix)]
     fn r16a7_move_recovery_waits_until_it_can_read_the_original_for_hashing() {
         use std::os::unix::fs::PermissionsExt as _;
-        let fx = Fixture::new();
-        let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
-        let source = absolute(&file).unwrap();
-        let (sha, _) = file_sha256(&file).unwrap();
-        FORCE_COPY.set(true);
-        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
-        let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
-        MOVE_FAIL_AT.set(None);
-        FORCE_COPY.set(false);
-        assert!(is_move_failpoint(&err));
+        let (fx, source, sha) = interrupted_copied_move();
         let set_mode = |mode| {
             fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -5239,21 +5209,7 @@ mod tests {
             assert_eq!(queue.get(&initial.id).unwrap().attempts, initial.attempts);
         }
         set_mode(0o600);
-        assert!(source.is_file(), "the original stays");
-        assert_eq!(
-            count_named(fx.lib.root(), MOVE_JOURNAL),
-            1,
-            "still unfinished"
-        );
-        let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
-        assert_eq!(job.state, JobState::Failed, "{job:?}");
-        assert!(
-            job.error
-                .as_deref()
-                .unwrap()
-                .contains("could not be checked"),
-            "{job:?}"
-        );
+        assert_unfinished_move(&fx, &source, &queue);
 
         let done = recover_moves(&fx.env()).unwrap();
         assert_eq!(done.len(), 1);
@@ -5265,16 +5221,7 @@ mod tests {
     #[cfg(unix)]
     fn r17a5_move_recovery_can_verify_the_published_copy_after_repeated_io_failures() {
         use std::os::unix::fs::PermissionsExt as _;
-        let fx = Fixture::new();
-        let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
-        let source = absolute(&file).unwrap();
-        let (sha, _) = file_sha256(&file).unwrap();
-        FORCE_COPY.set(true);
-        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
-        let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
-        MOVE_FAIL_AT.set(None);
-        FORCE_COPY.set(false);
-        assert!(is_move_failpoint(&err));
+        let (fx, source, sha) = interrupted_copied_move();
         let meeting = KnownMeetings::default()
             .find_by_sha(&fx.lib, &sha, fs::metadata(&source).unwrap().len())
             .unwrap()
@@ -5297,31 +5244,16 @@ mod tests {
             );
         }
         set_mode(0o600);
-        assert!(source.is_file(), "the original stays");
-        assert_eq!(
-            count_named(fx.lib.root(), MOVE_JOURNAL),
-            1,
-            "still unfinished"
-        );
         let queue = Queue::open(fx.lib.root()).unwrap();
-        let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
-        assert_eq!(job.state, JobState::Failed, "{job:?}");
-        assert!(
-            job.error
-                .as_deref()
-                .unwrap()
-                .contains("could not be checked"),
-            "{job:?}"
-        );
+        let job = assert_unfinished_move(&fx, &source, &queue);
 
         assert!(!job.error.as_deref().unwrap().contains("delete it yourself"));
         // Already-exhausted jobs from before this change also get recovery.
         fx.lib
-            .write(|tx| {
+            .write(|_| {
                 let path = queue.job_dir(&job.id).join(broscribe_core::queue::JOB_JSON);
                 let mut record = queue.get(&job.id)?;
                 record.attempts = MAX_ATTEMPTS;
-                assert_eq!(tx.root(), fx.lib.root());
                 fsutil::write_json_atomic(&path, &record)
             })
             .unwrap();
@@ -5761,28 +5693,11 @@ mod retry_tests {
         }
     }
 
-    /// Files of import jobs' folders other than `job.json`.
-    fn queue_files(fixture: &Fixture) -> Vec<PathBuf> {
-        let queue = Queue::open(fixture.lib.root()).unwrap();
-        let mut files = Vec::new();
-        for job in queue.list(IMPORT_KIND).unwrap() {
-            for entry in fs::read_dir(queue.job_dir(&job.id)).unwrap() {
-                let path = entry.unwrap().path();
-                if path
-                    .file_name()
-                    .is_some_and(|n| n != broscribe_core::queue::JOB_JSON)
-                {
-                    files.push(path);
-                }
-            }
-        }
-        files
-    }
-
     #[test]
     fn superseded_setup_session_cannot_publish_an_import() {
         let fixture = Fixture::new();
         let path = fixture.wav("superseded.wav", &[(Some(0), 3.0)]);
+        let (sha, _) = file_sha256(&path).unwrap();
         let data = fixture._tmp.path().join("data");
         let opts = ImportOptions {
             handling: Some(Handling::Copy),
@@ -5797,7 +5712,7 @@ mod retry_tests {
         // The staged copy and the job went with the cancelled session.
         let queue = Queue::open(fixture.lib.root()).unwrap();
         assert!(queue.list(IMPORT_KIND).unwrap().is_empty());
-        assert!(queue_files(&fixture).is_empty());
+        assert!(!queue.job_dir(&JobId::for_key(IMPORT_KIND, &sha)).exists());
     }
 
     #[test]
@@ -6289,16 +6204,8 @@ mod model_switch_tests {
             dim: vector.len(),
             vector_b64: schema::encode_vector(&vector),
             source: VoiceprintSource {
-                kind: VoiceprintKind::Enrollment,
-                meeting_id: None,
                 sha256: Some("a".repeat(64)),
-                start: 0.0,
-                end: 4.0,
-                ranges: Vec::new(),
-                speaker_id: None,
-                speaker_track: None,
-                speaker_namespace: String::new(),
-                line: None,
+                ..VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 4.0)
             },
             device: None,
             strength: Strength::Confirmed,

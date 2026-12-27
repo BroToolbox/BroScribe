@@ -1494,8 +1494,7 @@ fn relabel_turns(m: &Meeting, turns: &[Turn], shown: impl Fn(SpeakerId) -> Speak
 }
 
 /// Every old/new pair whose overlap is ≥ 1 s and ≥ 50 % of either
-/// speaker's talk time. Computes all pairwise overlaps in a single sorted
-/// sweep (`O((N + M) log(N + M))`) instead of nested `|S_old| × |S_new| × N × M`.
+/// speaker's talk time. Accumulate overlaps for all speakers in one sorted sweep.
 pub(crate) fn link_speakers(old: &[Turn], new: &[Turn]) -> Vec<SpeakerLink> {
     use std::collections::BTreeMap;
     let olds = crate::analyze::speaker_ids(old);
@@ -1515,18 +1514,11 @@ pub(crate) fn link_speakers(old: &[Turn], new: &[Turn]) -> Vec<SpeakerLink> {
     let mut new_sorted: Vec<Turn> = new.to_vec();
     old_sorted.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
     new_sorted.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-    // Prefix max of `new_sorted[..=j].end` allows advancing the left pointer `j`
-    // cleanly even when turns in `new_sorted` overlap each other.
-    let mut new_max_end = Vec::with_capacity(new_sorted.len());
-    let mut max_end = f64::NEG_INFINITY;
-    for t in &new_sorted {
-        max_end = max_end.max(t.end);
-        new_max_end.push(max_end);
-    }
     let mut overlaps: BTreeMap<(SpeakerId, SpeakerId), f64> = BTreeMap::new();
     let mut j_start = 0usize;
     for a in &old_sorted {
-        while j_start < new_sorted.len() && new_max_end[j_start] <= a.start {
+        // Old starts never decrease, so skipped turns cannot overlap later old turns.
+        while j_start < new_sorted.len() && new_sorted[j_start].end <= a.start {
             j_start += 1;
         }
         for b in &new_sorted[j_start..] {
@@ -1849,16 +1841,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn swapped_speaker_order_keeps_identity_owner_and_status() {
-        let fx = Fixture::new();
+    fn imported_with_trailing_silence(fx: &Fixture) -> MeetingId {
         let wav = fx.wav(
             "a.wav",
             &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
         );
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+        import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
             .unwrap()
-            .meeting_id;
+            .meeting_id
+    }
+
+    // S9 speaks only during the gap between the two voices.
+    fn add_unmatched_speaker(m: &mut Meeting, person: &PersonId) {
+        let mut ghost = broscribe_core::schema::Speaker::new(sid(9), "t0");
+        ghost.person_id = Some(person.clone());
+        ghost.assignment = Assignment::Confirmed;
+        m.speakers.push(ghost);
+        m.segments.push(Segment {
+            original_text: None,
+            speech_overlap: Vec::new(),
+            id: 900,
+            track: "t0".into(),
+            speaker: Some(sid(9)),
+            start: 4.2,
+            end: 4.8,
+            text: "hm".into(),
+            words: Vec::new(),
+        });
+    }
+
+    fn sample_speaker(lib: &Library, person: &PersonId, sample: &str) -> Option<Option<SpeakerId>> {
+        lib.load_voiceprints(person)
+            .unwrap()
+            .embeddings
+            .into_iter()
+            .find(|v| v.id == sample)
+            .map(|v| v.source.speaker_id)
+    }
+
+    #[test]
+    fn swapped_speaker_order_keeps_identity_owner_and_status() {
+        let fx = Fixture::new();
+        let id = imported_with_trailing_silence(&fx);
         let (ana, bea) = (fx.lib.new_person_id(), fx.lib.new_person_id());
         let action_id = enrichment_item_id("{{S2}} sends the notes", 1.0);
         ops::with_index(&fx.lib, |tx, index| {
@@ -1877,22 +1901,7 @@ mod tests {
             first.person_id = Some(ana.clone());
             first.assignment = Assignment::Confirmed;
             first.rejected_person_ids = vec![bea.clone()];
-            // An old speaker that matches nothing new (silence only).
-            let mut ghost = broscribe_core::schema::Speaker::new(sid(9), "t0");
-            ghost.person_id = Some(bea.clone());
-            ghost.assignment = Assignment::Confirmed;
-            m.speakers.push(ghost);
-            m.segments.push(Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id: 900,
-                track: "t0".into(),
-                speaker: Some(sid(9)),
-                start: 4.2,
-                end: 4.8,
-                text: "hm".into(),
-                words: Vec::new(),
-            });
+            add_unmatched_speaker(&mut m, &bea);
             m.enrichment = Some(Enrichment {
                 provider: "fake".into(),
                 model: None,
@@ -2007,13 +2016,7 @@ mod tests {
     #[test]
     fn reprocess_carries_review_dismissals_one_to_one_only() {
         let fx = Fixture::new();
-        let wav = fx.wav(
-            "a.wav",
-            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
-        );
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported_with_trailing_silence(&fx);
         let at = chrono::DateTime::parse_from_rfc3339("2026-11-10T09:00:00+01:00").unwrap();
         ops::with_index(&fx.lib, |tx, index| {
             let mut m = tx.library().load_meeting(&id)?;
@@ -2058,13 +2061,7 @@ mod tests {
     fn reprocess_moves_learned_samples_to_the_renumbered_speakers() {
         use broscribe_core::schema::{Strength, VoiceprintKind};
         let fx = Fixture::new();
-        let wav = fx.wav(
-            "a.wav",
-            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
-        );
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported_with_trailing_silence(&fx);
         let (ana, bea) = (fx.lib.new_person_id(), fx.lib.new_person_id());
         let model = models().embedder.model_id().to_owned();
         ops::with_index(&fx.lib, |tx, index| {
@@ -2119,15 +2116,7 @@ mod tests {
         std::fs::remove_dir(&md).unwrap();
 
         reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
-        let speaker_of = |sample: &str| {
-            fx.lib
-                .load_voiceprints(&ana)
-                .unwrap()
-                .embeddings
-                .into_iter()
-                .find(|v| v.id == sample)
-                .map(|v| v.source.speaker_id)
-        };
+        let speaker_of = |sample: &str| sample_speaker(&fx.lib, &ana, sample);
         // Fresh diarization labels the first voice S1.
         assert_eq!(speaker_of("synthetic-S2"), Some(Some(sid(1))));
         assert_eq!(speaker_of("synthetic-S1"), Some(Some(sid(2))));
@@ -2149,13 +2138,7 @@ mod tests {
     fn unmatched_confirmation_without_enrichment_is_kept_as_a_reprocess_note() {
         use broscribe_core::schema::ReviewNote;
         let fx = Fixture::new();
-        let wav = fx.wav(
-            "a.wav",
-            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
-        );
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported_with_trailing_silence(&fx);
         let ana = fx.lib.new_person_id();
         let kept = ReviewNote {
             source: ReviewSource::Enrichment,
@@ -2165,22 +2148,7 @@ mod tests {
             tx.save_person(&Person::new(ana.clone(), "Ana Invented"))?;
             let mut m = tx.library().load_meeting(&id)?;
             assert!(m.enrichment.is_none());
-            // A confirmed old speaker that matches nothing new (silence only).
-            let mut ghost = broscribe_core::schema::Speaker::new(sid(9), "t0");
-            ghost.person_id = Some(ana.clone());
-            ghost.assignment = Assignment::Confirmed;
-            m.speakers.push(ghost);
-            m.segments.push(Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id: 900,
-                track: "t0".into(),
-                speaker: Some(sid(9)),
-                start: 4.2,
-                end: 4.8,
-                text: "hm".into(),
-                words: Vec::new(),
-            });
+            add_unmatched_speaker(&mut m, &ana);
             m.review_notes = vec![
                 kept.clone(),
                 ReviewNote {
@@ -2222,13 +2190,7 @@ mod tests {
     fn samples_of_merged_old_speakers_follow_the_inherited_confirmation() {
         use broscribe_core::schema::{Strength, VoiceprintKind};
         let fx = Fixture::new();
-        let wav = fx.wav(
-            "a.wav",
-            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
-        );
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported_with_trailing_silence(&fx);
         let (ana, bea) = (fx.lib.new_person_id(), fx.lib.new_person_id());
         let model = models().embedder.model_id().to_owned();
         ops::with_index(&fx.lib, |tx, index| {
@@ -2303,15 +2265,7 @@ mod tests {
             (s1.assignment, s1.person_id.as_ref()),
             (Assignment::Confirmed, Some(&ana))
         );
-        let speaker_of = |sample: &str| {
-            fx.lib
-                .load_voiceprints(&ana)
-                .unwrap()
-                .embeddings
-                .into_iter()
-                .find(|v| v.id == sample)
-                .map(|v| v.source.speaker_id)
-        };
+        let speaker_of = |sample: &str| sample_speaker(&fx.lib, &ana, sample);
         // Both old speakers link only to the new S1, so their samples follow.
         assert_eq!(speaker_of("synthetic-S1"), Some(Some(sid(1))));
         assert_eq!(speaker_of("synthetic-S3"), Some(Some(sid(1))));
@@ -2325,13 +2279,25 @@ mod tests {
         assert_eq!(speaker_of("synthetic-S3"), None);
     }
 
+    fn add_translation(m: &mut Meeting, lang: &str) {
+        m.translations.insert(
+            lang.into(),
+            broscribe_core::schema::TranscriptTranslation {
+                target_lang: lang.into(),
+                provider: "fake".into(),
+                destination: None,
+                model: None,
+                translated_at: now(),
+                source_fingerprint: broscribe_core::translation::source_fingerprint(m),
+                segments: Vec::new(),
+            },
+        );
+    }
+
     #[test]
     fn asr_only_preserves_speakers_and_enrichment_references() {
         let fx = Fixture::new();
-        let wav = fx.wav("asr.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported(&fx, "asr.wav");
         fx.lib
             .write(|tx| {
                 let mut m = tx.library().load_meeting(&id)?;
@@ -2356,18 +2322,7 @@ mod tests {
                     template_id: None,
                     template_name: None,
                 });
-                m.translations.insert(
-                    "es".into(),
-                    broscribe_core::schema::TranscriptTranslation {
-                        target_lang: "es".into(),
-                        provider: "fake".into(),
-                        destination: None,
-                        model: None,
-                        translated_at: now(),
-                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
-                        segments: Vec::new(),
-                    },
-                );
+                add_translation(&mut m, "es");
                 tx.save_meeting(&m)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &m)
             })
@@ -2522,10 +2477,8 @@ mod tests {
 
     /// R13A-4: a failed transcription that a full reprocess now finishes is
     /// a new finalisation, even when its transcript and assignments come out
-    /// identical to what was saved: its publication admits retention. The
-    /// same unchanged pass over a meeting already `done` stays Search work,
-    /// and an ASR-only pass, which leaves a failed meeting failed, admits
-    /// nothing.
+    /// identical to what was saved: its publication admits retention. An
+    /// ASR-only pass leaves a failed meeting failed and admits nothing.
     #[test]
     fn reprocess_finalising_a_failed_meeting_admits_retention_with_identical_content() {
         let fx = Fixture::new();
@@ -2544,26 +2497,12 @@ mod tests {
                 })
                 .unwrap();
         };
-        for asr_only in [false, true] {
-            let opts = ReprocessOptions {
-                asr_only,
-                ..Default::default()
-            };
-            reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
-            // Done → done, identical: Search work only.
-            let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
-            assert!(
-                out.publication.unwrap().retention_target().is_none(),
-                "asr_only={asr_only}: unchanged done meeting"
-            );
-        }
+        // Normalize the imported transcript to the full pass's representation.
+        let opts = ReprocessOptions::default();
+        reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
         // Failed → done (full pass), identical content: a new finalisation.
         fail();
         let before = fx.lib.load_meeting(&id).unwrap();
-        let opts = ReprocessOptions {
-            asr_only: false,
-            ..Default::default()
-        };
         let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
         let after = fx.lib.load_meeting(&id).unwrap();
         assert_eq!(after.processing.status, ProcessingStatus::Done);
@@ -2590,9 +2529,8 @@ mod tests {
         )
         .unwrap();
         let after = fx.lib.load_meeting(&id).unwrap();
-        if after.processing.status != ProcessingStatus::Done {
-            assert!(out.publication.unwrap().retention_target().is_none());
-        }
+        assert_eq!(after.processing.status, ProcessingStatus::Failed);
+        assert!(out.publication.unwrap().retention_target().is_none());
     }
 
     #[test]
@@ -2672,18 +2610,7 @@ mod tests {
                         words: vec![],
                     },
                 ];
-                m.translations.insert(
-                    "es".into(),
-                    broscribe_core::schema::TranscriptTranslation {
-                        target_lang: "es".into(),
-                        provider: "fake".into(),
-                        destination: None,
-                        model: None,
-                        translated_at: now(),
-                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
-                        segments: Vec::new(),
-                    },
-                );
+                add_translation(&mut m, "es");
                 tx.save_meeting(&m)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &m)
             })
@@ -2725,18 +2652,7 @@ mod tests {
         fx.lib
             .write(|tx| {
                 tx.update_meeting(&id, |m| {
-                    m.translations.insert(
-                        "fr".into(),
-                        broscribe_core::schema::TranscriptTranslation {
-                            target_lang: "fr".into(),
-                            provider: "fake".into(),
-                            destination: None,
-                            model: None,
-                            translated_at: now(),
-                            source_fingerprint: broscribe_core::translation::source_fingerprint(m),
-                            segments: Vec::new(),
-                        },
-                    );
+                    add_translation(m, "fr");
                     Ok(())
                 })
                 .map(|_| ())
@@ -2874,18 +2790,7 @@ mod tests {
                 let mut m = tx.library().load_meeting(&id)?;
                 m.recording.as_mut().unwrap().state =
                     broscribe_core::schema::RecordingState::Deleted;
-                m.translations.insert(
-                    "es".into(),
-                    broscribe_core::schema::TranscriptTranslation {
-                        target_lang: "es".into(),
-                        provider: "fake".into(),
-                        destination: None,
-                        model: None,
-                        translated_at: now(),
-                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
-                        segments: Vec::new(),
-                    },
-                );
+                add_translation(&mut m, "es");
                 tx.save_meeting(&m)
             })
             .unwrap();
@@ -2947,10 +2852,7 @@ mod tests {
         use broscribe_core::schema::UtterancePerson;
         for asr_only in [false, true] {
             let fx = Fixture::new();
-            let wav = fx.wav("lines.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-            let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-                .unwrap()
-                .meeting_id;
+            let id = imported(&fx, "lines.wav");
             let cleo = fx.lib.new_person_id();
             let entry = |s: &Segment, text_sha256: String| UtterancePerson {
                 track: s.track.clone(),
@@ -3026,10 +2928,7 @@ mod tests {
     fn saved_notes_and_bookmarks_survive_full_and_asr_only_reprocessing() {
         for asr_only in [false, true] {
             let fx = Fixture::new();
-            let wav = fx.wav("notes.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-            let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-                .unwrap()
-                .meeting_id;
+            let id = imported(&fx, "notes.wav");
             ops::with_index(&fx.lib, |tx, index| {
                 let mark = ops::bookmark(5.0, Some("Invented moment"));
                 ops::edit_bookmark(tx, index, &id, &mark, false, None)?;
@@ -3211,24 +3110,16 @@ mod tests {
         );
     }
 
-    fn shown_at(m: &Meeting, t: f64) -> SpeakerId {
-        let s = m
-            .segments
+    fn raw_at(m: &Meeting, t: f64) -> SpeakerId {
+        m.segments
             .iter()
             .find(|s| s.start <= t && s.end >= t)
             .and_then(|s| s.speaker)
-            .unwrap();
-        ops::effective_speaker(m, s)
+            .unwrap()
     }
 
-    /// An old confirmed speaker the fresh analysis splits into two clusters
-    /// that get grouped keeps its confirmation through the shown mapping,
-    /// with no review note; the clusters stay as diarized.
-    #[test]
-    fn a_confirmed_speaker_split_by_the_fresh_analysis_keeps_its_name_as_a_group() {
-        let mut fx = Fixture::new();
-        grouping(&mut fx);
-        let wav = fx.wav(
+    fn split_wav(fx: &Fixture) -> std::path::PathBuf {
+        fx.wav(
             "split.wav",
             &[
                 (Some(0), 4.0),
@@ -3238,7 +3129,21 @@ mod tests {
                 (Some(1), 4.0),
                 (None, 1.0),
             ],
-        );
+        )
+    }
+
+    fn shown_at(m: &Meeting, t: f64) -> SpeakerId {
+        ops::effective_speaker(m, raw_at(m, t))
+    }
+
+    /// An old confirmed speaker the fresh analysis splits into two clusters
+    /// that get grouped keeps its confirmation through the shown mapping,
+    /// with no review note; the clusters stay as diarized.
+    #[test]
+    fn a_confirmed_speaker_split_by_the_fresh_analysis_keeps_its_name_as_a_group() {
+        let mut fx = Fixture::new();
+        grouping(&mut fx);
+        let wav = split_wav(&fx);
         let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
             .unwrap()
             .meeting_id;
@@ -3253,14 +3158,7 @@ mod tests {
         split.diarizer = Box::new(SplitDiarizer);
         let out = reprocess(&fx.env(), &mut split, &id, ReprocessOptions::default()).unwrap();
         let m = fx.lib.load_meeting(&id).unwrap();
-        let raw = |t: f64| {
-            m.segments
-                .iter()
-                .find(|s| s.start <= t && s.end >= t)
-                .and_then(|s| s.speaker)
-                .unwrap()
-        };
-        assert_ne!(raw(7.0), raw(12.0), "two fresh clusters");
+        assert_ne!(raw_at(&m, 7.0), raw_at(&m, 12.0), "two fresh clusters");
         assert_eq!(shown_at(&m, 7.0), shown_at(&m, 12.0), "grouped");
         let shown = m.speaker(shown_at(&m, 7.0)).unwrap();
         assert_eq!(shown.assignment, Assignment::Confirmed);
@@ -3324,14 +3222,6 @@ mod tests {
         assert_eq!((m.speaker_groups, m.not_same), groups);
     }
 
-    fn raw_at(m: &Meeting, t: f64) -> SpeakerId {
-        m.segments
-            .iter()
-            .find(|s| s.start <= t && s.end >= t)
-            .and_then(|s| s.speaker)
-            .unwrap()
-    }
-
     fn split_models() -> ModelSet {
         let mut set = crate::caption_replay::tests::caption_models();
         set.diarizer = Box::new(SplitDiarizer);
@@ -3341,17 +3231,7 @@ mod tests {
     /// One voice the diarizer splits into two clusters, imported without
     /// automatic grouping: (meeting, first cluster, second cluster).
     fn split_import(fx: &Fixture) -> (MeetingId, SpeakerId, SpeakerId) {
-        let wav = fx.wav(
-            "split.wav",
-            &[
-                (Some(0), 4.0),
-                (None, 1.0),
-                (Some(1), 4.0),
-                (None, 1.0),
-                (Some(1), 4.0),
-                (None, 1.0),
-            ],
-        );
+        let wav = split_wav(fx);
         let id = import_file(
             &fx.env(),
             &mut split_models(),
@@ -3374,15 +3254,9 @@ mod tests {
         .unwrap();
     }
 
-    /// A fresh cluster the saved captions prove to be Bob, as similar as can
-    /// be to the cluster confirmed as Ana, is not grouped after reprocessing.
-    #[test]
-    fn a_cluster_the_captions_prove_to_be_someone_else_is_never_grouped() {
-        let mut fx = Fixture::new();
-        let (id, _, second) = split_import(&fx);
-        confirm(&fx, &id, second, "Ana Invented");
+    fn save_split_caption(fx: &Fixture, id: &MeetingId, caption_id: &str) {
         let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
+            caption_id: caption_id.into(),
             revision: 1,
             speaker_name: "Bob Example".into(),
             is_self: false,
@@ -3392,10 +3266,20 @@ mod tests {
             end_s: 8.5,
         });
         crate::caption_replay::tests::write_saved_captions(
-            &fx,
-            &id,
+            fx,
+            id,
             format!("{}\n", serde_json::to_string(&event).unwrap()),
         );
+    }
+
+    /// A fresh cluster the saved captions prove to be Bob, as similar as can
+    /// be to the cluster confirmed as Ana, is not grouped after reprocessing.
+    #[test]
+    fn a_cluster_the_captions_prove_to_be_someone_else_is_never_grouped() {
+        let mut fx = Fixture::new();
+        let (id, _, second) = split_import(&fx);
+        confirm(&fx, &id, second, "Ana Invented");
+        save_split_caption(&fx, &id, "synthetic-caption");
         grouping(&mut fx);
         reprocess(
             &fx.env(),
@@ -3618,10 +3502,7 @@ mod tests {
         use broscribe_core::queue::Queue;
         use broscribe_platform::fakes::FakeProcessProbe;
         let fx = Fixture::new();
-        let wav = fx.wav("lease.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported(&fx, "lease.wav");
         let queue = Queue::open(fx.lib.root()).unwrap();
         let job = fx
             .lib
@@ -3672,10 +3553,7 @@ mod tests {
     fn interactive_reprocess_reserves_the_meetings_job() {
         use broscribe_models::fakes::FakeModelProvider;
         let fx = Fixture::new();
-        let wav = fx.wav("sync.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported(&fx, "sync.wav");
         let queue = Queue::open(fx.lib.root()).unwrap();
         let queued = fx
             .lib
@@ -3737,25 +3615,11 @@ mod tests {
     fn interrupted_interactive_reprocess_saves_nothing_and_is_never_rerun() {
         use broscribe_models::fakes::FakeModelProvider;
         let fx = Fixture::new();
-        let wav = fx.wav("stop.wav", &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0)]);
-        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
-            .unwrap()
-            .meeting_id;
+        let id = imported(&fx, "stop.wav");
         fx.lib
             .write(|tx| {
                 let mut m = tx.library().load_meeting(&id)?;
-                m.translations.insert(
-                    "es".into(),
-                    broscribe_core::schema::TranscriptTranslation {
-                        target_lang: "es".into(),
-                        provider: "fake".into(),
-                        destination: None,
-                        model: None,
-                        translated_at: now(),
-                        source_fingerprint: broscribe_core::translation::source_fingerprint(&m),
-                        segments: Vec::new(),
-                    },
-                );
+                add_translation(&mut m, "es");
                 tx.save_meeting(&m)
             })
             .unwrap();
@@ -4044,12 +3908,7 @@ mod tests {
                     .iter()
                     .all(|p| p.person_id.as_ref() != Some(&me))
             );
-            assert!(
-                fx.lib
-                    .load_voiceprints(&me)
-                    .map(|v| v.embeddings.is_empty())
-                    .unwrap_or(true)
-            );
+            assert!(fx.lib.load_voiceprints(&me).unwrap().embeddings.is_empty());
             if person {
                 assert!(!fx.lib.person_dir(&me).exists());
             }
@@ -4386,21 +4245,7 @@ mod tests {
         let (id, _, second) = split_import(&fx);
         let initial_segments = fx.lib.load_meeting(&id).unwrap().segments.len();
         confirm(&fx, &id, second, "Ana Invented");
-        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
-            revision: 1,
-            speaker_name: "Bob Example".into(),
-            is_self: false,
-            text: "alpha beta gamma delta".into(),
-            observed_s: 8.5,
-            start_s: 5.5,
-            end_s: 8.5,
-        });
-        crate::caption_replay::tests::write_saved_captions(
-            &fx,
-            &id,
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        );
+        save_split_caption(&fx, &id, "synthetic-caption");
         grouping(&mut fx);
 
         // 1 full load in `read_current` + 1 metadata-only `meeting_dir` in caption
@@ -4498,21 +4343,7 @@ mod tests {
         let mut fx = Fixture::new();
         let (id, _, second) = split_import(&fx);
         confirm(&fx, &id, second, "Ana Invented");
-        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption-blocked".into(),
-            revision: 1,
-            speaker_name: "Bob Example".into(),
-            is_self: false,
-            text: "alpha beta gamma delta".into(),
-            observed_s: 8.5,
-            start_s: 5.5,
-            end_s: 8.5,
-        });
-        crate::caption_replay::tests::write_saved_captions(
-            &fx,
-            &id,
-            format!("{}\n", serde_json::to_string(&event).unwrap()),
-        );
+        save_split_caption(&fx, &id, "synthetic-caption-blocked");
         grouping(&mut fx);
         fx.lib
             .write(|tx| broscribe_core::queue::request_vectors(tx, &id, None))

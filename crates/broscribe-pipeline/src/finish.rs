@@ -785,17 +785,15 @@ mod tests {
             broscribe_core::schema::now(),
         );
         for s in &speakers {
-            m.segments.push(Segment {
-                original_text: None,
-                speech_overlap: Vec::new(),
-                id: s.id.number(),
-                track: "t0".into(),
-                speaker: Some(s.id),
-                start: f64::from(s.id.number()),
-                end: f64::from(s.id.number()) + 0.5,
-                text: "x".into(),
-                words: vec![],
-            });
+            let start = f64::from(s.id.number());
+            m.segments.push(Segment::new(
+                s.id.number(),
+                "t0",
+                Some(s.id),
+                start,
+                start + 0.5,
+                "x",
+            ));
         }
         m.speakers = speakers;
         m
@@ -931,11 +929,49 @@ mod tests {
 }
 
 #[cfg(test)]
+fn finish_with_confirmed_voice(
+    lib: &Library,
+    meeting: &Meeting,
+    me: &broscribe_core::schema::Person,
+    auto_merge: Option<f32>,
+) -> Meeting {
+    use broscribe_core::schema::Strength;
+    let mut voiceprint = ops::weak_sample(meeting, SpeakerId::new(1).unwrap(), &me.id)
+        .unwrap()
+        .unwrap();
+    voiceprint.source.meeting_id = None;
+    voiceprint.strength = Strength::Confirmed;
+    lib.write(|tx| {
+        tx.save_person(me)?;
+        tx.upsert_voiceprints(&me.id, vec![voiceprint])?;
+        tx.create_meeting_dir(meeting)?;
+        tx.save_meeting(meeting)?;
+        let mut index = Index::open(tx.root())?;
+        finish_meeting(
+            tx,
+            &mut index,
+            &meeting.id,
+            "fake",
+            Some(&Thresholds {
+                auto_name: Some(0.8),
+                suggest: Some(0.6),
+                margin: Some(0.1),
+                merge: Some(0.9),
+                auto_merge,
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    lib.load_meeting(&meeting.id).unwrap()
+}
+
+#[cfg(test)]
 mod paired_finish_tests {
     use super::*;
     use crate::testutil::Fixture;
     use broscribe_core::SpeakerId;
-    use broscribe_core::schema::{Person, Speaker, Strength, Track, TrackRole};
+    use broscribe_core::schema::{Person, Speaker, Track, TrackRole};
 
     #[test]
     fn import_finalization_preserves_segment_level_mic_decisions() {
@@ -973,36 +1009,7 @@ mod paired_finish_tests {
             }
             meeting.speakers.push(speaker);
         }
-        let mut voiceprint = ops::weak_sample(&meeting, SpeakerId::new(1).unwrap(), &me.id)
-            .unwrap()
-            .unwrap();
-        voiceprint.source.meeting_id = None;
-        voiceprint.strength = Strength::Confirmed;
-        fixture
-            .lib
-            .write(|tx| {
-                tx.save_person(&me)?;
-                tx.upsert_voiceprints(&me.id, vec![voiceprint])?;
-                tx.create_meeting_dir(&meeting)?;
-                tx.save_meeting(&meeting)?;
-                let mut index = Index::open(tx.root())?;
-                finish_meeting(
-                    tx,
-                    &mut index,
-                    &meeting.id,
-                    "fake",
-                    Some(&Thresholds {
-                        auto_name: Some(0.8),
-                        suggest: Some(0.6),
-                        margin: Some(0.1),
-                        merge: Some(0.9),
-                        auto_merge: Some(0.9),
-                    }),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let saved = fixture.lib.load_meeting(&meeting.id).unwrap();
+        let saved = finish_with_confirmed_voice(&fixture.lib, &meeting, &me, Some(0.9));
         assert_eq!(
             saved.speakers.len(),
             3,
@@ -1061,36 +1068,7 @@ mod unpaired_finish_tests {
             speaker.talk_s = 3.0;
             meeting.speakers.push(speaker);
         }
-        let mut voiceprint = ops::weak_sample(&meeting, SpeakerId::new(1).unwrap(), &me.id)
-            .unwrap()
-            .unwrap();
-        voiceprint.source.meeting_id = None;
-        voiceprint.strength = Strength::Confirmed;
-        fixture
-            .lib
-            .write(|tx| {
-                tx.save_person(&me)?;
-                tx.upsert_voiceprints(&me.id, vec![voiceprint])?;
-                tx.create_meeting_dir(&meeting)?;
-                tx.save_meeting(&meeting)?;
-                let mut index = Index::open(tx.root())?;
-                finish_meeting(
-                    tx,
-                    &mut index,
-                    &meeting.id,
-                    "fake",
-                    Some(&Thresholds {
-                        auto_name: Some(0.8),
-                        suggest: Some(0.6),
-                        margin: Some(0.1),
-                        merge: Some(0.9),
-                        auto_merge: None,
-                    }),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let saved = fixture.lib.load_meeting(&meeting.id).unwrap();
+        let saved = finish_with_confirmed_voice(&fixture.lib, &meeting, &me, None);
         let first = saved.speaker(SpeakerId::new(1).unwrap()).unwrap();
         assert_eq!(first.assignment, Assignment::Auto);
         assert_eq!(first.person_id.as_ref(), Some(&me.id));
@@ -1561,43 +1539,33 @@ pub(crate) mod unreadable_lookup_tests {
         assert!(known.meetings[0].version.is_none(), "it is read again");
     }
 
-    #[test]
-    fn cached_people_samples_invalidates_when_reader_evidence_source_meeting_changes() {
-        use broscribe_core::SpeakerId;
+    fn caption_sample(
+        lib: &Library,
+        person: &PersonId,
+        text: &str,
+        print_id: &str,
+    ) -> (Meeting, broscribe_core::schema::Voiceprint) {
         use broscribe_core::schema::{
-            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength,
-            UtterancePerson, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
-            encode_vector, sha256_hex,
+            AutoNameSource, Segment, Speaker, Strength, Voiceprint, VoiceprintKind,
+            VoiceprintSource, encode_vector,
         };
-
-        let fixture = Fixture::new();
-        let lib = &fixture.lib;
-        let person = Person::new(lib.new_person_id(), "Caption Speaker");
         let mut source_meeting = Meeting::new(
             lib.new_meeting_id().unwrap(),
             Source::Import,
             broscribe_core::schema::now(),
         );
-        let seg = Segment {
-            id: 1,
-            track: "system".into(),
-            start: 0.0,
-            end: 5.0,
-            text: "hello team".into(),
-            original_text: None,
-            speaker: Some(SpeakerId::new(1).unwrap()),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        };
-        source_meeting.segments.push(seg.clone());
-        let mut speaker = Speaker::new(SpeakerId::new(1).unwrap(), "system");
+        let id = SpeakerId::new(1).unwrap();
+        source_meeting
+            .segments
+            .push(Segment::new(1, "system", Some(id), 0.0, 5.0, text));
+        let mut speaker = Speaker::new(id, "system");
         speaker.talk_s = 5.0;
         speaker.assignment = Assignment::Auto;
         speaker.auto_source = Some(AutoNameSource::Captions);
-        speaker.person_id = Some(person.id.clone());
+        speaker.person_id = Some(person.clone());
         source_meeting.speakers.push(speaker);
         let vp = Voiceprint {
-            id: "vp-cap-1".into(),
+            id: print_id.into(),
             model: "test-embed".into(),
             dim: 4,
             vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
@@ -1609,7 +1577,7 @@ pub(crate) mod unreadable_lookup_tests {
                 start: 0.0,
                 end: 5.0,
                 ranges: vec![[0.0, 5.0]],
-                speaker_id: Some(SpeakerId::new(1).unwrap()),
+                speaker_id: Some(id),
                 speaker_track: Some("system".into()),
                 speaker_namespace: source_meeting.speaker_namespace.clone(),
                 line: None,
@@ -1617,6 +1585,17 @@ pub(crate) mod unreadable_lookup_tests {
             device: None,
             created_at: broscribe_core::schema::now(),
         };
+        (source_meeting, vp)
+    }
+
+    #[test]
+    fn cached_people_samples_invalidates_when_reader_evidence_source_meeting_changes() {
+        use broscribe_core::schema::{Person, UtterancePerson, Voiceprints, sha256_hex};
+
+        let fixture = Fixture::new();
+        let lib = &fixture.lib;
+        let person = Person::new(lib.new_person_id(), "Caption Speaker");
+        let (mut source_meeting, vp) = caption_sample(lib, &person.id, "hello team", "vp-cap-1");
         let mut vps = Voiceprints::empty(person.id.clone());
         vps.embeddings.push(vp);
         lib.write(|tx| {
@@ -1637,8 +1616,9 @@ pub(crate) mod unreadable_lookup_tests {
         // Correct the line in source_meeting to a different person WITHOUT
         // touching people/*/voiceprints.json (evidence_fingerprint stays identical).
         let other = Person::new(lib.new_person_id(), "Other Speaker");
+        let seg = &source_meeting.segments[0];
         source_meeting.utterance_people.push(UtterancePerson {
-            track: seg.track,
+            track: seg.track.clone(),
             start: seg.start,
             end: seg.end,
             text_sha256: sha256_hex(seg.text.as_bytes()),
@@ -1659,11 +1639,7 @@ pub(crate) mod unreadable_lookup_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn reader_evidence_sample_loading_and_cache_hits_avoid_per_source_library_scans() {
-        use broscribe_core::SpeakerId;
-        use broscribe_core::schema::{
-            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
-            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
-        };
+        use broscribe_core::schema::{Person, Voiceprints};
 
         let fixture = Fixture::new();
         let lib = &fixture.lib;
@@ -1671,49 +1647,13 @@ pub(crate) mod unreadable_lookup_tests {
         let mut vps = Voiceprints::empty(person.id.clone());
         let mut meetings = Vec::new();
         for i in 0..3usize {
-            let mut m = Meeting::new(
-                lib.new_meeting_id().unwrap(),
-                Source::Import,
-                broscribe_core::schema::now(),
+            let (m, vp) = caption_sample(
+                lib,
+                &person.id,
+                &format!("caption line {i}"),
+                &format!("vp-cap-{i}"),
             );
-            m.segments.push(Segment {
-                id: 1,
-                track: "system".into(),
-                start: 0.0,
-                end: 5.0,
-                text: format!("caption line {i}"),
-                original_text: None,
-                speaker: Some(SpeakerId::new(1).unwrap()),
-                words: Vec::new(),
-                speech_overlap: Vec::new(),
-            });
-            let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
-            sp.talk_s = 5.0;
-            sp.assignment = Assignment::Auto;
-            sp.auto_source = Some(AutoNameSource::Captions);
-            sp.person_id = Some(person.id.clone());
-            m.speakers.push(sp);
-            vps.embeddings.push(Voiceprint {
-                id: format!("vp-cap-{i}"),
-                model: "test-embed".into(),
-                dim: 4,
-                vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
-                strength: Strength::Weak,
-                source: VoiceprintSource {
-                    kind: VoiceprintKind::Captions,
-                    meeting_id: Some(m.id.clone()),
-                    sha256: None,
-                    start: 0.0,
-                    end: 5.0,
-                    ranges: vec![[0.0, 5.0]],
-                    speaker_id: Some(SpeakerId::new(1).unwrap()),
-                    speaker_track: Some("system".into()),
-                    speaker_namespace: m.speaker_namespace.clone(),
-                    line: None,
-                },
-                device: None,
-                created_at: broscribe_core::schema::now(),
-            });
+            vps.embeddings.push(vp);
             meetings.push(m);
         }
         lib.write(|tx| {
@@ -1766,60 +1706,16 @@ pub(crate) mod unreadable_lookup_tests {
     #[cfg(unix)]
     #[test]
     fn cached_people_samples_disables_caching_for_dangling_symlink_source_meeting() {
-        use broscribe_core::SpeakerId;
-        use broscribe_core::schema::{
-            Assignment, AutoNameSource, Person, Segment, Source, Speaker, Strength, Voiceprint,
-            VoiceprintKind, VoiceprintSource, Voiceprints, encode_vector,
-        };
+        use broscribe_core::schema::{Person, Voiceprints};
         use std::os::unix::fs::symlink;
 
         let fixture = Fixture::new();
         let lib = &fixture.lib;
         let person = Person::new(lib.new_person_id(), "Symlink Source Speaker");
-        let mut source_meeting = Meeting::new(
-            lib.new_meeting_id().unwrap(),
-            Source::Import,
-            broscribe_core::schema::now(),
-        );
-        source_meeting.segments.push(Segment {
-            id: 1,
-            track: "system".into(),
-            start: 0.0,
-            end: 5.0,
-            text: "restored via symlink".into(),
-            original_text: None,
-            speaker: Some(SpeakerId::new(1).unwrap()),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
-        });
-        let mut sp = Speaker::new(SpeakerId::new(1).unwrap(), "system");
-        sp.talk_s = 5.0;
-        sp.assignment = Assignment::Auto;
-        sp.auto_source = Some(AutoNameSource::Captions);
-        sp.person_id = Some(person.id.clone());
-        source_meeting.speakers.push(sp);
+        let (source_meeting, vp) =
+            caption_sample(lib, &person.id, "restored via symlink", "vp-cap-symlink");
         let mut vps = Voiceprints::empty(person.id.clone());
-        vps.embeddings.push(Voiceprint {
-            id: "vp-cap-symlink".into(),
-            model: "test-embed".into(),
-            dim: 4,
-            vector_b64: encode_vector(&[1.0, 0.0, 0.0, 0.0]),
-            strength: Strength::Weak,
-            source: VoiceprintSource {
-                kind: VoiceprintKind::Captions,
-                meeting_id: Some(source_meeting.id.clone()),
-                sha256: None,
-                start: 0.0,
-                end: 5.0,
-                ranges: vec![[0.0, 5.0]],
-                speaker_id: Some(SpeakerId::new(1).unwrap()),
-                speaker_track: Some("system".into()),
-                speaker_namespace: source_meeting.speaker_namespace.clone(),
-                line: None,
-            },
-            device: None,
-            created_at: broscribe_core::schema::now(),
-        });
+        vps.embeddings.push(vp);
         lib.write(|tx| {
             tx.save_person(&person)?;
             tx.save_voiceprints(&vps)?;
@@ -1919,7 +1815,7 @@ pub(crate) mod unreadable_lookup_tests {
             "malformed person.md must omit the broken profile from the cached pool"
         );
 
-        let make_meeting = || {
+        let finish = |cache: &mut CachedPeopleSamples| {
             let mut m = Meeting::new(
                 lib.new_meeting_id().unwrap(),
                 Source::Import,
@@ -1934,27 +1830,24 @@ pub(crate) mod unreadable_lookup_tests {
                 ranges: vec![[0.0, 4.0]],
             });
             m.speakers.push(s);
-            m
+            lib.write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                let mut index = Index::open(tx.root())?;
+                finish_meeting_with_cache(
+                    tx,
+                    &mut index,
+                    &m.id,
+                    "test-embed",
+                    Some(&thresholds),
+                    Some(cache),
+                )
+            })
+            .unwrap();
+            lib.load_meeting(&m.id).unwrap()
         };
-        let m1 = make_meeting();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m1)?;
-            tx.save_meeting(&m1)?;
-            let mut index = Index::open(tx.root())?;
-            finish_meeting_with_cache(
-                tx,
-                &mut index,
-                &m1.id,
-                "test-embed",
-                Some(&thresholds),
-                Some(&mut cache),
-            )
-        })
-        .unwrap();
-        assert_eq!(
-            lib.load_meeting(&m1.id).unwrap().speakers[0].assignment,
-            Assignment::None
-        );
+        let m1 = finish(&mut cache);
+        assert_eq!(m1.speakers[0].assignment, Assignment::None);
         assert!(
             !lib.load_voiceprints(&ana.id)
                 .unwrap()
@@ -1979,22 +1872,7 @@ pub(crate) mod unreadable_lookup_tests {
         assert!(!repaired.is_degraded());
         assert_eq!(repaired.all().len(), 1);
 
-        let m2 = make_meeting();
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m2)?;
-            tx.save_meeting(&m2)?;
-            let mut index = Index::open(tx.root())?;
-            finish_meeting_with_cache(
-                tx,
-                &mut index,
-                &m2.id,
-                "test-embed",
-                Some(&thresholds),
-                Some(&mut cache),
-            )
-        })
-        .unwrap();
-        let m2_after = lib.load_meeting(&m2.id).unwrap();
+        let m2_after = finish(&mut cache);
         assert_eq!(m2_after.speakers[0].assignment, Assignment::Auto);
         assert_eq!(m2_after.speakers[0].person_id.as_ref(), Some(&ana.id));
     }

@@ -36,7 +36,7 @@ use broscribe_core::config::{Config, Retention};
 use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
 use broscribe_core::ledger;
-use broscribe_core::lifecycle;
+use broscribe_core::lifecycle::{self, owned_recording_file as owned_file};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{Job, JobId, JobState, Queue, RECORD_FINAL_KIND};
@@ -760,6 +760,7 @@ fn apply_with(
     .into_iter();
     while let Some((candidate, accepted)) = candidates.next() {
         let target = candidate.target();
+        let confirmed = source.expects(&target);
         // Each meeting is planned, committed and reported on its own: one
         // whose removal is pending keeps everything of it; the others go on.
         let mut progress = CommitProgress::default();
@@ -789,7 +790,7 @@ fn apply_with(
                     // set of recordings approved for deletion in the latter.
                     let unapproved = dispatch
                         && matches!(source, PolicySource::Confirmed { .. })
-                        && !source.expects(&Target::Recording(meeting.id.clone()))
+                        && !confirmed
                         && meeting.pending_confirmations.is_empty();
                     let plan = planner.plan_meeting(config, dir, *meeting, true);
                     if unapproved && !matches!(plan.action, Action::KeptForLiveJobs { .. }) {
@@ -807,16 +808,7 @@ fn apply_with(
                     Decision::Blocked(*removal)
                 }
             };
-            let which = decision.dir();
-            let confirmed = match &which {
-                DecisionDir::Meeting(id) => source.expects(&Target::Recording(id.clone())),
-                DecisionDir::Target(target) => source.expects(target),
-            };
-            let id = match &which {
-                DecisionDir::Meeting(id) => Some(id),
-                DecisionDir::Target(target) => target.meeting(),
-            };
-            let existing = id.and_then(|id| pending.get(id).copied());
+            let existing = target.meeting().and_then(|id| pending.get(id).copied());
             if !opts.delete_now
                 && !confirmed
                 && let Some(entry) = existing
@@ -848,7 +840,7 @@ fn apply_with(
                 config,
                 source,
                 &planner,
-                which,
+                &target,
                 opts.expected_removal.as_deref(),
                 &mut progress,
             )?;
@@ -903,8 +895,7 @@ fn apply_with(
                                     .into_iter()
                                     .filter(|id| {
                                         !matches!(source, PolicySource::Scheduled(_))
-                                            || plan_readings(lib, config, now, id)
-                                                .is_ok_and(|scan| scan.removes_files())
+                                            || plan_readings(lib, config, now, id).removes_files()
                                     })
                                     .map(|id| Target::Readings(id).key()),
                             );
@@ -1011,19 +1002,23 @@ impl RetentionReport {
         self.kept_for_live_jobs_bytes += bytes;
     }
 
+    fn preview_pending(&mut self, entry: PendingEntry) -> Result<()> {
+        self.targets.push(confirmation::digest(&(
+            "pending",
+            &entry.target,
+            &entry.items,
+        ))?);
+        self.pending.push(entry);
+        Ok(())
+    }
+
     /// A dry run's account of one meeting's plan.
     fn render_preview(&mut self, decision: Decision) -> Result<()> {
         let plan = match decision {
             Decision::Plan(plan) => *plan,
             Decision::Blocked(removal) => {
                 let entry = removal.pending().expect("a blocked recording is pending");
-                self.targets.push(confirmation::digest(&(
-                    "pending",
-                    &entry.target,
-                    &entry.items,
-                ))?);
-                self.pending.push(entry);
-                return Ok(());
+                return self.preview_pending(entry);
             }
         };
         let meeting = &plan.meeting;
@@ -1038,14 +1033,7 @@ impl RetentionReport {
                 removal,
                 ..
             } => match removal.pending() {
-                Some(entry) => {
-                    self.targets.push(confirmation::digest(&(
-                        "pending",
-                        &entry.target,
-                        &entry.items,
-                    ))?);
-                    self.pending.push(entry);
-                }
+                Some(entry) => self.preview_pending(entry)?,
                 None => {
                     self.recording_files += removal.file_count();
                     self.targets.push(target("delete", None)?);
@@ -1067,14 +1055,7 @@ impl RetentionReport {
                 self.kept_for_live(bytes);
             }
             Action::Leftovers(removal) => match removal.pending() {
-                Some(entry) => {
-                    self.targets.push(confirmation::digest(&(
-                        "pending",
-                        &entry.target,
-                        &entry.items,
-                    ))?);
-                    self.pending.push(entry);
-                }
+                Some(entry) => self.preview_pending(entry)?,
                 None if !removal.is_empty() => {
                     self.recording_files += removal.file_count();
                     self.targets.push(target("leftovers", None)?);
@@ -1324,7 +1305,7 @@ pub fn retry_pending(
                 })
             }
             Target::Readings(id) => {
-                let planned = cleanup::decide(|| plan_readings(&lib, &config, now, id))?;
+                let planned = cleanup::decide(|| Ok(plan_readings(&lib, &config, now, id)))?;
                 let scan = commit_readings(tx, planned, None)?;
                 Ok(match scan.removed {
                     Removed::Deleted { files: 1.. } => RetryOutcome::Deleted,
@@ -1408,11 +1389,8 @@ pub fn explain_delete_now(
     meeting: Meeting,
     at: Locations<'_>,
 ) -> Result<(MeetingRetention, Option<RemovalPreview>)> {
-    let candidate = Candidate::from_folders(
-        meeting.id.clone(),
-        lifecycle::meeting_record_folders(lib, &meeting.id)?,
-    )
-    .ok_or_else(|| Error::NotFound(format!("meeting {}", meeting.id)))?;
+    let candidate = Candidate::for_id(lib, &meeting.id)?
+        .ok_or_else(|| Error::NotFound(format!("meeting {}", meeting.id)))?;
     let dir = match candidate {
         Candidate::Meeting(dir, _) => dir,
         Candidate::Blocked(removal) => return Ok((blocked_explanation(&removal), None)),
@@ -1487,13 +1465,6 @@ pub fn apply_to(
             ..RetentionOptions::default()
         },
     )
-}
-
-fn delete_reason(v: Verdict) -> Option<DeleteReason> {
-    match v {
-        Verdict::Delete(r) => Some(r),
-        Verdict::Keep(_) => None,
-    }
 }
 
 /// A meeting folder a run decides.
@@ -1617,10 +1588,6 @@ fn is_live(job: &Job, queue: &Queue, probe: &dyn ProcessProbe, now: DateTime<Fix
     broscribe_core::ops::recording_job_in_use(queue, job, probe, now)
 }
 
-fn owned_file(dir: &Path, meeting: &Meeting) -> Option<PathBuf> {
-    lifecycle::owned_recording_file(dir, meeting)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlanPurpose {
     StorageRule,
@@ -1720,10 +1687,7 @@ impl MeetingPlan {
 
     /// What `explain` says of it.
     fn explained(self) -> MeetingRetention {
-        let pending = match &self.action {
-            Action::Delete { removal, .. } | Action::Leftovers(removal) => removal.pending(),
-            _ => None,
-        };
+        let pending = self.removal().and_then(Removal::pending);
         let verdict = match pending {
             Some(entry) => Explained::CannotInspect(Box::new(CannotInspect::of(entry))),
             None => Explained::Decided(self.status.clone()),
@@ -1779,21 +1743,6 @@ impl Action {
 enum Decision {
     Plan(Box<MeetingPlan>),
     Blocked(Removal),
-}
-
-impl Decision {
-    /// The folder the locked commit plans again.
-    fn dir(&self) -> DecisionDir {
-        match self {
-            Self::Plan(plan) => DecisionDir::Meeting(plan.meeting.id.clone()),
-            Self::Blocked(removal) => DecisionDir::Target(removal.target().clone()),
-        }
-    }
-}
-
-enum DecisionDir {
-    Meeting(MeetingId),
-    Target(Target),
 }
 
 impl Planner<'_> {
@@ -1899,7 +1848,7 @@ impl Planner<'_> {
             )
             .0
         };
-        let action = if let Some(reason) = delete_reason(status.verdict) {
+        let action = if let Verdict::Delete(reason) = status.verdict {
             let mut removal = removal();
             removal.delete_now = self.purpose.is_delete_request();
             let audio = owned_file(&dir, &meeting);
@@ -1976,7 +1925,7 @@ struct CommitProgress {
     stop: Option<Error>,
 }
 
-/// Plans meeting `which` again under the library lock and the cleanup
+/// Plans the recording target again under the library lock and the cleanup
 /// fence — with the policy read again from `data_dir` there, when the
 /// source says — and commits what that plan decided: one removal
 /// ([`cleanup::remove`]) or the record change alone. No job can be claimed
@@ -1986,7 +1935,7 @@ fn commit_locked(
     config: &Config,
     source: PolicySource<'_>,
     planner: &Planner<'_>,
-    which: DecisionDir,
+    target: &Target,
     expected: Option<&str>,
     progress: &mut CommitProgress,
 ) -> Result<Committed> {
@@ -2000,15 +1949,10 @@ fn commit_locked(
             let mut fresh = None;
             let config = policy_now(config, source, &mut fresh)?;
             let lib = tx.library().clone();
-            let id = match &which {
-                DecisionDir::Meeting(id) => id.clone(),
-                DecisionDir::Target(target) => target
-                    .meeting()
-                    .cloned()
-                    .ok_or_else(|| Error::Internal("not a recording".into()))?,
+            let Target::Recording(id) = target else {
+                return Err(Error::Internal("not a recording".into()));
             };
-            if let Some(entry) = cleanup::pending_entry(lib.root(), &Target::Recording(id.clone()))?
-            {
+            if let Some(entry) = cleanup::pending_entry(lib.root(), target)? {
                 if planner.purpose == PlanPurpose::StorageRule
                     && !auto_resumes_after_record_repair(&entry)
                 {
@@ -2017,12 +1961,12 @@ fn commit_locked(
                 }
                 entry.check_profile(&lib)?;
             }
-            let planned = cleanup::decide(|| plan_target(&lib, config, source, planner, &id))?;
+            let planned = cleanup::decide(|| plan_target(&lib, config, source, planner, id))?;
             let removal = match planned.get() {
                 Some(Decision::Plan(plan)) => plan.removal(),
                 _ => None,
             };
-            source.check_removal(&Target::Recording(id.clone()), removal)?;
+            source.check_removal(target, removal)?;
             if let Some(expected) = expected {
                 let effect = removal.map(Removal::digest).transpose()?;
                 if effect.as_deref() != Some(expected) {
@@ -2359,8 +2303,7 @@ fn remove_enrollments(
                     .filter(|id| {
                         !scheduled
                             || (!pending.contains_key(id)
-                                && plan_readings(lib, config, now, id)
-                                    .is_ok_and(|scan| scan.removes_files()))
+                                && plan_readings(lib, config, now, id).removes_files())
                     })
                     .map(|id| Target::Readings(id).key()),
             )
@@ -2368,17 +2311,7 @@ fn remove_enrollments(
     };
     let mut people = people.into_iter();
     while let Some(id) = people.next() {
-        let scan = match plan_readings(lib, config, now, &id) {
-            Ok(scan) => scan,
-            Err(error) if !dry_run && (report.removed > 0 || scheduled) => {
-                let target = Target::Readings(id);
-                report.interruption = source.interruption(&error, Some(&target), true, || {
-                    untouched((!scheduled).then_some(&target), people)
-                });
-                break;
-            }
-            Err(error) => return Err(error),
-        };
+        let scan = plan_readings(lib, config, now, &id);
         let confirmed = source.expects(scan.removal.target());
         if !confirmed && let Some(entry) = pending.get(&id) {
             report.unreadable_people += usize::from(scan.unreadable_profile);
@@ -2410,7 +2343,7 @@ fn remove_enrollments(
                 let planned = cleanup::decide(|| {
                     let mut fresh = None;
                     let config = policy_now(config, source, &mut fresh)?;
-                    plan_readings(&lib, config, now, &id)
+                    Ok(plan_readings(&lib, config, now, &id))
                 })?;
                 let removal = &planned.get().removal;
                 source.check_removal(removal.target(), (!removal.is_empty()).then_some(removal))?;
@@ -2513,34 +2446,32 @@ fn plan_readings(
     config: &Config,
     now: DateTime<FixedOffset>,
     id: &PersonId,
-) -> Result<ReadingsScan> {
+) -> ReadingsScan {
     let dir = lib.person_dir(id).join("enrollment");
     let profile = lib.person_dir(id).join(broscribe_core::paths::PERSON_MD);
     let person = load_regular_profile(lib, id);
-    let mut removal = Removal::new(
-        Target::Readings(id.clone()),
-        // inspected: a name for the entry; why it is unreadable is below
-        person.as_ref().ok().map(|p| p.name.clone()),
-        &dir,
-    );
     let mut scan = ReadingsScan {
-        removal: Removal::new(Target::Readings(id.clone()), None, &dir),
+        removal: Removal::new(
+            Target::Readings(id.clone()),
+            // inspected: a name for the entry; why it is unreadable is below
+            person.as_ref().ok().map(|p| p.name.clone()),
+            &dir,
+        ),
         has_readings: false,
         unreadable_profile: false,
         removed: Removed::Deleted { files: 0 },
     };
+    let removal = &mut scan.removal;
     let readings = match enrollment_readings(&dir) {
         Ok(readings) => readings,
         Err(e) => {
             removal.failed(&e, &dir);
-            scan.removal = removal;
-            return Ok(scan);
+            return scan;
         }
     };
     scan.has_readings = !readings.is_empty();
     if !scan.has_readings || matches!(config.retention, Retention::KeepForever) {
-        scan.removal = removal;
-        return Ok(scan);
+        return scan;
     }
     let person = match person {
         Ok(person) => person,
@@ -2553,8 +2484,7 @@ fn plan_readings(
                 removal.doubt(&profile, why);
             }
             scan.unreadable_profile = true;
-            scan.removal = removal;
-            return Ok(scan);
+            return scan;
         }
     };
     let committed = match lib.load_own_voiceprints(&person.id) {
@@ -2568,8 +2498,7 @@ fn plan_readings(
                 &lib.person_dir(id)
                     .join(broscribe_core::paths::VOICEPRINTS_JSON),
             );
-            scan.removal = removal;
-            return Ok(scan);
+            return scan;
         }
     };
     for (path, metadata) in readings {
@@ -2593,8 +2522,7 @@ fn plan_readings(
             removal.file(&path);
         }
     }
-    scan.removal = removal;
-    Ok(scan)
+    scan
 }
 
 /// The regular `.wav` files of the enrollment folder `dir` with their
@@ -2854,18 +2782,20 @@ mod tests {
         fx.lib.load_meeting(id).unwrap().recording.unwrap().state
     }
 
+    fn import_month(fx: &Fixture, month: usize) -> MeetingId {
+        import(
+            fx,
+            &format!("recording-{month}.wav"),
+            month - 1,
+            Handling::Copy,
+            Some(&format!("2026-0{month}-01T00:00:00Z")),
+        )
+    }
+
     #[test]
     fn waiting_writer_gets_a_turn_during_retention() {
         let mut fx = Fixture::new();
-        let ids = [1, 2].map(|month| {
-            import(
-                &fx,
-                &format!("recording-{month}.wav"),
-                month - 1,
-                Handling::Copy,
-                Some(&format!("2026-0{month}-01T00:00:00Z")),
-            )
-        });
+        let ids = [1, 2].map(|month| import_month(&fx, month));
         let recordings = ids.clone().map(|id| audio(&fx, &id));
         let writer = fx.lib.clone();
         let (started, queued) = std::sync::mpsc::channel();
@@ -3151,27 +3081,7 @@ mod tests {
     #[test]
     fn confirmed_retention_reports_a_changed_second_plan_and_untouched_targets() {
         let mut fx = Fixture::new();
-        let first = import(
-            &fx,
-            "first.wav",
-            0,
-            Handling::Copy,
-            Some("2026-01-01T00:00:00Z"),
-        );
-        let second = import(
-            &fx,
-            "second.wav",
-            1,
-            Handling::Copy,
-            Some("2026-02-01T00:00:00Z"),
-        );
-        let third = import(
-            &fx,
-            "third.wav",
-            2,
-            Handling::Copy,
-            Some("2026-03-01T00:00:00Z"),
-        );
+        let [first, second, third] = [1, 2, 3].map(|month| import_month(&fx, month));
         let first_audio = audio(&fx, &first);
         let second_audio = audio(&fx, &second);
         let data = fx.input.join("data");
@@ -3426,15 +3336,7 @@ mod tests {
         interrupt: impl FnOnce(&Path, &Path) + 'static,
     ) {
         let mut fx = Fixture::new();
-        let [first, second, third] = [1, 2, 3].map(|month| {
-            import(
-                &fx,
-                &format!("recording-{month}.wav"),
-                month - 1,
-                Handling::Copy,
-                Some(&format!("2026-0{month}-01T00:00:00Z")),
-            )
-        });
+        let [first, second, third] = [1, 2, 3].map(|month| import_month(&fx, month));
         let first_audio = audio(&fx, &first);
         let second_audio = audio(&fx, &second);
         let data = fx.input.join("data");
@@ -4058,6 +3960,21 @@ mod tests {
         assert_eq!(fs::read(other_reading).unwrap(), b"synthetic");
     }
 
+    fn save_enrollment_print(fx: &Fixture, person: &PersonId) {
+        let mut prints = schema::Voiceprints::empty(person.clone());
+        prints.embeddings.push(schema::Voiceprint {
+            id: "synthetic".into(),
+            model: "test".into(),
+            dim: 1,
+            vector_b64: schema::encode_vector(&[1.0]),
+            source: schema::VoiceprintSource::new(schema::VoiceprintKind::Enrollment, 0.0, 1.0),
+            device: None,
+            strength: schema::Strength::Confirmed,
+            created_at: schema::now(),
+        });
+        fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+    }
+
     #[test]
     fn enrollment_retention_uses_creation_time_and_requires_committed_prints() {
         let mut fx = Fixture::new();
@@ -4072,18 +3989,7 @@ mod tests {
         };
         run(&fx, None, false);
         assert!(wav.exists());
-        let mut prints = schema::Voiceprints::empty(person.id.clone());
-        prints.embeddings.push(schema::Voiceprint {
-            id: "synthetic".into(),
-            model: "test".into(),
-            dim: 1,
-            vector_b64: schema::encode_vector(&[1.0]),
-            source: schema::VoiceprintSource::new(schema::VoiceprintKind::Enrollment, 0.0, 1.0),
-            device: None,
-            strength: schema::Strength::Confirmed,
-            created_at: schema::now(),
-        });
-        fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        save_enrollment_print(&fx, &person.id);
         let dry = RetentionOptions {
             dry_run: true,
             ..Default::default()
@@ -4141,18 +4047,7 @@ mod tests {
     fn add_kept_reading(fx: &Fixture) -> (PersonId, PathBuf) {
         let person = broscribe_core::schema::Person::new(fx.lib.new_person_id(), "Ari Example");
         fx.lib.write(|tx| tx.save_person(&person)).unwrap();
-        let mut prints = schema::Voiceprints::empty(person.id.clone());
-        prints.embeddings.push(schema::Voiceprint {
-            id: "synthetic".into(),
-            model: "test".into(),
-            dim: 1,
-            vector_b64: schema::encode_vector(&[1.0]),
-            source: schema::VoiceprintSource::new(schema::VoiceprintKind::Enrollment, 0.0, 1.0),
-            device: None,
-            strength: schema::Strength::Confirmed,
-            created_at: schema::now(),
-        });
-        fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        save_enrollment_print(fx, &person.id);
         let folder = fx.lib.person_dir(&person.id);
         fs::create_dir_all(folder.join("enrollment")).unwrap();
         let wav = folder.join("enrollment/synthetic.wav");
@@ -4788,18 +4683,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("synthetic.wav");
         fs::write(&wav, b"synthetic").unwrap();
-        let mut prints = schema::Voiceprints::empty(person.id.clone());
-        prints.embeddings.push(schema::Voiceprint {
-            id: "synthetic".into(),
-            model: "test".into(),
-            dim: 1,
-            vector_b64: schema::encode_vector(&[1.0]),
-            source: schema::VoiceprintSource::new(schema::VoiceprintKind::Enrollment, 0.0, 1.0),
-            device: None,
-            strength: schema::Strength::Confirmed,
-            created_at: schema::now(),
-        });
-        fx.lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        save_enrollment_print(&fx, &person.id);
         // The user switches to keep forever after the scan found it due.
         let switch = data.clone();
         BEFORE_ENROLLMENT_LOCK.set(Some(Box::new(move || {
@@ -5374,8 +5258,6 @@ mod tests {
         );
     }
 
-    /// A queue record that cannot be read is counted and never touched; a
-    /// due recording it may hold a copy of is pending on it.
     #[test]
     fn an_unreadable_queue_record_is_counted_and_left_alone() {
         let mut fx = Fixture::new();
@@ -5769,6 +5651,18 @@ mod tests {
         );
     }
 
+    fn immediate_retention_fixture() -> (Fixture, PathBuf, MeetingId) {
+        let mut fx = Fixture::new();
+        let data = fx.input.join("data");
+        fx.lib = fx.lib.clone().with_cleanup_profile(&data);
+        let id = import(&fx, "current.wav", 0, Handling::Copy, None);
+        fx.config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(&data).unwrap();
+        (fx, data, id)
+    }
+
     #[test]
     fn r71_storage_and_delete_recording_commit_record_before_unlink() {
         if std::env::consts::OS != "macos" {
@@ -5781,14 +5675,7 @@ mod tests {
             (true, false, false),
             (false, false, true),
         ] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let foreign = wav.with_file_name("foreign.wav");
             if keep_primary {
@@ -5878,14 +5765,7 @@ mod tests {
 
     #[test]
     fn r71_retry_finishes_index_update_before_unlink() {
-        let mut fx = Fixture::new();
-        let data = fx.input.join("data");
-        fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-        let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-        fx.config.retention = Retention::DeleteImmediately {
-            wait_until_named: false,
-        };
-        fx.config.save(&data).unwrap();
+        let (fx, data, id) = immediate_retention_fixture();
         let wav = audio(&fx, &id);
         let db = Index::path(fx.lib.root());
         let backup = db.with_extension("backup");
@@ -5957,14 +5837,7 @@ mod tests {
     #[test]
     fn r68_storage_and_delete_recording_preflight_index_pending() {
         for delete_now in [false, true] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let pending = fx.lib.root().join(".index/pending.json");
             fs::create_dir(&pending).unwrap();
             let opts = RetentionOptions {
@@ -6156,14 +6029,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         for delete_now in [false, true] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let dir = fx.lib.meeting_dir(&id).unwrap();
             assert!(Index::health(fx.lib.root()).unwrap().is_current());
@@ -6246,14 +6112,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         for delete_now in [false, true] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let db = Index::path(fx.lib.root());
             let backup = db.with_extension("backup");
@@ -6363,14 +6222,7 @@ mod tests {
         for (delete_now, replace_primary) in
             [(false, true), (true, true), (false, false), (true, false)]
         {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let backup_dir = wav.with_file_name("backup");
             fs::create_dir(&backup_dir).unwrap();
@@ -6432,14 +6284,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         for delete_now in [false, true] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let sub = wav.parent().unwrap().join("restored");
             fs::create_dir(&sub).unwrap();
@@ -6485,14 +6330,7 @@ mod tests {
             (false, true, true),
             (true, true, true),
         ] {
-            let mut fx = Fixture::new();
-            let data = fx.input.join("data");
-            fx.lib = fx.lib.clone().with_cleanup_profile(&data);
-            let id = import(&fx, "current.wav", 0, Handling::Copy, None);
-            fx.config.retention = Retention::DeleteImmediately {
-                wait_until_named: false,
-            };
-            fx.config.save(&data).unwrap();
+            let (fx, data, id) = immediate_retention_fixture();
             let wav = audio(&fx, &id);
             let dir = fx.lib.meeting_dir(&id).unwrap();
 

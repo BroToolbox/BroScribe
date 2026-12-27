@@ -235,11 +235,28 @@ pub(crate) fn analyze_tracks_with(
         )?;
         (echo_report, mic_16k, mic_analysis, system_analysis)
     };
-    if setup.is_room() {
+    let merge = |mut mic: Analysis, system, echo_report| {
+        if !setup.is_room() {
+            // The one-voice mic turns follow the speakers assigned to the kept segments.
+            mic.diar_segments = mic
+                .segments
+                .iter()
+                .filter_map(|segment| {
+                    segment.speaker.map(|speaker| analyze::Turn {
+                        start: segment.start,
+                        end: segment.end,
+                        speaker,
+                    })
+                })
+                .collect();
+        }
         let mut merged = multitrack::empty();
-        multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
-        multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-        return Ok((merged, echo_report));
+        multitrack::append(&mut merged, mic, "mic", 0.0)?;
+        multitrack::append(&mut merged, system, "system", 0.0)?;
+        Ok((merged, echo_report))
+    };
+    if setup.is_room() {
+        return merge(mic_analysis, system_analysis, echo_report);
     }
     let model = models.embedder.model_id();
     let me_vectors = me
@@ -248,10 +265,9 @@ pub(crate) fn analyze_tracks_with(
         .map(schema::Voiceprint::vector)
         .collect::<Result<Vec<_>>>()?;
     let threshold = env.thresholds(model).and_then(|t| t.auto_name);
-    // No calibration means no destructive voice decisions and no inferred Me.
-    let enrolled = !me_vectors.is_empty() && threshold.is_some();
     let mut speakers = Vec::new();
-    if !enrolled {
+    // No calibration means no destructive voice decisions and no inferred Me.
+    let Some(threshold) = threshold.filter(|_| !me_vectors.is_empty()) else {
         if !mic_analysis.segments.is_empty() {
             let id = SpeakerId::new(2)?;
             let mut speaker = schema::Speaker::new(id, "mic");
@@ -270,22 +286,8 @@ pub(crate) fn analyze_tracks_with(
             speakers.push(speaker);
         }
         mic_analysis.speakers = speakers;
-        mic_analysis.diar_segments = mic_analysis
-            .segments
-            .iter()
-            .filter_map(|segment| {
-                segment.speaker.map(|speaker| analyze::Turn {
-                    start: segment.start,
-                    end: segment.end,
-                    speaker,
-                })
-            })
-            .collect();
-        let mut merged = multitrack::empty();
-        multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
-        multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-        return Ok((merged, echo_report));
-    }
+        return merge(mic_analysis, system_analysis, echo_report);
+    };
     let remote_vectors: std::collections::BTreeMap<SpeakerId, Vec<f32>> = system_analysis
         .speakers
         .iter()
@@ -367,9 +369,9 @@ pub(crate) fn analyze_tracks_with(
     let decisions = broscribe_dsp::classify_mic_segments(
         &scored,
         &remote,
-        enrolled,
+        true,
         setup,
-        &DuplicateConfig::new(threshold.unwrap_or(1.0)),
+        &DuplicateConfig::new(threshold),
     );
     // Separate verified Me and unknown mic speech even when the non-room mic
     // was transcribed as one person. Unknown speech remains in the review queue.
@@ -387,9 +389,7 @@ pub(crate) fn analyze_tracks_with(
         }
         let is_me = decision == MicDecision::Keep
             && (segment.end - segment.start < analyze::MIN_CLEAN_S
-                || score
-                    .me_score
-                    .is_some_and(|v| v >= threshold.unwrap_or(1.0)));
+                || score.me_score.is_some_and(|v| v >= threshold));
         let id = SpeakerId::new(if is_me { 1 } else { 2 })?;
         segment.speaker = Some(id);
         if !speakers.iter().any(|s: &schema::Speaker| s.id == id) {
@@ -421,21 +421,7 @@ pub(crate) fn analyze_tracks_with(
     }
     mic_analysis.segments = kept;
     mic_analysis.speakers = speakers;
-    mic_analysis.diar_segments = mic_analysis
-        .segments
-        .iter()
-        .filter_map(|segment| {
-            segment.speaker.map(|speaker| analyze::Turn {
-                start: segment.start,
-                end: segment.end,
-                speaker,
-            })
-        })
-        .collect();
-    let mut merged = multitrack::empty();
-    multitrack::append(&mut merged, mic_analysis, "mic", 0.0)?;
-    multitrack::append(&mut merged, system_analysis, "system", 0.0)?;
-    Ok((merged, echo_report))
+    merge(mic_analysis, system_analysis, echo_report)
 }
 
 fn resample_to_target<'a>(
@@ -1198,6 +1184,19 @@ fn publish_pass(
         &system,
         analysis_timeline.sample_rate,
     )?;
+    let mut analyze = || {
+        analyze_tracks_with(
+            env,
+            &mic,
+            &system,
+            analysis_timeline.sample_rate,
+            setup,
+            session_echo_handling(&manifest.meta),
+            models,
+            languages,
+            &me,
+        )
+    };
     // On the first final pass, stream-encode and verify the device-rate
     // journal concurrently with 16 kHz echo cancellation and ML inference.
     // Both operate on disjoint inputs (`timeline` vs in-memory `mic`/`system`),
@@ -1208,17 +1207,7 @@ fn publish_pass(
         std::thread::scope(|s| {
             let encode_handle =
                 s.spawn(|| encode_final(env.lib, env.decoders, lease, timeline, stage, encoder));
-            let analysis_res = analyze_tracks_with(
-                env,
-                &mic,
-                &system,
-                analysis_timeline.sample_rate,
-                setup,
-                session_echo_handling(&manifest.meta),
-                models,
-                languages,
-                &me,
-            );
+            let analysis_res = analyze();
             let encode_res = match encode_handle.join() {
                 Ok(res) => Some(res),
                 Err(payload) => std::panic::resume_unwind(payload),
@@ -1226,20 +1215,7 @@ fn publish_pass(
             (analysis_res, encode_res)
         })
     } else {
-        (
-            analyze_tracks_with(
-                env,
-                &mic,
-                &system,
-                analysis_timeline.sample_rate,
-                setup,
-                session_echo_handling(&manifest.meta),
-                models,
-                languages,
-                &me,
-            ),
-            None,
-        )
+        (analyze(), None)
     };
     let (analysis, echo) = analysis_res?;
     if let Some(encoded_rec) = encode_res {
@@ -1329,30 +1305,25 @@ fn publish_pass(
     // Caption and UI-activity samples come from the agreed clean speech,
     // embedded here, outside the library lock, from the tracks the recording
     // stores.
+    let track_audio = |track: &str| {
+        Ok(match track {
+            "mic" => Some((std::borrow::Cow::Borrowed(mic.as_slice()), 0.0)),
+            "system" => Some((std::borrow::Cow::Borrowed(system.as_slice()), 0.0)),
+            _ => None,
+        })
+    };
     let caption_embeddings = crate::caption_replay::embed_caption_ranges(
         &meeting,
         &caption_names,
         models.embedder.as_ref(),
-        |track| {
-            Ok(match track {
-                "mic" => Some((std::borrow::Cow::Borrowed(mic.as_slice()), 0.0)),
-                "system" => Some((std::borrow::Cow::Borrowed(system.as_slice()), 0.0)),
-                _ => None,
-            })
-        },
+        track_audio,
     )?;
     let activity_embeddings = if activity_mode == broscribe_core::config::UiSpeakerNaming::Auto {
         crate::caption_replay::embed_activity_ranges(
             &meeting,
             &activity_names,
             models.embedder.as_ref(),
-            |track| {
-                Ok(match track {
-                    "mic" => Some((std::borrow::Cow::Borrowed(mic.as_slice()), 0.0)),
-                    "system" => Some((std::borrow::Cow::Borrowed(system.as_slice()), 0.0)),
-                    _ => None,
-                })
-            },
+            track_audio,
         )?
     } else {
         broscribe_readers::alignment::RangeEmbeddings::new(models.embedder.model_id())
@@ -1683,8 +1654,6 @@ fn publish_pass(
                 thresholds.as_ref(),
                 Some(&roster_people),
             )?;
-        }
-        if !provisional {
             ops::guard_automatic_names(&mut meeting);
             ops::reconcile_live_speakers(tx.library(), &mut meeting, &env.config.live)?;
         }
@@ -2391,24 +2360,11 @@ pub(crate) fn plan_activity_names(
         let Some(existing_speaker) = meeting.speaker(naming.speaker_id) else {
             continue;
         };
-        // Sole-visible presence is strictly suggestion-only even in Auto mode:
-        // it never creates People records or weak voiceprints.
-        let effective_mode = match naming.source {
-            broscribe_readers::ActivitySource::SoleVisiblePresence => UiSpeakerNaming::Suggest,
-            _ => mode,
+        let Some(effective_mode) = activity::eligible_activity_mode(existing_speaker, naming, mode)
+        else {
+            continue;
         };
-        // Never overwrite an already-confirmed or auto-named speaker (voice,
-        // captions, microphone, or earlier activity) or a grouped member; in
-        // Suggest mode also leave existing suggestions untouched.
-        let already_settled = match effective_mode {
-            UiSpeakerNaming::Off => true,
-            UiSpeakerNaming::Auto => matches!(
-                existing_speaker.assignment,
-                Assignment::Confirmed | Assignment::Auto
-            ),
-            UiSpeakerNaming::Suggest => existing_speaker.assignment != Assignment::None,
-        };
-        if already_settled || ops::is_grouped_member(meeting, naming.speaker_id) {
+        if ops::is_grouped_member(meeting, naming.speaker_id) {
             continue;
         }
         let linked = activity_participant(meeting, naming)
@@ -2866,27 +2822,29 @@ fn google_mismatch(
     }
 }
 
-fn check_calendar_authorities(
-    events: &[broscribe_integrations::CalendarEvent],
+/// Cache the provider lookups for one pass only. Publication must check again
+/// even if the snapshot was current when analysis started.
+fn calendar_mismatch(
     authority: &dyn CalendarAuthority,
-) -> Result<()> {
+) -> impl FnMut(&broscribe_integrations::CalendarEvent) -> Option<&'static str> + '_ {
     let mut native = std::collections::BTreeMap::new();
     let mut remote = std::collections::BTreeMap::new();
     let mut google = None;
-    for event in events {
-        let valid = if let Some(provider) = event.integration.calendar_provider() {
+    move |event| {
+        if let Some(provider) = event.integration.calendar_provider() {
             let live = native
                 .entry(provider)
                 .or_insert_with(|| authority.active_generation(provider));
-            generation_mismatch(live, event.account_generation).is_none()
+            generation_mismatch(live, event.account_generation)
         } else if event.integration == broscribe_integrations::IntegrationId::Google {
             // Google priors were read under one account and one calendar
             // selection generation; a scalar-stamped or unstamped (older) Google
             // event never counts.
             let live = google.get_or_insert_with(|| authority.google_authority());
-            google_mismatch(live, event.google).is_none()
+            google_mismatch(live, event.google)
         } else {
-            event.remote.as_ref().is_some_and(|stamp| {
+            // An unstamped snapshot cannot identify an authorized account.
+            let valid = event.remote.as_ref().is_some_and(|stamp| {
                 let live = remote
                     .entry(stamp.account.clone())
                     .or_insert_with(|| authority.remote_authority(&stamp.account));
@@ -2895,9 +2853,19 @@ fn check_calendar_authorities(
                     stamp,
                     live.as_ref().ok().and_then(|live| live.as_ref()),
                 )
-            })
-        };
-        if !valid {
+            });
+            (!valid).then_some("calendar_provenance_unverified")
+        }
+    }
+}
+
+fn check_calendar_authorities(
+    events: &[broscribe_integrations::CalendarEvent],
+    authority: &dyn CalendarAuthority,
+) -> Result<()> {
+    let mut mismatch = calendar_mismatch(authority);
+    for event in events {
+        if mismatch(event).is_some() {
             return Err(Error::Service {
                 code: "calendar_authority_changed",
                 message:
@@ -2945,45 +2913,10 @@ fn fence_native_events(
     authority: &dyn CalendarAuthority,
 ) {
     use std::collections::BTreeMap;
-    let mut live = BTreeMap::new();
-    let mut remote = BTreeMap::new();
-    let mut google = None;
-    for event in &cache.events {
-        if let Some(provider) = event.integration.calendar_provider() {
-            live.entry(provider)
-                .or_insert_with(|| authority.active_generation(provider));
-        } else if event.integration == broscribe_integrations::IntegrationId::Google {
-            google.get_or_insert_with(|| authority.google_authority());
-        } else if let Some(stamp) = &event.remote {
-            remote
-                .entry(stamp.account.clone())
-                .or_insert_with(|| authority.remote_authority(&stamp.account));
-        }
-    }
-    // Microsoft snapshots without a stamp must be excluded even when no authority
-    // can be queried; never guess an account from a provider slot.
+    let mut mismatch = calendar_mismatch(authority);
     let mut excluded: BTreeMap<(&'static str, &'static str), usize> = BTreeMap::new();
     cache.events.retain(|e| {
-        let code = if let Some(provider) = e.integration.calendar_provider() {
-            generation_mismatch(&live[&provider], e.account_generation)
-        } else if e.integration == broscribe_integrations::IntegrationId::Google {
-            google
-                .as_ref()
-                .and_then(|live| google_mismatch(live, e.google))
-        } else {
-            let valid = e.remote.as_ref().is_some_and(|stamp| {
-                remote_stamp_matches(
-                    e.integration,
-                    stamp,
-                    remote
-                        .get(&stamp.account)
-                        .and_then(|result| result.as_ref().ok())
-                        .and_then(|live| live.as_ref()),
-                )
-            });
-            (!valid).then_some("calendar_provenance_unverified")
-        };
-        let Some(code) = code else {
+        let Some(code) = mismatch(e) else {
             return true;
         };
         *excluded.entry((e.integration.as_str(), code)).or_default() += 1;
@@ -3209,11 +3142,7 @@ mod tests {
         let writer = writer(&fixture);
         let dir = writer.dir().to_owned();
         writer.finish(0, "user").unwrap();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
         let encoder = FakeEncoder::default();
         run(
@@ -3529,11 +3458,7 @@ mod tests {
         )
         .unwrap();
         prove(&dir.join("calendar.json"));
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir,
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
         let mut models = models();
         models.asr = Box::new(Words(Arc::new(Mutex::new(Vec::new()))));
@@ -3787,11 +3712,7 @@ mod tests {
         )
         .unwrap();
         prove(&dir.join("calendar.json"));
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir,
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(fixture, &input, false);
         let id = run(
             &fixture.env(),
@@ -4662,6 +4583,17 @@ mod tests {
         }
     }
 
+    fn assert_no_staged_audio(lease: &LeaseHandle) {
+        for entry in std::fs::read_dir(lease.job_dir()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with("audio.") && !name.starts_with(".broscribe-out-"),
+                "encoded audio left in the job folder: {name}"
+            );
+        }
+    }
+
     #[test]
     fn record_discarded_session_never_publishes_or_keeps_encoded_audio() {
         let mut fixture = Fixture::new();
@@ -4672,11 +4604,7 @@ mod tests {
         }
         let dir = writer.dir().to_owned();
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         // Discarded during inference/encoding: the commit refuses.
         let lease = claim(&fixture, &input, false);
         let encoder = DiscardDuringEncode {
@@ -4695,27 +4623,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), broscribe_core::lifecycle::RECORDING_DISCARDED);
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
-        let staged: Vec<_> = std::fs::read_dir(lease.job_dir())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("audio."))
-            .collect();
-        assert!(staged.is_empty(), "encoded audio left in the job folder");
+        assert_no_staged_audio(&lease);
         assert!(
             dir.exists(),
             "the discard cleanup, not the job, removes the journal"
         );
         // A retry (failed-retryable job) refuses before any work.
-        let err = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let err = run_final(&fixture, &lease, &input).unwrap_err();
         assert_eq!(err.code(), broscribe_core::lifecycle::RECORDING_DISCARDED);
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
     }
@@ -4730,11 +4644,7 @@ mod tests {
         }
         let dir = writer.dir().to_owned();
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
         let list = fixture
             .lib
@@ -4742,16 +4652,7 @@ mod tests {
             .join(broscribe_core::cleanup::PENDING_FILE);
         std::fs::write(&list, b"{").unwrap();
 
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         assert_eq!(
             fixture.lib.load_meeting(&id).unwrap().processing.status,
             ProcessingStatus::Done
@@ -5233,6 +5134,20 @@ mod tests {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
+    // Text without token times: the segment is the speech region.
+    struct UntimedAsr;
+    impl broscribe_models::Asr for UntimedAsr {
+        fn transcribe(&self, _: &[f32]) -> Result<broscribe_models::AsrOutput> {
+            Ok(broscribe_models::AsrOutput {
+                text: "synthetic speech".into(),
+                tokens: Vec::new(),
+            })
+        }
+        fn accepts_hotwords(&self) -> bool {
+            false
+        }
+    }
+
     struct WholeVad;
     impl Vad for WholeVad {
         fn segments(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
@@ -5352,6 +5267,19 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+
+    fn run_final(fixture: &Fixture, lease: &LeaseHandle, input: &RecordInput) -> Result<MeetingId> {
+        run(
+            &fixture.env(),
+            &mut models(),
+            lease,
+            input,
+            false,
+            &FakeEncoder::default(),
+            &NoQuery,
+        )
+    }
+
     fn writer(fixture: &Fixture) -> JournalWriter {
         let mut writer = JournalWriter::create(
             &fixture._tmp.path().join("journal"),
@@ -5434,16 +5362,7 @@ mod tests {
         assert!(!fixture.lib.person_dir(&source.id).exists());
 
         let lease = claim(&fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         let meeting = fixture.lib.load_meeting(&id).unwrap();
         let participant = |name: &str| {
             meeting
@@ -5469,16 +5388,7 @@ mod tests {
         let lease = claim(&fixture, &input, false);
         for code in [journal::LIBRARY_MISMATCH, journal::LIBRARY_UNKNOWN] {
             let before = std::fs::read(input.journal_dir.join(journal::MANIFEST_FILE)).unwrap();
-            let error = run(
-                &fixture.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap_err();
+            let error = run_final(&fixture, &lease, &input).unwrap_err();
             assert_eq!(error.code(), code);
             assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
             assert_eq!(
@@ -5499,16 +5409,7 @@ mod tests {
             .unwrap();
         let input = final_input(writer.dir());
         let lease = claim(&fixture, &input, false);
-        let error = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let error = run_final(&fixture, &lease, &input).unwrap_err();
         assert!(error.to_string().contains("still active"), "{error}");
         assert!(capture_chunks_present(&input.journal_dir).unwrap());
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
@@ -5584,19 +5485,6 @@ mod tests {
                 } else {
                     Vec::new()
                 })
-            }
-        }
-        // Text without token times: the segment is the speech region.
-        struct UntimedAsr;
-        impl broscribe_models::Asr for UntimedAsr {
-            fn transcribe(&self, _: &[f32]) -> Result<broscribe_models::AsrOutput> {
-                Ok(broscribe_models::AsrOutput {
-                    text: "synthetic speech".into(),
-                    tokens: Vec::new(),
-                })
-            }
-            fn accepts_hotwords(&self) -> bool {
-                false
             }
         }
         struct NoTurns;
@@ -5685,18 +5573,6 @@ mod tests {
                         })
                         .collect()
                 })
-            }
-        }
-        struct UntimedAsr;
-        impl broscribe_models::Asr for UntimedAsr {
-            fn transcribe(&self, _: &[f32]) -> Result<broscribe_models::AsrOutput> {
-                Ok(broscribe_models::AsrOutput {
-                    text: "synthetic speech".into(),
-                    tokens: Vec::new(),
-                })
-            }
-            fn accepts_hotwords(&self) -> bool {
-                false
             }
         }
         struct BoundedEmbedder(Option<usize>, Arc<Mutex<Vec<usize>>>);
@@ -5794,6 +5670,28 @@ mod tests {
             analyze::MAX_CLEAN_TURNS
         );
     }
+
+    fn finish_provisional(
+        fixture: &Fixture,
+        mut input: RecordInput,
+        encoder: &FakeEncoder,
+    ) -> MeetingId {
+        input.cutoff = None;
+        let lease = claim(fixture, &input, false);
+        let id = run(
+            &fixture.env(),
+            &mut models(),
+            &lease,
+            &input,
+            false,
+            encoder,
+            &NoQuery,
+        )
+        .unwrap();
+        lease.release(&fixture.lib).unwrap();
+        id
+    }
+
     #[test]
     fn record_provisional_preserves_journal_then_final_includes_post_cutoff_audio_once() {
         let mut fixture = Fixture::new();
@@ -5804,18 +5702,7 @@ mod tests {
             writer.append(track, 0, &audio).unwrap();
         }
         let dir = writer.dir().to_owned();
-        let cutoff = writer.cutoff();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: Some(broscribe_ipc::ChunkCutoff {
-                chunks: BTreeMap::from([
-                    (broscribe_ipc::Track::Mic, cutoff.mic.unwrap()),
-                    (broscribe_ipc::Track::System, cutoff.system.unwrap()),
-                ]),
-                recording_s: 2.0,
-            }),
-        };
+        let input = provisional_input(&dir, writer.cutoff());
         let encoder = FakeEncoder::default();
         let lease = claim(&fixture, &input, true);
         let provisional = run(
@@ -5859,22 +5746,7 @@ mod tests {
             to_ns: Some(3_100_000_000),
         });
         journal::write_manifest(&dir, &manifest).unwrap();
-        let input = RecordInput {
-            cutoff: None,
-            ..input
-        };
-        let lease = claim(&fixture, &input, false);
-        let final_id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &encoder,
-            &NoQuery,
-        )
-        .unwrap();
-        lease.release(&fixture.lib).unwrap();
+        let final_id = finish_provisional(&fixture, input, &encoder);
         assert_eq!(final_id, provisional);
         assert!(!dir.exists());
         let meeting = fixture.lib.load_meeting(&final_id).unwrap();
@@ -5913,11 +5785,7 @@ mod tests {
             for track in CaptureTrack::ALL {
                 writer.append(track, 0, &audio).unwrap();
             }
-            let input = RecordInput {
-                session_id: "synthetic-session".into(),
-                journal_dir: writer.dir().to_owned(),
-                cutoff: None,
-            };
+            let input = final_input(writer.dir());
             writer.finish(2_000_000_000, "user").unwrap();
             let lease = claim(&fixture, &input, false);
             let main = lease.job_dir().join("audio.old.wav");
@@ -5953,16 +5821,7 @@ mod tests {
                 let dir = fixture.lib.meeting_dir(&other.id).unwrap();
                 std::fs::write(dir.join("meeting.json"), b"{").unwrap();
             }
-            run(
-                &fixture.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            run_final(&fixture, &lease, &input).unwrap();
             for path in [&main, &track] {
                 assert_eq!(
                     std::fs::read(path).unwrap(),
@@ -5993,47 +5852,18 @@ mod tests {
         }
         let dir = writer.dir().to_owned();
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
-        assert!(
-            run(
-                &fixture.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .is_err()
-        );
+        assert!(run_final(&fixture, &lease, &input).is_err());
         // The audio that failed verification is this attempt's: it is gone.
-        assert!(
-            std::fs::read_dir(lease.job_dir())
-                .unwrap()
-                .flatten()
-                .all(|e| !e.file_name().to_string_lossy().starts_with("audio."))
-        );
+        assert_no_staged_audio(&lease);
         lease.release(&fixture.lib).unwrap();
         assert!(capture_chunks_present(&dir).unwrap());
         assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
         // The kept capture is enough for a retry to save the whole recording.
         fixture.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
         let lease = claim(&fixture, &input, false);
-        run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        run_final(&fixture, &lease, &input).unwrap();
         assert!(!dir.exists());
     }
 
@@ -6048,11 +5878,7 @@ mod tests {
         }
         let dir = writer.dir().to_owned();
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir.clone(),
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
         let encoder = FakeEncoder::default();
         crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::RecordAfterRename));
@@ -6185,6 +6011,19 @@ mod tests {
                 .is_none()
         );
     }
+    fn caption_event() -> broscribe_readers::ReaderEvent {
+        broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
+            caption_id: "synthetic-caption".into(),
+            revision: 1,
+            speaker_name: "Alex Example".into(),
+            is_self: false,
+            text: "alpha beta gamma delta epsilon".into(),
+            observed_s: 1.9,
+            start_s: 0.0,
+            end_s: 2.0,
+        })
+    }
+
     #[test]
     fn record_caption_journal_names_only_system_and_enrolls_weak_caption_voiceprint() {
         let mut fixture = Fixture::new();
@@ -6206,38 +6045,16 @@ mod tests {
         };
         broscribe_core::fsutil::write_json_atomic(&dir.join("roster.json"), &roster).unwrap();
         prove(&dir.join("roster.json"));
-        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
-            revision: 1,
-            speaker_name: "Alex Example".into(),
-            is_self: false,
-            text: "alpha beta gamma delta epsilon".into(),
-            observed_s: 1.9,
-            start_s: 0.0,
-            end_s: 2.0,
-        });
+        let event = caption_event();
         std::fs::write(
             dir.join("captions.jsonl"),
             format!("{}\n", serde_json::to_string(&event).unwrap()),
         )
         .unwrap();
         prove(&dir.join("captions.jsonl"));
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir,
-            cutoff: None,
-        };
+        let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         lease.release(&fixture.lib).unwrap();
         let meeting = fixture.lib.load_meeting(&id).unwrap();
         assert!(
@@ -6280,16 +6097,7 @@ mod tests {
     /// the system voice "Alex Example".
     fn record_caption_passes(fixture: &mut Fixture, between: impl FnOnce(&Fixture)) -> MeetingId {
         let captions = |dir: &std::path::Path, _| {
-            let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-                caption_id: "synthetic-caption".into(),
-                revision: 1,
-                speaker_name: "Alex Example".into(),
-                is_self: false,
-                text: "alpha beta gamma delta epsilon".into(),
-                observed_s: 1.9,
-                start_s: 0.0,
-                end_s: 2.0,
-            });
+            let event = caption_event();
             std::fs::write(
                 dir.join("captions.jsonl"),
                 format!("{}\n", serde_json::to_string(&event).unwrap()),
@@ -6316,18 +6124,7 @@ mod tests {
         }
         let dir = writer.dir().to_owned();
         prepare(&dir, writer.manifest().started_at);
-        let cutoff = writer.cutoff();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: dir,
-            cutoff: Some(broscribe_ipc::ChunkCutoff {
-                chunks: BTreeMap::from([
-                    (broscribe_ipc::Track::Mic, cutoff.mic.unwrap()),
-                    (broscribe_ipc::Track::System, cutoff.system.unwrap()),
-                ]),
-                recording_s: 2.0,
-            }),
-        };
+        let input = provisional_input(&dir, writer.cutoff());
         let encoder = FakeEncoder::default();
         let lease = claim(fixture, &input, true);
         let provisional = run(
@@ -6343,22 +6140,7 @@ mod tests {
         lease.release(&fixture.lib).unwrap();
         between(fixture, &provisional);
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            cutoff: None,
-            ..input
-        };
-        let lease = claim(fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &encoder,
-            &NoQuery,
-        )
-        .unwrap();
-        lease.release(&fixture.lib).unwrap();
+        let id = finish_provisional(fixture, input, &encoder);
         assert_eq!(id, provisional);
         id
     }
@@ -6418,18 +6200,7 @@ mod tests {
         for track in CaptureTrack::ALL {
             writer.append(track, 0, &audio).unwrap();
         }
-        let cutoff = writer.cutoff();
-        let input = RecordInput {
-            session_id: "synthetic-session".into(),
-            journal_dir: writer.dir().to_owned(),
-            cutoff: Some(broscribe_ipc::ChunkCutoff {
-                chunks: BTreeMap::from([
-                    (broscribe_ipc::Track::Mic, cutoff.mic.unwrap()),
-                    (broscribe_ipc::Track::System, cutoff.system.unwrap()),
-                ]),
-                recording_s: 2.0,
-            }),
-        };
+        let input = provisional_input(writer.dir(), writer.cutoff());
         let encoder = FakeEncoder::default();
         let lease = claim(&fixture, &input, true);
         let id = run(
@@ -6499,22 +6270,7 @@ mod tests {
             .unwrap();
 
         writer.finish(2_000_000_000, "user").unwrap();
-        let input = RecordInput {
-            cutoff: None,
-            ..input
-        };
-        let lease = claim(&fixture, &input, false);
-        let final_id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &encoder,
-            &NoQuery,
-        )
-        .unwrap();
-        lease.release(&fixture.lib).unwrap();
+        let final_id = finish_provisional(&fixture, input, &encoder);
         assert_eq!(final_id, id);
         let meeting = fixture.lib.load_meeting(&id).unwrap();
         assert_eq!(meeting.processing.status, ProcessingStatus::Done);
@@ -6849,11 +6605,7 @@ mod tests {
             )
             .unwrap();
             prove(&dir.join("calendar.json"));
-            let input = RecordInput {
-                session_id: "synthetic-session".into(),
-                journal_dir: dir.clone(),
-                cutoff: None,
-            };
+            let input = final_input(&dir);
             let lease = claim(&fixture, &input, false);
             let authority = Arc::new(FakeCalendarAuthority::default());
             *authority.generation.lock().unwrap() = Some(7);
@@ -6893,12 +6645,7 @@ mod tests {
             assert_eq!(error.code(), "calendar_authority_changed");
             assert!(dir.join("session.json").exists());
             // No attempt's encoded audio stays in the job folder.
-            assert!(
-                std::fs::read_dir(lease.job_dir())
-                    .unwrap()
-                    .flatten()
-                    .all(|e| !e.file_name().to_string_lossy().starts_with("audio."))
-            );
+            assert_no_staged_audio(&lease);
             assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
             assert_eq!(fixture.lib.list_people().unwrap(), vec![person.clone()]);
             assert!(
@@ -7005,16 +6752,7 @@ mod tests {
             ..input
         };
         let lease = claim(&fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         assert_eq!(id, provisional);
         let saved = fixture.lib.load_meeting(&id).unwrap();
         assert_eq!(
@@ -7105,32 +6843,14 @@ mod tests {
         let roster_path = dir.join("roster.json");
         cleanup::write_journal_metadata(&roster_path, &roster("Fixture Original")).unwrap();
         broscribe_core::fsutil::write_json_atomic(&roster_path, &roster("Alex Example")).unwrap();
-        let event = broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
-            caption_id: "synthetic-caption".into(),
-            revision: 1,
-            speaker_name: "Alex Example".into(),
-            is_self: false,
-            text: "alpha beta gamma delta epsilon".into(),
-            observed_s: 1.9,
-            start_s: 0.0,
-            end_s: 2.0,
-        });
+        let event = caption_event();
         let captions = format!("{}\n", serde_json::to_string(&event).unwrap());
         std::fs::write(dir.join("captions.jsonl"), &captions).unwrap();
         std::fs::write(dir.join("calendar.json"), b"{\"events\":[]}").unwrap();
         let journal_roster = std::fs::read(&roster_path).unwrap();
         let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         lease.release(&fixture.lib).unwrap();
         let meeting = fixture.lib.load_meeting(&id).unwrap();
         assert!(
@@ -7191,18 +6911,7 @@ mod tests {
         replace(third.seq, &0.125f32.to_le_bytes().repeat(16_000));
 
         let lease = claim(&fx, &input, false);
-        let save = |lease: &LeaseHandle| {
-            run(
-                &fx.env(),
-                &mut models(),
-                lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap()
-        };
+        let save = |lease: &LeaseHandle| run_final(&fx, lease, &input).unwrap();
         let id = save(&lease);
         let meeting = fx.lib.load_meeting(&id).unwrap();
         assert_eq!(meeting.processing.status, ProcessingStatus::Done);
@@ -7293,16 +7002,8 @@ mod tests {
         );
         let lease = claim(fx, &input, false);
         crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::RecordBeforeIndex));
-        let err = run(
-            &fx.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let err = run_final(fx, &lease, &input).unwrap_err();
+        assert!(err.to_string().contains("RecordBeforeIndex"), "{err}");
         let [id] = fx.lib.list_meeting_ids().unwrap().try_into().unwrap();
         let dir = fx.lib.meeting_dir(&id).unwrap();
         let audio = dir.join(fx.lib.load_meeting(&id).unwrap().recording.unwrap().path);
@@ -7357,16 +7058,8 @@ mod tests {
             let input = final_input(w.dir());
             w.finish(1_000_000_000, "user").unwrap();
             let lease = claim(&fx, &input, false);
-            let id = run(
-                &fx.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap_or_else(|e| panic!("{case}: expected final save to succeed, got {e}"));
+            let id = run_final(&fx, &lease, &input)
+                .unwrap_or_else(|e| panic!("{case}: expected final save to succeed, got {e}"));
             assert!(!input.journal_dir.exists(), "{case}");
             let rows = Index::open_readonly(fx.lib.root())
                 .unwrap()
@@ -7405,16 +7098,7 @@ mod tests {
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let saved = run(
-            &fx.env(),
-            &mut models(),
-            &retry,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let saved = run_final(&fx, &retry, &input).unwrap();
         assert_eq!(saved, id);
         assert!(!input.journal_dir.exists());
         assert_eq!(search().len(), 1);
@@ -7509,17 +7193,7 @@ mod tests {
             std::fs::remove_file(&audio).unwrap();
 
             let queue = Queue::open(fx.lib.root()).unwrap();
-            let save = |lease: &LeaseHandle| {
-                run(
-                    &fx.env(),
-                    &mut models(),
-                    lease,
-                    &input,
-                    false,
-                    &FakeEncoder::default(),
-                    &NoQuery,
-                )
-            };
+            let save = |lease: &LeaseHandle| run_final(&fx, lease, &input);
             for _ in 0..2 {
                 let attempt = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
                 let err = save(&attempt).unwrap_err();
@@ -7608,16 +7282,7 @@ mod tests {
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let saved = run(
-            &fx.env(),
-            &mut models(),
-            &retry,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let saved = run_final(&fx, &retry, &input).unwrap();
         assert_eq!(saved, id);
         assert!(!input.journal_dir.exists());
         assert!(Index::health(fx.lib.root()).unwrap().is_current());
@@ -7634,17 +7299,7 @@ mod tests {
         std::fs::remove_file(&audio).unwrap();
 
         let queue = Queue::open(fx.lib.root()).unwrap();
-        let save = |lease: &LeaseHandle| {
-            run(
-                &fx.env(),
-                &mut models(),
-                lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-        };
+        let save = |lease: &LeaseHandle| run_final(&fx, lease, &input);
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
         let err = save(&retry).unwrap_err();
         assert_eq!(err.code(), "recording_save_unverified", "{err}");
@@ -7698,16 +7353,7 @@ mod tests {
             let queue = Queue::open(fx.lib.root()).unwrap();
             for _ in 0..2 {
                 let attempt = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-                let err = run(
-                    &fx.env(),
-                    &mut models(),
-                    &attempt,
-                    &input,
-                    false,
-                    &FakeEncoder::default(),
-                    &NoQuery,
-                )
-                .unwrap_err();
+                let err = run_final(&fx, &attempt, &input).unwrap_err();
                 assert_eq!(err.code(), "recording_save_unverified");
                 attempt.fail(&fx.lib, err.to_string()).unwrap();
                 attempt.release(&fx.lib).unwrap();
@@ -7809,19 +7455,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn r76_final_retry_finishes_when_manifest_removed_before_empty_journal_dir() {
-        fn clear_children(dir: &std::path::Path) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path).unwrap();
-                } else {
-                    std::fs::remove_file(&path).unwrap();
-                }
+    fn clear_children(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
             }
         }
+    }
 
+    #[test]
+    fn r76_final_retry_finishes_when_manifest_removed_before_empty_journal_dir() {
         // 1. Intact saved meeting + empty residual journal dir (manifest already unlinked).
         {
             let mut fx = Fixture::new();
@@ -7836,16 +7482,7 @@ mod tests {
 
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let saved = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            let saved = run_final(&fx, &retry, &input).unwrap();
             retry.release(&fx.lib).unwrap();
             assert_eq!(saved, id);
             assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
@@ -7878,16 +7515,7 @@ mod tests {
 
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let err = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap_err();
+            let err = run_final(&fx, &retry, &input).unwrap_err();
             retry.fail(&fx.lib, err.to_string()).unwrap();
             retry.release(&fx.lib).unwrap();
             assert_eq!(err.code(), "recording_save_unverified", "{err}");
@@ -7918,16 +7546,7 @@ mod tests {
 
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let saved = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            let saved = run_final(&fx, &retry, &input).unwrap();
             retry.release(&fx.lib).unwrap();
             assert_eq!(saved, id);
             assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
@@ -7961,16 +7580,7 @@ mod tests {
 
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let err = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap_err();
+            let err = run_final(&fx, &retry, &input).unwrap_err();
             retry.release(&fx.lib).unwrap();
             assert_eq!(err.code(), "recording_discarded", "{err}");
             assert!(input.journal_dir.is_dir());
@@ -8002,28 +7612,12 @@ mod tests {
             if keep_residual_file {
                 std::fs::write(&chunk, b"unverified leftover").unwrap();
             } else {
-                for entry in std::fs::read_dir(&input.journal_dir).unwrap() {
-                    let path = entry.unwrap().path();
-                    if path.is_dir() {
-                        std::fs::remove_dir_all(&path).unwrap();
-                    } else {
-                        std::fs::remove_file(&path).unwrap();
-                    }
-                }
+                clear_children(&input.journal_dir);
             }
 
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let saved = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            let saved = run_final(&fx, &retry, &input).unwrap();
             retry.release(&fx.lib).unwrap();
             assert_eq!(saved, id);
             assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
@@ -8114,17 +7708,7 @@ mod tests {
         let mut edited = original.clone();
         edited[44] ^= 1;
         std::fs::write(&audio, &edited).unwrap();
-        let save = |lease: &LeaseHandle| {
-            run(
-                &fx.env(),
-                &mut models(),
-                lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-        };
+        let save = |lease: &LeaseHandle| run_final(&fx, lease, &input);
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
         let err = save(&retry).unwrap_err();
         retry.fail(&fx.lib, err.to_string()).unwrap();
@@ -8168,15 +7752,7 @@ mod tests {
             std::fs::write(&foreign, b"unrelated").unwrap();
             let queue = Queue::open(fx.lib.root()).unwrap();
             let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let result = run(
-                &fx.env(),
-                &mut models(),
-                &retry,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            );
+            let result = run_final(&fx, &retry, &input);
             retry.release(&fx.lib).unwrap();
             if audio_intact {
                 assert_eq!(result.unwrap(), id);
@@ -8290,16 +7866,7 @@ mod tests {
         )
         .unwrap();
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let err = run(
-            &fx.env(),
-            &mut models(),
-            &retry,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let err = run_final(&fx, &retry, &input).unwrap_err();
         retry.release(&fx.lib).unwrap();
         assert!(
             err.to_string()
@@ -8330,16 +7897,7 @@ mod tests {
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let saved = run(
-            &fx.env(),
-            &mut models(),
-            &retry,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let saved = run_final(&fx, &retry, &input).unwrap();
         retry.release(&fx.lib).unwrap();
         assert_eq!(saved, id);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), restored);
@@ -8362,51 +7920,20 @@ mod tests {
     ) {
         let mut fx = Fixture::new();
         fx.chain = DecoderChain::new(vec![Box::new(FakeEncodedDecoder)]);
-        let mut writer = writer(&fx);
+        let (input, job, id, audio, chunk) = start_interrupted_final(&mut fx);
         let samples = 0.25f32.to_le_bytes().repeat(16_000);
-        writer
-            .append(CaptureTrack::Mic, 0, &[0.25; 16_000])
-            .unwrap();
-        let input = final_input(writer.dir());
-        let manifest = writer.finish(1_000_000_000, "user").unwrap();
-        let chunk = journal::chunk_path(
-            &input.journal_dir,
-            CaptureTrack::Mic,
-            manifest.mic.chunks[0].seq,
-        );
-
-        let lease = claim(&fx, &input, false);
-        let save = |lease: &LeaseHandle| {
-            run(
-                &fx.env(),
-                &mut models(),
-                lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-        };
-        crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::RecordBeforeIndex));
-        let error = save(&lease).unwrap_err();
-        assert!(error.to_string().contains("RecordBeforeIndex"), "{error}");
         assert_eq!(std::fs::read(&chunk).unwrap(), samples);
-        let [id] = fx.lib.list_meeting_ids().unwrap().try_into().unwrap();
         let meeting = fx.lib.load_meeting(&id).unwrap();
         assert_eq!(meeting.processing.status, ProcessingStatus::Done);
         assert!(!Index::health(fx.lib.root()).unwrap().is_current());
         let dir = fx.lib.meeting_dir(&id).unwrap();
-        let audio = dir.join(&meeting.recording.as_ref().unwrap().path);
         let md = dir.join(broscribe_core::paths::MEETING_MD);
-        let job = lease.id().clone();
-        lease.fail(&fx.lib, error.to_string()).unwrap();
-        lease.release(&fx.lib).unwrap();
         change_outputs(&audio, &md);
 
         let queue = Queue::open(fx.lib.root()).unwrap();
         let retry = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
         let after_change = std::fs::read(&audio).ok();
-        let result = save(&retry);
+        let result = run_final(&fx, &retry, &input);
         if repairs {
             assert_eq!(result.unwrap(), id);
             assert!(md.is_file(), "the retry must restore meeting.md");
@@ -8501,17 +8028,7 @@ mod tests {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
             }
             let lease = claim(&fx, &input, false);
-            let save = || {
-                run(
-                    &fx.env(),
-                    &mut models(),
-                    &lease,
-                    &input,
-                    false,
-                    &FakeEncoder::default(),
-                    &NoQuery,
-                )
-            };
+            let save = || run_final(&fx, &lease, &input);
             assert!(save().is_err(), "published with an unavailable chunk");
             if missing {
                 std::fs::rename(&backup, &path).unwrap();
@@ -8555,16 +8072,7 @@ mod tests {
             let input = final_input(&dir);
             let lease = claim(&fixture, &input, false);
             let before = broscribe_core::library::meeting_reads();
-            run(
-                &fixture.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            run_final(&fixture, &lease, &input).unwrap();
             broscribe_core::library::meeting_reads() - before
         };
         assert_eq!(reads(5) - reads(0), 5);
@@ -8669,16 +8177,7 @@ mod tests {
         enroll_me(&mut control);
         let input = journal(&control);
         let lease = claim(&control, &input, false);
-        let id = run(
-            &control.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&control, &lease, &input).unwrap();
         let kept = control.lib.load_meeting(&id).unwrap();
         assert!(kept.segments.iter().all(|s| s.track == "system"));
         // Forgetting Me's voice while encoding: that drop decision is stale,
@@ -8783,13 +8282,11 @@ mod tests {
         };
         let dirs = |p: &std::path::Path| -> Vec<std::path::PathBuf> {
             std::fs::read_dir(p)
-                .map(|it| {
-                    it.flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.is_dir())
-                        .collect()
-                })
-                .unwrap_or_default()
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().unwrap().is_dir())
+                .map(|entry| entry.path())
+                .collect()
         };
         let mut out = Vec::new();
         for year in dirs(root).into_iter().filter(|p| digits(p, 4)) {
@@ -8827,16 +8324,7 @@ mod tests {
         writer.finish(2_000_000_000, "user").unwrap();
         let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
-        let id = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap();
+        let id = run_final(&fixture, &lease, &input).unwrap();
         assert!(fixture.lib.meeting_exists(&id).unwrap());
 
         // An unreadable folder named for this session's start minute may be
@@ -8862,16 +8350,7 @@ mod tests {
         .unwrap();
         let input = final_input(&dir);
         let lease = claim(&fixture, &input, false);
-        let error = run(
-            &fixture.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let error = run_final(&fixture, &lease, &input).unwrap_err();
         assert_eq!(error.code(), "invalid_input", "{error}");
         assert_eq!(meeting_folders(fixture.lib.root()), vec![own_dir]);
         assert!(dir.exists());
@@ -8921,18 +8400,7 @@ mod tests {
             )
             .unwrap()
         );
-        let save = |lease: &LeaseHandle| {
-            run(
-                &fixture.env(),
-                &mut models(),
-                lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap()
-        };
+        let save = |lease: &LeaseHandle| run_final(&fixture, lease, &input).unwrap();
         let lease = claim(&fixture, &input, false);
         let id = save(&lease);
         assert!(fixture.lib.meeting_exists(&id).unwrap());
@@ -9108,16 +8576,7 @@ mod tests {
         let lease = claim(&fx, &input, false);
         let reserved = fx.lib.new_meeting_id().unwrap();
         std::fs::write(lease.job_dir().join(MEETING_ID_FILE), reserved.as_str()).unwrap();
-        let failed = run(
-            &fx.env(),
-            &mut models(),
-            &lease,
-            &input,
-            false,
-            &FakeEncoder::default(),
-            &NoQuery,
-        )
-        .unwrap_err();
+        let failed = run_final(&fx, &lease, &input).unwrap_err();
         assert_eq!(failed.code(), "already_exists", "{failed}");
         assert!(meeting_folders(fx.lib.root()).is_empty());
         assert!(
@@ -9152,16 +8611,7 @@ mod tests {
                 prove(&path);
             }
             let lease = claim(&fx, &input, false);
-            let id = run(
-                &fx.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            let id = run_final(&fx, &lease, &input).unwrap();
             assert_ne!(
                 fx.lib.load_meeting(&id).unwrap().title.as_deref(),
                 Some("Restored title")
@@ -9205,15 +8655,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let markdown = dir.join("meeting.md");
             std::fs::write(&markdown, b"Synthetic restored meeting").unwrap();
-            let result = run(
-                &fx.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            );
+            let result = run_final(&fx, &lease, &input);
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains(&dir.display().to_string()),
@@ -9324,15 +8766,7 @@ mod tests {
                 std::fs::write(leftover.join("audio.json"), b"Synthetic older encoding").unwrap();
             }
             let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            let result = run(
-                &fx.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            );
+            let result = run_final(&fx, &lease, &input);
             assert_eq!(std::fs::read_to_string(path).unwrap(), reserved.as_str());
             assert_eq!(
                 std::fs::read(journal::chunk_path(
@@ -9581,7 +9015,6 @@ mod tests {
         lease.release(&fixture.lib).unwrap();
         assert_eq!(fixture.lib.meeting_dir(&id).unwrap(), meeting_dir);
         let after = std::fs::read(&dest).unwrap();
-        assert_eq!(after[pos], b'S');
         assert_eq!(after, edited);
     }
 
@@ -9673,16 +9106,7 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
             let lease = claim(&fx, &input, false);
 
-            let id = run(
-                &fx.env(),
-                &mut models(),
-                &lease,
-                &input,
-                false,
-                &FakeEncoder::default(),
-                &NoQuery,
-            )
-            .unwrap();
+            let id = run_final(&fx, &lease, &input).unwrap();
             assert!(
                 fx.lib
                     .load_meeting(&id)
@@ -9726,17 +9150,7 @@ mod tests {
             // Interrupt attempt 1 right at sidecar removal: meeting is Done, audio is published.
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
             let lease = claim(&fx, &input, false);
-            let save = |active: &LeaseHandle| {
-                run(
-                    &fx.env(),
-                    &mut models(),
-                    active,
-                    &input,
-                    false,
-                    &FakeEncoder::default(),
-                    &NoQuery,
-                )
-            };
+            let save = |active: &LeaseHandle| run_final(&fx, active, &input);
             let err = save(&lease).unwrap_err();
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(err.to_string().contains(".live"), "{err}");
@@ -9929,11 +9343,7 @@ mod tests {
             .unwrap();
             prove(&dir.join("calendar.json"));
 
-            let input = RecordInput {
-                session_id: "synthetic-session".into(),
-                journal_dir: dir,
-                cutoff: None,
-            };
+            let input = final_input(&dir);
             let lease = claim(&fixture, &input, false);
             let seen_hotwords = Arc::new(Mutex::new(Vec::new()));
             let mut models = models();

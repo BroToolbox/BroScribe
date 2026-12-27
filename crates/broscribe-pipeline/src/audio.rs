@@ -138,7 +138,7 @@ pub fn decode_meeting_track(
     source: &TrackSource,
     checked: &mut CheckedFiles,
 ) -> Result<Vec<f32>> {
-    read_track(lib, meeting, source, checked, |path| {
+    read_track_with(lib, meeting, source, checked, false, |path, _| {
         Ok(decode_track_16k(decoders, path, source.track_index)?.samples)
     })
 }
@@ -153,7 +153,7 @@ pub fn decode_meeting_ranges(
     checked: &mut CheckedFiles,
 ) -> Result<KeptSamples> {
     let parts = parts_of(ranges, source.offset_s);
-    read_track(lib, meeting, source, checked, |path| {
+    read_track_with(lib, meeting, source, checked, false, |path, _| {
         Ok(decode_parts(decoders, path, Some(source.track_index), &parts, usize::MAX)?.0)
     })
 }
@@ -190,16 +190,6 @@ fn read_track_with<T>(
         return Err(ops::recording_changed(&path));
     }
     Ok(samples)
-}
-
-fn read_track<T>(
-    lib: &broscribe_core::Library,
-    meeting: &broscribe_core::schema::Meeting,
-    source: &TrackSource,
-    checked: &mut CheckedFiles,
-    read: impl FnOnce(&Path) -> Result<T>,
-) -> Result<T> {
-    read_track_with(lib, meeting, source, checked, false, |path, _| read(path))
 }
 
 /// Playback alone mixes tracks. Analysis and voice identity never do.
