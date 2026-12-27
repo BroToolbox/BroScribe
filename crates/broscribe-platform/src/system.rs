@@ -456,6 +456,11 @@ pub trait SystemInfo: Send + Sync {
     /// Bytes available to the user on the volume holding `path`. `path` may
     /// not exist yet; its nearest existing ancestor is used.
     fn free_disk_bytes(&self, path: &Path) -> Result<u64>;
+    /// Currently free bytes for a cleanup decision, without querying or
+    /// caching how much additional space the system might reclaim.
+    fn immediate_free_disk_bytes(&self, path: &Path) -> Result<u64> {
+        self.free_disk_bytes(path)
+    }
     /// Logical CPU cores; at least 1.
     fn cpu_cores(&self) -> usize;
 }

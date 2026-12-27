@@ -138,6 +138,24 @@ impl SystemInfo for MacSystemInfo {
     }
 
     fn free_disk_bytes(&self, path: &Path) -> Result<u64> {
+        Self::disk_bytes(path, true)
+    }
+
+    fn immediate_free_disk_bytes(&self, path: &Path) -> Result<u64> {
+        Self::disk_bytes(path, false)
+    }
+
+    fn cpu_cores(&self) -> usize {
+        sysctl_u64(c"hw.logicalcpu")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(1)
+    }
+}
+
+impl MacSystemInfo {
+    fn disk_bytes(path: &Path, include_purgeable: bool) -> Result<u64> {
         let existing = path
             .ancestors()
             .find(|p| !p.as_os_str().is_empty() && p.exists())
@@ -154,6 +172,9 @@ impl SystemInfo for MacSystemInfo {
             });
         }
         let statfs_bytes = st.f_bavail.saturating_mul(u64::from(st.f_bsize));
+        if !include_purgeable {
+            return Ok(statfs_bytes);
+        }
         let volume: Vec<u8> = st
             .f_mntonname
             .iter()
@@ -180,14 +201,6 @@ impl SystemInfo for MacSystemInfo {
             reading
         });
         Ok(available_bytes(statfs_bytes, &reading))
-    }
-
-    fn cpu_cores(&self) -> usize {
-        sysctl_u64(c"hw.logicalcpu")
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
-            .unwrap_or(1)
     }
 }
 

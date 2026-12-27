@@ -1413,6 +1413,17 @@ impl Daemon {
                     &s.cfg.cache_dir,
                 );
                 maintain_lifecycle(s);
+                // Automatic starts do not retry a low-disk refusal. Keep the
+                // original early sweep when journal space is tight or unreadable.
+                let info = lock(&s.system_info).clone();
+                if let Some(info) = info
+                    && info
+                        .immediate_free_disk_bytes(&s.cfg.journal_root())
+                        .unwrap_or(0)
+                        < broscribe_capture::disk::DiskGuard::default().warn_free_bytes
+                {
+                    sweep_orphan_temps(s);
+                }
                 recover_sessions(s);
                 rebuild_stopped(s);
                 scheduler::restore_stopped(s);
@@ -1425,8 +1436,7 @@ impl Daemon {
         });
     }
 
-    /// Supplies machine facts (free disk space for idle vector-cache
-    /// compaction); without it, compaction defers safely.
+    /// Supplies disk space for startup cleanup and idle vector-cache compaction.
     pub fn set_system_info(&self, info: Arc<dyn broscribe_platform::SystemInfo>) {
         *lock(&self.shared.system_info) = Some(info);
     }
@@ -6774,7 +6784,7 @@ async fn retention_loop(s: Arc<Shared>, startup: tokio::task::JoinHandle<()>) {
         run_retention(Arc::clone(&s)).await;
         // The worker can finish (or fail to launch) before recovery. Let it
         // run concurrently, but never let the full-library temp sweep take
-        // the writer ahead of startup. Only this loop needs to sweep temps.
+        // the writer ahead of startup.
         if let Some(startup) = startup.take() {
             let _ = startup.await;
         }
@@ -15272,9 +15282,18 @@ pub(crate) mod tests {
             installing.outcome.unwrap_err().code,
             IpcError::RECORDING_ACTIVE
         );
+        let stale = abandoned_temp(d.shared.lib.root());
+        d.set_system_info(Arc::new(broscribe_platform::fakes::FakeSystemInfo {
+            free_disk_bytes: broscribe_ipc::recording_words::MIN_FREE_BYTES - 1,
+            ..Default::default()
+        }));
         d.finish_startup();
+        assert!(!stale.exists(), "reclaim space before admitting capture");
         start(&d).await;
         d.finish().await;
+        let last = abandoned_temp(d.shared.lib.root());
+        sweep_orphan_temps(&d.shared);
+        assert!(last.is_file(), "no new sweep during shutdown");
     }
 
     fn abandoned_temp(root: &std::path::Path) -> PathBuf {
@@ -15287,7 +15306,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn retention_sweeps_temps_after_recovery_without_blocking_recording_start() {
+    async fn retention_sweeps_temps_without_blocking_recording_start() {
         struct TempProbe(Gate);
         impl ProcessProbe for TempProbe {
             fn current_pid(&self) -> u32 {
@@ -15330,9 +15349,6 @@ pub(crate) mod tests {
         let next = abandoned_temp(lib.root());
         until("the periodic retention sweep", || !next.exists()).await;
         d.finish().await;
-        let last = abandoned_temp(lib.root());
-        sweep_orphan_temps(&d.shared);
-        assert!(last.is_file(), "no new sweep during shutdown");
     }
 
     #[test]
