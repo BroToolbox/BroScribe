@@ -63,6 +63,8 @@ pub(super) struct TextEdit {
 pub(super) struct SplitEdit {
     pub(super) slots: Vec<ops::LineWordSlot>,
     pub(super) split_index: usize,
+    /// Includes IDs held by generated text. Only rescan on open or reload.
+    pub(super) next_speaker: Option<u32>,
     /// `None` creates a new voice; `Some(id)` moves the second part to `id`.
     pub(super) target_speaker: Option<SpeakerId>,
 }
@@ -432,6 +434,10 @@ pub(super) fn markers(meeting: &Meeting) -> Vec<Marker> {
 }
 
 impl Marker {
+    fn key(&self) -> (u64, bool, Option<&str>) {
+        (self.at.to_bits(), self.is_note(), self.text.as_deref())
+    }
+
     pub(super) fn is_note(&self) -> bool {
         self.kind == Key::MeetingLineNote
     }
@@ -753,6 +759,30 @@ impl MeetingView {
         let old_keys: Vec<Option<(bool, usize)>> =
             old_entries.iter().map(|&entry| key(entry, old)).collect();
         let old_markers = std::mem::replace(&mut self.timeline, markers);
+        // A marker has no persisted ID. Match identical markers in their
+        // original order, reserving fresh keys for newly inserted ones.
+        let mut previous = HashMap::new();
+        for (ix, marker) in old_markers.iter().enumerate().rev() {
+            previous
+                .entry(marker.key())
+                .or_insert_with(Vec::new)
+                .push(ix);
+        }
+        let marker_keys: Vec<_> = self
+            .timeline
+            .iter()
+            .enumerate()
+            .map(|(ix, marker)| {
+                previous
+                    .get_mut(&marker.key())
+                    .and_then(Vec::pop)
+                    .unwrap_or(old_markers.len() + ix)
+            })
+            .collect();
+        let new_key = |entry| match entry {
+            Entry::Marker(ix) => Some((true, marker_keys[ix])),
+            Entry::Line(_) => key(entry, lines),
+        };
         let mut saved = old_entries
             .iter()
             .copied()
@@ -783,7 +813,7 @@ impl MeetingView {
             .transcript_entries
             .iter()
             .map(|&entry| {
-                if let Some(handle) = key(entry, lines).and_then(|key| saved.remove(&key)) {
+                if let Some(handle) = new_key(entry).and_then(|key| saved.remove(&key)) {
                     handle
                 } else {
                     all_reused = false;
@@ -794,7 +824,7 @@ impl MeetingView {
         let index_of = |row_key| {
             self.transcript_entries
                 .iter()
-                .position(|&entry| key(entry, lines) == Some(row_key))
+                .position(|&entry| new_key(entry) == Some(row_key))
         };
         let start = self.transcript_item(0);
         let same_shape = all_reused
@@ -802,7 +832,7 @@ impl MeetingView {
             && old_keys
                 .iter()
                 .zip(&self.transcript_entries)
-                .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == key(new_entry, lines));
+                .all(|(old_k, &new_entry)| old_k.is_some() && *old_k == new_key(new_entry));
         let mut invalidated = false;
         if same_shape {
             // Only remeasure rows whose content or marker actually changed
@@ -1614,12 +1644,14 @@ impl MeetingView {
         if slots.len() < 2 {
             return;
         }
+        let next_speaker = ops::max_referenced_speaker_number(&data.meeting).checked_add(1);
         self.open_line_edit(ix, editable, window, cx, |_, form_focus, _, window, cx| {
             form_focus.focus(window, cx);
             let split_index = default_split_index(&slots);
             LineEditKind::Split(SplitEdit {
                 slots,
                 split_index,
+                next_speaker,
                 target_speaker: None,
             })
         });
@@ -1734,7 +1766,8 @@ impl MeetingView {
         let Some(split) = edit.split() else {
             return;
         };
-        if split.slots.len() < 2 {
+        if split.slots.len() < 2 || (split.target_speaker.is_none() && split.next_speaker.is_none())
+        {
             return;
         }
         let edit_generation = edit.generation;
@@ -1953,14 +1986,6 @@ impl MeetingView {
             .slots
             .get(split.split_index)
             .map_or(line.start, |slot| slot.start);
-        let next_speaker_num = data
-            .meeting
-            .speakers
-            .iter()
-            .map(|s| s.id.number())
-            .max()
-            .unwrap_or(0)
-            + 1;
         let line_track = line
             .segment_ids
             .first()
@@ -1968,17 +1993,20 @@ impl MeetingView {
             .and_then(|&idx| data.meeting.segments.get(idx))
             .map(|seg| seg.track.as_str())
             .unwrap_or("");
-        let mut speaker_options = vec![OptionItem::new(
-            "",
-            i18n::fmt(
-                Key::MeetingVoiceNew,
-                &[(
-                    "voice",
-                    &crate::ui::format::voice_number_in(i18n::locale(cx), next_speaker_num),
-                )],
-                cx,
-            ),
-        )];
+        let mut speaker_options = Vec::new();
+        if let Some(next_speaker_num) = split.next_speaker {
+            speaker_options.push(OptionItem::new(
+                "",
+                i18n::fmt(
+                    Key::MeetingVoiceNew,
+                    &[(
+                        "voice",
+                        &crate::ui::format::voice_number_in(i18n::locale(cx), next_speaker_num),
+                    )],
+                    cx,
+                ),
+            ));
+        }
         for row in &data.speakers {
             let same_track = data
                 .meeting
@@ -2201,7 +2229,8 @@ impl MeetingView {
                         button(
                             ("split-confirm", ix),
                             i18n::t(Key::MeetingLineSplitLine, cx),
-                            self.busy.is_none(),
+                            self.busy.is_none()
+                                && (split.target_speaker.is_some() || split.next_speaker.is_some()),
                             cx,
                             |this, window, cx| this.submit_transcript_split_edit(window, cx),
                         )

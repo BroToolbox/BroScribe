@@ -111,7 +111,7 @@ impl MeetingView {
             let key = live_review_key(decision);
             let mut actions = div().flex().flex_wrap().gap_2();
             if playable {
-                let playing = self.samples.is_playing(&key);
+                let playing = self.samples.is_playing(&key) || self.samples.is_pending(&key);
                 actions = actions.child(
                     button(
                         ("live-review-play", ix),

@@ -937,6 +937,7 @@ impl MeetingView {
                 })
             },
             move |view, result, window, cx| {
+                let committed_due = result.as_ref().ok().map(|action| action.due);
                 let notice = Notice::action_result(result, Key::ActionsUpdated);
                 if notice.kind() != StatusKind::Failed
                     && view
@@ -944,9 +945,15 @@ impl MeetingView {
                         .action_editor
                         .as_ref()
                         .is_some_and(|editor| Some(&editor.save_focus) == saving_focus.as_ref())
-                    && due_editor(view, cx) == saving_date
                 {
-                    view.close_action_editor(window, cx);
+                    if due_editor(view, cx) == saving_date {
+                        view.close_action_editor(window, cx);
+                    } else if let Some(due) = committed_due
+                        && let Some(editor) = view.overview.action_editor.as_mut()
+                    {
+                        // The same editor already contains the next draft.
+                        editor.shown_due = due;
+                    }
                 }
                 notice
             },
@@ -1638,6 +1645,53 @@ mod tests {
                 assert!(matches!(view.last_notice(), Some(Notice::Attention(_))));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn successive_due_edits_use_the_last_committed_deadline(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        let initial = result().actions[0].due.unwrap();
+        let first = initial.succ_opt().unwrap();
+        let second = first.succ_opt().unwrap();
+        let edit = |date| ops::ActionEdit {
+            due: Some(date),
+            ..Default::default()
+        };
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), false, Some(initial), window, cx);
+                let ActionEditorKind::Due(field) =
+                    &view.overview.action_editor.as_ref().unwrap().kind
+                else {
+                    panic!("due")
+                };
+                let field = field.clone();
+                field.update(cx, |f, cx| {
+                    f.set_date(DateSelection::Single(Some(first)), window, cx)
+                });
+                view.save_action_edit("a1".into(), edit(first), window, cx);
+                field.update(cx, |f, cx| {
+                    f.set_date(DateSelection::Single(Some(second)), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, window, cx| {
+                let editor = view.overview.action_editor.as_ref().unwrap();
+                assert_eq!(editor.shown_due, Some(first));
+                let ActionEditorKind::Due(field) = &editor.kind else {
+                    panic!("due")
+                };
+                assert_eq!(field.read(cx).date(cx).start(), Some(second));
+                view.save_action_edit("a1".into(), edit(second), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.enrichment.unwrap().actions[0].due, Some(second));
     }
 
     #[gpui::test]

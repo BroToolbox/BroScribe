@@ -1511,14 +1511,15 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(data) = self.data.as_ref() else {
-            return;
-        };
-        if !matches!(data.audio, AudioSource::Available { .. }) {
+        let Some(data) = self
+            .data
+            .as_ref()
+            .filter(|data| matches!(data.audio, AudioSource::Available { .. }))
+        else {
             self.recording_options_open = false;
             cx.notify();
             return;
-        }
+        };
         let Ok(retention) = retention::reprocess_preview_with_origin(
             &data.meeting,
             self.state.read(cx).config(),
@@ -4097,6 +4098,33 @@ pub(crate) mod tests {
             values,
             ["", "auto", "he", "pt-BR", "pt", "pt-PT", "nb", "no"]
         );
+    }
+
+    #[gpui::test]
+    fn transcribe_choice_after_failed_reload_releases_dialog(cx: &mut TestAppContext) {
+        let (handle, _, _, _, _dir) = fixture::open_edited(cx, |_, _| {});
+        handle
+            .update(cx, |view, window, cx| {
+                view.recording_options_open = true;
+                let saved = view.data.take();
+                view.prepare_transcription_confirmation(
+                    SpeechChoice {
+                        profile: None,
+                        name: None,
+                        fingerprint: String::new(),
+                        languages: None,
+                    },
+                    Preview {
+                        label: None,
+                        token: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+                view.data = saved;
+                assert!(!view.dialog_open());
+            })
+            .unwrap();
     }
 
     #[gpui::test]

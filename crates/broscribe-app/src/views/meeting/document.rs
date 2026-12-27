@@ -4,7 +4,7 @@ use crate::ui::kit::Textarea;
 use gpui::component::input::TextareaState;
 
 /// In-memory only. Navigation must retain the old write fence along with the text.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct NotesDraft {
     root: PathBuf,
     text: String,
@@ -344,12 +344,34 @@ impl MeetingView {
     }
 
     pub(super) fn save_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.notes.dirty(cx) || self.busy.is_some() {
+        if self.busy.is_some() {
             return;
         }
-        let revision = self.notes.revision.clone();
-        let body = self.notes.input.read(cx).value().to_string();
-        let sent = body.clone();
+        let Some(saving) = self.notes.draft(self.state.read(cx).library().root(), cx) else {
+            return;
+        };
+        let sent = saving.text.clone();
+        // A released editor has already stashed its draft in AppState. Only
+        // the exact draft we committed may be cleared by a late completion.
+        let (written, saved) = futures::channel::oneshot::channel::<NotesDraft>();
+        let state = self.state.downgrade();
+        let meeting = self.meeting_id.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(saved) = saved.await {
+                let _ = state.update(cx, |state, cx| {
+                    if state
+                        .meeting_place(&meeting)
+                        .and_then(|p| p.notes_draft)
+                        .as_ref()
+                        == Some(&saved)
+                    {
+                        state.discard_notes_draft(&meeting);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         let id = self.meeting_id.clone();
         let model = self.model_and_thresholds(cx).0;
         self.run_write_then(
@@ -358,11 +380,19 @@ impl MeetingView {
             window,
             cx,
             move |lib| {
-                ops::with_index(lib, |tx, index| {
+                let result = ops::with_index(lib, |tx, index| {
                     ops::record_review_edit(tx, index, &model, |tx, index| {
-                        ops::set_meeting_notes(tx, index, &id, Some(&body), Some(&revision))
+                        ops::set_meeting_notes(
+                            tx,
+                            index,
+                            &id,
+                            Some(&saving.text),
+                            Some(&saving.revision),
+                        )
                     })
-                })
+                })?;
+                let _ = written.send(saving);
+                Ok(result)
             },
             move |view, result, window, cx| match result {
                 Ok((meeting, receipt)) => {
@@ -741,6 +771,51 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert!(!tree.all("transcript").is_empty());
         assert!(tree.all("line-draft-row-0").is_empty());
+    }
+
+    #[gpui::test]
+    fn notes_saved_after_leaving_clear_only_the_submitted_draft(cx: &mut gpui::TestAppContext) {
+        for (next, conflict) in [(None, false), (Some("Later edit"), false), (None, true)] {
+            let (meeting, visual, app, _dir) =
+                super::super::tests::open_edited_in_shell(cx, |_, _| {});
+            let id = meeting.read_with(visual, |v, _| v.meeting_id.clone());
+            let lib = app.read_with(visual, |state, _| state.library().clone());
+            if conflict {
+                lib.write(|tx| {
+                    let mut m = tx.load_meeting(&id)?;
+                    m.notes_body = Some("External edit".into());
+                    tx.save_meeting(&m)
+                })
+                .unwrap();
+            }
+            meeting.update_in(visual, |view, window, cx| {
+                view.set_notes_for_test("Submitted", window, cx);
+                view.save_notes(window, cx);
+                if let Some(text) = next {
+                    view.set_notes_for_test(text, window, cx);
+                }
+            });
+            drop(meeting);
+            app.update(visual, |state, cx| state.navigate(Route::Today, cx));
+            kit::dialog_gate::draw(visual);
+            assert_eq!(visual.update(|_, cx| pending_notes(cx)), Some(id.clone()));
+            visual.run_until_parked();
+            let draft = app.read_with(visual, |state, _| {
+                state.meeting_place(&id).unwrap().notes_draft
+            });
+            assert_eq!(
+                draft.as_ref().map(|d| d.text.as_str()),
+                next.or(conflict.then_some("Submitted"))
+            );
+            assert_eq!(
+                lib.load_meeting(&id).unwrap().notes_body.as_deref(),
+                Some(if conflict {
+                    "External edit"
+                } else {
+                    "Submitted"
+                })
+            );
+        }
     }
 
     #[gpui::test]

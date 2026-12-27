@@ -115,7 +115,7 @@ fn template_rows(locale: Locale, definitions: &[Template], meeting: &Meeting) ->
 /// What one load of the tab read.
 struct TabLoad {
     definitions: broscribe_core::Result<Vec<Template>>,
-    jobs: HashMap<String, Option<JobState>>,
+    jobs: HashMap<String, Result<Option<JobState>, ()>>,
 }
 
 struct TemplatePanel {
@@ -125,7 +125,7 @@ struct TemplatePanel {
 
 #[derive(Default)]
 struct ResultActions {
-    exporting: bool,
+    exporting: Option<u64>,
     feedback: Option<ResultFeedback>,
 }
 
@@ -142,7 +142,7 @@ pub struct TemplatesTab {
     meeting: Option<(std::sync::Arc<Meeting>, PeopleLookup)>,
     meeting_version: Option<(PathBuf, broscribe_core::cleanup::FileVersion)>,
     definitions: Option<broscribe_core::Result<Vec<Template>>>,
-    jobs: HashMap<String, Option<JobState>>,
+    jobs: HashMap<String, Result<Option<JobState>, ()>>,
     /// The rows in this language, until the meeting or the definitions
     /// change: staleness hashes the whole transcript.
     rows: Option<(Locale, Rc<Vec<TemplateRow>>)>,
@@ -221,7 +221,17 @@ impl TemplatesTab {
         people: PeopleLookup,
         cx: &mut Context<Self>,
     ) {
-        self.meeting = Some((meeting.into(), people));
+        let meeting = meeting.into();
+        if let Some((previous, names)) = &self.meeting {
+            self.result_actions.retain(|id, _| {
+                meeting.template_result(id).is_some_and(|result| {
+                    previous.template_result(id) == Some(result)
+                        && template_result_md(previous, result, names)
+                            == template_result_md(&meeting, result, &people)
+                })
+            });
+        }
+        self.meeting = Some((meeting, people));
         self.rows = None;
         self.reload(cx);
     }
@@ -245,9 +255,7 @@ impl TemplatesTab {
         let task = cx.background_executor().spawn(async move {
             let definitions = list_templates(&data_dir);
             ids.extend(definitions.iter().flatten().map(|t| t.id.clone()));
-            let queue = broscribe_core::queue::Queue::open_existing(lib.root())
-                .ok()
-                .flatten();
+            let queue = broscribe_core::queue::Queue::open_existing(lib.root());
             let jobs = ids
                 .into_iter()
                 .map(|id| {
@@ -256,10 +264,11 @@ impl TemplatesTab {
                         name: "".into(),
                     }
                     .job_id(&meeting_id);
-                    let state = job_state_in(queue.as_ref(), &job)
-                        .ok()
-                        .flatten()
-                        .map(|(s, _)| s);
+                    let state = queue
+                        .as_ref()
+                        .map_err(|_| ())
+                        .and_then(|queue| job_state_in(queue.as_ref(), &job).map_err(|_| ()))
+                        .map(|job| job.map(|(state, _)| state));
                     (id, state)
                 })
                 .collect();
@@ -366,7 +375,11 @@ impl TemplatesTab {
             Self::sync_panel(
                 &entity,
                 row,
-                self.jobs.get(&row.id).copied().flatten(),
+                self.jobs
+                    .get(&row.id)
+                    .copied()
+                    .and_then(Result::ok)
+                    .flatten(),
                 has_previous,
                 self.meeting_version.as_ref(),
                 cx,
@@ -392,10 +405,20 @@ impl TemplatesTab {
     fn sync_panels(&mut self, cx: &mut Context<Self>) {
         for row in self.rows(cx).iter() {
             if let Some(panel) = self.panels.get(&row.id) {
+                if matches!(self.jobs.get(&row.id), Some(Err(()))) {
+                    panel
+                        .entity
+                        .update(cx, |p, cx| p.dismiss_template_options(self.window, cx));
+                    continue;
+                }
                 Self::sync_panel(
                     &panel.entity,
                     row,
-                    self.jobs.get(&row.id).copied().flatten(),
+                    self.jobs
+                        .get(&row.id)
+                        .copied()
+                        .and_then(Result::ok)
+                        .flatten(),
                     self.meeting.as_ref().is_some_and(|(meeting, _)| {
                         meeting.previous_template_results.contains_key(&row.id)
                     }),
@@ -556,7 +579,7 @@ impl TemplatesTab {
         if self
             .result_actions
             .get(id)
-            .is_some_and(|actions| actions.exporting)
+            .is_some_and(|actions| actions.exporting.is_some())
         {
             return;
         }
@@ -580,10 +603,11 @@ impl TemplatesTab {
         let id = id.to_owned();
         let section = broscribe_core::export::ExportSection::Template(id.clone());
         let meeting_id = self.meeting_id.clone();
+        let generation = self.load_generation;
         self.result_actions.insert(
             id.clone(),
             ResultActions {
-                exporting: true,
+                exporting: Some(generation),
                 feedback: Some(ResultFeedback::Exporting),
             },
         );
@@ -593,14 +617,22 @@ impl TemplatesTab {
                 Ok(Some(path)) => path,
                 result => {
                     this.update(cx, |this, cx| {
-                        this.finish_export(&id, result.err().map(ResultFeedback::Failed), cx);
+                        this.finish_export(
+                            &id,
+                            generation,
+                            result.err().map(ResultFeedback::Failed),
+                            cx,
+                        );
                     })
                     .ok();
                     return;
                 }
             };
-            let Ok(started) = this.update(cx, |this, cx| {
-                run_export(
+            let Ok(Some(started)) = this.update(cx, |this, cx| {
+                if this.result_actions.get(&id)?.exporting != Some(generation) {
+                    return None;
+                }
+                Some(run_export(
                     this.state.read(cx),
                     &meeting_id,
                     &[section],
@@ -608,7 +640,7 @@ impl TemplatesTab {
                     true,
                     &path,
                     cx,
-                )
+                ))
             }) else {
                 return;
             };
@@ -629,6 +661,7 @@ impl TemplatesTab {
                 }
                 this.finish_export(
                     &id,
+                    generation,
                     Some(match result {
                         Ok(_) => ResultFeedback::Exported(path),
                         Err(line) => ResultFeedback::Failed(line),
@@ -641,9 +674,17 @@ impl TemplatesTab {
         .detach();
     }
 
-    fn finish_export(&mut self, id: &str, result: Option<ResultFeedback>, cx: &mut Context<Self>) {
-        if let Some(actions) = self.result_actions.get_mut(id) {
-            actions.exporting = false;
+    fn finish_export(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Option<ResultFeedback>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(actions) = self.result_actions.get_mut(id)
+            && actions.exporting == Some(generation)
+        {
+            actions.exporting = None;
             // A Copy after the export began is newer feedback for this row.
             if matches!(actions.feedback, Some(ResultFeedback::Exporting)) {
                 actions.feedback = result;
@@ -669,7 +710,13 @@ impl TemplatesTab {
         let id = row.id.clone();
         let panel = self.panels.get(&row.id).map(|p| &p.entity);
         let phase = panel.map(|p| p.read(cx).phase());
+        let unavailable = matches!(self.jobs.get(&row.id), Some(Err(())));
         let (tone, status, spoken) = match phase {
+            _ if unavailable => (
+                BadgeTone::Attention,
+                text(Key::TemplatesStatusUnavailable).into(),
+                text(Key::TemplatesStatusUnavailable).into(),
+            ),
             Some(Phase::Queued(_)) => (
                 BadgeTone::Neutral,
                 text(Key::RecordSavingQueued).into(),
@@ -717,7 +764,20 @@ impl TemplatesTab {
             disclosure_name.push_str(text(Key::TemplatesDeletedSpoken));
         }
 
-        let trigger = if deleted {
+        let trigger = if unavailable {
+            Some(
+                button(
+                    ("template-check-again", ix),
+                    text(Key::CommonTryAgain),
+                    true,
+                    cx,
+                    |this, _, cx| this.reload(cx),
+                )
+                .small()
+                .outline()
+                .into_any_element(),
+            )
+        } else if deleted {
             Some(
                 kit::disable_with_reason(
                     Button::new(SharedString::from(format!("template-run-{}", row.id)))
@@ -805,7 +865,7 @@ impl TemplatesTab {
                 .text_color(theme.muted_foreground),
             );
         }
-        if !open {
+        if !open || (row.result.is_none() && (unavailable || phase.is_some_and(Phase::in_flight))) {
             return el;
         }
         let Some(result) = &row.result else {
@@ -965,7 +1025,7 @@ impl TemplatesTab {
                 button(
                     ("template-export", ix),
                     i18n::t(Key::ImportExport, cx),
-                    !actions.is_some_and(|actions| actions.exporting),
+                    !actions.is_some_and(|actions| actions.exporting.is_some()),
                     cx,
                     move |this, _, cx| this.export(&export_id, cx),
                 )
@@ -3745,7 +3805,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
-        let meeting = seed(&lib, &s.meeting, &data_dir);
+        let mut meeting = seed(&lib, &s.meeting, &data_dir);
+        meeting
+            .template_results
+            .retain(|r| r.template_id != "synthetic-retro");
+        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
         // A run of the template was queued elsewhere (the CLI).
         let job = lib
             .write(|tx| {
@@ -3757,6 +3821,12 @@ mod tests {
                 )
             })
             .unwrap();
+        let path = Queue::open(lib.root())
+            .unwrap()
+            .job_dir(&job)
+            .join(broscribe_core::queue::JOB_JSON);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
         let window = cx.add_window({
             let app = app.clone();
             let id = s.meeting.clone();
@@ -3765,9 +3835,24 @@ mod tests {
         window
             .update(cx, |tab, _, cx| {
                 tab.set_meeting(meeting, PeopleLookup::default(), cx);
+                tab.toggle("synthetic-retro", cx);
                 tab.set_visible(true, cx);
             })
             .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.read(tree.find("template-toggle-5"))
+                    .1
+                    .contains(i18n::t(Key::TemplatesStatusUnavailable, cx))
+            );
+            assert!(tree.all("template-not-run-5").is_empty());
+            assert_eq!(tree.all("template-check-again-5").len(), 1);
+        })
+        .unwrap();
+        std::fs::write(&path, saved).unwrap();
+        window.update(cx, |tab, _, cx| tab.reload(cx)).unwrap();
         cx.run_until_parked();
         let ticking = |cx: &mut TestAppContext| {
             window
@@ -4374,5 +4459,32 @@ mod tests {
         visual.run_until_parked();
         draw(&mut visual);
         feedback(&mut visual, "meeting-outline", "Status", "Copied.");
+
+        // A regeneration invalidates both an old copy and a pending export.
+        click(&mut visual, "template-export-0", Role::Button);
+        tab.update(&mut visual, |tab, cx| {
+            let mut meeting = tab.meeting.as_ref().unwrap().0.as_ref().clone();
+            for result in &mut meeting.template_results {
+                result.markdown.push_str(" updated");
+            }
+            tab.set_meeting(meeting, PeopleLookup::default(), cx);
+            assert!(tab.result_actions.is_empty());
+            tab.copy("meeting-notes", cx);
+        });
+        let stale_path = dir.path().join("Old.md");
+        visual.simulate_new_path_selection(move |_| Some(stale_path));
+        visual.run_until_parked();
+        feedback(&mut visual, "meeting-notes", "Status", "Copied.");
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert!(
+            tree.all("template-result-status-meeting-outline")
+                .is_empty()
+        );
+        assert_eq!(
+            log(dir.path(), "args.log")
+                .matches("--include template:meeting-notes")
+                .count(),
+            1
+        );
     }
 }
