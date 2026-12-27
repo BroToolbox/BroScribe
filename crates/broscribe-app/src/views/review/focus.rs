@@ -415,6 +415,7 @@ impl ReviewView {
     /// Opens the focused mode on every waiting voice, or (`Some`) on the
     /// voices heard in one meeting.
     pub(crate) fn enter_focus(&mut self, scope: Option<MeetingId>, cx: &mut Context<Self>) {
+        self.route_generation += 1;
         // A dismissed or duplicate sample can be playing even when the
         // first waiting row has the same index as the previous selection.
         self.playback.stop(&self.state, cx);
@@ -448,6 +449,7 @@ impl ReviewView {
 
     pub(super) fn clear_focus(&mut self, cx: &mut Context<Self>) {
         if self.focus.take().is_some() {
+            self.route_generation += 1;
             self.snapshot_generation += 1;
             self.waveform = Waveform::default();
             self.staged_name = None;
@@ -818,12 +820,15 @@ impl ReviewView {
 
     pub(super) fn focus_named(
         &mut self,
+        route_generation: u64,
         generation: u64,
         key: &RowKey,
         outcome: Outcome,
         meetings: Vec<MeetingId>,
     ) {
-        if let Some(focus) = &mut self.focus {
+        if self.route_generation == route_generation
+            && let Some(focus) = &mut self.focus
+        {
             focus.intend(key, outcome.clone());
             // A new decision clears Redo, so inactive names cannot return.
             focus.names.retain(|_, decision| decision.applied);
@@ -2114,6 +2119,39 @@ mod tests {
                 index.upsert_meeting(tx, &second)
             })
             .unwrap();
+        }
+
+        #[gpui::test]
+        fn a_late_name_is_undoable_but_belongs_to_the_previous_session(cx: &mut TestAppContext) {
+            use super::super::super::tests::open_review_with;
+
+            for batch in [false, true] {
+                let other = MeetingId::random();
+                let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                    if batch {
+                        suggested_in_two_meetings(lib, &fixture.meeting, &other);
+                    }
+                });
+                app.update(cx, |state, cx| state.open_identify(None, cx));
+                cx.run_until_parked();
+                press(&window, cx, if batch { "1" } else { "s" });
+                let speaker = if batch { 1 } else { 2 };
+                assert_eq!(current(&window, cx), sid(speaker));
+                window
+                    .update(cx, |view, window, cx| {
+                        view.confirm_focus_name(window, cx);
+                        view.enter_focus(Some(fixture.meeting.clone()), cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert_eq!(named(&lib, &fixture, speaker).0, Assignment::Confirmed);
+                window
+                    .update(cx, |view, _, _| {
+                        assert!(view.replay_target(false).is_some());
+                        assert_eq!(view.focused_mode().unwrap().named_meeting_count(), 0);
+                    })
+                    .unwrap();
+            }
         }
 
         #[gpui::test]

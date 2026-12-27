@@ -2601,6 +2601,7 @@ impl ReviewView {
                             edit.map(|edit| *edit),
                         );
                         view.focus_named(
+                            route_generation,
                             generation,
                             &key,
                             focus::Outcome::Named(naming.person_name.clone()),
