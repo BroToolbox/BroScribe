@@ -542,7 +542,7 @@ impl ReviewView {
         let model = config.profile.speaker_embedding.clone();
         let thresholds = config.thresholds(&model);
         let merging = matches!(write, Write::Merge(_));
-        let route_generation = self.route_generation;
+        let focus_generation = self.focus_generation;
         let focus = match &write {
             Write::Identify(batch, _) => batch.occurrences.first().map(|occurrence| {
                 (
@@ -710,7 +710,7 @@ impl ReviewView {
                             && let Some((outcome, named)) = named
                             && !named.is_empty()
                         {
-                            view.focus_named(route_generation, generation, key, outcome, named);
+                            view.focus_named(focus_generation, generation, key, outcome, named);
                         }
                         view.clear_identity_preview(cx);
                         // The checked group is out of date once some of it is named.

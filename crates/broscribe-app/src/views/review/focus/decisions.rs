@@ -141,6 +141,7 @@ impl ReviewView {
         let cli = app.cli().clone();
         let meeting_title = row.entry.item.meeting_title.clone();
         let route = self.route_generation;
+        let session = self.focus_generation;
         self.clear_identity_preview(cx);
         self.end_naming(cx);
         self.begin_identity_edit(cx);
@@ -176,7 +177,7 @@ impl ReviewView {
                         };
                         view.show_batch_result(action, count, &outcome.failed);
                         if !reject && count > 0 && view.route_generation == route {
-                            view.focus_intend(&key, Outcome::CantTell);
+                            view.focus_intend(session, &key, Outcome::CantTell);
                             view.offer_undo(key, meeting_title, fence, None, cx);
                             if let Some(undo) = &mut view.undo {
                                 undo.group = Some(outcome.changed);

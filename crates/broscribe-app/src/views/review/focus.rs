@@ -415,7 +415,7 @@ impl ReviewView {
     /// Opens the focused mode on every waiting voice, or (`Some`) on the
     /// voices heard in one meeting.
     pub(crate) fn enter_focus(&mut self, scope: Option<MeetingId>, cx: &mut Context<Self>) {
-        self.route_generation += 1;
+        self.focus_generation += 1;
         // A dismissed or duplicate sample can be playing even when the
         // first waiting row has the same index as the previous selection.
         self.playback.stop(&self.state, cx);
@@ -449,7 +449,6 @@ impl ReviewView {
 
     pub(super) fn clear_focus(&mut self, cx: &mut Context<Self>) {
         if self.focus.take().is_some() {
-            self.route_generation += 1;
             self.snapshot_generation += 1;
             self.waveform = Waveform::default();
             self.staged_name = None;
@@ -546,8 +545,10 @@ impl ReviewView {
     }
 
     /// Records what a decision on `key` asked for, for the finish list.
-    pub(super) fn focus_intend(&mut self, key: &RowKey, outcome: Outcome) {
-        if let Some(focus) = self.focus.as_mut() {
+    pub(super) fn focus_intend(&mut self, session: u64, key: &RowKey, outcome: Outcome) {
+        if self.focus_generation == session
+            && let Some(focus) = &mut self.focus
+        {
             focus.intend(key, outcome);
         }
     }
@@ -820,13 +821,13 @@ impl ReviewView {
 
     pub(super) fn focus_named(
         &mut self,
-        route_generation: u64,
+        session: u64,
         generation: u64,
         key: &RowKey,
         outcome: Outcome,
         meetings: Vec<MeetingId>,
     ) {
-        if self.route_generation == route_generation
+        if self.focus_generation == session
             && let Some(focus) = &mut self.focus
         {
             focus.intend(key, outcome.clone());
@@ -2122,7 +2123,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn a_late_name_is_undoable_but_belongs_to_the_previous_session(cx: &mut TestAppContext) {
+        fn late_decisions_keep_undo_across_identify_sessions(cx: &mut TestAppContext) {
             use super::super::super::tests::open_review_with;
 
             for batch in [false, true] {
@@ -2132,6 +2133,28 @@ mod tests {
                         suggested_in_two_meetings(lib, &fixture.meeting, &other);
                     }
                 });
+                app.update(cx, |state, cx| state.open_identify(None, cx));
+                cx.run_until_parked();
+                window
+                    .update(cx, |view, window, cx| {
+                        view.focus_group_decision(false, cx);
+                        view.leave_focus(window, cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert!(dismissed_at(&lib, &fixture, 1));
+                window
+                    .update(cx, |view, _, cx| {
+                        assert_eq!(
+                            view.undo.as_ref().expect("dismissal Undo").group.is_some(),
+                            batch
+                        );
+                        view.undo_dismiss(cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                assert!(!dismissed_at(&lib, &fixture, 1));
+
                 app.update(cx, |state, cx| state.open_identify(None, cx));
                 cx.run_until_parked();
                 press(&window, cx, if batch { "1" } else { "s" });

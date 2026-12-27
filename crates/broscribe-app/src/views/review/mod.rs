@@ -1086,6 +1086,8 @@ pub struct ReviewView {
     stale_naming_popover: Option<(FocusHandle, crate::ui::naming_popover::NamingPopover)>,
     /// The focused "Identify voices" mode, while it is open.
     focus: Option<focus::FocusMode>,
+    /// Identify sessions can change while the Review dismissal offer stays valid.
+    focus_generation: u64,
     waveform: focus::Waveform,
     staged_name: Option<focus::StagedName>,
     /// Meetings whose live naming decisions wait for a review.
@@ -1255,6 +1257,7 @@ impl ReviewView {
             check_naming: None,
             stale_naming_popover: None,
             focus: None,
+            focus_generation: 0,
             waveform: focus::Waveform::default(),
             staged_name: None,
             live: Vec::new(),
@@ -2396,6 +2399,7 @@ impl ReviewView {
         };
         self.saving = Some((key.clone(), action_decision));
         let route_generation = self.route_generation;
+        let focus_generation = self.focus_generation;
         self.message = None;
         self.undo = None;
         cx.notify();
@@ -2546,6 +2550,7 @@ impl ReviewView {
                         if view.shown && view.route_generation == route_generation =>
                     {
                         view.focus_intend(
+                            focus_generation,
                             &(outcome.meeting_id.clone(), outcome.speaker_id),
                             focus::Outcome::CantTell,
                         );
@@ -2601,7 +2606,7 @@ impl ReviewView {
                             edit.map(|edit| *edit),
                         );
                         view.focus_named(
-                            route_generation,
+                            focus_generation,
                             generation,
                             &key,
                             focus::Outcome::Named(naming.person_name.clone()),
