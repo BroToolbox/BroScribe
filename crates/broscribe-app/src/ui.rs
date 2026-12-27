@@ -6230,6 +6230,38 @@ pub(crate) mod spoken_log {
 #[cfg(test)]
 mod tests {
     mod copy_gates;
+
+    // Parse once for all four visitors. Only the findings are shared across
+    // test threads. The copy check needs signatures from every file first.
+    #[derive(Default)]
+    pub(super) struct SourceChecks {
+        pub(super) regions: Vec<(String, scroll_regions::Scan)>,
+        pub(super) tabs: Vec<String>,
+        pub(super) openers: Vec<transient_editors::Found>,
+        copy: Vec<copy_gates::FileCopy>,
+    }
+
+    pub(super) static SOURCE_CHECKS: std::sync::LazyLock<SourceChecks> =
+        std::sync::LazyLock::new(|| {
+            use syn::visit::Visit;
+            let mut checks = SourceChecks::default();
+            let mut tabs = Vec::new();
+            let files = scroll_regions::shipping().map(|(name, source)| {
+                let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut regions = scroll_regions::Scan::default();
+                regions.visit_file(&file);
+                checks.regions.push((name.clone(), regions));
+                tabs.push(tab_stop_rules::scan(name, &file));
+                checks
+                    .openers
+                    .extend(transient_editors::found_openers(name, &file));
+                (name.as_str(), file)
+            });
+            checks.copy = copy_gates::app_copy(files);
+            checks.tabs = tab_stop_rules::ignored_tab_calls(tabs);
+            checks
+        });
+
     #[path = "../../views/search/shell_tests.rs"]
     mod search_tests;
 
