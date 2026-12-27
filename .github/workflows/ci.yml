@@ -92,7 +92,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          git checkout --quiet --detach FETCH_HEAD
+          git -c checkout.workers=0 checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
           # Compare against the actual first parent even if main moved since
           # the event. Never classify only the last commit of a multi-commit PR.
@@ -149,7 +149,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          git checkout --quiet --detach FETCH_HEAD
+          git -c checkout.workers=0 checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
           # The release notes check compares versions with the actual first parent.
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -262,7 +262,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          git checkout --quiet --detach FETCH_HEAD
+          git -c checkout.workers=0 checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
       - name: Native prerequisites (Apple silicon, Xcode, CMake)
@@ -278,17 +278,9 @@ jobs:
           cmake --version | head -n 1
           command -v bzip2 >/dev/null
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          scripts/install-rust.sh rustfmt clippy
-          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
-
-      - name: Fetch and verify sherpa-onnx (osx-arm64)
-        run: third_party/sherpa-onnx/fetch.sh --target osx-arm64
-
       - name: Restore shared Cargo registry cache
         id: registry-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &registry_cache
           path: .ci-cargo-registry
@@ -297,17 +289,34 @@ jobs:
             cargo-registry-v2-
           enableCrossOsArchive: true
 
-      - name: Unpack shared Cargo registry cache
-        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry
-
       - name: Restore Cargo cache
         id: cargo-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
             cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
+
+      - name: Install the pinned Rust toolchain
+        id: rust-toolchain
+        background: true
+        run: |
+          set -euo pipefail
+          scripts/install-rust.sh rustfmt clippy
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+
+      - name: Fetch and verify sherpa-onnx (osx-arm64)
+        id: sherpa
+        background: true
+        run: third_party/sherpa-onnx/fetch.sh --target osx-arm64
+
+      - name: Wait for background setup
+        wait: [registry-cache, cargo-cache, rust-toolchain, sherpa]
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry
 
       - name: Normalize vendored GPUI mtimes for cache hits
         env:
@@ -366,10 +375,12 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             machine: aarch64
+            docker_arch: arm64
             args: ""
           - arch: x64
             runner: ubuntu-24.04
             machine: x86_64
+            docker_arch: amd64
             args: --amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
@@ -389,16 +400,41 @@ jobs:
           [[ "$(uname -m)" == "$EXPECTED_MACHINE" ]] || { echo "expected $EXPECTED_MACHINE, got $(uname -m)" >&2; exit 1; }
           docker version --format '{{.Server.Version}}'
 
+      - name: Pre-pull pinned Linux container base images
+        id: docker-base
+        background: true
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
+          DOCKER_ARCH: ${{ matrix.docker_arch }}
+        run: |
+          set -euo pipefail
+          image="$(sed -n 's/^IMAGE="\(.*\)"$/\1/p' scripts/docker-linux-test.sh)"
+          [[ -n "$image" ]] || { echo "failed to extract IMAGE from scripts/docker-linux-test.sh" >&2; exit 1; }
+          images=("$image")
+          if [[ "$DOCKER_ARCH" == amd64 ]]; then
+            ubuntu="$(sed -n 's/^FROM \(docker\.io\/library\/ubuntu:[^ ]*\)$/\1/p' scripts/docker-linux-test.sh)"
+            [[ -n "$ubuntu" ]] || { echo "failed to extract Ubuntu base image from scripts/docker-linux-test.sh" >&2; exit 1; }
+            images+=("$ubuntu")
+          fi
+          for ref in "${images[@]}"; do
+            for attempt in 1 2 3; do
+              if docker pull --quiet --platform "linux/${DOCKER_ARCH}" "$ref"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+          done
+
       - name: Restore shared Cargo registry cache
         id: registry-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *registry_cache
 
-      - name: Unpack shared Cargo registry cache
-        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
-
       - name: Restore Cargo cache
         id: cargo-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/linux-cargo-cache/target
@@ -406,11 +442,32 @@ jobs:
           restore-keys: |
             cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-
 
+      - name: Fetch and verify sherpa-onnx
+        id: sherpa
+        background: true
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64) target=linux-aarch64 ;;
+            x86_64) target=linux-x64 ;;
+            *) echo "unexpected machine $(uname -m)" >&2; exit 1 ;;
+          esac
+          third_party/sherpa-onnx/fetch.sh --target "$target"
+
+      - name: Wait for Cargo caches
+        wait: [registry-cache, cargo-cache]
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
+
       - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
         run: python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$RUNNER_TEMP/linux-cargo-cache/target"
+
+      - name: Wait for background image pull and sherpa-onnx fetch
+        wait: [sherpa, docker-base]
 
       - name: Workspace build and tests in the pinned image
         env:
@@ -473,19 +530,39 @@ jobs:
           command -v bzip2 >/dev/null
           command -v powershell.exe >/dev/null
 
-      - name: Cleanup matcher (Windows PowerShell 5.1)
-        shell: powershell
-        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
-      - name: Cleanup matcher (PowerShell 7)
-        shell: pwsh
-        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
       - name: Native Windows prerequisites
         shell: pwsh
         run: ./scripts/windows-msvc-env.ps1
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *registry_cache
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bs
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
+
+      - name: Cleanup matcher (Windows PowerShell 5.1)
+        id: ps5-cleanup
+        background: true
+        run: powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; $env:PSModulePath = Join-Path $PSHOME Modules; & crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1'
+
+      - name: Cleanup matcher (PowerShell 7)
+        id: ps7-cleanup
+        background: true
+        run: pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; $env:PSModulePath = Join-Path $PSHOME Modules; & crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1'
+
       - name: Install the pinned Rust toolchain (MSVC host)
+        id: rust-toolchain
+        background: true
         run: |
           set -euo pipefail
           # rust-toolchain.toml lists both components; install them so no implicit install runs.
@@ -495,24 +572,15 @@ jobs:
       # The prebuilt Windows libraries are MSVC /MT objects; they do not link with
       # the GNU target (docs/design.md §13).
       - name: Fetch and verify sherpa-onnx (win-x64)
+        id: sherpa
+        background: true
         run: third_party/sherpa-onnx/fetch.sh --target win-x64
 
-      - name: Restore shared Cargo registry cache
-        id: registry-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *registry_cache
+      - name: Wait for background setup
+        wait: [registry-cache, cargo-cache, ps5-cleanup, ps7-cleanup, rust-toolchain, sherpa]
 
       - name: Unpack shared Cargo registry cache
         run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry
-
-      - name: Restore Cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/bs
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
-          restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
 
       - name: Normalize vendored GPUI mtimes for cache hits
         env:
@@ -590,7 +658,25 @@ jobs:
         shell: pwsh
         run: ./scripts/windows-msvc-env.ps1
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *registry_cache
+
+      - name: Restore Cargo cache
+        id: cargo-cache
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bs
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
+
       - name: Install the pinned Rust toolchain (MSVC host)
+        id: rust-toolchain
+        background: true
         run: |
           set -euo pipefail
           # rust-toolchain.toml lists both components; install them so no implicit install runs.
@@ -600,24 +686,15 @@ jobs:
       # The prebuilt Windows libraries are MSVC /MT objects; they do not link with
       # the GNU target (docs/design.md §13).
       - name: Fetch and verify sherpa-onnx (win-x64)
+        id: sherpa
+        background: true
         run: third_party/sherpa-onnx/fetch.sh --target win-x64
 
-      - name: Restore shared Cargo registry cache
-        id: registry-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *registry_cache
+      - name: Wait for background setup
+        wait: [registry-cache, cargo-cache, rust-toolchain, sherpa]
 
       - name: Unpack shared Cargo registry cache
         run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry
-
-      - name: Restore Cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/bs
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
-          restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
 
       - name: Normalize vendored GPUI mtimes for cache hits
         env:

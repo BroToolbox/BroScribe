@@ -104,7 +104,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          git checkout --quiet --detach FETCH_HEAD
+          git -c checkout.workers=0 checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
       - name: Verify the native arm64 container host
@@ -113,9 +113,27 @@ jobs:
           [[ "$(uname -m)" == aarch64 ]] || { echo "expected aarch64, got $(uname -m)" >&2; exit 1; }
           docker version --format '{{.Server.Version}}'
 
+      - name: Pre-pull pinned Linux container base image
+        id: docker-base
+        background: true
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-public
+        run: |
+          set -euo pipefail
+          image="$(sed -n 's/^IMAGE="\(.*\)"$/\1/p' scripts/docker-linux-test.sh)"
+          [[ -n "$image" ]] || { echo "failed to extract IMAGE from scripts/docker-linux-test.sh" >&2; exit 1; }
+          for attempt in 1 2 3; do
+            if docker pull --quiet --platform linux/arm64 "$image"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
       # The same steps and keys as the arm64 `linux` job in ci.yml (scripts/tests).
       - name: Restore shared Cargo registry cache
         id: registry-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cargo-registry
@@ -124,11 +142,9 @@ jobs:
             cargo-registry-v2-
           enableCrossOsArchive: true
 
-      - name: Unpack shared Cargo registry cache
-        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
-
       - name: Restore Cargo cache
         id: cargo-cache
+        background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/linux-cargo-cache/target
@@ -136,11 +152,32 @@ jobs:
           restore-keys: |
             cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-arm64-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**', 'scripts/docker-linux-test.sh') }}-
 
+      - name: Fetch and verify sherpa-onnx
+        id: sherpa
+        background: true
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64) target=linux-aarch64 ;;
+            x86_64) target=linux-x64 ;;
+            *) echo "unexpected machine $(uname -m)" >&2; exit 1 ;;
+          esac
+          third_party/sherpa-onnx/fetch.sh --target "$target"
+
+      - name: Wait for Cargo caches
+        wait: [registry-cache, cargo-cache]
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
+
       - name: Normalize vendored GPUI mtimes for cache hits
         env:
           CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
           CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
         run: python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$RUNNER_TEMP/linux-cargo-cache/target"
+
+      - name: Wait for background image pull and sherpa-onnx fetch
+        wait: [sherpa, docker-base]
 
       - name: Capture the screenshots from invented data
         env:
