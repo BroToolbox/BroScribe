@@ -1071,12 +1071,6 @@ fn same_login_profile(registered: &Path, requested: &Path) -> bool {
     crate::profile_identity(registered) == crate::profile_identity(requested)
 }
 
-fn load_login_unit<T>(call: impl FnOnce(&'static str, &'static str) -> T) -> T {
-    // LoadUnit reads the definition without starting it, even if an idle
-    // unit was collected after systemctl show.
-    call("LoadUnit", "broscribed.service")
-}
-
 /// Inspect the service as the user manager sees it, including the manager
 /// environment inherited by user services.
 async fn systemd_login_data_dir() -> Option<PathBuf> {
@@ -1127,11 +1121,12 @@ async fn systemd_service_environment(installed: bool) -> Option<ServiceEnvironme
             working_dir: Some(String::new()),
         });
     }
-    let unit: zbus::zvariant::OwnedObjectPath = load_login_unit(|method, name| {
-        let manager = &manager;
-        async move { manager.call(method, &(name,)).await.ok() }
-    })
-    .await?;
+    // LoadUnit reads the definition without starting it, even if an idle
+    // unit was collected after systemctl show.
+    let unit: zbus::zvariant::OwnedObjectPath = manager
+        .call("LoadUnit", &("broscribed.service",))
+        .await
+        .ok()?;
     let service = Proxy::new(&connection, BUS, unit, "org.freedesktop.systemd1.Service")
         .await
         .ok()?;
@@ -2352,14 +2347,6 @@ mod tests {
         assert_eq!(
             login_data_dir(&[], &manager[..1]),
             Some("/synthetic/home/.local/share/broscribe".into())
-        );
-    }
-
-    #[test]
-    fn login_unit_lookup_selects_load_unit_for_the_agent() {
-        assert_eq!(
-            load_login_unit(|method, name| (method, name)),
-            ("LoadUnit", "broscribed.service")
         );
     }
 
