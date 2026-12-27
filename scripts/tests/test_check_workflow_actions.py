@@ -1,8 +1,11 @@
 """Unit tests for scripts/check-workflow-actions.py and .github/dependabot.yml."""
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from support import REPO, load_script
 
@@ -117,13 +120,19 @@ class CheckWorkflowActionsTests(unittest.TestCase):
             self.assertEqual(0, count)
             self.assertTrue(problems)
 
+            action = root / ".github/actions/helper/action.yaml"
+            action.parent.mkdir(parents=True)
+            action.write_text("runs:\n  steps:\n    - uses: actions/cache@v6\n", encoding="utf-8")
+            count, problems = checker.check_repo(root)
+            self.assertEqual(1, count)
+            self.assertIn("no workflow YAML files found", problems[0])
+
             (root / ".github/workflows").mkdir(parents=True)
             (root / ".github/workflows/ci.yml").write_text(
                 "jobs:\n  a:\n    steps:\n      - uses: actions/cache/restore@v6\n",
                 encoding="utf-8",
             )
-            (root / ".github/actions/helper").mkdir(parents=True)
-            (root / ".github/actions/helper/action.yaml").write_text(
+            action.write_text(
                 "runs:\n  steps:\n    - uses: third-party/bad@v1\n",
                 encoding="utf-8",
             )
@@ -131,6 +140,18 @@ class CheckWorkflowActionsTests(unittest.TestCase):
             self.assertEqual(2, count)
             self.assertEqual(1, len(problems))
             self.assertIn(".github/actions/helper/action.yaml", problems[0])
+
+    def test_workflow_read_error_takes_precedence_over_policy_violations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflows = Path(tmp) / ".github/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "a.yml").touch()
+            (workflows / "b.yml").touch()
+            with (patch.object(Path, "read_text", side_effect=[PermissionError("denied"), "uses: other/bad@v1"]),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(2, checker.main([tmp]))
+            self.assertIn("a.yml: unable to read", err.getvalue())
+            self.assertIn("b.yml:1: invalid", err.getvalue())
 
     def test_dependabot_config_tracks_github_actions_with_cooldown(self):
         dependabot = (REPO / ".github/dependabot.yml").read_text(encoding="utf-8")

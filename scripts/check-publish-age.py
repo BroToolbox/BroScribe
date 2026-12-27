@@ -15,7 +15,8 @@ For each problem it suggests a `cargo update --precise` version only when that
 version is old enough, not yanked, a release (unless the locked version is a
 prerelease itself), and satisfies every requirement the dependents in the lock
 file place on the crate: the index requirements of locked registry dependents
-and the manifests of the workspace members. Otherwise it says why none exists.
+and the manifests of workspace members and local patches. Otherwise it says
+why none exists.
 
 Usage:
   scripts/check-publish-age.py [Cargo.lock] [--min-age-days 3]
@@ -320,10 +321,9 @@ class Index:
             raise CheckError(f"index.crates.io returned HTTP {status} for {name}")
         raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
-    def versions(self, name: str) -> list[dict]:
-        local = self.directory / index_path(name) if self.directory else None
+    def _index_text(self, name: str, local: Path | None) -> str:
         if self.offline:
-            if not local.is_file():
+            if local is None or not local.is_file():
                 raise CheckError(f"offline: no index file for {name} at {local}")
             text = local.read_text(encoding="utf-8")
         else:
@@ -341,6 +341,14 @@ class Index:
                     except OSError:
                         pass
                     raise
+        return text
+
+    def versions(self, name: str) -> list[dict]:
+        local = self.directory / index_path(name) if self.directory else None
+        try:
+            text = self._index_text(name, local)
+        except (OSError, UnicodeDecodeError) as error:
+            raise CheckError(f"index file {local or name}: {error}") from None
         try:
             return [json.loads(line) for line in text.splitlines() if line.strip()]
         except json.JSONDecodeError as error:
@@ -366,7 +374,8 @@ def lock_dependency_target(spec: str, versions_by_name: dict) -> tuple[str, str]
     return (name, versions[0]) if len(versions) == 1 else None
 
 
-def workspace_manifests(root: Path, workspace_toml: dict) -> list[Path]:
+def local_manifests(root: Path, workspace_toml: dict) -> list[Path]:
+    """Workspace members and reviewed local patches, including excluded crates."""
     workspace = workspace_toml.get("workspace", {})
     excluded = {
         Path(p).resolve()
@@ -379,6 +388,12 @@ def workspace_manifests(root: Path, workspace_toml: dict) -> list[Path]:
             member_dir = Path(match).resolve()
             if member_dir not in excluded:
                 manifests.append(member_dir / "Cargo.toml")
+    for spec in workspace_toml.get("patch", {}).get("crates-io", {}).values():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            patch_dir = (root / spec["path"]).resolve()
+            manifest = patch_dir / "Cargo.toml"
+            if (patch_dir / "UPSTREAM.toml").is_file() and manifest not in manifests:
+                manifests.append(manifest)
     return manifests
 
 
@@ -392,7 +407,7 @@ def allowed_local_packages(root: Path) -> set[str] | None:
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise CheckError(f"{manifest}: {error}") from None
     allowed: set[str] = set()
-    for path in workspace_manifests(root, workspace_toml):
+    for path in local_manifests(root, workspace_toml):
         if not path.is_file():
             continue
         try:
@@ -401,20 +416,11 @@ def allowed_local_packages(root: Path) -> set[str] | None:
             raise CheckError(f"{path}: {error}") from None
         if name := data.get("package", {}).get("name"):
             allowed.add(name)
-    for key, spec in workspace_toml.get("patch", {}).get("crates-io", {}).items():
-        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
-            patch_dir = (root / spec["path"]).resolve()
-            if (patch_dir / "UPSTREAM.toml").is_file() and (patch_dir / "Cargo.toml").is_file():
-                try:
-                    data = tomllib.loads((patch_dir / "Cargo.toml").read_text(encoding="utf-8"))
-                except (OSError, tomllib.TOMLDecodeError) as error:
-                    raise CheckError(f"{patch_dir / 'Cargo.toml'}: {error}") from None
-                allowed.add(data.get("package", {}).get("name", key))
     return allowed
 
 
 def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
-    """Requirements the workspace manifests place on each crate: name -> [(member, req)]."""
+    """Requirements local manifests place on each crate: name -> [(member, req)]."""
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return {}
@@ -424,7 +430,7 @@ def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
         raise CheckError(f"{manifest}: {error}") from None
     workspace = workspace_toml.get("workspace", {})
     shared = workspace.get("dependencies", {})
-    manifests = workspace_manifests(root, workspace_toml)
+    manifests = local_manifests(root, workspace_toml)
     out: dict[str, list[tuple[str, str]]] = {}
 
     def add(member: str, key: str, spec) -> None:
@@ -543,7 +549,10 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise CheckError(f"cannot read {lockfile}: {error}") from None
     packages = lock.get("package", [])
-    cutoff = now - timedelta(days=min_age_days)
+    try:
+        cutoff = now - timedelta(days=min_age_days)
+    except (ValueError, OverflowError):
+        raise CheckError("--min-age-days must be finite and yield a valid cutoff date") from None
     root = lockfile.resolve().parent
     local_allowed = allowed_local_packages(root)
 

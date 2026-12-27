@@ -108,17 +108,22 @@ def workflow_files(root: Path) -> list[Path]:
     return files
 
 
-def check_repo(root: Path) -> tuple[int, list[str]]:
+def check_repo(root: Path, *, io_errors: list[str] | None = None) -> tuple[int, list[str]]:
     files = workflow_files(root)
-    if not files:
-        return 0, [f"{root / '.github' / 'workflows'}: no workflow YAML files found"]
-
     problems: list[str] = []
+    if io_errors is None:
+        io_errors = problems
+    workflows_dir = root / ".github" / "workflows"
+    if not any(path.parent == workflows_dir for path in files):
+        problems.append(f"{workflows_dir}: no workflow YAML files found")
     for path in files:
         rel = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as error:
+        except OSError as error:
+            io_errors.append(f"{rel}: unable to read workflow file ({error})")
+            continue
+        except UnicodeDecodeError as error:
             problems.append(f"{rel}: unable to read UTF-8 workflow file ({error})")
             continue
         problems.extend(check_workflow_text(rel, text))
@@ -130,12 +135,17 @@ def main(argv: list[str] | None = None) -> int:
     if len(args) > 1:
         print("usage: check-workflow-actions.py [repo-root]", file=sys.stderr)
         return 2
-    root = Path(args[0]).resolve() if args else REPO
-    count, problems = check_repo(root)
-    if problems:
-        for problem in problems:
+    io_errors: list[str] = []
+    try:
+        root = Path(args[0]).resolve() if args else REPO
+        count, problems = check_repo(root, io_errors=io_errors)
+    except OSError as error:
+        print(f"check-workflow-actions: {error}", file=sys.stderr)
+        return 2
+    if problems or io_errors:
+        for problem in problems + io_errors:
             print(f"check-workflow-actions: {problem}", file=sys.stderr)
-        return 1
+        return 2 if io_errors else 1
     print(f"ok: {count} workflow files checked")
     return 0
 

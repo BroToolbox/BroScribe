@@ -206,7 +206,8 @@ PY
     }
     _print_redacted_stderr_tail "$work/submit.stderr" "sanitized notarytool submit diagnostics"
     if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
-      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null 2>"$work/log.stderr"; then
+      if BROSCRIBE_BOUNDED_STDERR="$work/log.stderr" bounded "$wall" \
+        xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
         mkdir -p "$dist"
         chmod 700 "$dist"
         local log="$dist/${log_prefix}-${submission}.log"
