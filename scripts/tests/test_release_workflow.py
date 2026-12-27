@@ -181,7 +181,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('envelope=(--envelope)', publication)
         self.assertIn("gh release delete-asset", publication)
         self.assertIn("require_draft_state", publication)
-        self.assertIn("Downloaded staged digest mismatch", publication)
+        self.assertIn('scripts/release-assets.py verify "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME"', publication)
+        self.assertIn('scripts/release-assets.py verify "$RUNNER_TEMP/published-nightly-assets.json" nightly',
+                      self.jobs["publish_nightly"])
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
         self.assertLess(publication.index("release-metadata.py assets"), publication.index("gh release create"))
