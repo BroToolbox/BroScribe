@@ -66,15 +66,12 @@ impl RecordingPanel {
         self.dock_known_revision = Some(revision);
         let library = self.state.read(cx).library().clone();
         let samples = self.state.update(cx, |state, cx| state.people_samples(cx));
-        let people = cx.background_executor().spawn(async move {
+        let known = cx.background_executor().spawn(async move {
             let root = library.root();
-            match broscribe_core::index::Index::open_readonly(root) {
+            let people = match broscribe_core::index::Index::open_readonly(root) {
                 Ok(index) => index.list_person_profiles().unwrap_or_default(),
                 Err(_) => Vec::new(),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let people = people.await;
+            };
             // Without samples nobody shows "known voice"; naming still works.
             let voices: BTreeSet<String> = samples
                 .await
@@ -99,10 +96,14 @@ impl RecordingPanel {
                     hue: p.hue,
                 })
                 .collect();
+            dock::KnownPeople::new(known)
+        });
+        cx.spawn(async move |this, cx| {
+            let known = known.await;
             this.update(cx, |this, cx| {
                 if this.library_link_is_current(Some(library_revision), cx)
                     && this.dock_known_revision == Some(revision)
-                    && *this.dock_known != known
+                    && this.dock_known.all() != known.all()
                 {
                     this.dock_known = Rc::new(known);
                     this.dock_known_generation = this.dock_known_generation.wrapping_add(1);
@@ -149,7 +150,7 @@ impl RecordingPanel {
             expected: &recording.expected_roster,
             confirmed: &key.confirmed,
             turns: &model.turns,
-            known: if matched { &self.dock_known } else { &[] },
+            known: matched.then_some(&self.dock_known),
         });
         let people = dock::stable_order(&mut self.dock_order.1, people);
         let (mut target, retargeted) = dock::target_turn(&self.dock_target, &model.turns);
