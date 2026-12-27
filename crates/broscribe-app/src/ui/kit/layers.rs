@@ -159,7 +159,7 @@ pub(super) fn popover_style<S: Styled>(surface: S, cx: &App) -> S {
 
 pub(super) fn defer_layer(position: Positioner, content: impl IntoElement) -> impl IntoElement {
     deferred(position.margin(WINDOW_MARGIN).occlude().child(content))
-        .with_priority(gpui::base::POPUP_PRIORITY)
+        .with_priority(gpui::base::layer_priority(gpui::base::POPUP_PRIORITY))
 }
 
 pub(super) fn row_layer(
@@ -435,7 +435,11 @@ impl KitPopover {
                 cx.stop_propagation();
             })
             .on_key_down(move |event, window, cx| {
-                if event.keystroke.key == "escape" {
+                // Keep Enter inside the popover. A surrounding dialog otherwise
+                // treats an unclaimed key-down as a request to confirm.
+                if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
+                    window.prevent_default();
+                } else if event.keystroke.key == "escape" {
                     let _ = keyboard.update(cx, |state, cx| state.dismiss(window, cx));
                     window.refresh();
                     cx.stop_propagation();

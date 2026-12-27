@@ -14,15 +14,6 @@ fn widget_label(key: &str) -> String {
 fn check_widget_catalog(locale: &str) {
     let backend = component::_rust_i18n_backend();
     let english = backend.messages_for_locale("en").unwrap();
-    let supplement = broscribe_app::_rust_i18n_backend();
-    for (key, _) in supplement.messages_for_locale(locale).unwrap_or_default() {
-        let key = key.strip_prefix("component.").unwrap();
-        assert!(backend.translate("en", key).is_some(), "unknown key {key}");
-        assert!(
-            backend.translate(locale, key).is_none(),
-            "remove local {locale} translation for {key}, now provided by GPUI Kit"
-        );
-    }
     let placeholders = |text: &str| {
         let mut names = text
             .split("%{")
@@ -33,9 +24,14 @@ fn check_widget_catalog(locale: &str) {
         names
     };
     for (key, source) in english {
+        // This is a layout flag, not display text. Both locales use the
+        // default month-before-year heading.
+        if key == "Calendar.year_first" {
+            assert_eq!(widget_label(&key), "false", "{locale} {key}");
+            continue;
+        }
         let translated = backend
             .translate(locale, &key)
-            .or_else(|| supplement.translate(locale, &format!("component.{key}")))
             .unwrap_or_else(|| panic!("missing {locale} widget translation for {key}"));
         assert!(!translated.trim().is_empty(), "{locale} {key}");
         assert_eq!(

@@ -2547,6 +2547,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn import_dialog_enter_respects_the_focused_field(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (main, visual) = ui::u56_tests::root_shell(&state, cx);
+        kit::resize(visual, 1200., 900.);
+        visual.update(|_, cx| ImportRuns::request_dialog(vec![file], cx));
+        visual.run_until_parked();
+        let sheet = main.read_with(visual, |main, _| main.open_import_for_test().unwrap());
+        sheet.update_in(visual, |s, w, cx| s.date.update(cx, |d, cx| d.open(w, cx)));
+        visual.run_until_parked();
+        assert!(kit::tab_to(visual, "Time"));
+        ui::transient_editors::check::press(visual, "enter");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(sheet.read(cx).date.read(cx).is_open(cx));
+        });
+        visual.simulate_keystrokes("escape");
+        sheet.update_in(visual, |s, w, cx| {
+            s.language.update(cx, |i, cx| i.set_value("invalid", w, cx));
+            s.title.focus_handle(cx).focus(w, cx);
+        });
+        kit::dialog_gate::draw(visual);
+        ui::transient_editors::check::press(visual, "enter");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(sheet.read(cx).errors[0].field, Field::Language);
+        });
+    }
+
+    #[gpui::test]
     fn modal_drop_keeps_the_meeting_and_drafts_and_restores_the_opener(
         cx: &mut gpui::TestAppContext,
     ) {

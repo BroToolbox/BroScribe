@@ -2291,12 +2291,8 @@ impl ConfirmSpec {
     }
 }
 
-/// The heading of a dialog the toolkit draws (`open_dialog`,
-/// `open_alert_dialog`), which also names that dialog. The toolkit's Dialog
-/// and AlertDialog take no accessible name, so a screen reader announced
-/// the run options, the import and the shortcuts as "dialog" and nothing
-/// more (round 15, K6). A dialog something else already named keeps its
-/// name.
+/// Names a Dialog or AlertDialog from its structured heading. GPUI Kit
+/// infers a name from plain-text titles only. An existing name is preserved.
 pub(crate) fn dialog_heading(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,

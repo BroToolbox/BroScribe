@@ -20,9 +20,9 @@
 //!   minimized (design §4): the same row with the title and Close only.
 //!   Closing never stops capture.
 //!
-//! The row is BroScribe's, not gpui-component's `TitleBar`: that bar draws
-//! its window controls as plain elements with no role or name, so
-//! assistive technology could not reach them.
+//! GPUI Kit 1.1's `TitleBar` names its window controls. BroScribe also
+//! checks each window's minimize and resize permissions, routes Close
+//! through the app's close guard and gives the panel a Close-only bar.
 //!
 //! Which decorations a window has is asked of the window each time it
 //! renders ([`Window::window_decorations`]), so nothing here depends on the

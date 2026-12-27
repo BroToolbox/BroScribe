@@ -2691,11 +2691,22 @@ impl GeneratePanel {
                     return dialog;
                 };
                 let close = close.clone();
+                let submit = panel.clone();
                 dialog
                     .width(width)
                     .close_button(false)
                     .scroll_body("generate-options-dialog-body", body)
                     .footer(actions)
+                    // Kit turns a single-line input's Enter into dialog confirmation.
+                    // Submit only from Model name and keep invalid options open.
+                    .on_ok(move |_, window, cx| {
+                        let _ = submit.update(cx, |panel, cx| {
+                            if panel.other.focus_handle(cx).is_focused(window) {
+                                panel.submit_options(window, cx);
+                            }
+                        });
+                        false
+                    })
                     .on_close(move |_, _, cx| {
                         close
                             .update(cx, |panel, cx| {
@@ -5226,6 +5237,7 @@ mod tests {
     #[gpui::test]
     fn r13_run_options_dialog_tab_reveals_every_option(cx: &mut TestAppContext) {
         let f = open(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
         // The main window's smallest size.
         let (panel, visual) = crate::ui::kit::root_window(cx, 600., 420., |window, cx| {
             cx.new(|cx| summary_panel(&f, Some(gpui::px(420.)), window, cx))
@@ -5260,6 +5272,15 @@ mod tests {
             "generate-options-dialog-body",
             &["Provider"],
         );
+        panel.update(visual, |p, cx| p.choose_model(ModelChoice::Other, cx));
+        assert!(kit::tab_to(visual, "Model name"));
+        visual.simulate_input("synthetic-model");
+        crate::ui::transient_editors::check::press(visual, "enter");
+        visual.run_until_parked();
+        let calls = enrich_calls(f.dir.path());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("--model synthetic-model "));
+        assert!(!panel.read_with(visual, |p, _| p.options_dialog));
     }
 
     /// Round 14, part 4 (K4): in a wide window the run options open as a

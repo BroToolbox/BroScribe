@@ -306,7 +306,18 @@ impl ImportSheet {
             None,
             |label| Input::new(&self.title).aria_label(label),
             cx,
-        );
+        )
+        // A single-line input propagates this action before raw key-down.
+        // Handle it here before the surrounding dialog converts it to Confirm.
+        .on_action(cx.listener(
+            |this, action: &gpui::component::input::Enter, window, cx| {
+                if action.secondary || action.shift {
+                    cx.propagate();
+                } else {
+                    this.submit_and_focus_problem(window, cx);
+                }
+            },
+        ));
         let date_hint = modified.map_or_else(
             || t(Key::ImportDateHint, cx).to_owned(),
             |time| {
@@ -321,8 +332,6 @@ impl ImportSheet {
             "import-date-label",
             t(Key::ImportDate, cx),
             Some(("import-hint-date".into(), date_hint.into())),
-            // A named button that opens the calendar and time (the
-            // toolkit's picker could not be named).
             |_| self.date.clone(),
             cx,
         )

@@ -2,12 +2,9 @@
 //! opens a kit popover with a calendar (and, for a date and time, a time
 //! field), with presets for common ranges.
 //!
-//! The toolkit's own date picker is a combo box with no accessible name
-//! and no way to give it one: a screen reader met an unnamed Tab stop
-//! (Actions' When filter, the import's Date, the Meetings custom range).
-//! This field's button carries the name and the value ("Meeting date range,
-//! any date"); its popover is a named dialog. The value and its events stay
-//! close to the toolkit's picker, so a view swaps one for the other.
+//! GPUI Kit 1.1 can name its date picker. The calendar still needs the
+//! layout and accessible controls below. This field's button carries the
+//! name and value ("Meeting date range, any date") and opens a named dialog.
 //!
 //! The calendar is the kit's, drawn from the toolkit's calendar state (its
 //! value, month and views). The toolkit's calendar sat in a bordered box

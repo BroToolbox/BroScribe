@@ -14072,15 +14072,19 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "Cancel must be focused when the dialog opens"
         );
 
-        // Pressing Enter does NOT confirm deletion (no Return default).
-        vcx.simulate_keystrokes("enter");
+        // A complete Enter press activates Cancel, never the delete action.
+        crate::ui::transient_editors::check::press(vcx, "enter");
         vcx.run_until_parked();
-        assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
-
-        // Pressing Escape cancels without saving and returns focus to the
-        // clicked radio; the dialog is still open until then.
         draw_twice(vcx);
-        assert!(has_dialog(vcx), "Enter must leave the dialog open");
+        assert!(!has_dialog(vcx));
+        assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
+        assert!(vcx.update(|window, _| trigger_immediate.is_focused(window)));
+
+        // Re-open to check Escape independently.
+        choose(vcx, &view, PROCESSED, RetentionTrigger::Immediate);
+        vcx.run_until_parked();
+        draw_twice(vcx);
+        assert!(has_dialog(vcx));
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         draw_twice(vcx);
