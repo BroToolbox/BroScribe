@@ -56,10 +56,13 @@ defaults:
     shell: bash
 
 jobs:
-  supply-chain:
-    name: Lock age, script tests and formatting
+  # Platform builds wait only for this job: the plan, the action allowlist and the
+  # dependency age check, which must pass before any locked crate compiles. The
+  # other checks run beside them, and the merge gate still requires every one.
+  plan:
+    name: Plan and lock age
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -107,11 +110,56 @@ jobs:
           GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: python3 scripts/ci_plan.py
 
-      - name: Repository privacy and secret hygiene
-        run: python3 scripts/check-repo-hygiene.py
-
       - name: Workflow action allowlist
         run: python3 scripts/check-workflow-actions.py
+
+      - name: Lock-file publish age, yanked versions, checksums and sources
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 scripts/check-publish-age.py Cargo.lock
+
+  supply-chain:
+    name: Script tests and formatting
+    # The shared registry cache below is saved only for a lock file that passed.
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact commit
+        id: checkout
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=2 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+          # The release notes check compares versions with the actual first parent.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git rev-parse --verify HEAD^2 >/dev/null
+            base="$(git rev-parse --verify HEAD^1)"
+            echo "pr_base=$base" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Repository privacy and secret hygiene
+        run: python3 scripts/check-repo-hygiene.py
 
       - name: ShellCheck on shipping and CI scripts
         run: |
@@ -136,7 +184,7 @@ jobs:
           fi
           python3 scripts/release-metadata.py "${args[@]}"
 
-      - name: Shipping-script tests, lock-file checks and formatting
+      - name: Shipping-script tests and formatting
         run: scripts/ci-preflight.sh
 
       - name: Check shared Cargo registry cache (main push only)
@@ -182,9 +230,9 @@ jobs:
           enableCrossOsArchive: true
 
   macos:
-    name: macOS arm64 (clippy, tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
-    needs: supply-chain
-    if: needs.supply-chain.outputs.plan == 'full'
+    name: macOS arm64 (clippy, tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.plan.outputs.tree) || '' }}
+    needs: plan
+    if: needs.plan.outputs.plan == 'full'
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
@@ -309,8 +357,8 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }} container (no Metal, build, tests)
-    needs: supply-chain
-    if: needs.supply-chain.outputs.plan != 'docs'
+    needs: plan
+    if: needs.plan.outputs.plan != 'docs'
     strategy:
       fail-fast: false
       matrix:
@@ -402,9 +450,9 @@ jobs:
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
   # shipping package check, and third-party licence inventory.
   windows:
-    name: Windows x86-64 MSVC (clippy and tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.supply-chain.outputs.tree) || '' }}
-    needs: supply-chain
-    if: needs.supply-chain.outputs.plan == 'full'
+    name: Windows x86-64 MSVC (clippy and tests)${{ github.event_name == 'pull_request' && format(' [PR {0} tree {1}]', github.event.number, needs.plan.outputs.tree) || '' }}
+    needs: plan
+    if: needs.plan.outputs.plan == 'full'
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
@@ -521,8 +569,8 @@ jobs:
   # Release links run on full pushes and manual dispatches, never on PRs.
   windows-release:
     name: Windows x86-64 MSVC (release build)
-    needs: supply-chain
-    if: github.event_name != 'pull_request' && needs.supply-chain.outputs.plan == 'full'
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.plan == 'full'
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
@@ -609,7 +657,7 @@ jobs:
   merge-gate:
     name: BroScribe CI
     if: ${{ always() }}
-    needs: [supply-chain, macos, linux, windows, windows-release]
+    needs: [plan, supply-chain, macos, linux, windows, windows-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -623,10 +671,11 @@ jobs:
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
           event = os.environ["EVENT_NAME"]
-          plan = needs["supply-chain"]["outputs"]["plan"]
+          plan = needs["plan"]["outputs"]["plan"]
           allowed = {"pull_request": {"docs", "linux", "full"},
                      "push": {"docs", "linux", "reuse", "full"}, "workflow_dispatch": {"full"}}
           expected = {
+              "plan": "success",
               "supply-chain": "success",
               "linux": "skipped" if plan == "docs" else "success",
               "macos": "success" if plan == "full" else "skipped",

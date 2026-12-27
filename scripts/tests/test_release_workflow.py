@@ -307,11 +307,11 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("python3 scripts/check-workflow-actions.py", ci)
         self.assertIn("shellcheck -x -P SCRIPTDIR", ci)
         self.assertIn("name: BroScribe CI", ci)
-        self.assertIn("needs: [supply-chain, macos, linux, windows, windows-release]", ci)
-        self.assertEqual(4, ci.count("    needs: supply-chain\n"))
-        self.assertIn("if: github.event_name != 'pull_request' && needs.supply-chain.outputs.plan == 'full'", ci)
-        self.assertIn("if: needs.supply-chain.outputs.plan != 'docs'", ci)
-        self.assertEqual(2, ci.count("    if: needs.supply-chain.outputs.plan == 'full'\n"))
+        self.assertIn("needs: [plan, supply-chain, macos, linux, windows, windows-release]", ci)
+        self.assertEqual(5, ci.count("    needs: plan\n"))
+        self.assertIn("if: github.event_name != 'pull_request' && needs.plan.outputs.plan == 'full'", ci)
+        self.assertIn("if: needs.plan.outputs.plan != 'docs'", ci)
+        self.assertEqual(2, ci.count("    if: needs.plan.outputs.plan == 'full'\n"))
         for target, lanes in (("aarch64-apple-darwin", 1), ("x86_64-pc-windows-msvc", 2)):
             self.assertEqual(lanes, ci.count(f"run: scripts/check-shipping-features.sh {target}\n"))
         self.assertIn('scripts/check-shipping-features.sh "$RELEASE_TARGET"\n', self.jobs["verify"])
@@ -339,11 +339,11 @@ class ReleaseWorkflow(unittest.TestCase):
         # Exercise the merge-gate Python snippet directly across PR, push, and failure states.
         gate_section = ci.split("\n  merge-gate:\n", 1)[1]
         gate_py = textwrap.dedent(gate_section.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
-        def passes(event, plan, **overrides):
-            results = {"supply-chain": "success", "macos": "success", "linux": "success",
+        def passes(event, selected, **overrides):
+            results = {"plan": "success", "supply-chain": "success", "macos": "success", "linux": "success",
                        "windows": "success", "windows-release": "skipped" if event == "pull_request" else "success"}
             needs = {k: {"result": v} for k, v in (results | overrides).items()}
-            needs["supply-chain"]["outputs"] = {"plan": plan}
+            needs["plan"]["outputs"] = {"plan": selected}
             return subprocess.run(
                 [sys.executable, "-c", gate_py],
                 env={**os.environ, "EVENT_NAME": event, "NEEDS_JSON": json.dumps(needs)},
@@ -363,12 +363,19 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertFalse(passes("push", "full", **{"windows-release": "skipped"}))
         self.assertFalse(passes("push", "reuse", linux="skipped", **native_skips))
         self.assertFalse(passes("pull_request", "docs", linux="skipped", **native_skips, **{"supply-chain": "failure"}))
+        # Builds no longer wait for the script tests and formatting, so the gate must.
+        self.assertFalse(passes("pull_request", "full", **{"supply-chain": "failure"}))
+        self.assertFalse(passes("pull_request", "full", plan="failure"))
+        planner = ci.split("\n  plan:\n", 1)[1].split("\n  supply-chain:\n", 1)[0]
+        self.assertIn("\n          python3 scripts/check-publish-age.py Cargo.lock\n", planner)
+        self.assertIn("\n        run: python3 scripts/check-workflow-actions.py\n", planner)
 
     @unittest.skipUnless(os.name == "posix", "uses executable shell stubs")
     def test_preflight_runs_all_checks_and_propagates_each_failure(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         for job in (ci.split("\n  supply-chain:\n")[1].split("\n  macos:\n")[0], self.jobs["preflight"]):
             self.assertIn("run: scripts/ci-preflight.sh", job)
+        self.assertIn("\n        run: python3 scripts/check-publish-age.py Cargo.lock\n", self.jobs["preflight"])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -387,10 +394,9 @@ class ReleaseWorkflow(unittest.TestCase):
                                 'echo "$*" >> "$LOG"\n[ "$*" != "$FAIL" ]\n')
                 stub.chmod(0o755)
             log = root / "called"
-            commands = {"rustfmt", "fmt --all --check", "scripts/check-publish-age.py Cargo.lock"}
+            commands = {"rustfmt", "fmt --all --check"}
             commands.update(f"-m unittest {name}" for name in expected)
-            for fail in ("", "rustfmt", "fmt --all --check", "scripts/check-publish-age.py Cargo.lock",
-                         "-m unittest test_release_workflow.py"):
+            for fail in ("", "rustfmt", "fmt --all --check", "-m unittest test_release_workflow.py"):
                 log.write_text("")
                 env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", LOG=str(log), FAIL=fail,
                            PYTHON=sys.executable)
