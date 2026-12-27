@@ -1749,7 +1749,7 @@ impl Server {
                     .or_else(|| state.recording.map(|recording| recording.session_id))
                     .ok_or_else(|| {
                         Error::InvalidInput(
-                            "no active recording; name a stopped one with --session".into(),
+                            "no active recording. Supply session_id for a stopped recording".into(),
                         )
                     })?;
                 client
@@ -1819,10 +1819,10 @@ impl Server {
                     person_id: broscribe_core::PersonId::parse(&p.person_id)?,
                     revision: p.revision,
                 };
-                lib.write(|tx| {
-                    cancel.check()?;
-                    ops::keep_identification(tx, &decision, &config)
-                })?;
+                lib.write_checked(
+                    || cancel.check(),
+                    |tx| ops::keep_identification(tx, &decision, &config),
+                )?;
                 Ok(json!({"kept": decision}))
             })
             .await,
@@ -1837,17 +1837,19 @@ impl Server {
     ) -> CallToolResult {
         reply_value(
             self.gated_write(&ctx, move |lib, config, cancel| {
-                let decision = lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
-                    let decision = ops::SampleOutlierDecision {
-                        person_id,
-                        sample_id: p.sample_id.clone(),
-                        revision: p.revision.clone(),
-                    };
-                    ops::keep_sample_outlier(tx, &decision, &config)?;
-                    Ok(decision)
-                })?;
+                let decision = lib.write_checked(
+                    || cancel.check(),
+                    |tx| {
+                        let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
+                        let decision = ops::SampleOutlierDecision {
+                            person_id,
+                            sample_id: p.sample_id,
+                            revision: p.revision,
+                        };
+                        ops::keep_sample_outlier(tx, &decision, &config)?;
+                        Ok(decision)
+                    },
+                )?;
                 Ok(json!({"kept": decision}))
             })
             .await,
@@ -2039,7 +2041,7 @@ impl Server {
                     || cancel.check(),
                     |tx| {
                         let queue = Queue::open(tx.root())?;
-                        if queue.get(&id).is_ok_and(|job| job.kind == TRANSLATE_KIND) {
+                        if queue.get(&id)?.kind == TRANSLATE_KIND {
                             return Err(broscribe_core::Error::InvalidInput(
                                 "translation jobs cannot be cancelled through MCP".into(),
                             ));
@@ -2572,11 +2574,13 @@ impl Server {
         }
         let outcome = self
             .gated_write(ctx, move |lib, _, cancel| {
-                lib.write(|tx| {
-                    cancel.check()?;
-                    let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
-                    ops::remove_voice_sample(tx, &person_id, &p.sample_id)
-                })
+                lib.write_checked(
+                    || cancel.check(),
+                    |tx| {
+                        let person_id = crate::cmd::require_person_id(tx.library(), &p.person)?;
+                        ops::remove_voice_sample(tx, &person_id, &p.sample_id)
+                    },
+                )
             })
             .await?;
         self.kick_agent().await;
@@ -2767,10 +2771,9 @@ impl Server {
                         ops::name_and_queue(tx, index, &meeting, speaker, &p.person, model)
                     },
                 )?;
-                let person_name = lib.load_person(&outcome.person_id)?.name;
                 let mut v = crate::to_value(&outcome)?;
                 v["meeting_id"] = meeting.as_str().into();
-                v["person_name"] = person_name.into();
+                v["person_name"] = outcome.person_name.into();
                 Ok((v, outcome.retention))
             })
             .await?;
@@ -4702,15 +4705,9 @@ mod tests {
         });
     }
 
-    /// A write cancelled after it passed its first cancellation check, while
-    /// another writer holds the library, changes nothing once the lock is
-    /// free. The server's own barrier proves the forget passed that check
-    /// before the client cancels; a later request on the same connection is
-    /// answered (a connection's messages are handled in order) before the
-    /// other writer lets go. The forget then ends `cancelled`: its lock wait
-    /// is far longer than the test, so this is the check under the lock,
-    /// never `library_busy`. The person, their voiceprints, the meeting and
-    /// the queue are unchanged, and the cancelled request is never answered.
+    /// Cancel each write after its first check. A later read on the same
+    /// connection verifies cancellation was processed before the writer
+    /// lets go. Even bootstrapping a missing index must wait for admission.
     #[test]
     fn a_write_cancelled_while_it_waits_for_the_library_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4735,6 +4732,8 @@ mod tests {
             assert!(named["learning"]["job_id"].is_string(), "{named}");
         });
         let before = library_files(&lib_dir);
+        let index = lib_dir.join(broscribe_core::paths::INDEX_DIR);
+        std::fs::remove_dir_all(&index).unwrap();
 
         let (held_tx, held) = std_mpsc::channel();
         let (release, release_rx) = std_mpsc::channel::<()>();
@@ -4742,7 +4741,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             Library::open_existing(&holder_lib)
                 .unwrap()
-                .write(|_| {
+                .admit(|| {
                     held_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(())
@@ -4755,6 +4754,7 @@ mod tests {
         let waiting = Library::open_existing(&lib_dir)
             .unwrap()
             .with_lock_wait(Duration::from_secs(3600));
+        let person = waiting.list_people().unwrap().remove(0).id;
         let (mut server, requests) = Server::new(&deps, waiting, data_dir);
         let (admitted_tx, admitted) = std_mpsc::channel();
         let (ended_tx, ended) = std_mpsc::channel();
@@ -4763,42 +4763,70 @@ mod tests {
             ended: Some(Arc::new(move |code| ended_tx.send(code).unwrap())),
             ..Hooks::default()
         };
-        let meeting = id.clone();
         serve_script(&deps, server, requests, move |mut c| async move {
-            c.call(
-                1,
-                "forget_person",
-                json!({ "person": "Ana Example", "confirm": true }),
-            )
-            .await;
-            admitted
-                .recv_timeout(BARRIER)
-                .expect("the forget passed its first cancellation check");
-            c.cancel(1).await;
-            let get = json!({ "meeting_id": meeting.as_str() });
-            c.call(2, "get_meeting", get.clone()).await;
-            c.ok(2).await;
+            let writes = [
+                (
+                    1,
+                    "forget_person",
+                    json!({"person": "Ana Example", "confirm": true}),
+                ),
+                (
+                    2,
+                    "keep_identification",
+                    json!({
+                        "meeting_id": id, "speaker_id": "S1", "person_id": person, "revision": "test"
+                    }),
+                ),
+                (
+                    3,
+                    "keep_sample_outlier",
+                    json!({
+                        "person": person, "sample_id": "vp-test", "revision": "test"
+                    }),
+                ),
+                (
+                    4,
+                    "remove_voice_sample",
+                    json!({
+                        "person": person, "sample_id": "vp-test", "confirm": true
+                    }),
+                ),
+            ];
+            for (request, tool, args) in &writes {
+                c.call(*request, tool, args.clone()).await;
+                admitted
+                    .recv_timeout(BARRIER)
+                    .expect("write passed its first check");
+                c.cancel(*request).await;
+            }
+            let get = json!({ "meeting_id": id });
+            c.call(5, "get_meeting", get.clone()).await;
+            c.ok(5).await;
             release.send(()).unwrap();
-            assert_eq!(
-                ended.recv_timeout(BARRIER).expect("the forget ended"),
-                Some(CANCELLED),
-                "refused under the lock"
-            );
-            c.call(3, "get_meeting", get).await;
-            c.ok(3).await;
+            for _ in &writes {
+                assert_eq!(
+                    ended.recv_timeout(BARRIER).expect("the write ended"),
+                    Some(CANCELLED),
+                    "refused under the lock"
+                );
+            }
+            c.call(6, "get_meeting", get).await;
+            c.ok(6).await;
             assert!(
                 !c.seen
                     .iter()
-                    .any(|m| m["id"] == 1 && m.get("method").is_none()),
+                    .any(|m| writes.iter().any(|(request, _, _)| m["id"] == *request)
+                        && m.get("method").is_none()),
                 "a cancelled request is never answered: {:?}",
                 c.seen
             );
         });
         holder.join().unwrap();
 
+        assert!(!index.exists(), "a cancelled write bootstrapped the index");
         assert!(
             library_files(&lib_dir) == before,
-            "the cancelled forget changed the library"
+            "a cancelled write changed the library"
         );
     }
 
@@ -5550,6 +5578,34 @@ mod tests {
                 assert_eq!(bad["result"]["structuredContent"]["error"]["code"], code);
             }
         });
+    }
+
+    #[test]
+    fn cancel_generation_stops_when_the_job_kind_cannot_be_read() {
+        use broscribe_core::paths::{LOCK_FILE, QUEUE_DIR};
+        use broscribe_core::queue::{JobId, TRANSLATE_KIND};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let queue_lock = lib.root().join(QUEUE_DIR).join(LOCK_FILE);
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, tmp.path().join("data"));
+        serve_script(&deps, server, requests, move |mut c| async move {
+            let missing = JobId::for_key(TRANSLATE_KIND, "missing");
+            c.call(
+                1,
+                "cancel_generation",
+                json!({"job_id": missing, "run": "test"}),
+            )
+            .await;
+            let err = c.answer(1).await;
+            assert_eq!(
+                err["result"]["structuredContent"]["error"]["code"],
+                "not_found"
+            );
+        });
+        // A second read inside cancel_generation would take the queue lock.
+        assert!(!queue_lock.exists());
     }
 
     #[test]

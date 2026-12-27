@@ -22,6 +22,9 @@ use rmcp::model::{
 use rmcp::service::{RoleClient, RunningService};
 use serde_json::{Value, json};
 
+#[path = "../support/loopback.rs"]
+mod loopback;
+
 type Client = RunningService<RoleClient, ()>;
 
 fn deps(data_dir: &Path) -> Deps {
@@ -1062,9 +1065,13 @@ fn renaming_an_overlay_only_person_rerenders_meeting_md() {
     assert!(!md.contains("Pia Invented"), "{md}");
 }
 
-/// A loopback `/v1/embeddings` server answering every request with one
-/// small vector per input; returns its base URL and the texts it embedded.
-fn embedding_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+pub(super) struct EmbeddingServer {
+    listener: loopback::Server,
+    texts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// Keep the returned server alive while using its URL or embedding log.
+fn embedding_server() -> (String, EmbeddingServer) {
     embedding_server_gated(None)
 }
 
@@ -1076,62 +1083,95 @@ pub(super) struct Gate {
 }
 
 /// [`embedding_server`], its first request held by `gate`.
-pub(super) fn embedding_server_gated(
-    mut gate: Option<Gate>,
-) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+pub(super) fn embedding_server_gated(mut gate: Option<Gate>) -> (String, EmbeddingServer) {
     use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!(
-        "http://127.0.0.1:{}/v1",
-        listener.local_addr().unwrap().port()
-    );
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
     let texts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = texts.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
+    let server = loopback::Server::start(move |mut stream, stopped| {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            if stopped() || reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
             }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            let inputs: Vec<String> = request["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|t| t.as_str().unwrap().to_owned())
-                .collect();
-            let data: Vec<Value> = (0..inputs.len())
-                .map(|i| json!({ "index": i, "embedding": [1.0, 0.5, i as f64 + 1.0] }))
-                .collect();
-            log.lock().unwrap().extend(inputs);
-            if let Some(gate) = gate.take() {
-                let _ = gate.arrived.send(());
-                let _ = gate.release.recv();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
             }
-            let reply = json!({ "data": data }).to_string();
-            let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .as_bytes(),
-            );
+            if line == "\r\n" {
+                break;
+            }
         }
+        let mut body = vec![0u8; len];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let inputs: Vec<String> = request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_owned())
+            .collect();
+        let data: Vec<Value> = (0..inputs.len())
+            .map(|i| json!({ "index": i, "embedding": [1.0, 0.5, i as f64 + 1.0] }))
+            .collect();
+        log.lock().unwrap().extend(inputs);
+        if let Some(gate) = gate.take() {
+            let _ = gate.arrived.send(());
+            while matches!(
+                gate.release.recv_timeout(Duration::from_millis(10)),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                if stopped() {
+                    return;
+                }
+            }
+        }
+        let reply = json!({ "data": data }).to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
     });
-    (base, texts)
+    let base = format!("http://{}/v1", server.addr);
+    (
+        base,
+        EmbeddingServer {
+            listener: server,
+            texts,
+        },
+    )
+}
+
+#[test]
+fn embedding_server_stops_even_while_a_request_waits_for_release() {
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let (_, server) = embedding_server_gated(Some(Gate {
+        arrived: arrived_tx,
+        release: release_rx,
+    }));
+    let mut client = std::net::TcpStream::connect(server.listener.addr).unwrap();
+    let body = r#"{"input":["synthetic"]}"#;
+    write!(
+        client,
+        "POST /v1/embeddings HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    arrived
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(server);
+    assert!(release.send(()).is_err());
 }
 
 /// The seeded meeting's two lines as one window (one speaker, no correction).
@@ -1160,7 +1200,11 @@ pub(super) fn use_embedding_server(data: &Path, base: String) {
 fn supersede_transcript_during_retention_search(
     root: &Path,
     id: &MeetingId,
-) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+) -> (
+    std::path::PathBuf,
+    std::thread::JoinHandle<()>,
+    EmbeddingServer,
+) {
     use broscribe_core::config::Retention;
     use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
 
@@ -1195,7 +1239,7 @@ fn supersede_transcript_during_retention_search(
     .unwrap();
     let (arrived_tx, arrived) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
-    let (base, _) = embedding_server_gated(Some(Gate {
+    let (base, server) = embedding_server_gated(Some(Gate {
         arrived: arrived_tx,
         release: release_rx,
     }));
@@ -1214,7 +1258,7 @@ fn supersede_transcript_during_retention_search(
         .unwrap();
         release.send(()).unwrap();
     });
-    (audio, edit)
+    (audio, edit, server)
 }
 
 #[test]
@@ -1222,7 +1266,7 @@ fn cli_speaker_grouping_retention_skips_a_transcript_changed_during_search() {
     let tmp = tempfile::tempdir().unwrap();
     let lib = tmp.path().join("library");
     let id = seed(&lib);
-    let (audio, edit) = supersede_transcript_during_retention_search(tmp.path(), &id);
+    let (audio, edit, _server) = supersede_transcript_during_retention_search(tmp.path(), &id);
     let (code, value) = cli(
         &deps(tmp.path()),
         &lib,
@@ -1240,7 +1284,7 @@ fn cli_speaker_grouping_retention_skips_a_transcript_changed_during_search() {
 #[test]
 fn mcp_speaker_rejection_retention_skips_a_transcript_changed_during_search() {
     with_parity_client(|client, root, id| async move {
-        let (audio, edit) = supersede_transcript_during_retention_search(&root, &id);
+        let (audio, edit, _server) = supersede_transcript_during_retention_search(&root, &id);
         let value = ok(
             &client,
             "reject_speaker",
@@ -1260,14 +1304,7 @@ fn mcp_speaker_rejection_retention_skips_a_transcript_changed_during_search() {
 /// the fake embedding server, and line 1 corrected to "Pia Invented" (which
 /// splits the window). Returns the CLI deps, the data folder, the meeting
 /// and the server's log.
-fn split_window_library(
-    tmp: &Path,
-) -> (
-    Deps,
-    std::path::PathBuf,
-    MeetingId,
-    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-) {
+fn split_window_library(tmp: &Path) -> (Deps, std::path::PathBuf, MeetingId, EmbeddingServer) {
     let lib_dir = tmp.join("library");
     let id = seed(&lib_dir);
     let lib = Library::open_existing(&lib_dir).unwrap();
@@ -1296,7 +1333,7 @@ fn split_window_library(
         ],
     );
     assert_eq!(code, 0, "{v}");
-    let embedded = log.lock().unwrap().clone();
+    let embedded = log.texts.lock().unwrap().clone();
     assert!(
         embedded
             .iter()
@@ -1340,7 +1377,7 @@ fn cli_forget_embeds_windows_it_merges() {
     );
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["meetings_changed"], json!([id.as_str()]), "{v}");
-    assert!(log.lock().unwrap().iter().any(|t| t == MERGED));
+    assert!(log.texts.lock().unwrap().iter().any(|t| t == MERGED));
     assert_eq!(pending(&lib_dir, &data, &id), 0);
     let (code, found) = cli(
         &deps,
@@ -1389,7 +1426,7 @@ fn mcp_forget_embeds_windows_it_merges() {
     let v = client.join().unwrap();
     assert!(v.get("vectors_error").is_none(), "{v}");
     assert_eq!(v["meetings_changed"], json!([id.as_str()]), "{v}");
-    assert!(log.lock().unwrap().iter().any(|t| t == MERGED));
+    assert!(log.texts.lock().unwrap().iter().any(|t| t == MERGED));
     assert_eq!(pending(&lib_dir, &data, &id), 0);
 }
 
@@ -1800,7 +1837,7 @@ fn progress_and_cancellation_follow_each_request() {
     assert_eq!(other["utterances"].as_array().unwrap().len(), 2);
     other_server.join().unwrap().unwrap();
     assert_eq!(
-        *embedded.lock().unwrap(),
+        *embedded.texts.lock().unwrap(),
         ["roadmap"],
         "only the cancelled search embedded its query"
     );
@@ -1893,6 +1930,7 @@ fn continued_search_pages_keep_their_mode() {
     client.join().unwrap();
     assert_eq!(
         embedded
+            .texts
             .lock()
             .unwrap()
             .iter()
@@ -1912,7 +1950,7 @@ fn continued_search_pages_keep_their_mode() {
 #[test]
 fn a_write_cancelled_after_its_commit_still_runs_its_follow_ups() {
     let tmp = tempfile::tempdir().unwrap();
-    let (deps, data, id, _) = split_window_library(tmp.path());
+    let (deps, data, id, _prior_server) = split_window_library(tmp.path());
     let lib_dir = tmp.path().join("library");
     let (arrived_tx, arrived) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
@@ -1959,7 +1997,7 @@ fn a_write_cancelled_after_its_commit_still_runs_its_follow_ups() {
     serve_on(&deps, lib_dir.clone(), data.clone(), reader, writer).unwrap();
     client.join().unwrap();
 
-    assert!(embedded.lock().unwrap().iter().any(|t| t == MERGED));
+    assert!(embedded.texts.lock().unwrap().iter().any(|t| t == MERGED));
     assert_eq!(pending(&lib_dir, &data, &id), 0);
     let (code, person) = cli(&deps, &lib_dir, &["people", "show", "Pia Invented"]);
     assert_ne!(code, 0, "{person}");
@@ -2017,7 +2055,7 @@ fn mcp_undo_live_name_refreshes_search_and_applies_retention() {
         index.upsert_meeting(tx, &meeting)
     })
     .unwrap();
-    let (base, _) = embedding_server();
+    let (base, _server) = embedding_server();
     use_embedding_server(&data, base);
     Config::update(&data, |config| {
         config.retention = Retention::DeleteImmediately {
@@ -3869,7 +3907,7 @@ fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
         assert_eq!(preview["kind"], "file");
         assert_eq!(preview["import_kind"], "other_audio");
         assert_eq!(preview["diarize"], false);
-        assert!(embedded.lock().unwrap().is_empty());
+        assert!(embedded.texts.lock().unwrap().is_empty());
         let result = ok(
             &client,
             "import_recording",
@@ -3881,7 +3919,7 @@ fn mcp_preview_and_import_agree_on_other_audio_and_refuse_conflicts() {
         assert_eq!(result["speakers"], 0);
         assert!(result["segments"].as_u64().unwrap() > 0);
         let id = MeetingId::parse(result["meeting_id"].as_str().unwrap()).unwrap();
-        assert!(!embedded.lock().unwrap().is_empty());
+        assert!(!embedded.texts.lock().unwrap().is_empty());
         assert_eq!(pending(&root.join("library"), &data, &id), 0);
         let meeting = ok(
             &client,
@@ -4122,7 +4160,10 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
                     "preview":{"state":"off"},
                 })
             };
-            for _ in 0..refused_count {
+            let same = data.parent().unwrap().join("library");
+            // After the mismatches, the matching agent is idle. A preview
+            // without a session also stops after the status check.
+            for library in std::iter::repeat_n(&other, refused_count).chain([&same]) {
                 let connection = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                     .await
                     .unwrap()
@@ -4134,7 +4175,7 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
                     .write_line(
                         Response {
                             id: request.id,
-                            outcome: Ok(state(&other)),
+                            outcome: Ok(state(library)),
                         }
                         .to_line()
                         .unwrap(),
@@ -4143,7 +4184,7 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
                     .unwrap();
                 assert!(
                     read.read_line().await.unwrap().is_none(),
-                    "foreign agent received a follow-up"
+                    "refused request sent a follow-up"
                 );
             }
             let connection = tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -4153,7 +4194,6 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
             let (mut read, mut write) = connection.into_split();
             let request = Request::parse(&read.read_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(request.call, Call::Status);
-            let same = data.parent().unwrap().join("library");
             write
                 .write_line(
                     Response {
@@ -4202,6 +4242,10 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
                     .contains("Reconnect")
             );
         }
+        let idle = call(&client, "get_live_preview", json!({})).await;
+        let error = &idle.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "invalid_input");
+        assert!(error["message"].as_str().unwrap().contains("session_id"));
         assert_eq!(
             ok(&client, "start_recording", json!({})).await["started"],
             true

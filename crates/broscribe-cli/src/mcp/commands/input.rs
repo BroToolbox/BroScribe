@@ -227,7 +227,7 @@ pub(super) struct EnrollVoiceInput {
     /// Capture from microphone.
     #[serde(default)]
     pub(super) microphone: bool,
-    /// Capture duration in seconds (1–45).
+    /// Microphone capture duration in seconds (1–45, default 30).
     pub(super) seconds: Option<f64>,
     /// Input device ID.
     pub(super) device: Option<String>,
@@ -248,12 +248,16 @@ pub(super) struct EnrollVoiceInput {
 }
 
 impl EnrollVoiceInput {
+    fn capture_seconds(&self) -> f64 {
+        self.seconds.unwrap_or(30.0)
+    }
+
     /// What a confirmed call would do, returned while `confirm` is false.
     pub(super) fn plan(&self) -> Value {
         let source = if let Some(meeting) = &self.meeting_id {
             json!({"kind": "meeting", "meeting_id": meeting, "speaker_id": self.speaker_id})
         } else {
-            json!({"kind": "microphone", "seconds": self.seconds, "device": self.device})
+            json!({"kind": "microphone", "seconds": self.capture_seconds(), "device": self.device})
         };
         json!({
             "confirmed": false,
@@ -286,11 +290,11 @@ impl EnrollVoiceInput {
 
     pub(super) fn into_voice(self) -> VoiceArgs {
         VoiceArgs {
+            seconds: self.capture_seconds(),
             mic: self.microphone,
             from: self.meeting_id,
             speaker: self.speaker_id,
             device: self.device,
-            seconds: self.seconds.unwrap_or(30.0),
             session: self.session_id,
             keep_as_enrollment: self.keep_reading,
             lang: self.language,
