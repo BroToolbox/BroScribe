@@ -2,7 +2,10 @@
 
 import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
@@ -90,6 +93,29 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(verify())
         proof["jobs"].pop()
         self.assertIsNone(verify())
+
+
+class NativeTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "uses POSIX shell fixtures")
+    def test_windows_selectors_reach_cargo_without_carriage_returns(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "scripts").mkdir()
+            script = root / "scripts/ci-native-tests.sh"
+            shutil.copyfile(REPO / "scripts/ci-native-tests.sh", script)
+            # Simulate CRLF with a second layer of newline translation.
+            for name, body in {
+                "cargo": """echo '{"packages":[{"targets":[{"kind":["bin"],"name":"worker","test":true}]}]}'""",
+                "python": r"""python3 "$@" | awk '{ printf "%s\r\r\n", $0 }'""",
+                "scripts/build-target.sh": r"""printf '%s\0' "$@" >> args""",
+            }.items():
+                stub = root / name
+                stub.write_text(f"#!/bin/bash\nset -eo pipefail\n{body}\n")
+                stub.chmod(0o755)
+            subprocess.run(["bash", script, "x86_64-pc-windows-msvc", "integration"],
+                           env={**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"]}, check=True)
+            args = (root / "args").read_bytes().split(b"\0")
+            self.assertEqual(args[args.index(b"--bin") + 1], b"worker")
 
 
 class RecoveryTests(unittest.TestCase):
