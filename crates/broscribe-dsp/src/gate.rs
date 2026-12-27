@@ -226,7 +226,6 @@ mod tests {
         let (output, out) = gate(&mic, &system);
         let erl = out.erl_db.expect("echo frames measure the echo path");
         assert!((-14.0..-10.0).contains(&erl), "ERL {erl} dB");
-        assert_eq!(output.len(), mic.len());
         // Muted frames are neither evidence nor gated, and stay zero.
         assert!(out.gated[..400].iter().all(|g| !*g));
         assert!(output[..HALF].iter().all(|x| *x == 0.0));

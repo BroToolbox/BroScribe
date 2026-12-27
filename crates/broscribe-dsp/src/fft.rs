@@ -234,7 +234,6 @@ impl Correlator {
         }
         self.accum.clear();
         self.accum.resize(half + 1, zero);
-        let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
 
         // 50% overlap (`hop = block_len / 2`): windowing both inputs weights
         // the cross-spectrum by Hann² (summing between 0.5 and 1.0 across
@@ -266,14 +265,7 @@ impl Correlator {
             if r_nz && s_nz {
                 any_block = true;
                 self.cross[block_len..n].fill(zero);
-                forward.process_with_scratch(&mut self.cross, &mut self.scratch);
-                let z0 = self.cross[0];
-                self.accum[0].re += z0.im * z0.re;
-                let zh = self.cross[half];
-                self.accum[half].re += zh.im * zh.re;
-                for k in 1..half {
-                    self.accum[k] += cross_bin(self.cross[k], self.cross[n - k]);
-                }
+                self.accumulate_block();
             }
             if end == len {
                 break;
@@ -285,6 +277,21 @@ impl Correlator {
         }
         self.cross[..=half].copy_from_slice(&self.accum[..=half]);
         self.whiten_and_find_peak(n, max_lag)
+    }
+
+    /// Adds the packed block's cross-spectrum to the running sum.
+    fn accumulate_block(&mut self) {
+        let n = self.cross.len();
+        let half = n / 2;
+        let forward = &self.plans.as_ref().expect("planned").forward;
+        forward.process_with_scratch(&mut self.cross, &mut self.scratch);
+        let z0 = self.cross[0];
+        self.accum[0].re += z0.im * z0.re;
+        let zh = self.cross[half];
+        self.accum[half].re += zh.im * zh.re;
+        for k in 1..half {
+            self.accum[k] += cross_bin(self.cross[k], self.cross[n - k]);
+        }
     }
 
     /// Applies PHAT whitening (reusing magnitudes stored in the unused upper
@@ -458,7 +465,6 @@ impl Correlator {
         }
         self.accum.clear();
         self.accum.resize(half + 1, zero);
-        let forward = Arc::clone(&self.plans.as_ref().expect("planned").forward);
 
         let mut any_block = false;
         let mut s = 0usize;
@@ -497,14 +503,7 @@ impl Correlator {
                 dst.im = sv;
             }
             self.cross[r_len..n].fill(zero);
-            forward.process_with_scratch(&mut self.cross, &mut self.scratch);
-            let z0 = self.cross[0];
-            self.accum[0].re += z0.im * z0.re;
-            let zh = self.cross[half];
-            self.accum[half].re += zh.im * zh.re;
-            for k in 1..half {
-                self.accum[k] += cross_bin(self.cross[k], self.cross[n - k]);
-            }
+            self.accumulate_block();
             s = e;
         }
         if !any_block {
@@ -650,10 +649,8 @@ impl Correlator {
         }
 
         // Midpoint k = half / 2 pairs with itself (half >= 2 is always even).
-        if quarter > 0 {
-            let xm = self.cross[quarter];
-            self.cross[quarter] = unpack_pair(xm, xm, twiddles[quarter]);
-        }
+        let xm = self.cross[quarter];
+        self.cross[quarter] = unpack_pair(xm, xm, twiddles[quarter]);
 
         inverse_half.process_with_scratch(&mut self.cross[..half], &mut self.scratch);
     }
@@ -707,16 +704,9 @@ static SINC_TABLE: LazyLock<Box<SincTable>> = LazyLock::new(|| {
         for (idx, weight) in row.iter_mut().enumerate() {
             let k = idx as i64 - (SINC_HALF as i64 - 1);
             let t = k as f64 - frac;
-            let w = if t.abs() < 1e-12 {
-                1.0
-            } else if t.abs() >= half {
-                0.0
-            } else {
-                let sinc = (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t);
-                let window = 0.5 * (1.0 + (std::f64::consts::PI * t / half).cos());
-                sinc * window
-            };
-            *weight = w as f32;
+            let sinc = (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t);
+            let window = 0.5 * (1.0 + (std::f64::consts::PI * t / half).cos());
+            *weight = (sinc * window) as f32;
         }
     }
     table
@@ -1195,9 +1185,8 @@ mod tests {
             "narrowband single tone should not exceed min_peak: exact={exact_echo:?} welch={welch_echo:?}"
         );
 
-        // 3) 30 s realistic laptop speakerphone scene (far + near speech + room
-        // impulse response + drift): Welch lag must closely match exact GCC-PHAT
-        // and stay well above the `min_peak = 0.05` alignment threshold.
+        // 3) Laptop with far-end speech and room echo. Welch lag must match
+        // exact GCC-PHAT within a sample and both peaks must exceed 0.05.
         let spec = crate::synth::EchoSceneSpec::laptop(30.0);
         let scene = crate::synth::echo_scene(&spec);
         let exact_scene = corr

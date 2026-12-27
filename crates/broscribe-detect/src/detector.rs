@@ -257,7 +257,6 @@ impl Detector {
                 return Some(Err(error));
             }
         };
-        debug_assert!(users.is_empty());
         let mic_sampled_at = self.clock.now();
         self.hold_browsers(mic_sampled_at, &users);
         self.meeting_app_on_mic = false;
@@ -694,15 +693,10 @@ mod tests {
         );
         assert!(detector.sighting("no-such-app").is_none());
 
-        let mut failing = Detector::new(
-            DetectRules::builtin().unwrap(),
-            Box::new(SharedMic(mic)),
-            Box::new(UnavailableWindows(false)),
-            Box::new(FakeClock::new()),
-        );
-        assert!(failing.poll().is_err());
-        assert!(failing.last_observation().is_none());
-        assert!(failing.candidates().is_empty());
+        detector.windows = Box::new(UnavailableWindows(false));
+        assert!(detector.poll().is_err());
+        assert!(detector.last_observation().is_none());
+        assert!(detector.candidates().is_empty());
     }
 
     #[test]

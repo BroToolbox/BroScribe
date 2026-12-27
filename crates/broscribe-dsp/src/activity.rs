@@ -142,16 +142,8 @@ pub(crate) fn quantile(values: &[f32], p: f32) -> Option<f32> {
         return None;
     }
     let mut v = values.to_vec();
-    quantile_mut(&mut v, p)
-}
-
-/// In-place `p`-quantile (0..=1) of `values` without cloning (`None` when empty).
-fn quantile_mut(values: &mut [f32], p: f32) -> Option<f32> {
-    if values.is_empty() {
-        return None;
-    }
-    let idx = ((values.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
-    let (_, &mut value, _) = values.select_nth_unstable_by(idx, f32::total_cmp);
+    let idx = ((v.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
+    let (_, &mut value, _) = v.select_nth_unstable_by(idx, f32::total_cmp);
     Some(value)
 }
 

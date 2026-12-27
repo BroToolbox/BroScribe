@@ -88,7 +88,7 @@ pub fn classify_mic_segments(
     let mut index =
         (setup != Setup::Headphones && !system.is_empty()).then(|| SystemIndex::new(system));
     mic.iter()
-        .map(|seg| classify(seg, index.as_mut(), setup, cfg))
+        .map(|seg| classify(seg, index.as_mut(), cfg))
         .collect()
 }
 
@@ -129,7 +129,6 @@ impl<'a> SystemIndex<'a> {
 fn classify(
     seg: &MicSegment,
     system: Option<&mut SystemIndex<'_>>,
-    setup: Setup,
     cfg: &DuplicateConfig,
 ) -> MicDecision {
     if !seg.start_s.is_finite()
@@ -145,7 +144,7 @@ fn classify(
     if !fails_me {
         return MicDecision::Keep;
     }
-    if setup != Setup::Headphones && system.is_some_and(|idx| is_duplicate(seg, idx, cfg)) {
+    if system.is_some_and(|idx| is_duplicate(seg, idx, cfg)) {
         MicDecision::DropEcho
     } else {
         MicDecision::UnknownMic

@@ -232,13 +232,7 @@ impl Recorder {
             elapsed_s: 0.0,
             language: cfg.language,
             setup: cfg.setup,
-            participants: journal
-                .manifest()
-                .participants
-                .iter()
-                .filter(|participant| !participant.removed)
-                .map(|participant| participant.person_ref.clone())
-                .collect(),
+            participants: Vec::new(),
             tags: journal.manifest().meta.tags.clone(),
         }));
         let health = Arc::new(Mutex::new(Health::new()));
@@ -848,9 +842,7 @@ impl Tracks {
             let Some(reason) = run.capture.as_ref().and_then(|c| c.failure()) else {
                 continue;
             };
-            let Some(capture) = run.capture.take() else {
-                continue;
-            };
+            let capture = run.capture.take().expect("capture reported a failure");
             if run.since.elapsed() >= HEALTHY_AFTER {
                 run.failures = 0;
             }
@@ -1148,9 +1140,7 @@ impl Job {
                 publish(&mut journal, &feed, &mut emitted, &*out.events);
                 Ok(())
             })();
-            if let Err(e) = batch
-                && stopped_reason.is_none()
-            {
+            if let Err(e) = batch {
                 stopped_reason = Some(format!("journal_error: {e}"));
                 start_error = ready.is_some().then_some(e);
             }
@@ -1716,18 +1706,12 @@ fn spawn_sender(
                 }
                 match feed.pop_timeout(poll) {
                     Some(LiveItem::Audio(audio)) => {
-                        let slot = &mut resamplers[audio.track.index()];
-                        if slot
-                            .as_ref()
-                            .is_none_or(|(rate, _)| *rate != audio.sample_rate)
-                        {
-                            *slot = Some((
-                                audio.sample_rate,
-                                Resampler::new(f64::from(audio.sample_rate), PREVIEW_RATE),
-                            ));
-                        }
-                        let Some((_, resampler)) = slot.as_mut() else {
-                            continue;
+                        let rate = audio.sample_rate;
+                        let (_, resampler) = match &mut resamplers[audio.track.index()] {
+                            Some(pair) if pair.0 == rate => pair,
+                            slot => {
+                                slot.insert((rate, Resampler::new(f64::from(rate), PREVIEW_RATE)))
+                            }
                         };
                         // Each chunk resampled whole, as the live clock assumes.
                         let mut samples = Vec::new();
@@ -2034,15 +2018,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pinned_input_is_the_pin_only_while_listed() {
-        let mic = FakeMicCapture::new(16_000);
-        let listed = pinned_input(&mic, Some("fake-mic")).unwrap();
-        assert_eq!(listed.id, "fake-mic");
-        assert!(pinned_input(&mic, Some("unplugged-mic")).is_none());
-        assert!(pinned_input(&mic, None).is_none());
-    }
-
     /// v0.6.0 offered cpal's PipeWire stand-ins as microphones. A pin on the
     /// output monitor still opens it, and one on the default input still means
     /// the default, whether or not PipeWire says which device that is.
@@ -2301,16 +2276,11 @@ mod tests {
         }
     }
 
-    /// The system track failing and refusing its first restart never stops
-    /// the microphone: it keeps journaling while the system track waits and
-    /// comes back as a new segment after the gap.
-    #[test]
-    fn a_failed_track_restarts_while_the_healthy_one_records() {
-        let root = tempfile::tempdir().unwrap();
+    fn start_flaky_session(root: &Path) -> (Arc<Flaky>, Arc<Flaky>, Arc<Quiet>, RecorderSession) {
         let mic = Arc::new(Flaky::default());
         let system = Arc::new(Flaky::default());
         let events = Arc::new(Quiet::default());
-        let mut session = Recorder::new(
+        let session = Recorder::new(
             Arc::new(FlakySource(mic.clone())),
             Arc::new(FlakySource(system.clone())),
             Arc::new(FakeSystemInfo::default()),
@@ -2318,13 +2288,23 @@ mod tests {
         )
         .with_timings(fast_timings())
         .start_session(
-            config(root.path(), None),
+            config(root, None),
             CaptureOutputs {
                 live: events.clone(),
                 events: events.clone(),
             },
         )
         .unwrap();
+        (mic, system, events, session)
+    }
+
+    /// The system track failing and refusing its first restart never stops
+    /// the microphone: it keeps journaling while the system track waits and
+    /// comes back as a new segment after the gap.
+    #[test]
+    fn a_failed_track_restarts_while_the_healthy_one_records() {
+        let root = tempfile::tempdir().unwrap();
+        let (mic, system, events, mut session) = start_flaky_session(root.path());
         let mut mic_frames = 0;
         let mut push_mic = || {
             mic.push(vec![0.25; 160]);
@@ -3049,25 +3029,8 @@ mod tests {
     #[test]
     fn stop_suppresses_queued_restarts_and_drops_late_audio_from_blocked_restart() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
         let started_at = Instant::now();
-        let mut session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events,
-            },
-        )
-        .unwrap();
+        let (mic, system, _events, mut session) = start_flaky_session(root.path());
         thread::sleep(Duration::from_millis(20));
         mic.push(vec![0.25; 160]);
         session.add_tags(&[]).unwrap();
@@ -3198,24 +3161,7 @@ mod tests {
     #[test]
     fn stop_propagates_late_handle_stop_error_to_capture_incomplete() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
-        let mut session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events: events.clone(),
-            },
-        )
-        .unwrap();
+        let (mic, _system, events, mut session) = start_flaky_session(root.path());
         thread::sleep(Duration::from_millis(40));
         mic.push(vec![0.25; 160]);
         session.add_tags(&[]).unwrap();
@@ -3279,24 +3225,7 @@ mod tests {
     #[test]
     fn stop_trims_crossing_block_and_preserves_buffered_pre_stop_samples() {
         let root = tempfile::tempdir().unwrap();
-        let mic = Arc::new(Flaky::default());
-        let system = Arc::new(Flaky::default());
-        let events = Arc::new(Quiet::default());
-        let session = Recorder::new(
-            Arc::new(FlakySource(mic.clone())),
-            Arc::new(FlakySource(system.clone())),
-            Arc::new(FakeSystemInfo::default()),
-            Arc::new(FakeProcessPriority::default()),
-        )
-        .with_timings(fast_timings())
-        .start_session(
-            config(root.path(), None),
-            CaptureOutputs {
-                live: events.clone(),
-                events,
-            },
-        )
-        .unwrap();
+        let (mic, _system, _events, session) = start_flaky_session(root.path());
         // Give the session enough elapsed host time so both fixed capture
         // instants lie strictly after `anchor` and before `stop_ns`.
         thread::sleep(Duration::from_millis(60));

@@ -297,7 +297,6 @@ fn segment_clock(
     let mut sxx = 0.0f64;
     let mut sxy = 0.0f64;
     let mut points = 0usize;
-    let mut fitted_runs = 0usize;
     let mut span_frames = 0u64;
     let mut series: Vec<Vec<(f64, f64)>> = Vec::new();
     for run in runs {
@@ -326,9 +325,8 @@ fn segment_clock(
             sxy += (x - mx) * (y - my);
         }
         points += pts.len();
-        fitted_runs += 1;
     }
-    if sxx <= 0.0 || points < fitted_runs + 2 || nominal_rate == 0 {
+    if sxx <= 0.0 || points < series.len() + 2 {
         return nominal;
     }
     let slope = sxy / sxx; // ns per frame
@@ -345,7 +343,7 @@ fn segment_clock(
             rss += r * r;
         }
     }
-    let dof = (points - fitted_runs - 1).max(1) as f64;
+    let dof = (points - series.len() - 1) as f64;
     let se_slope = (rss / dof / sxx).sqrt();
     let effective = 1e9 / slope;
     let ppm = (effective / f64::from(nominal_rate) - 1.0) * 1e6;
@@ -432,25 +430,21 @@ impl PcmSource for TrackStream {
             let start = run.start_frame.min(self.total);
             return Ok(self.zeros(out, start));
         }
-        let rate = self.rate;
-        if self.active.is_none() {
+        let active = self.active.get_or_insert_with(|| {
             let resampler = match self.spare.take() {
                 Some((input_rate, mut resampler)) if input_rate == run.effective_rate => {
                     resampler.reset();
                     resampler
                 }
-                _ => Resampler::new(run.effective_rate, f64::from(rate)),
+                _ => Resampler::new(run.effective_rate, f64::from(self.rate)),
             };
-            self.active = Some(ActiveRun {
+            ActiveRun {
                 resampler,
                 next_chunk: 0,
                 skip: run.skip_input,
                 emitted: 0,
-            });
-        }
-        let Some(active) = self.active.as_mut() else {
-            return Err(Error::Internal("timeline run did not start".into()));
-        };
+            }
+        });
         let want = ((run.output_frames - active.emitted) as usize)
             .min(out.len())
             .min((self.total - self.pos) as usize);

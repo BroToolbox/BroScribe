@@ -471,7 +471,7 @@ fn frames_carry_echo(
     if len == 0 {
         return false;
     }
-    let window = ((cfg.align.window_s * fs) as usize).clamp(1, len.max(1));
+    let window = ((cfg.align.window_s * fs) as usize).clamp(1, len);
     let max_lag = (cfg.align.max_lag_s * fs) as usize;
     let min_lag = ((cfg.render_lead_ms / 1000.0 - 0.001) * fs).ceil() as isize;
     let lead_lag = (cfg.render_lead_ms / 1000.0 * fs).round() as isize;
@@ -494,9 +494,9 @@ fn frames_carry_echo(
     // Check the first window inline: on real echo tracks it returns `true`
     // immediately without spawning worker threads.
     let mut buffers = WindowBuffers::default();
-    let Some((first, rest)) = spans.split_first() else {
-        return false;
-    };
+    let (first, rest) = spans
+        .split_first()
+        .expect("nonempty track has a first window");
     if carries(first, &mut buffers) {
         return true;
     }

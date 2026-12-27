@@ -291,7 +291,6 @@ pub fn echo_scene(spec: &EchoSceneSpec) -> EchoScene {
         .take(len)
         .map(|v| v * gain)
         .collect();
-    echo.resize(len, 0.0);
     if spec.drift_ppm != 0.0 {
         echo = apply_drift(&echo, spec.drift_ppm);
     }

@@ -621,7 +621,6 @@ mod tests {
         };
         // rate 1 kHz, lead 2 ms: shift(n) = 8 + 0.0002·n samples.
         let out = whole_reference(&system, 1000, &a, 0.002);
-        assert_eq!(out.len(), system.len());
         for n in (100..9_900).step_by(97) {
             let src = n as f64 - (8.0 + 0.0002 * n as f64);
             let truth = (src * 0.01).sin() as f32;

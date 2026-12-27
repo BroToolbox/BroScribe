@@ -84,7 +84,7 @@ fn build_apm(rate: u32, stream_delay_ms: i32, aligned_known: bool) -> (AudioProc
 
 /// Processes 10 ms frames `[warmup_start_frame..end_frame)` on one `AudioProcessing`
 /// instance, discarding frames before `emit_start_frame`, writing emitted frames
-/// into `out` (and optional per-frame energies), and optionally producing one
+/// into `out` with their per-frame energies, and optionally producing one
 /// extra tail frame at `end_frame` for smooth seam crossfading into the next chunk.
 #[allow(clippy::too_many_arguments)]
 fn run_aec_chunk(
@@ -97,7 +97,7 @@ fn run_aec_chunk(
     emit_start_frame: usize,
     end_frame: usize,
     out: &mut [f32],
-    mut energies: Option<(&mut [f32], &mut [f32], &mut [f32])>,
+    (be, ae, re): (&mut [f32], &mut [f32], &mut [f32]),
     mut seam_tail: Option<&mut [f32]>,
 ) -> Result<(), DspError> {
     let (mut apm, n) = build_apm(rate, stream_delay_ms, aligned_known);
@@ -157,37 +157,6 @@ fn run_aec_chunk(
             &capture_buf
         };
 
-        if in_bypass {
-            let wake_idx = frame_idx + WAKE_PREROLL_FRAMES;
-            let must_wake = wake_idx >= end_frame || !is_render_silent(wake_idx);
-            if must_wake {
-                in_bypass = false;
-                wake_stage = WAKE_FLUSH_FRAMES + 1;
-                silent_render_run = 0;
-            } else {
-                let rel_frame = frame_idx - emit_start_frame;
-                let out_start = rel_frame * n;
-                let out_end = out_start + count;
-                out[out_start..out_end].copy_from_slice(&cap_in[..count]);
-                if let Some((be, ae, re)) = energies.as_mut() {
-                    let cap_e = mean_square(&cap_in[..count]);
-                    be[rel_frame] = cap_e;
-                    ae[rel_frame] = cap_e;
-                    let borrowed_ref = (count == n)
-                        .then(|| reference.borrow_range(start, n))
-                        .flatten();
-                    re[rel_frame] = match borrowed_ref {
-                        Some(src) => mean_square(src),
-                        None => {
-                            reference.fill_range(start, &mut render_buf);
-                            mean_square(&render_buf[..count])
-                        }
-                    };
-                }
-                continue;
-            }
-        }
-
         let borrowed_ref = if count == n {
             reference.borrow_range(start, n)
         } else {
@@ -200,11 +169,28 @@ fn run_aec_chunk(
                 &render_buf
             }
         };
-        let render_e = if allow_bypass || energies.is_some() {
-            mean_square(&render_slice[..count])
-        } else {
-            0.0
-        };
+        let render_e = mean_square(&render_slice[..count]);
+
+        if in_bypass {
+            let wake_idx = frame_idx + WAKE_PREROLL_FRAMES;
+            let must_wake = wake_idx >= end_frame || !is_render_silent(wake_idx);
+            if must_wake {
+                in_bypass = false;
+                wake_stage = WAKE_FLUSH_FRAMES + 1;
+                silent_render_run = 0;
+            } else {
+                let rel_frame = frame_idx - emit_start_frame;
+                let out_start = rel_frame * n;
+                let out_end = out_start + count;
+                out[out_start..out_end].copy_from_slice(&cap_in[..count]);
+                let cap_e = mean_square(&cap_in[..count]);
+                be[rel_frame] = cap_e;
+                ae[rel_frame] = cap_e;
+                re[rel_frame] = render_e;
+                continue;
+            }
+        }
+
         apm.process_render_f32(&[render_slice], &mut [&mut render_out])
             .map_err(|e| DspError::Aec(e.to_string()))?;
 
@@ -286,11 +272,9 @@ fn run_aec_chunk(
                 }
             }
         }
-        if let Some((be, ae, re)) = energies.as_mut() {
-            be[rel_frame] = mean_square(&cap_in[..count]);
-            ae[rel_frame] = mean_square(&out[out_start..out_end]);
-            re[rel_frame] = render_e;
-        }
+        be[rel_frame] = mean_square(&cap_in[..count]);
+        ae[rel_frame] = mean_square(&out[out_start..out_end]);
+        re[rel_frame] = render_e;
     }
     Ok(())
 }
@@ -313,9 +297,6 @@ fn warmup_start_for(
     frame_len: usize,
     system_active: &[bool],
 ) -> (usize, usize) {
-    if chunk_start == 0 {
-        return (0, 0);
-    }
     let min_start = chunk_start.saturating_sub(WARMUP_MAX_FRAMES);
     let mut active_seen = 0usize;
     let mut cursor = chunk_start;
@@ -534,7 +515,7 @@ fn run_aec_aligned_with_plan(
             job.f_start,
             job.f_end,
             job.out,
-            Some((job.be, job.ae, job.re)),
+            (job.be, job.ae, job.re),
             job.tail,
         ) {
             *job.err = Some(e);
@@ -659,6 +640,18 @@ mod tests {
     use crate::align::Alignment;
     use crate::align::{AlignConfig, estimate_alignment};
 
+    #[track_caller]
+    fn assert_frame_energies(out: &AecRunOutput, frame: usize) {
+        let recomputed = frame_energies(&out.cancelled, frame);
+        assert_eq!(out.after_e.len(), recomputed.len());
+        for (i, (&got, &want)) in out.after_e.iter().zip(&recomputed).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6 * want.max(1.0),
+                "frame {i} ({frame} samples): got {got} vs recomputed {want}"
+            );
+        }
+    }
+
     #[test]
     fn parallel_chunked_aec_matches_erle_and_handles_partial_tail() {
         let mut spec = crate::synth::EchoSceneSpec::laptop(12.0);
@@ -720,13 +713,7 @@ mod tests {
             "parallel AEC ERLE {multi_erle:.1} dB < {AEC_MIN_ERLE_DB} (single {single_erle:.1} dB)"
         );
         // Check energy consistency at chunk boundaries after seam crossfade.
-        let recomputed_after = frame_energies(&multi.cancelled, frame);
-        for (i, (&got, &want)) in multi.after_e.iter().zip(&recomputed_after).enumerate() {
-            assert!(
-                (got - want).abs() <= 1e-6 * want.max(1.0),
-                "frame {i}: got {got} vs recomputed {want}"
-            );
-        }
+        assert_frame_energies(&multi, frame);
     }
 
     #[test]
@@ -908,14 +895,7 @@ mod tests {
         let near_range = 6 * rate as usize..9 * rate as usize;
         assert_eq!(out.cancelled[near_range.clone()], mic[near_range]);
 
-        // Frame energies reported by `run_aec_chunk` must match recomputed energies.
-        let recomputed = frame_energies(&out.cancelled, frame);
-        for (i, (&got, &want)) in out.after_e.iter().zip(&recomputed).enumerate() {
-            assert!(
-                (got - want).abs() <= 1e-6 * want.max(1.0),
-                "frame {i}: got {got} != want {want}"
-            );
-        }
+        assert_frame_energies(&out, frame);
     }
 
     #[test]
@@ -963,12 +943,6 @@ mod tests {
         // the middle near-end span passes through the APM filterbank (not bit-identical raw mic).
         let mid = 6 * rate as usize..7 * rate as usize;
         assert_ne!(out.cancelled[mid.clone()], mic[mid]);
-        let recomputed = frame_energies(&out.cancelled, frame);
-        for (i, (&got, &want)) in out.after_e.iter().zip(&recomputed).enumerate() {
-            assert!(
-                (got - want).abs() <= 1e-6 * want.max(1.0),
-                "48kHz frame {i}: got {got} != want {want}"
-            );
-        }
+        assert_frame_energies(&out, frame);
     }
 }

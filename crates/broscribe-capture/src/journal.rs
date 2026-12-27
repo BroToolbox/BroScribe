@@ -5,22 +5,21 @@
 //!
 //! ```text
 //! <journal_root>/<session-id>/session.json     manifest (atomic rewrite)
+//! <journal_root>/<session-id>/session.wal      pending chunk updates
 //! <journal_root>/<session-id>/mic/000000.f32   raw little-endian f32 mono
 //! <journal_root>/<session-id>/system/000000.f32
 //! ```
 //!
 //! Each track is a list of chunks of at most `chunk_seconds` at the
-//! segment's device rate. A chunk is listed in `session.json` (with its host
-//! start time) before its file is created, and gets its frame count once it
-//! is closed and fsynced. A crash therefore loses at most the unflushed tail
-//! of the open chunk; [`recover`] sizes that chunk from its file length.
+//! segment's device rate. The writer creates each chunk file exclusively,
+//! then persists its identity and host start time in `session.json` or
+//! `session.wal` before writing any samples. A crash can lose at most the
+//! unflushed tail of the open chunk. [`recover`] sizes it from its file length.
 //!
-//! The manifest is rewritten whole, so each rewrite carries every change
-//! since the last one: closing a full chunk and opening the next one, a
-//! rotation of both tracks, or a pause with the chunks it closes are one
-//! write. A writer may also let a closed chunk's frame count wait briefly
-//! for the next write ([`JournalWriter::defer_close_writes`]); its file is
-//! fsynced at close either way, so recovery sizes it exactly.
+//! A WAL append can carry pending closes with the next chunk opening.
+//! Periodic compaction and metadata changes rewrite the full manifest.
+//! [`JournalWriter::defer_close_writes`] lets a chunk's frame count wait
+//! briefly for the next write. The chunk file is always fsynced at close.
 //!
 //! Host times are nanoseconds on a monotonic clock since the session started
 //! (the recorder's `Instant` anchor). One [`TimeMap`] turns them into
@@ -810,8 +809,8 @@ pub fn library_blocked(code: &str) -> bool {
 
 /// Writes `session.json` atomically: a temp file created exclusively under a
 /// unique name (an existing file is never opened, let alone truncated),
-/// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
-/// whole manifest is rewritten on every change.
+/// fsync, rename, fsync of the directory. Compact JSON keeps the growing
+/// chunk lists small.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
     write_manifest_bytes(dir, manifest).map(|_| ())
 }
@@ -953,14 +952,7 @@ fn recover_manifest(
         return Ok(manifest);
     }
     let session_identity = broscribe_core::cleanup::FileIdentity::from_dir(dir).ok();
-    let mut last_ns = 0u64;
     for track in Track::ALL {
-        let rates: Vec<(u32, u32)> = manifest
-            .track(track)
-            .segments
-            .iter()
-            .map(|s| (s.index, s.sample_rate))
-            .collect();
         let journal = manifest.track_mut(track);
         let mut kept = Vec::with_capacity(journal.chunks.len());
         for mut chunk in journal.chunks.drain(..) {
@@ -990,19 +982,11 @@ fn recover_manifest(
                 chunk.frames = Some(frames);
                 chunk.recovered = true;
             }
-            let rate = rates
-                .iter()
-                .find(|(i, _)| *i == chunk.segment)
-                .map_or(0, |(_, r)| *r);
-            if let Some(frames) = chunk.frames
-                && rate > 0
-            {
-                last_ns = last_ns.max(chunk.host_start_ns + frames_to_ns(frames, rate));
-            }
             kept.push(chunk);
         }
         journal.chunks = kept;
     }
+    let last_ns = manifest.last_host_ns();
     for pause in &mut manifest.pauses {
         if pause.to_ns.is_none() {
             pause.to_ns = Some(last_ns.max(pause.from_ns));
@@ -1012,13 +996,10 @@ fn recover_manifest(
         pause.to_ns.get_or_insert(last_ns.max(pause.from_ns));
     }
     manifest.state = SessionState::Stopped;
-    if manifest.stopped_ns.is_none() {
-        manifest.stopped_ns = Some(last_ns);
-    }
+    let end_ns = *manifest.stopped_ns.get_or_insert(last_ns);
     if manifest.stop_reason.is_none() {
         manifest.stop_reason = Some("recovered".into());
     }
-    let end_ns = manifest.stopped_ns.unwrap_or(last_ns);
     manifest.stopped_at = Some(manifest.host_wall_time(end_ns).unwrap_or_else(Utc::now));
     write_manifest(dir, &manifest)?;
     if let Some((mark, _)) = wal_info
@@ -1613,9 +1594,6 @@ impl JournalWriter {
     /// directory sync on every 5-second chunk turnover. Falls back cleanly to a
     /// full [`Self::save`] if an unexpected pre-existing `session.wal` is found.
     fn append_wal(&mut self, open_record: &WalRecord) -> Result<()> {
-        if self.stale_wal.is_some() {
-            return self.save();
-        }
         let wal_path = self.dir.join(WAL_FILE);
         let mut created_now = false;
         if self.wal_file.is_none() {
@@ -1635,8 +1613,7 @@ impl JournalWriter {
                 Err(e) => return Err(Error::io_at(&wal_path, e)),
             }
         }
-        let prev_chain = self.wal_chain.clone();
-        let mut next_chain = prev_chain.clone();
+        let mut next_chain = self.wal_chain.clone();
         self.manifest_buf.clear();
         if created_now {
             let header = WalRecord::Header {
@@ -1682,7 +1659,6 @@ impl JournalWriter {
                 })
         };
         if let Err(err) = write_res {
-            self.wal_chain = prev_chain;
             if created_now {
                 if let Some(wal) = self.wal_file.take() {
                     remove_owned_wal(&wal_path, wal);
@@ -1709,9 +1685,7 @@ impl JournalWriter {
 
     fn write_open_checkpoint(&mut self, track: Track) -> Result<()> {
         let t = track.index();
-        let Some(open) = self.open[t].as_mut() else {
-            return Ok(());
-        };
+        let open = self.open[t].as_mut().expect("checkpoint after chunk write");
         let mut proof = [0u8; 48];
         proof[..8].copy_from_slice(&open.seq.to_le_bytes());
         proof[8..16].copy_from_slice(&(open.frames * 4).to_le_bytes());
@@ -2455,20 +2429,26 @@ mod tests {
         assert_eq!(fs::read(chunk_path(&w.dir, track, seq)).unwrap(), bytes);
     }
 
+    // Fail manifest writes before publication even under a privileged test runner.
+    fn with_blocked_manifest(dir: &Path, run: impl FnOnce()) {
+        let blocked = dir.with_file_name("blocked");
+        fs::rename(dir, &blocked).unwrap();
+        fs::write(dir, b"blocked").unwrap();
+        run();
+        fs::remove_file(dir).unwrap();
+        fs::rename(&blocked, dir).unwrap();
+    }
+
     #[test]
     fn failed_pause_and_resume_keep_capture_and_manifest_in_sync() {
         let root = tempfile::tempdir().unwrap();
         let mut w = writer(root.path());
         let dir = w.dir().to_owned();
-        let blocked = root.path().join("blocked");
         for pausing in [true, false] {
-            // Block a manifest replacement even under a privileged test runner.
-            fs::rename(&dir, &blocked).unwrap();
-            fs::write(&dir, b"blocked").unwrap();
-            let result = if pausing { w.pause(1) } else { w.resume(6) };
-            fs::remove_file(&dir).unwrap();
-            fs::rename(&blocked, &dir).unwrap();
-            assert!(result.is_err());
+            with_blocked_manifest(&dir, || {
+                let result = if pausing { w.pause(1) } else { w.resume(6) };
+                assert!(result.is_err());
+            });
             assert_eq!(w.is_paused(), !pausing);
             // A directory sync can fail after the new manifest is already
             // visible. Check it before a later note can hide a disagreement.
@@ -2522,29 +2502,22 @@ mod tests {
 
     /// A manifest write that fails leaves no unwritten attendance or tag in
     /// memory for a later, successful write to persist.
-    #[cfg(unix)]
     #[test]
     fn failed_metadata_writes_are_never_persisted_later() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let mut w = writer(root.path());
         let dir = w.dir().to_owned();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        if File::create(dir.join("probe")).is_ok() {
-            // Permissions do not bind this user (root): nothing to prove.
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-            return;
-        }
-        assert!(
-            w.set_participant("p-0000aa", "Synthetic Example", true)
-                .is_err()
-        );
-        assert!(w.add_tag("unsaved").is_err());
-        assert!(w.mark_meeting_app_seen().is_err());
-        assert!(!w.manifest().meta.meeting_app_seen);
-        assert!(w.manifest().participants.is_empty());
-        assert!(w.manifest().meta.tags.is_empty());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        with_blocked_manifest(&dir, || {
+            assert!(
+                w.set_participant("p-0000aa", "Synthetic Example", true)
+                    .is_err()
+            );
+            assert!(w.add_tag("unsaved").is_err());
+            assert!(w.mark_meeting_app_seen().is_err());
+            assert!(!w.manifest().meta.meeting_app_seen);
+            assert!(w.manifest().participants.is_empty());
+            assert!(w.manifest().meta.tags.is_empty());
+        });
         // A later metadata write succeeds and carries only what was written.
         w.bookmark(0, None).unwrap();
         let on_disk = load_manifest(&dir).unwrap();
@@ -2559,27 +2532,22 @@ mod tests {
     /// R18A-5: a note, bookmark or language change whose write failed is
     /// not kept in memory, so neither its retry nor an unrelated later save
     /// writes a second copy.
-    #[cfg(unix)]
     #[test]
     fn failed_note_writes_are_written_once_on_retry() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let mut w = writer(root.path());
         let dir = w.dir().to_owned();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        if File::create(dir.join("probe")).is_ok() {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-            return;
-        }
-        // Two failed attempts in a row keep nothing either.
-        assert!(w.note(5, "Synthetic note").is_err());
-        assert!(w.note(5, "Synthetic note").is_err());
-        assert!(w.bookmark(6, Some("Synthetic mark".into())).is_err());
-        assert!(w.set_language(7, "pt").is_err());
-        assert!(w.manifest().notes.is_empty());
-        assert!(w.manifest().bookmarks.is_empty());
         let languages = w.manifest().languages.len();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        with_blocked_manifest(&dir, || {
+            // Two failed attempts in a row keep nothing either.
+            assert!(w.note(5, "Synthetic note").is_err());
+            assert!(w.note(5, "Synthetic note").is_err());
+            assert!(w.bookmark(6, Some("Synthetic mark".into())).is_err());
+            assert!(w.set_language(7, "pt").is_err());
+            assert!(w.manifest().notes.is_empty());
+            assert!(w.manifest().bookmarks.is_empty());
+            assert_eq!(w.manifest().languages.len(), languages);
+        });
         // An unrelated save carries none of them.
         w.add_tag("synthetic").unwrap();
         let on_disk = load_manifest(&dir).unwrap();
@@ -3460,7 +3428,7 @@ mod tests {
         let good_wal = fs::read(&wal_path).unwrap();
         std::mem::forget(w);
 
-        // 1. A corrupt/zeroed complete line mid-WAL (followed by another line)
+        // A corrupt/zeroed complete line mid-WAL (followed by another line)
         // must stop replay cleanly at the valid authenticated prefix rather
         // than bricking automatic recovery with Error::Schema.
         let mut with_corrupt = good_wal.clone();
@@ -3470,85 +3438,7 @@ mod tests {
         assert_eq!(loaded.mic.chunks.len(), 3);
         assert_eq!(loaded.mic.chunks[1].frames, Some(100));
 
-        // 2. A hash-authenticated record with an invalid state transition
-        // (RemoveEmptyChunk targeting an already-closed chunk 0) must be rejected.
         let manifest_bytes = fs::read(dir.join(MANIFEST_FILE)).unwrap();
-        let base_sha = broscribe_core::schema::sha256_hex(&manifest_bytes);
-        let mut bad_buf = Vec::new();
-        let mut scratch = Vec::new();
-        let mut chain = None;
-        append_chained_wal_line(
-            &mut bad_buf,
-            &mut scratch,
-            &mut chain,
-            &WalRecord::Header {
-                session_id: "s1".into(),
-                base_sha256: base_sha,
-            },
-            &wal_path,
-        )
-        .unwrap();
-        append_chained_wal_line(
-            &mut bad_buf,
-            &mut scratch,
-            &mut chain,
-            &WalRecord::RemoveEmptyChunk {
-                track: Track::Mic,
-                seq: 0,
-            },
-            &wal_path,
-        )
-        .unwrap();
-        fs::write(&wal_path, &bad_buf).unwrap();
-        // Close chunk 0 in session.json first so seq 0 is closed when WAL replays.
-        assert!(load_manifest(&dir).is_ok()); // seq 0 was open in session.json before WAL close
-        // Append CloseChunk then RemoveEmptyChunk for the SAME seq 0: must fail!
-        let mut bad_buf2 = Vec::new();
-        let mut chain2 = None;
-        let base_sha2 = broscribe_core::schema::sha256_hex(&manifest_bytes);
-        append_chained_wal_line(
-            &mut bad_buf2,
-            &mut scratch,
-            &mut chain2,
-            &WalRecord::Header {
-                session_id: "s1".into(),
-                base_sha256: base_sha2,
-            },
-            &wal_path,
-        )
-        .unwrap();
-        append_chained_wal_line(
-            &mut bad_buf2,
-            &mut scratch,
-            &mut chain2,
-            &WalRecord::CloseChunk {
-                track: Track::Mic,
-                seq: 0,
-                frames: 100,
-                mark: None,
-                checkpoint_mark: None,
-            },
-            &wal_path,
-        )
-        .unwrap();
-        append_chained_wal_line(
-            &mut bad_buf2,
-            &mut scratch,
-            &mut chain2,
-            &WalRecord::RemoveEmptyChunk {
-                track: Track::Mic,
-                seq: 0,
-            },
-            &wal_path,
-        )
-        .unwrap();
-        fs::write(&wal_path, &bad_buf2).unwrap();
-        assert!(
-            matches!(load_manifest(&dir), Err(Error::Schema(_))),
-            "RemoveEmptyChunk targeting a closed chunk must be rejected"
-        );
-
-        // Helper to craft a short hash-chained WAL bound to `manifest_bytes`.
         let write_wal_ops = |ops: &[WalRecord]| {
             let mut buf = Vec::new();
             let mut sc = Vec::new();
@@ -3570,6 +3460,31 @@ mod tests {
             }
             fs::write(&wal_path, &buf).unwrap();
         };
+
+        // Chunk 0 is open in the base manifest. Only the open chunk can be removed.
+        write_wal_ops(&[WalRecord::RemoveEmptyChunk {
+            track: Track::Mic,
+            seq: 0,
+        }]);
+        assert!(load_manifest(&dir).unwrap().mic.chunks.is_empty());
+
+        write_wal_ops(&[
+            WalRecord::CloseChunk {
+                track: Track::Mic,
+                seq: 0,
+                frames: 100,
+                mark: None,
+                checkpoint_mark: None,
+            },
+            WalRecord::RemoveEmptyChunk {
+                track: Track::Mic,
+                seq: 0,
+            },
+        ]);
+        assert!(
+            matches!(load_manifest(&dir), Err(Error::Schema(_))),
+            "RemoveEmptyChunk targeting a closed chunk must be rejected"
+        );
 
         // Duplicate CloseChunk on an already-closed chunk must be rejected.
         write_wal_ops(&[
@@ -3742,10 +3657,24 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn offline_cleanup_accepts_shifted_st_dev_and_rejects_replaced_inode() {
+    fn replace_chunk_inode(chunk: &Path) -> Vec<u8> {
         use std::os::unix::fs::MetadataExt as _;
 
+        let bytes = fs::read(chunk).unwrap();
+        let original = File::open(chunk).unwrap();
+        let replacement = chunk.with_file_name("replacement.tmp");
+        fs::write(&replacement, &bytes).unwrap();
+        fs::rename(&replacement, chunk).unwrap();
+        assert_ne!(
+            fs::metadata(chunk).unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        bytes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_cleanup_accepts_shifted_st_dev_and_rejects_replaced_inode() {
         // Positive: shifted st_dev with exact st_ino and mark verifies and removes.
         let root = tempfile::tempdir().unwrap();
         let mut w = writer(root.path());
@@ -3778,14 +3707,7 @@ mod tests {
         w.finish(1_000_000_000, "user").unwrap();
         let chunk = chunk_path(&dir, Track::Mic, 0);
         shift_manifest_dev(&dir);
-        let bytes = fs::read(&chunk).unwrap();
-        let old_hold = File::open(&chunk).unwrap();
-        let old_ino = old_hold.metadata().unwrap().ino();
-        let replacement = dir.join("mic").join("replacement.tmp");
-        fs::write(&replacement, &bytes).unwrap();
-        fs::rename(&replacement, &chunk).unwrap();
-        assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
-        drop(old_hold);
+        let bytes = replace_chunk_inode(&chunk);
 
         assert!(
             !clean_offline_files(&dir, true, false)
@@ -3803,8 +3725,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn crash_recovery_accepts_shifted_st_dev_and_rejects_replaced_inode() {
-        use std::os::unix::fs::MetadataExt as _;
-
         // Positive: open chunk with .open-checkpoint and shifted st_dev recovers & cleans up.
         let root = tempfile::tempdir().unwrap();
         let mut w = writer(root.path());
@@ -3841,14 +3761,7 @@ mod tests {
         std::mem::forget(w);
         let chunk = chunk_path(&dir, Track::Mic, 0);
         shift_manifest_dev(&dir);
-        let bytes = fs::read(&chunk).unwrap();
-        let old_hold = File::open(&chunk).unwrap();
-        let old_ino = old_hold.metadata().unwrap().ino();
-        let replacement = dir.join("mic").join("replacement.tmp");
-        fs::write(&replacement, &bytes).unwrap();
-        fs::rename(&replacement, &chunk).unwrap();
-        assert_ne!(fs::metadata(&chunk).unwrap().ino(), old_ino);
-        drop(old_hold);
+        let bytes = replace_chunk_inode(&chunk);
 
         let recovered = recover(&dir).unwrap();
         assert!(!recovered.mic.chunks[0].owned);
