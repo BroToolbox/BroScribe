@@ -1,6 +1,7 @@
 """Validate the screenshots workflow and its manifest helper offline."""
 
 import hashlib
+from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
@@ -141,11 +142,25 @@ def solid(value: int, width=shots.WIDTH, height=shots.HEIGHT) -> bytes:
 COMMIT = "a" * 40
 
 
+@cache
+def artifact_bytes(shade):
+    # Share immutable bytes only. Each test can corrupt its files independently.
+    with tempfile.TemporaryDirectory() as root:
+        folder = Path(root)
+        for index, name in enumerate(shots.IMAGES):
+            (folder / name).write_bytes(solid(shade + index))
+        shots.write_manifest(folder, COMMIT)
+        return tuple((path.name, path.read_bytes()) for path in folder.iterdir())
+
+
 def write_artifact(folder: Path, commit=COMMIT, shade=10):
     folder.mkdir(parents=True, exist_ok=True)
-    for index, name in enumerate(shots.IMAGES):
-        (folder / name).write_bytes(solid(shade + index))
-    shots.write_manifest(folder, commit)
+    for name, data in artifact_bytes(shade):
+        if name == shots.MANIFEST and commit != COMMIT:
+            manifest = json.loads(data)
+            manifest["source_commit"] = commit
+            data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+        (folder / name).write_bytes(data)
 
 
 class Decoder(unittest.TestCase):
@@ -250,6 +265,8 @@ class Manifest(unittest.TestCase):
     def test_manifest_lists_the_expected_images_without_host_details(self):
         with tempfile.TemporaryDirectory() as folder:
             write_artifact(Path(folder))
+            # Exercise the writer in the directory checked for leaked paths.
+            shots.write_manifest(Path(folder), COMMIT)
             manifest = json.loads((Path(folder) / "manifest.json").read_text())
             self.assertEqual({"source_commit", "images"}, set(manifest))
             self.assertEqual(COMMIT, manifest["source_commit"])
@@ -1010,10 +1027,11 @@ class R2Upload(unittest.TestCase):
                 pass
 
         server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}", received
 
     def test_uploads_only_changed_and_new_pngs_with_sigv4_headers_and_retries(self):
