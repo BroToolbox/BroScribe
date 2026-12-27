@@ -1,4 +1,4 @@
-use super::metrics::*;
+use super::metrics::{normalize_words as words, *};
 use super::worker::{WORKER_SCHEMA_VERSION, WorkerOptions, WorkerReport, run_worker};
 use super::*;
 use crate::testutil::Fixture;
@@ -15,10 +15,6 @@ fn turn(start: f64, end: f64, label: &str) -> LabelledTurn {
         end,
         label: label.to_owned(),
     }
-}
-
-fn words(s: &str) -> Vec<String> {
-    normalize_words(s)
 }
 
 fn close(a: f64, b: f64) -> bool {
@@ -204,7 +200,6 @@ fn unavailable_metrics_serialise_with_a_reason_and_never_as_zero() {
     let m = Metric::unavailable("no reference text");
     let v = serde_json::to_value(&m).unwrap();
     assert_eq!(v, serde_json::json!({ "unavailable": "no reference text" }));
-    assert!(v.get("value").is_none());
     let back: Metric = serde_json::from_value(v).unwrap();
     assert_eq!(back, m);
     assert!(Metric::ratio(0.0, 0.0, "x", "none").get().is_none());
@@ -476,18 +471,7 @@ fn benchmark_analyzes_every_source_on_the_meeting_timeline() {
     file.audio_path = Some(file.meeting_id.take().unwrap().as_str().into());
     set.excerpts.push(file);
     save_set(&data, "s", &set).unwrap();
-    let report = run_worker(
-        &fx.env(),
-        &provider(),
-        &data,
-        &WorkerOptions {
-            set: "s".into(),
-            candidate: "active".into(),
-            ..Default::default()
-        },
-        &USAGE,
-    )
-    .unwrap();
+    let report = bench_active(&fx, &data);
     let excerpt = &report.excerpts[0];
     assert!(excerpt.error.is_none(), "{:?}", excerpt.error);
     assert_eq!(excerpt.audio_s, 7.0);
@@ -564,20 +548,6 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
             auto_merge: None,
         },
     );
-    let run = || {
-        run_worker(
-            &fx.env(),
-            &provider(),
-            &data,
-            &WorkerOptions {
-                set: "s".into(),
-                candidate: "active".into(),
-                ..Default::default()
-            },
-            &USAGE,
-        )
-        .unwrap()
-    };
     // Held out by meeting ID, and by content hash when the excerpt names the
     // previously imported audio file instead.
     for by_meeting in [true, false] {
@@ -590,19 +560,14 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
             set.excerpts[0].audio_path = Some(file.clone());
         }
         save_set(&data, "s", &set).unwrap();
-        let report = run();
+        let excerpt = bench_excerpt(&fx, &data);
         assert!(
-            report.excerpts[0].error.is_none(),
-            "{:?}",
-            report.excerpts[0]
-        );
-        assert!(
-            report.excerpts[0]
+            excerpt
                 .speakers
                 .iter()
                 .all(|s| s.person.is_none() && s.suggested.is_none()),
             "by_meeting={by_meeting}: {:?}",
-            report.excerpts[0].speakers
+            excerpt.speakers
         );
     }
 
@@ -620,7 +585,7 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
         &[(Some(0), 4.0), (Some(1), 4.0), (None, 0.5)],
     ));
     save_set(&data, "s", &set).unwrap();
-    let report = run();
+    let report = bench_active(&fx, &data);
     assert_eq!(report.people_with_voiceprints, 1);
     assert!(
         report.excerpts[0]
@@ -640,12 +605,7 @@ fn a_benchmark_file_replaced_while_it_is_read_fails_its_excerpt() {
     let other = fx.wav("replacement.wav", &[(Some(2), 4.0), (Some(3), 4.0)]);
     let replaced = Box::new(crate::testutil::ReplacedOnRead(other));
     fx.chain = broscribe_platform::DecoderChain::new(vec![replaced]);
-    let options = WorkerOptions {
-        set: "s".into(),
-        candidate: "active".into(),
-        ..Default::default()
-    };
-    let report = run_worker(&fx.env(), &provider(), &data, &options, &USAGE).unwrap();
+    let report = bench_active(&fx, &data);
     let error = report.excerpts[0].error.as_ref().unwrap();
     assert!(
         error
@@ -715,9 +675,8 @@ fn paired_meeting(
     (id, mic, system)
 }
 
-/// The active candidate's only excerpt, which must not have failed.
-fn bench_excerpt(fx: &Fixture, data: &Path) -> super::worker::WorkerExcerpt {
-    let report = run_worker(
+fn bench_active(fx: &Fixture, data: &Path) -> WorkerReport {
+    run_worker(
         &fx.env(),
         &provider(),
         data,
@@ -728,9 +687,14 @@ fn bench_excerpt(fx: &Fixture, data: &Path) -> super::worker::WorkerExcerpt {
         },
         &USAGE,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The active candidate's only excerpt, which must not have failed.
+fn bench_excerpt(fx: &Fixture, data: &Path) -> super::worker::WorkerExcerpt {
+    let report = bench_active(fx, data);
     let excerpt = report.excerpts.into_iter().next().unwrap();
-    assert!(excerpt.error.is_none(), "{:?}", excerpt.error);
+    assert!(excerpt.error.is_none(), "{excerpt:?}");
     excerpt
 }
 
@@ -994,11 +958,7 @@ fn benchmark_routes_a_mic_system_pair_through_the_production_analyzer() {
     );
 }
 
-#[test]
-fn calibration_only_worker_never_runs_benchmark_excerpts() {
-    let fx = Fixture::new();
-    let data = data_dir(&fx);
-    audio_set(&fx, &data, true);
+fn empty_manifest(data: &Path) -> PathBuf {
     let manifest = data.join("empty.json");
     fsutil::write_json_atomic(
         &manifest,
@@ -1007,6 +967,15 @@ fn calibration_only_worker_never_runs_benchmark_excerpts() {
         }),
     )
     .unwrap();
+    manifest
+}
+
+#[test]
+fn calibration_only_worker_never_runs_benchmark_excerpts() {
+    let fx = Fixture::new();
+    let data = data_dir(&fx);
+    audio_set(&fx, &data, true);
+    let manifest = empty_manifest(&data);
     let report = run_worker(
         &fx.env(),
         &provider(),
@@ -1183,29 +1152,46 @@ fn absent_turn_references_are_unavailable_and_manifest_turns_are_labelled() {
     assert!(metrics.der.get().unwrap() < 0.05);
 }
 
+const FITTED: Thresholds = Thresholds {
+    auto_name: Some(0.9),
+    suggest: Some(0.7),
+    margin: Some(0.1),
+    merge: Some(0.95),
+    auto_merge: None,
+};
+
+// Stand in for the worker's fitting step, not for the parent: its
+// thresholds are a JSON protocol input and must be persisted by model.
+fn calibration_report(env: &Env<'_>, data: &Path, req: &WorkerRequest) -> Result<WorkerReport> {
+    let mut report = run_worker(
+        env,
+        &provider(),
+        data,
+        &WorkerOptions {
+            set: req.set.clone(),
+            candidate: req.candidate.clone(),
+            manifest: None,
+            calibrate_only: false,
+        },
+        &USAGE,
+    )?;
+    if req.calibrate_only {
+        report.calibration = Some(worker::WorkerCalibration {
+            thresholds: Some(FITTED),
+            report: serde_json::json!({"thresholds": FITTED, "fitted_thresholds": FITTED}),
+            ..worker::WorkerCalibration::default()
+        });
+    }
+    Ok(report)
+}
+
 #[test]
 fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
     let fx = Fixture::new();
     let data = data_dir(&fx);
     audio_set(&fx, &data, true);
-    let manifest = data.join("hints.json");
-    fsutil::write_json_atomic(
-        &manifest,
-        &serde_json::json!({
-            "format": "broscribe-import-manifest", "version": 1, "meetings": []
-        }),
-    )
-    .unwrap();
-    // Stand in for the worker's fitting step, not for the parent: its
-    // thresholds are a JSON protocol input and must be persisted by model.
+    let manifest = empty_manifest(&data);
     let env = fx.env();
-    let fitted = Thresholds {
-        auto_name: Some(0.9),
-        suggest: Some(0.7),
-        margin: Some(0.1),
-        merge: Some(0.95),
-        auto_merge: None,
-    };
     let mut requests = Vec::new();
     let mut launch = |req: &WorkerRequest| {
         requests.push(req.clone());
@@ -1216,28 +1202,12 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
             config.profile.speaker_embedding = "wespeaker-resnet34-lm".into();
             config.save(&data)?;
         }
-        let mut report = run_worker(
-            &env,
-            &provider(),
-            &data,
-            &WorkerOptions {
-                set: req.set.clone(),
-                candidate: req.candidate.clone(),
-                manifest: None,
-                calibrate_only: false,
-            },
-            &USAGE,
-        )?;
+        let mut report = calibration_report(&env, &data, req)?;
         report.thresholds = Config::load(&data)?.thresholds(&report.models.speaker_embedding);
         // A measuring worker reads the stored thresholds from its config.
         report.thresholds_source = "config".into();
         if req.calibrate_only {
             report.thresholds_source = "calibrated".into();
-            report.calibration = Some(worker::WorkerCalibration {
-                thresholds: Some(fitted),
-                report: serde_json::json!({"thresholds": fitted, "fitted_thresholds": fitted}),
-                ..worker::WorkerCalibration::default()
-            });
         }
         Ok(report)
     };
@@ -1260,12 +1230,12 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
         [true, false, true, false, false]
     );
     let config = Config::load(&data).unwrap();
-    assert_eq!(config.thresholds("wespeaker-resnet34-lm"), Some(fitted));
+    assert_eq!(config.thresholds("wespeaker-resnet34-lm"), Some(FITTED));
     assert_eq!(
         config.thresholds("nemo-titanet-large"),
         Some(Thresholds {
             auto_name: Some(0.8),
-            ..fitted
+            ..FITTED
         })
     );
     assert_eq!(config.profile.speaker_embedding, "wespeaker-resnet34-lm");
@@ -1279,7 +1249,7 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
     );
     assert_eq!(
         inactive.report["fitted_thresholds"],
-        serde_json::json!(fitted)
+        serde_json::json!(FITTED)
     );
     let active = out.results.candidates[0].calibration.as_ref().unwrap();
     assert!(active.written);
@@ -1491,44 +1461,9 @@ fn calibration_reresolves_active_replacement_when_raw_config_names_retired_model
         Ok(())
     })
     .unwrap();
-    let manifest = data.join("hints.json");
-    fsutil::write_json_atomic(
-        &manifest,
-        &serde_json::json!({
-            "format": "broscribe-import-manifest", "version": 1, "meetings": []
-        }),
-    )
-    .unwrap();
-    let fitted = Thresholds {
-        auto_name: Some(0.9),
-        suggest: Some(0.7),
-        margin: Some(0.1),
-        merge: Some(0.95),
-        auto_merge: None,
-    };
+    let manifest = empty_manifest(&data);
     let env = fx.env();
-    let mut launch = |req: &WorkerRequest| {
-        let mut report = run_worker(
-            &env,
-            &provider(),
-            &data,
-            &WorkerOptions {
-                set: req.set.clone(),
-                candidate: req.candidate.clone(),
-                manifest: None,
-                calibrate_only: false,
-            },
-            &USAGE,
-        )?;
-        if req.calibrate_only {
-            report.calibration = Some(worker::WorkerCalibration {
-                thresholds: Some(fitted),
-                report: serde_json::json!({"thresholds": fitted, "fitted_thresholds": fitted}),
-                ..worker::WorkerCalibration::default()
-            });
-        }
-        Ok(report)
-    };
+    let mut launch = |req: &WorkerRequest| calibration_report(&env, &data, req);
     let opts = RunOptions {
         set: "s".into(),
         candidates: vec!["active".into()],
@@ -1546,7 +1481,7 @@ fn calibration_reresolves_active_replacement_when_raw_config_names_retired_model
         raw.thresholds("nemo-titanet-large"),
         Some(Thresholds {
             auto_name: Some(0.8),
-            ..fitted
+            ..FITTED
         })
     );
     assert_eq!(cal.thresholds, raw.thresholds("nemo-titanet-large"));

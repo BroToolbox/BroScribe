@@ -386,8 +386,6 @@ pub fn calibrate(
             m.models = models_used(env, &model, false);
             m.processing = Processing {
                 status: ProcessingStatus::Analyzed,
-                duration_ms: None,
-                error: None,
                 ..Default::default()
             };
             let ext = crate::finish::audio_ext(&entry.audio_path);
@@ -538,10 +536,9 @@ pub fn calibrate(
     }
     report.fitting.trials = trials.len();
     report.fitting.impostor_trials = trials.iter().filter(|t| t.truth.is_none()).count();
-    let Some(mut thresholds) = identity::fit_thresholds(&trials) else {
-        report.reason = Some("no calibration trial has an enrolled person".into());
-        return Ok(report);
-    };
+    let mut thresholds = identity::fit_thresholds(&trials).ok_or_else(|| {
+        Error::Internal("threshold fitting rejected trials with an enrolled person".into())
+    })?;
     thresholds.merge = merge;
     report.fitted_thresholds = Some(thresholds);
 
@@ -775,21 +772,12 @@ fn eval_intervals(
             cuts.dedup();
             for w in cuts.windows(2) {
                 let (lo, hi) = (w[0], w[1]);
-                if hi <= lo {
-                    continue;
-                }
                 let mid = (lo + hi) / 2.0;
                 let cover = turns
                     .iter()
                     .filter(|t| t.start <= mid && mid < t.end)
                     .map(|t| t.speaker)
-                    .max_by(|x, y| {
-                        share
-                            .get(x)
-                            .unwrap_or(&0.0)
-                            .total_cmp(share.get(y).unwrap_or(&0.0))
-                            .then(y.cmp(x))
-                    });
+                    .max_by(|x, y| share[x].total_cmp(&share[y]).then(y.cmp(x)));
                 out.push(EvalInterval {
                     hinted: hinted.clone(),
                     enrolled: enrolled_ids.contains(&pid),
@@ -810,10 +798,7 @@ mod tests {
 
     use crate::import::{ImportOptions, import_file};
     use crate::manifest::{ManifestMeeting, ManifestPerson, SpeakerHint};
-    use crate::testutil::{Fixture, conversation, models, write_wav};
-    use broscribe_platform::DecoderChain;
-    use broscribe_platform::fakes::FakeProcessProbe;
-    use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
+    use crate::testutil::{Fixture, models};
     use chrono::DateTime;
 
     fn entry(i: usize, path: &Path, day: u32, hints: Vec<SpeakerHint>) -> ManifestMeeting {
@@ -846,28 +831,12 @@ mod tests {
 
     #[test]
     fn guard_writes_nothing_when_the_calibration_set_has_no_enrolled_person() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path().join("lib")).unwrap();
-        let data = tmp.path().join("data");
-        let chain = DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]);
-        let probe = FakeProcessProbe::new(std::process::id());
-        let config = Config::default();
-        let execution = crate::testutil::execution();
-        let env = Env {
-            lib: &lib,
-            config: &config,
-            decoders: &chain,
-            probe: &probe,
-            execution: &execution,
-            progress: None,
-        };
+        let fx = Fixture::new();
+        let data = fx._tmp.path().join("data");
+        let env = fx.env();
+        let lib = &fx.lib;
         // A meeting already in the user's library, unnamed.
-        let existing = tmp.path().join("existing.wav");
-        write_wav(
-            &existing,
-            16_000,
-            &conversation(&[(Some(0), 4.0), (Some(1), 4.0)]),
-        );
+        let existing = fx.wav("existing.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
         let mut m = models();
         let imported = import_file(&env, &mut m, &existing, &ImportOptions::default()).unwrap();
         let before = lib.load_meeting(&imported.meeting_id).unwrap();
@@ -876,7 +845,6 @@ mod tests {
         // and Dora (never enrolled) in the later ones.
         let mut meetings = Vec::new();
         for i in 0..5 {
-            let p = tmp.path().join(format!("cal{i}.wav"));
             let (a, b, na, nb) = if i < 3 {
                 (0, 1, "Ana Example", "Bea Example")
             } else {
@@ -884,10 +852,9 @@ mod tests {
             };
             // Trailing silence of different lengths keeps the files distinct.
             let pad = 0.25 * (i + 1) as f64;
-            write_wav(
-                &p,
-                16_000,
-                &conversation(&[(Some(a), 4.0), (Some(b), 4.0), (None, pad)]),
+            let p = fx.wav(
+                &format!("cal{i}.wav"),
+                &[(Some(a), 4.0), (Some(b), 4.0), (None, pad)],
             );
             meetings.push(entry(
                 i,

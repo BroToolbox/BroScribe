@@ -123,7 +123,7 @@ fn reembed_in(
                 report.voiceprints_kept += 1;
                 continue;
             };
-            if have.contains(&new_id(&person.id, &model, vp, origin)) {
+            if have.contains(&vp.source.id_for(&person.id, &model, origin)) {
                 continue;
             }
             match &vp.source.meeting_id {
@@ -174,7 +174,7 @@ fn reembed_in(
         todo.retain(|(person, vp)| {
             let sha256 = vp.source.sha256.as_deref().or(recording);
             let origin = VoiceprintOrigin::new(sha256, &meeting.id);
-            !have.contains(&new_id(person, &model, vp, origin))
+            !have.contains(&vp.source.id_for(person, &model, origin))
         });
         if speakers.is_empty() && todo.is_empty() {
             continue;
@@ -293,7 +293,7 @@ fn reembed_in(
                         }
                         let origin =
                             VoiceprintOrigin::new(vp_source.sha256.as_deref(), &meeting.id);
-                        let id = new_id(&person, &model, &vp, origin);
+                        let id = vp.source.id_for(&person, &model, origin);
                         let fresh = Voiceprint {
                             id,
                             model: model.clone(),
@@ -449,10 +449,9 @@ fn reembed_in(
             };
             let vector = centroid.vector()?;
             let fresh = Voiceprint {
-                id: new_id(
+                id: vp.source.id_for(
                     &person,
                     &model,
-                    &vp,
                     VoiceprintOrigin::Recording { sha256: &sha },
                 ),
                 model: model.clone(),
@@ -542,11 +541,6 @@ fn origin_track<'a>(
 fn turns_of(vp: &Voiceprint) -> Vec<(f64, f64)> {
     let ranges = vp.source.audio_ranges();
     ranges.map(|[a, b]| (a.into(), b.into())).collect()
-}
-
-/// The deterministic ID of `vp`'s new-model counterpart from `origin`.
-fn new_id(person: &PersonId, model: &str, vp: &Voiceprint, origin: VoiceprintOrigin<'_>) -> String {
-    vp.source.id_for(person, model, origin)
 }
 
 #[cfg(test)]
@@ -758,11 +752,7 @@ mod tests {
         let r = reembed(&fx.lib, &fx.chain, &embedder).unwrap();
         assert_eq!((r.speakers_recomputed, r.voiceprints_added), (0, 0));
         let after = fx.lib.load_meeting(&m.id).unwrap();
-        assert!(after.speakers.iter().all(|s| {
-            s.centroid
-                .as_ref()
-                .is_none_or(|c| c.model == "nemo-titanet-large")
-        }));
+        assert_eq!(after.speakers, m.speakers);
         assert_eq!(
             fx.lib.load_voiceprints(&ana.id).unwrap().embeddings,
             vec![old]

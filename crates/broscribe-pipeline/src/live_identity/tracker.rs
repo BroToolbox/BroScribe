@@ -117,12 +117,10 @@ impl EvidenceSource for LibraryEvidence {
             self.lib.self_person()?.map(|p| p.id)
         };
         let forget_fences = forget_fences(&self.lib)?;
-        let reusable = self.current.as_ref().is_some_and(|cached| {
+        if let Some(cached) = self.current.as_mut().filter(|cached| {
             cached.evidence.fingerprint == fingerprint
                 && cached.tracked.reader_sources_current(&self.lib)
-        });
-        if reusable {
-            let cached = self.current.as_ref().expect("reusable cached evidence");
+        }) {
             if cached.evidence.thresholds == thresholds
                 && cached.evidence.forget_fences == forget_fences
                 && cached.evidence.me == me
@@ -141,9 +139,7 @@ impl EvidenceSource for LibraryEvidence {
                 me,
                 allow_uncalibrated_me,
             });
-            if let Some(slot) = &mut self.current {
-                slot.evidence = Arc::clone(&evidence);
-            }
+            cached.evidence = Arc::clone(&evidence);
             return Ok(evidence);
         }
         self.current = None;

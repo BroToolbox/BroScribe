@@ -146,23 +146,23 @@ pub fn while_loading<T>(
     while_loading_every(LOADING_INTERVAL, report, load)
 }
 
+/// Wakes the reporter to stop on scope exit, including during unwinding.
+struct Stop<'a> {
+    done: &'a AtomicBool,
+    reporter: std::thread::Thread,
+}
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.reporter.unpark();
+    }
+}
+
 fn while_loading_every<T>(
     interval: Duration,
     mut report: impl FnMut(u64) -> Result<()> + Send,
     load: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    /// Stops the reporter when the load ends, unwinding included.
-    struct Stop<'a> {
-        done: &'a AtomicBool,
-        reporter: std::thread::Thread,
-    }
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            self.done.store(true, Ordering::Release);
-            self.reporter.unpark();
-        }
-    }
-
     let started = Instant::now();
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -556,6 +556,19 @@ mod tests {
         }
     }
 
+    fn live_segments(mut input: &[u8], asr: &dyn Asr) -> Vec<LiveSegment> {
+        let mut output = Vec::new();
+        live(&mut input, &mut output, &mut Speech, asr, "synthetic").unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .filter_map(|line| match LiveEvent::parse(line).unwrap() {
+                LiveEvent::Segment(segment) => Some(segment),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn keeps_tracks_and_recording_offsets_separate() {
         let mut bytes = Vec::new();
@@ -570,23 +583,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut output = Vec::new();
-        live(
-            &mut bytes.as_slice(),
-            &mut output,
-            &mut Speech,
-            &Speech,
-            "synthetic",
-        )
-        .unwrap();
-        let segments: Vec<_> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .filter_map(|l| match LiveEvent::parse(l).unwrap() {
-                LiveEvent::Segment(s) => Some(s),
-                _ => None,
-            })
-            .collect();
+        let segments = live_segments(&bytes, &Speech);
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0].start_s, 2.0);
         assert_eq!(segments[1].end_s, 3.0);
@@ -608,23 +605,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut output = Vec::new();
-        live(
-            &mut bytes.as_slice(),
-            &mut output,
-            &mut Speech,
-            &Speech,
-            "synthetic",
-        )
-        .unwrap();
-        let output = String::from_utf8(output).unwrap();
-        let segments: Vec<_> = output
-            .lines()
-            .filter_map(|line| match LiveEvent::parse(line).unwrap() {
-                LiveEvent::Segment(segment) => Some(segment),
-                _ => None,
-            })
-            .collect();
+        let segments = live_segments(&bytes, &Speech);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].start_s, 0.0);
         // The end sits on the last frame's own anchor, not on 3 s of
@@ -691,29 +672,13 @@ mod tests {
             broscribe_ipc::write_frame(&mut bytes, frame).unwrap();
         }
         let asr = Timed::default();
-        let mut output = Vec::new();
-        live(
-            &mut bytes.as_slice(),
-            &mut output,
-            &mut Speech,
-            &asr,
-            "synthetic",
-        )
-        .unwrap();
+        let segments = live_segments(&bytes, &asr);
         // Cut where the span starts on the journal clock: 8 000 samples into
         // the second frame, i.e. buffer index 24 000.
         assert_eq!(
             *asr.0.borrow(),
             [(None, 24_000), (Some("pt".into()), 8_000)]
         );
-        let segments: Vec<_> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .filter_map(|line| match LiveEvent::parse(line).unwrap() {
-                LiveEvent::Segment(segment) => Some(segment),
-                _ => None,
-            })
-            .collect();
         let s = |samples: u64| samples as f64 / 16_000.0;
         assert_eq!(segments.len(), 2);
         assert_eq!((segments[0].start_s, segments[0].end_s), (0.0, s(24_100)));
@@ -753,24 +718,6 @@ mod tests {
         assert!(p.live().is_empty() && p.anchors.is_empty());
     }
 
-    /// Records the language of every recognition call.
-    #[derive(Default)]
-    struct Languages(std::cell::RefCell<Vec<(Option<String>, usize)>>);
-    impl Asr for Languages {
-        fn transcribe(&self, s: &[f32]) -> Result<AsrOutput> {
-            self.transcribe_with(s, None)
-        }
-        fn transcribe_with(&self, s: &[f32], language: Option<&str>) -> Result<AsrOutput> {
-            self.0
-                .borrow_mut()
-                .push((language.map(str::to_owned), s.len()));
-            Speech.transcribe(s)
-        }
-        fn accepts_hotwords(&self) -> bool {
-            false
-        }
-    }
-
     #[test]
     fn live_recognition_follows_session_language_spans() {
         let mut bytes = Vec::new();
@@ -793,16 +740,8 @@ mod tests {
         for frame in &frames {
             broscribe_ipc::write_frame(&mut bytes, frame).unwrap();
         }
-        let asr = Languages::default();
-        let mut output = Vec::new();
-        live(
-            &mut bytes.as_slice(),
-            &mut output,
-            &mut Speech,
-            &asr,
-            "synthetic",
-        )
-        .unwrap();
+        let asr = Timed::default();
+        let segments = live_segments(&bytes, &asr);
         assert_eq!(
             *asr.0.borrow(),
             [
@@ -811,14 +750,7 @@ mod tests {
                 (Some("pt".into()), 16_000),
             ]
         );
-        let starts: Vec<_> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .filter_map(|line| match LiveEvent::parse(line).unwrap() {
-                LiveEvent::Segment(segment) => Some(segment.start_s),
-                _ => None,
-            })
-            .collect();
+        let starts: Vec<_> = segments.into_iter().map(|s| s.start_s).collect();
         assert_eq!(starts, [0.0, 1.0, 2.0]);
     }
 

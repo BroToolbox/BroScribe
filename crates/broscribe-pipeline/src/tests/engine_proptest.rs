@@ -20,7 +20,7 @@ use broscribe_core::lifecycle::{
 };
 use broscribe_core::maintenance::ModeLease;
 use broscribe_core::ops;
-use broscribe_core::queue::{IMPORT_KIND, JobId, JobState, Queue, RECORD_FINAL_KIND};
+use broscribe_core::queue::{IMPORT_KIND, JobId, JobState, LeaseHandle, Queue, RECORD_FINAL_KIND};
 use broscribe_core::schema::{
     self, Handling, Meeting, Processing, ProcessingStatus, Recording, RecordingState, Source,
 };
@@ -136,22 +136,23 @@ impl RefFile {
 #[derive(Clone, Debug)]
 struct SavedBackup {
     path: PathBuf,
-    existed: bool,
     bytes: Vec<u8>,
+}
+
+impl SavedBackup {
+    fn restore(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&self.path, &self.bytes).unwrap();
+    }
 }
 
 #[derive(Clone, Debug)]
 enum Blocker {
-    DamagedOrRemovedLedger {
-        backup: SavedBackup,
-    },
-    DamagedOrRemovedMeeting {
-        meeting_id: MeetingId,
-        backup: SavedBackup,
-    },
-    DuplicateFolder {
-        dup_dir: PathBuf,
-    },
+    DamagedOrRemovedLedger { backup: SavedBackup },
+    DamagedOrRemovedMeeting { removed: bool, backup: SavedBackup },
+    DuplicateFolder { dup_dir: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +161,6 @@ struct SessionModel {
     journal_dir: PathBuf,
     saved_meeting: Option<MeetingId>,
     discarded: bool,
-    crashed_unfinished: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,7 +183,7 @@ enum Action {
         hook: RecordCrashHook,
     },
     ImportFile {
-        handling: ImportHandling,
+        handling: Handling,
         fault: ImportFault,
     },
     RecoverMoves,
@@ -246,57 +246,12 @@ enum RecordCrashHook {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ImportHandling {
-    Copy,
-    Move,
-    Reference,
-}
-
-impl ImportHandling {
-    fn to_core(self) -> Handling {
-        match self {
-            Self::Copy => Handling::Copy,
-            Self::Move => Handling::Move,
-            Self::Reference => Handling::Reference,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
 enum ImportFault {
     None,
     BadMedia,
     ImportAfterSave,
     FinishBeforeIndex,
-    MoveCrash {
-        step: MoveCrashStep,
-        force_copy: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-enum MoveCrashStep {
-    Planned,
-    Transferred,
-    Copied,
-    Verified,
-    Placed,
-    Committed,
-    SourceDeleted,
-}
-
-impl MoveCrashStep {
-    fn to_step(self) -> MoveStep {
-        match self {
-            Self::Planned => MoveStep::Planned,
-            Self::Transferred => MoveStep::Transferred,
-            Self::Copied => MoveStep::Copied,
-            Self::Verified => MoveStep::Verified,
-            Self::Placed => MoveStep::Placed,
-            Self::Committed => MoveStep::Committed,
-            Self::SourceDeleted => MoveStep::SourceDeleted,
-        }
-    }
+    MoveCrash { step: MoveStep, force_copy: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,15 +300,15 @@ impl PolicyChoice {
     }
 }
 
-fn arb_move_step() -> impl Strategy<Value = MoveCrashStep> {
+fn arb_move_step() -> impl Strategy<Value = MoveStep> {
     prop_oneof![
-        Just(MoveCrashStep::Planned),
-        Just(MoveCrashStep::Transferred),
-        Just(MoveCrashStep::Copied),
-        Just(MoveCrashStep::Verified),
-        Just(MoveCrashStep::Placed),
-        Just(MoveCrashStep::Committed),
-        Just(MoveCrashStep::SourceDeleted),
+        Just(MoveStep::Planned),
+        Just(MoveStep::Transferred),
+        Just(MoveStep::Copied),
+        Just(MoveStep::Verified),
+        Just(MoveStep::Placed),
+        Just(MoveStep::Committed),
+        Just(MoveStep::SourceDeleted),
     ]
 }
 
@@ -366,9 +321,9 @@ fn arb_action() -> impl Strategy<Value = Action> {
         ].prop_map(|hook| Action::RecordAndCrash { hook }),
         3 => (
             prop_oneof![
-                3 => Just(ImportHandling::Copy),
-                3 => Just(ImportHandling::Move),
-                1 => Just(ImportHandling::Reference),
+                3 => Just(Handling::Copy),
+                3 => Just(Handling::Move),
+                1 => Just(Handling::Reference),
             ],
             prop_oneof![
                 4 => Just(ImportFault::None),
@@ -382,10 +337,10 @@ fn arb_action() -> impl Strategy<Value = Action> {
         ).prop_map(|(handling, fault)| match fault {
             // Only a Move has these steps, and only a copying one is ever `Copied`.
             ImportFault::MoveCrash { step, force_copy } => Action::ImportFile {
-                handling: ImportHandling::Move,
+                handling: Handling::Move,
                 fault: ImportFault::MoveCrash {
                     step,
-                    force_copy: force_copy || matches!(step, MoveCrashStep::Copied),
+                    force_copy: force_copy || matches!(step, MoveStep::Copied),
                 },
             },
             fault => Action::ImportFile { handling, fault },
@@ -988,14 +943,14 @@ impl EngineHarness {
             .count()
     }
 
-    fn act_record_and_save(&mut self, has_sidecar: bool, _ctx: &str) {
-        if self.active_meeting_count() >= 5 {
-            return;
-        }
-        let (session_id, journal_dir) = self.create_journal(true, has_sidecar);
+    fn claim_record_final(
+        &self,
+        session_id: &str,
+        journal_dir: &Path,
+    ) -> (RecordInput, LeaseHandle) {
         let input = RecordInput {
-            session_id: session_id.clone(),
-            journal_dir: journal_dir.clone(),
+            session_id: session_id.to_owned(),
+            journal_dir: journal_dir.to_owned(),
             cutoff: None,
         };
         let queue = Queue::open(self.lib.root()).unwrap();
@@ -1005,7 +960,7 @@ impl EngineHarness {
                 queue.enqueue(
                     tx,
                     RECORD_FINAL_KIND,
-                    &session_id,
+                    session_id,
                     serde_json::to_value(&input).unwrap(),
                 )
             })
@@ -1014,6 +969,15 @@ impl EngineHarness {
             .claim(&self.lib, &job_id, &self.probe)
             .unwrap()
             .unwrap();
+        (input, lease)
+    }
+
+    fn act_record_and_save(&mut self, has_sidecar: bool, _ctx: &str) {
+        if self.active_meeting_count() >= 5 {
+            return;
+        }
+        let (session_id, journal_dir) = self.create_journal(true, has_sidecar);
+        let (input, lease) = self.claim_record_final(&session_id, &journal_dir);
         let encoder = FakeEncoder::default();
         let authority = UnsupportedCalendarAuthority;
         let res = record::run_with_publication(
@@ -1056,7 +1020,6 @@ impl EngineHarness {
                     journal_dir,
                     saved_meeting: Some(meeting_id),
                     discarded: false,
-                    crashed_unfinished: false,
                 });
             }
             Err(_) => {
@@ -1065,7 +1028,6 @@ impl EngineHarness {
                     journal_dir,
                     saved_meeting: None,
                     discarded: false,
-                    crashed_unfinished: false,
                 });
             }
         }
@@ -1083,32 +1045,11 @@ impl EngineHarness {
                     journal_dir,
                     saved_meeting: None,
                     discarded: false,
-                    crashed_unfinished: true,
                 });
             }
             RecordCrashHook::AfterRename => {
                 let (session_id, journal_dir) = self.create_journal(true, true);
-                let input = RecordInput {
-                    session_id: session_id.clone(),
-                    journal_dir: journal_dir.clone(),
-                    cutoff: None,
-                };
-                let queue = Queue::open(self.lib.root()).unwrap();
-                let job_id = self
-                    .lib
-                    .write(|tx| {
-                        queue.enqueue(
-                            tx,
-                            RECORD_FINAL_KIND,
-                            &session_id,
-                            serde_json::to_value(&input).unwrap(),
-                        )
-                    })
-                    .unwrap();
-                let lease = queue
-                    .claim(&self.lib, &job_id, &self.probe)
-                    .unwrap()
-                    .unwrap();
+                let (input, lease) = self.claim_record_final(&session_id, &journal_dir);
                 FAIL_AT.set(Some(FailPoint::RecordAfterRename));
                 let encoder = FakeEncoder::default();
                 let authority = UnsupportedCalendarAuthority;
@@ -1135,13 +1076,27 @@ impl EngineHarness {
                     journal_dir,
                     saved_meeting: None,
                     discarded: false,
-                    crashed_unfinished: false,
                 });
             }
         }
     }
 
-    fn act_import(&mut self, handling: ImportHandling, fault: ImportFault, ctx: &str) {
+    fn track_import(&mut self, id: MeetingId, dir: PathBuf, meeting: &Meeting) {
+        let rec_path = lifecycle::owned_recording_file(&dir, meeting);
+        self.track_meeting_files(&id, &dir, FileOrigin::ThisVersion, rec_path.as_deref());
+        if !self.meetings.iter().any(|m| m.id == id) {
+            self.meetings.push(MeetingModel {
+                id,
+                dir,
+                deleted: false,
+                recording_deleted: false,
+                recording_path: rec_path,
+                playback_cache: None,
+            });
+        }
+    }
+
+    fn act_import(&mut self, handling: Handling, fault: ImportFault, ctx: &str) {
         if self.active_meeting_count() >= 5 && matches!(fault, ImportFault::None) {
             return;
         }
@@ -1160,12 +1115,12 @@ impl EngineHarness {
             FileOwner::External,
             false,
         );
-        if matches!(handling, ImportHandling::Move) {
+        if matches!(handling, Handling::Move) {
             self.move_sources.insert(src.clone(), orig_sha.clone());
         }
 
         let opts = ImportOptions {
-            handling: Some(handling.to_core()),
+            handling: Some(handling),
             title: Some(format!("Imported Meeting {n}")),
             started_at: Some(self.now - TimeDelta::minutes(10)),
             ..ImportOptions::default()
@@ -1182,14 +1137,14 @@ impl EngineHarness {
             }
             ImportFault::MoveCrash { step, force_copy } => {
                 FORCE_COPY.set(force_copy);
-                MOVE_FAIL_AT.set(Some(step.to_step()));
+                MOVE_FAIL_AT.set(Some(step));
             }
         }
 
         let res = import_file(&self.env(), &mut models(), &src, &opts);
         Self::clear_hooks();
         if let (ImportFault::MoveCrash { step, .. }, Err(error)) = (fault, &res)
-            && is_failpoint(error, step.to_step())
+            && is_failpoint(error, step)
         {
             self.hit(MOVE_CRASHED);
         }
@@ -1198,25 +1153,9 @@ impl EngineHarness {
             Ok(outcome) => {
                 let id = outcome.meeting_id;
                 if let Some((dir, meeting)) = self.find_meeting_tolerant(&id) {
-                    let rec_path = lifecycle::owned_recording_file(&dir, &meeting);
-                    self.track_meeting_files(
-                        &id,
-                        &dir,
-                        FileOrigin::ThisVersion,
-                        rec_path.as_deref(),
-                    );
-                    if !self.meetings.iter().any(|m| m.id == id) {
-                        self.meetings.push(MeetingModel {
-                            id,
-                            dir,
-                            deleted: false,
-                            recording_deleted: false,
-                            recording_path: rec_path,
-                            playback_cache: None,
-                        });
-                    }
+                    self.track_import(id, dir, &meeting);
                 }
-                if matches!(handling, ImportHandling::Move)
+                if matches!(handling, Handling::Move)
                     && let Some(rf) = self.files.get_mut(&src)
                 {
                     rf.consumed_by_move = true;
@@ -1224,7 +1163,7 @@ impl EngineHarness {
             }
             Err(_) => {
                 // For Copy or Reference, a failed/crashed import must NEVER touch the original source.
-                if !matches!(handling, ImportHandling::Move) {
+                if !matches!(handling, Handling::Move) {
                     assert_eq!(
                         sha256_file(&src),
                         Some((orig_sha, orig_len)),
@@ -1252,23 +1191,7 @@ impl EngineHarness {
                         if let Ok(dir) = self.lib.meeting_dir(&id)
                             && let Ok(meeting) = self.lib.load_meeting(&id)
                         {
-                            let rec_path = lifecycle::owned_recording_file(&dir, &meeting);
-                            self.track_meeting_files(
-                                &id,
-                                &dir,
-                                FileOrigin::ThisVersion,
-                                rec_path.as_deref(),
-                            );
-                            if !self.meetings.iter().any(|m| m.id == id) {
-                                self.meetings.push(MeetingModel {
-                                    id,
-                                    dir,
-                                    deleted: false,
-                                    recording_deleted: false,
-                                    recording_path: rec_path,
-                                    playback_cache: None,
-                                });
-                            }
+                            self.track_import(id, dir, &meeting);
                         }
                         if let Some(rf) = self.files.get_mut(&src) {
                             rf.consumed_by_move = true;
@@ -1583,11 +1506,7 @@ impl EngineHarness {
             fs::write(&file, b"{corrupt ledger").unwrap();
         }
         self.blockers.push(Blocker::DamagedOrRemovedLedger {
-            backup: SavedBackup {
-                path: file,
-                existed: true,
-                bytes,
-            },
+            backup: SavedBackup { path: file, bytes },
         });
     }
 
@@ -1632,10 +1551,9 @@ impl EngineHarness {
             rf.removed_by_harness = true;
         }
         self.blockers.push(Blocker::DamagedOrRemovedMeeting {
-            meeting_id: m.id,
+            removed: remove,
             backup: SavedBackup {
                 path: json_path,
-                existed: true,
                 bytes,
             },
         });
@@ -1973,36 +1891,36 @@ impl EngineHarness {
             return;
         }
         let opts = self.delete_options();
-        let Ok(report) = lifecycle::discard_session(
+        let result = lifecycle::discard_session(
             &self.lib,
             &self.probe,
             &opts,
             &session_id,
             CaptureOwnership::NoneRunning,
-        ) else {
-            return;
-        };
+        );
 
-        self.assert_left_in_place(&report.left_in_place, ctx);
-        self.discards.push(report.left_in_place.clone());
-
-        if let Some(saved_id) = saved_before {
-            // If already saved (and not deleted), discard must NOT delete the saved meeting.
-            if self.meetings.iter().any(|m| m.id == saved_id && !m.deleted) {
-                let dir = self.lib.meeting_dir(&saved_id).ok();
-                if let Some(dir) = dir {
-                    assert!(
-                        dir.join(broscribe_core::paths::MEETING_JSON).exists()
-                            || self.blockers.iter().any(|b| matches!(
-                                b,
-                                Blocker::DamagedOrRemovedMeeting { meeting_id, .. } if meeting_id == &saved_id
-                            )),
-                        "Discard deleted an already-saved meeting {saved_id} after {ctx}"
-                    );
-                }
-            }
+        // The library lookup itself fails if discard removed the record.
+        if let Some(saved_id) = saved_before
+            && let Some(meeting) = self
+                .meetings
+                .iter()
+                .find(|m| m.id == saved_id && !m.deleted)
+        {
+            let record = meeting.dir.join(broscribe_core::paths::MEETING_JSON);
+            assert!(
+                record.is_file() || self.blockers.iter().any(|b| matches!(
+                    b,
+                    Blocker::DamagedOrRemovedMeeting { removed: true, backup } if backup.path == record
+                )),
+                "Discard deleted an already-saved meeting {saved_id} after {ctx}"
+            );
         }
 
+        let Ok(report) = result else {
+            return;
+        };
+        self.assert_left_in_place(&report.left_in_place, ctx);
+        self.discards.push(report.left_in_place.clone());
         if report.complete && report.saved_meeting.is_none() {
             if report.left_in_place.is_empty() {
                 let journal_dir = &self.sessions[idx].journal_dir;
@@ -2167,7 +2085,6 @@ impl EngineHarness {
                         }
                         if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == sid) {
                             s.saved_meeting = Some(published_id.clone());
-                            s.crashed_unfinished = false;
                         }
                     }
                     if !self.meetings.iter().any(|mm| mm.id == published_id) {
@@ -2216,10 +2133,8 @@ impl EngineHarness {
             return;
         };
         let queue = Queue::open(self.lib.root()).unwrap();
-        let mut recovered_ids = BTreeSet::new();
         for orphan in recovery.recovered {
             let sid = orphan.manifest.session_id.clone();
-            recovered_ids.insert(sid.clone());
             // Property 6: startup recovery must NEVER turn an already-saved recording back into unsaved!
             let already_saved = self
                 .sessions
@@ -2266,10 +2181,6 @@ impl EngineHarness {
                     Err(e) => Err(e),
                 }
             });
-            // Update session model: crashed_unfinished is now cleanly stopped & queued.
-            if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == sid) {
-                s.crashed_unfinished = false;
-            }
         }
 
         // Property 6: no unsaved, non-discarded session recording was silently lost.
@@ -2281,14 +2192,18 @@ impl EngineHarness {
                     s.journal_dir,
                     s.session_id
                 );
-                if let Ok(manifest) = journal::load_manifest(&s.journal_dir) {
-                    assert_eq!(
-                        manifest.state,
-                        SessionState::Stopped,
-                        "Property 6 violated after {ctx}: crashed journal {} was not recovered to Stopped",
+                let manifest = journal::load_manifest(&s.journal_dir).unwrap_or_else(|error| {
+                    panic!(
+                        "Property 6 violated after {ctx}: cannot read unsaved journal {}: {error}",
                         s.session_id
-                    );
-                }
+                    )
+                });
+                assert_eq!(
+                    manifest.state,
+                    SessionState::Stopped,
+                    "Property 6 violated after {ctx}: crashed journal {} was not recovered to Stopped",
+                    s.session_id
+                );
             }
         }
 
@@ -2316,23 +2231,11 @@ impl EngineHarness {
             let idx = slot % self.blockers.len();
             let blocker = self.blockers.remove(idx);
             match blocker {
-                Blocker::DamagedOrRemovedLedger { backup, .. } => {
-                    if backup.existed {
-                        if let Some(parent) = backup.path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        fs::write(&backup.path, &backup.bytes).unwrap();
-                    }
-                }
+                Blocker::DamagedOrRemovedLedger { backup } => backup.restore(),
                 Blocker::DamagedOrRemovedMeeting { backup, .. } => {
-                    if backup.existed {
-                        if let Some(parent) = backup.path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        fs::write(&backup.path, &backup.bytes).unwrap();
-                        if let Some(rf) = self.files.get_mut(&backup.path) {
-                            rf.removed_by_harness = false;
-                        }
+                    backup.restore();
+                    if let Some(rf) = self.files.get_mut(&backup.path) {
+                        rf.removed_by_harness = false;
                     }
                 }
                 Blocker::DuplicateFolder { dup_dir, .. } => {
@@ -2589,9 +2492,9 @@ impl EngineHarness {
 fn committed_move_recovery_after_recording_deletion() {
     let actions = [
         Action::ImportFile {
-            handling: ImportHandling::Move,
+            handling: Handling::Move,
             fault: ImportFault::MoveCrash {
-                step: MoveCrashStep::Committed,
+                step: MoveStep::Committed,
                 force_copy: false,
             },
         },
@@ -2978,7 +2881,7 @@ fn replaced_journal_files_survive_discard_retry_and_restart() {
 #[test]
 fn known_save_meeting_overwrites_outside_duplicate_folder() {
     let mut h = EngineHarness::new();
-    h.act_import(ImportHandling::Move, ImportFault::ImportAfterSave, "import");
+    h.act_import(Handling::Move, ImportFault::ImportAfterSave, "import");
     let m = h.meetings[0].clone();
     let hex = m.id.as_str().strip_prefix("m-").unwrap();
     let dup_dir = m
@@ -3049,13 +2952,6 @@ fn known_delete_meeting_reports_deleted_when_meeting_json_and_ledger_both_remove
     let opts = h.delete_options();
     let report = lifecycle::delete_meeting(&h.lib, &h.probe, &opts, &m.id).unwrap();
 
-    // Must NOT claim Deleted with empty left_in_place while the meeting folder and audio stay.
-    assert!(
-        report.state != DeleteState::Deleted || !m.dir.exists() || !report.left_in_place.is_empty(),
-        "Property 2/3 violated: delete_meeting reported Deleted with empty left_in_place while {:?} (containing {:?}) still exists",
-        m.dir,
-        m.recording_path,
-    );
     assert_eq!(report.state, DeleteState::CleanupPending);
     let pending = report.pending.unwrap();
     assert!(
@@ -3076,7 +2972,7 @@ fn known_delete_meeting_reports_deleted_when_meeting_json_and_ledger_both_remove
 #[test]
 fn known_delete_meeting_reports_playback_with_missing_cache_ledger() {
     let mut h = EngineHarness::new();
-    h.act_import(ImportHandling::Copy, ImportFault::None, "import");
+    h.act_import(Handling::Copy, ImportFault::None, "import");
     h.act_prepare_audio(0, "prepare audio");
     let id = h.meetings[0].id.clone();
     let sha = h.lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
@@ -3121,7 +3017,7 @@ fn retry_after_restoring_only_the_meeting_record_keeps_a_replaced_sidecar() {
 fn delete_meeting_reports_playback_without_record_and_cache_ledger() {
     let actions = [
         Action::ImportFile {
-            handling: ImportHandling::Move,
+            handling: Handling::Move,
             fault: ImportFault::ImportAfterSave,
         },
         Action::PrepareAudio { slot: 0 },
@@ -3153,7 +3049,7 @@ fn delete_meeting_reports_playback_without_record_and_cache_ledger() {
 fn deletion_receipts_list_unproven_recordings_inside_the_meeting_folder() {
     for delete_now in [None, Some(true), Some(false)] {
         let mut h = EngineHarness::new();
-        h.act_import(ImportHandling::Copy, ImportFault::None, "import");
+        h.act_import(Handling::Copy, ImportFault::None, "import");
         let meeting = &h.meetings[0];
         let folder = meeting.dir.join("restored");
         fs::create_dir(&folder).unwrap();

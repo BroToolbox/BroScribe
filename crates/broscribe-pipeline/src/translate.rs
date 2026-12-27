@@ -440,10 +440,9 @@ struct Unit {
 fn split_text(text: &str, max: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
-    while rest.chars().count() > max {
-        let cut = rest.char_indices().nth(max).map_or(rest.len(), |(i, _)| i);
+    while let Some((cut, boundary)) = rest.char_indices().nth(max) {
         let window = &rest[..cut];
-        let (head, tail) = if rest[cut..].starts_with(' ') {
+        let (head, tail) = if boundary == ' ' {
             (window, &rest[cut + 1..])
         } else if let Some(i) = window.rfind(' ').filter(|&i| i > 0) {
             (&window[..i], &rest[i + 1..])

@@ -886,9 +886,8 @@ fn score(
     let (mut processing_s, mut audio_s, mut ok) = (0.0, 0.0, 0usize);
     let mut failed = 0usize;
     let mut scores = Vec::new();
-    let missing_refs = References::default();
     for e in &set.excerpts {
-        let r = refs.get(&e.id).unwrap_or(&missing_refs);
+        let r = &refs[&e.id];
         let unavailable_all = |why: &str| ExcerptScore {
             id: e.id.clone(),
             audio_s: 0.0,

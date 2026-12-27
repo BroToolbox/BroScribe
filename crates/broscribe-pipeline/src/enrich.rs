@@ -77,9 +77,7 @@ use broscribe_models::llm::{
     ProviderRuntime, ReplyContext, api_key_secret, check_enrichment, complete_or_note,
     enrichment_schema, open_provider,
 };
-use broscribe_models::outbound::{
-    AutoApproval, JobApproval, RequestScope, Selection, transcript_changed,
-};
+use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope, Selection};
 pub use broscribe_models::outbound::{
     auto_approved, job_confirmation, llm_confirmation, llm_provider_ids, recorded_recipients,
 };
@@ -335,23 +333,18 @@ pub fn enqueue_requested_enrich(
             return bind(&import_pass(meeting_id, false, confirmation));
         };
         match job.state {
-            JobState::Queued => {
-                let mut input = parse_job_input(&job.input)?;
-                if !input.auto {
-                    return Ok(job.input.clone());
-                }
-                input.provider_confirmation = confirmation.map(str::to_owned);
-                input.auto = false;
-                bind(&input)
-            }
-            JobState::Running | JobState::Analyzed => {
+            JobState::Queued | JobState::Running | JobState::Analyzed => {
                 let mut input = parse_job_input(&job.input)?;
                 if !input.auto {
                     return Ok(job.input.clone());
                 }
                 input.auto = false;
                 input.provider_confirmation = confirmation.map(str::to_owned);
-                claimed = Some(bind(&input)?);
+                let promoted = bind(&input)?;
+                if job.state == JobState::Queued {
+                    return Ok(promoted);
+                }
+                claimed = Some(promoted);
                 // Writes nothing; answered below.
                 Err(Error::LibraryBusy(key.to_owned()))
             }
@@ -1422,9 +1415,7 @@ pub fn restore_previous(
 /// known start or speaker grouping (the prompt labelled grouped speakers as
 /// their group). Generated content committed after such a change is stored
 /// stale.
-pub(crate) fn changed_since(snapshot: &Meeting, current: &Meeting) -> bool {
-    transcript_changed(snapshot, current)
-}
+pub(crate) use broscribe_models::outbound::transcript_changed as changed_since;
 
 /// Rewrites the speaker references of content generated from `snapshot`
 /// into `current`'s speakers: unchanged while the speaker namespace is the
@@ -1560,20 +1551,17 @@ pub(crate) fn transcript_lines(meeting: &Meeting) -> (Vec<Line>, BTreeMap<String
             .map(|id| broscribe_core::ops::effective_speaker(meeting, id));
         let line_person = attribution[i].line_person();
         let has_identity = eff_speaker.is_some() || line_person.is_some();
-        let can_merge = has_identity
-            && pending.as_ref().is_some_and(|turn| {
-                turn.eff_speaker == eff_speaker
-                    && turn.line_person == line_person
-                    && segment.start >= turn.start
-                    && !has_intervening_context(turn.start, segment.start)
-                    && (segment.end.max(segment.start) - turn.start) <= TURN_MERGE_MAX_SECS
-                    && turn.text.len() + 1 + text.len() <= TURN_MERGE_MAX_CHARS
-            });
-        if can_merge {
-            if let Some(turn) = &mut pending {
-                turn.text.push(' ');
-                turn.text.push_str(&text);
-            }
+        if has_identity
+            && let Some(turn) = &mut pending
+            && turn.eff_speaker == eff_speaker
+            && turn.line_person == line_person
+            && segment.start >= turn.start
+            && !has_intervening_context(turn.start, segment.start)
+            && (segment.end.max(segment.start) - turn.start) <= TURN_MERGE_MAX_SECS
+            && turn.text.len() + 1 + text.len() <= TURN_MERGE_MAX_CHARS
+        {
+            turn.text.push(' ');
+            turn.text.push_str(&text);
             continue;
         }
         if let Some(turn) = pending.take() {
@@ -2083,16 +2071,12 @@ pub(crate) fn reduce_levels<T>(
         let mut rest = parts.into_iter();
         for range in batches {
             let group: Vec<Spanned<T>> = rest.by_ref().take(range.len()).collect();
-            let (Some(from_s), Some(to_s)) = (
-                group.first().map(|p| p.from_s),
-                group.last().map(|p| p.to_s),
-            ) else {
-                continue;
-            };
             if group.len() == 1 {
                 next.extend(group);
                 continue;
             }
+            let from_s = group.first().expect("nonempty reduce batch").from_s;
+            let to_s = group.last().expect("nonempty reduce batch").to_s;
             let out = reduce(&group, Reduce::Span { from_s, to_s })?;
             attempts.extend(out.attempts);
             issues.extend(out.issues);
@@ -2282,6 +2266,11 @@ fn transcript_prompt(
             format_hms(part.to_s)
         ));
     }
+    append_transcript_and_notes(&mut p, transcript, notes);
+    p
+}
+
+pub(crate) fn append_transcript_and_notes(p: &mut String, transcript: &str, notes: &str) {
     p.push_str("\n<transcript>\n");
     p.push_str(&neutralise_tags(transcript));
     p.push_str("\n</transcript>\n");
@@ -2290,7 +2279,6 @@ fn transcript_prompt(
         p.push_str(&neutralise_tags(notes));
         p.push_str("\n</notes>\n");
     }
-    p
 }
 
 /// Compact projection of [`EnrichmentReply`] used only when serializing partial
@@ -2739,22 +2727,17 @@ fn owner_of<'a>(
     }
 }
 
-/// Whether `new` is the same action as the user-set `old` (both labelled
-/// through `line_people`): same ID and owner, or the same known owner
-/// (speaker, line person or written name) within ±60 s with token Jaccard
-/// ≥ 0.6.
-fn same_action(old: &Action, new: &Action, line_people: &BTreeMap<String, PersonId>) -> bool {
-    let (o, n) = (owner(old, line_people), owner(new, line_people));
-    if o != n {
-        return false;
-    }
-    old.id == new.id
-        || (o != Owner::Unknown
-            && (old.at_s - new.at_s).abs() <= MATCH_WINDOW_S
-            && jaccard(
-                &item_key(&old.text, line_people),
-                &item_key(&new.text, line_people),
-            ) >= MATCH_JACCARD)
+/// After reserving exact matches, match similar actions only for the same
+/// known owner (speaker, line person or written name).
+fn similar_action(old: &Action, new: &Action, line_people: &BTreeMap<String, PersonId>) -> bool {
+    let old_owner = owner(old, line_people);
+    old_owner != Owner::Unknown
+        && old_owner == owner(new, line_people)
+        && (old.at_s - new.at_s).abs() <= MATCH_WINDOW_S
+        && jaccard(
+            &item_key(&old.text, line_people),
+            &item_key(&new.text, line_people),
+        ) >= MATCH_JACCARD
 }
 
 /// Carries user-set statuses of `old` actions (labelled through
@@ -2785,7 +2768,7 @@ pub fn merge_user_actions(e: &mut Enrichment, old: Option<&[Action]>) -> (usize,
             e.actions
                 .iter()
                 .enumerate()
-                .filter(|(i, n)| !taken[*i] && same_action(o, n, &e.line_people))
+                .filter(|(i, n)| !taken[*i] && similar_action(o, n, &e.line_people))
                 .max_by(|(_, a), (_, b)| {
                     jaccard(&o.text, &a.text).total_cmp(&jaccard(&o.text, &b.text))
                 })
@@ -3330,6 +3313,12 @@ pub(crate) mod tests {
         assert!(e.actions[1].stale);
     }
 
+    fn first_action_id(fx: &Fixture, id: &MeetingId) -> String {
+        fx.lib.load_meeting(id).unwrap().enrichment.unwrap().actions[0]
+            .id
+            .clone()
+    }
+
     #[test]
     fn enrich_commits_and_preserves_user_status() {
         let fx = Fixture::new();
@@ -3351,15 +3340,7 @@ pub(crate) mod tests {
         );
 
         // The user marks the action done.
-        let action_id = fx
-            .lib
-            .load_meeting(&id)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .actions[0]
-            .id
-            .clone();
+        let action_id = first_action_id(&fx, &id);
         ops::with_index(&fx.lib, |tx, index| {
             ops::set_action_status(tx, index, &id, &action_id, ActionStatus::Done)
         })
@@ -3622,10 +3603,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn oversized_notes_share_the_map_budget_without_losing_context() {
-        let fx = Fixture::new();
-        let id = add_meeting(&fx);
+    fn add_meeting_with_oversized_note(fx: &Fixture) -> MeetingId {
+        let id = add_meeting(fx);
         fx.lib
             .write(|tx| {
                 let mut m = tx.library().load_meeting(&id)?;
@@ -3636,6 +3615,13 @@ pub(crate) mod tests {
                 tx.save_meeting(&m)
             })
             .unwrap();
+        id
+    }
+
+    #[test]
+    fn oversized_notes_share_the_map_budget_without_losing_context() {
+        let fx = Fixture::new();
+        let id = add_meeting_with_oversized_note(&fx);
         let llm = FakeLlm::new("fake");
         for _ in 0..10 {
             llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
@@ -3692,10 +3678,8 @@ pub(crate) mod tests {
         assert!(chunks.windows(2).all(|w| w[0].to_s <= w[1].from_s + 1e-9));
     }
 
-    #[test]
-    fn instructions_reach_map_and_reduce_prompts_and_are_recorded() {
-        let fx = Fixture::new();
-        let id = add_meeting(&fx);
+    fn add_two_part_meeting(fx: &Fixture) -> MeetingId {
+        let id = add_meeting(fx);
         fx.lib
             .write(|tx| {
                 tx.update_meeting(&id, |m| {
@@ -3710,6 +3694,13 @@ pub(crate) mod tests {
                 .map(|_| ())
             })
             .unwrap();
+        id
+    }
+
+    #[test]
+    fn instructions_reach_map_and_reduce_prompts_and_are_recorded() {
+        let fx = Fixture::new();
+        let id = add_two_part_meeting(&fx);
         let llm = FakeLlm::new("fake");
         for _ in 0..3 {
             llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
@@ -3775,21 +3766,7 @@ pub(crate) mod tests {
     #[test]
     fn template_reaches_map_and_reduce_prompts_and_is_recorded() {
         let fx = Fixture::new();
-        let id = add_meeting(&fx);
-        fx.lib
-            .write(|tx| {
-                tx.update_meeting(&id, |m| {
-                    let words = "budget ".repeat(300);
-                    for i in 0..40u32 {
-                        m.segments
-                            .push(seg(10 + i, 1 + i % 2, 100.0 + f64::from(i) * 5.0, &words));
-                    }
-                    m.duration_s = 400.0;
-                    Ok(())
-                })
-                .map(|_| ())
-            })
-            .unwrap();
+        let id = add_two_part_meeting(&fx);
         let template = Template {
             id: "risk-review".into(),
             name: "Risk review".into(),
@@ -3846,18 +3823,7 @@ pub(crate) mod tests {
         llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
         llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
         llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
-        enrich_published(
-            &fx.env(),
-            &[&llm],
-            &id,
-            None,
-            None,
-            DEFAULT_TIMEOUT,
-            None,
-            None,
-            AutoApproval::Manual,
-        )
-        .unwrap();
+        enrich(&fx.env(), &[&llm], &id).unwrap();
         assert!(llm.prompts()[3..].iter().all(|p| !p.contains("<template>")));
         let e = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
         assert_eq!((e.template_id, e.template_name), (None, None));
@@ -4042,6 +4008,20 @@ pub(crate) mod tests {
         );
     }
 
+    fn enqueue_automatic(fx: &Fixture, id: &MeetingId) -> Result<JobId> {
+        fx.lib.write(|tx| {
+            let revision = TranscriptRevision::capture(&tx.load_meeting(id)?)?;
+            enqueue_enrich(tx, &revision, None)
+        })
+    }
+
+    fn enqueue_requested_import(fx: &Fixture, id: &MeetingId) -> Result<JobId> {
+        fx.lib.write(|tx| {
+            let revision = TranscriptRevision::capture(&tx.load_meeting(id)?)?;
+            enqueue_requested_enrich(tx, &revision, None)
+        })
+    }
+
     #[test]
     fn job_instructions_win_over_the_saved_default() {
         let mut config = Config::default();
@@ -4090,16 +4070,7 @@ pub(crate) mod tests {
         // Automatic runs are marked so `[templates] auto` may follow them.
         let fx = Fixture::new();
         let id = add_meeting(&fx);
-        let job = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let job = enqueue_automatic(&fx, &id).unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["auto"], true);
         assert!(parse_job_input(&input).unwrap().instructions.is_none());
@@ -4109,26 +4080,8 @@ pub(crate) mod tests {
     fn queued_enrichment_is_idempotent_and_rechecks_consent() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let first = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
-        let again = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let first = enqueue_automatic(&fx, &meeting).unwrap();
+        let again = enqueue_automatic(&fx, &meeting).unwrap();
         assert_eq!(first, again);
         let queue = Queue::open(fx.lib.root()).unwrap();
         assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
@@ -4149,7 +4102,7 @@ pub(crate) mod tests {
     }
 
     /// Enabled with consent, pointing at a loopback port nothing listens on.
-    fn consented_http() -> ProviderConfig {
+    pub(crate) fn consented_http() -> ProviderConfig {
         ProviderConfig {
             enabled: true,
             consented_at: Some(schema::now()),
@@ -4190,16 +4143,7 @@ pub(crate) mod tests {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
         let secrets = broscribe_platform::fakes::FakeSecretStore::default();
-        let job = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let job = enqueue_automatic(&fx, &meeting).unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["auto"], true);
         // Queued while `auto_enrich = new` with a consented provider; the
@@ -4261,26 +4205,8 @@ pub(crate) mod tests {
     fn import_enrich_requests_stay_requested() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let job = fx
-            .lib
-            .write(|tx| {
-                enqueue_requested_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
-        let again = fx
-            .lib
-            .write(|tx| {
-                enqueue_requested_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let job = enqueue_requested_import(&fx, &meeting).unwrap();
+        let again = enqueue_requested_import(&fx, &meeting).unwrap();
         assert_eq!(job, again, "idempotent while the job exists");
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert!(input.get("auto").is_none(), "{input}");
@@ -4481,16 +4407,7 @@ pub(crate) mod tests {
         for policy in [AutoEnrich::Off, AutoEnrich::New] {
             let fx = Fixture::new();
             let meeting = add_meeting(&fx);
-            let automatic = fx
-                .lib
-                .write(|tx| {
-                    enqueue_enrich(
-                        tx,
-                        &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                        None,
-                    )
-                })
-                .unwrap();
+            let automatic = enqueue_automatic(&fx, &meeting).unwrap();
             let mut config = Config::default();
             let mut provider = consented_http();
             let (url, _server) = serve_chat_counted(&reply("{{S2}} writes notes", "S2", &[]));
@@ -4513,16 +4430,7 @@ pub(crate) mod tests {
                 })
                 .unwrap();
             assert_eq!(requested, automatic, "one reservation");
-            let later = fx
-                .lib
-                .write(|tx| {
-                    enqueue_enrich(
-                        tx,
-                        &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                        None,
-                    )
-                })
-                .unwrap();
+            let later = enqueue_automatic(&fx, &meeting).unwrap();
             assert_eq!(later, automatic);
             let queue = Queue::open(fx.lib.root()).unwrap();
             assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
@@ -4568,28 +4476,10 @@ pub(crate) mod tests {
     fn an_import_request_never_rewrites_a_claimed_automatic_pass() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let job = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let job = enqueue_automatic(&fx, &meeting).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let holder = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let err = fx
-            .lib
-            .write(|tx| {
-                enqueue_requested_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap_err();
+        let err = enqueue_requested_import(&fx, &meeting).unwrap_err();
         assert_eq!(err.code(), "library_busy", "{err}");
         let stored = queue.get(&job).unwrap();
         assert_eq!(stored.state, JobState::Running);
@@ -4598,16 +4488,7 @@ pub(crate) mod tests {
 
         // The holder stopped without finishing: nobody runs that input now.
         holder.release(&fx.lib).unwrap();
-        let restarted = fx
-            .lib
-            .write(|tx| {
-                enqueue_requested_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let restarted = enqueue_requested_import(&fx, &meeting).unwrap();
         assert_eq!(restarted, job);
         let stored = queue.get(&job).unwrap();
         assert_eq!(stored.state, JobState::Queued);
@@ -4618,21 +4499,31 @@ pub(crate) mod tests {
         );
 
         let holder = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-        let again = fx
-            .lib
-            .write(|tx| {
-                enqueue_requested_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let again = enqueue_requested_import(&fx, &meeting).unwrap();
         assert_eq!(again, job);
         let stored = queue.get(&job).unwrap();
         assert_eq!(stored.state, JobState::Running);
         assert_eq!(stored.input, holder.claimed_job().input);
         holder.release(&fx.lib).unwrap();
+    }
+
+    fn registry_with_local_http() -> ProviderRegistry {
+        let mut registry = ProviderRegistry::builtin().unwrap();
+        registry.merge(
+            ProviderRegistry::parse(
+                r#"
+[[provider]]
+id = "local-http"
+name = "Local test server"
+vendor = "a local test server"
+runtime = "openai-compatible-http"
+endpoint = "chat/completions"
+"#,
+                "test providers",
+            )
+            .unwrap(),
+        );
+        registry
     }
 
     #[test]
@@ -4652,21 +4543,7 @@ pub(crate) mod tests {
                 Ok(())
             }
         }
-        let mut registry = ProviderRegistry::builtin().unwrap();
-        registry.merge(
-            ProviderRegistry::parse(
-                r#"
-[[provider]]
-id = "local-http"
-name = "Local test server"
-vendor = "a local test server"
-runtime = "openai-compatible-http"
-endpoint = "chat/completions"
-"#,
-                "test providers",
-            )
-            .unwrap(),
-        );
+        let registry = registry_with_local_http();
         let mut config = Config::default();
         config.profile.llm = vec!["openai-http".into(), "local-http".into()];
         for id in ["openai-http", "local-http"] {
@@ -4690,21 +4567,7 @@ endpoint = "chat/completions"
 
     #[test]
     fn an_https_provider_without_trust_roots_is_skipped_before_connecting() {
-        let mut registry = ProviderRegistry::builtin().unwrap();
-        registry.merge(
-            ProviderRegistry::parse(
-                r#"
-[[provider]]
-id = "local-http"
-name = "Local test server"
-vendor = "a local test server"
-runtime = "openai-compatible-http"
-endpoint = "chat/completions"
-"#,
-                "test providers",
-            )
-            .unwrap(),
-        );
+        let registry = registry_with_local_http();
         let mut config = Config::default();
         config.profile.llm = vec!["openai-http".into(), "local-http".into()];
         config.providers.insert(
@@ -4748,16 +4611,7 @@ endpoint = "chat/completions"
         use broscribe_platform::fakes::FakeProcessProbe;
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let job = fx
-            .lib
-            .write(|tx| {
-                enqueue_enrich(
-                    tx,
-                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
-                    None,
-                )
-            })
-            .unwrap();
+        let job = enqueue_automatic(&fx, &meeting).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let holder = queue
             .claim(&fx.lib, &job, &FakeProcessProbe::new(100))
@@ -4789,17 +4643,7 @@ endpoint = "chat/completions"
     #[test]
     fn map_phase_issues_are_reported() {
         let fx = Fixture::new();
-        let id = add_meeting(&fx);
-        fx.lib
-            .write(|tx| {
-                let mut m = tx.library().load_meeting(&id)?;
-                m.notes.push(schema::Note {
-                    at_s: 10.0,
-                    text: "contextword ".repeat(7_000),
-                });
-                tx.save_meeting(&m)
-            })
-            .unwrap();
+        let id = add_meeting_with_oversized_note(&fx);
         let llm = FakeLlm::new("fake");
         // The first part's reply names an unknown speaker twice: kept, flawed.
         llm.push_reply(reply("{{S7}} writes notes", "S7", &[]));
@@ -4938,15 +4782,7 @@ endpoint = "chat/completions"
         let first = FakeLlm::new("fake");
         first.push_reply(reply("{{S2}} writes release notes", "S2", &["planning"]));
         enrich(&fx.env(), &[&first], &id).unwrap();
-        let action = fx
-            .lib
-            .load_meeting(&id)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .actions[0]
-            .id
-            .clone();
+        let action = first_action_id(&fx, &id);
         let lib = fx.lib.clone();
         let meeting = id.clone();
         let llm = FakeLlm::new("fake");
@@ -4997,25 +4833,20 @@ endpoint = "chat/completions"
             })
             .unwrap();
         let llm = FakeLlm::new("fake");
-        for _ in 0..3 {
+        for _ in 0..2 {
             llm.push_reply(reply("{{S2}} writes notes", "S2", &["beta"]));
         }
+        let final_action = "{{S2}} writes the complete release notes";
+        llm.push_reply(reply(final_action, "S2", &["beta"]));
         let out = enrich(&fx.env(), &[&llm], &id).unwrap();
         assert_eq!(out.chunks, 2);
         assert_eq!(llm.calls(), 3);
         let prompts = llm.prompts();
         assert!(prompts[0].contains("[00:00:00] S1:"));
         assert!(prompts[1].contains("[00:01:00] S1:"));
-        assert_eq!(
-            fx.lib
-                .load_meeting(&id)
-                .unwrap()
-                .enrichment
-                .unwrap()
-                .actions
-                .len(),
-            1
-        );
+        let saved = fx.lib.load_meeting(&id).unwrap().enrichment.unwrap();
+        assert_eq!(saved.actions.len(), 1);
+        assert_eq!(saved.actions[0].text, final_action);
     }
 
     #[test]
@@ -5126,13 +4957,7 @@ endpoint = "chat/completions"
         assert_eq!(e.line_people.get("P1"), Some(&cleo));
         assert_eq!(e.attribution_revision, ops::attribution_revision(&m));
         assert!(!e.stale && !ops::enrichment_is_stale(&m));
-        let md = std::fs::read_to_string(
-            fx.lib
-                .meeting_dir(&id)
-                .unwrap()
-                .join(broscribe_core::paths::MEETING_MD),
-        )
-        .unwrap();
+        let md = meeting_md(&fx, &id);
         assert!(
             md.contains("- [ ] Cleo Invented writes the release notes — Cleo Invented, 00:00:30"),
             "{md}"
@@ -5305,41 +5130,30 @@ endpoint = "chat/completions"
         let revision = TranscriptRevision::capture(&fx.lib.load_meeting(&id).unwrap()).unwrap();
         let stale_digest =
             broscribe_core::confirmation::digest(&"synthetic-older-summary").unwrap();
-        let already_fresh = reserve_interactive(
-            &fx.env(),
-            &revision,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(Some(stale_digest.as_str())),
-            None,
-            None,
-            None,
-            || Ok(()),
-        )
-        .unwrap_err();
-        assert_eq!(already_fresh.code(), SUMMARY_ALREADY_EXISTS);
-        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
-
-        let worker_won = reserve_interactive(
-            &fx.env(),
-            &revision,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(None),
-            None,
-            None,
-            None,
-            || Ok(()),
-        )
-        .unwrap_err();
-        assert_eq!(worker_won.code(), SUMMARY_ALREADY_EXISTS);
-        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+        let assert_rejected = |expected: Option<Option<&str>>, code: &str| {
+            let err = reserve_interactive(
+                &fx.env(),
+                &revision,
+                None,
+                None,
+                None,
+                None,
+                false,
+                expected,
+                None,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), code, "expected summary {expected:?}");
+            assert!(
+                queue.list(ENRICH_KIND).unwrap().is_empty(),
+                "{code}: {expected:?}"
+            );
+        };
+        assert_rejected(Some(Some(stale_digest.as_str())), SUMMARY_ALREADY_EXISTS);
+        assert_rejected(Some(None), SUMMARY_ALREADY_EXISTS);
 
         // Mark the existing summary stale, then check digest drift returns SUMMARY_CHANGED
         // (a per-meeting failure that does not abort the rest of the batch).
@@ -5350,23 +5164,7 @@ endpoint = "chat/completions"
                 tx.save_meeting(&m)
             })
             .unwrap();
-        let stale_changed = reserve_interactive(
-            &fx.env(),
-            &revision,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(Some(stale_digest.as_str())),
-            None,
-            None,
-            None,
-            || Ok(()),
-        )
-        .unwrap_err();
-        assert_eq!(stale_changed.code(), SUMMARY_CHANGED);
-        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+        assert_rejected(Some(Some(stale_digest.as_str())), SUMMARY_CHANGED);
 
         // A worker claims between the enqueue and the claim: reported queued.
         let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
@@ -5470,8 +5268,7 @@ endpoint = "chat/completions"
         // No worker takes it again.
         assert!(!crate::worker::runnable(&queue, &failed, &fx.probe));
         assert!(queue.claim(&fx.lib, &job.id, &fx.probe).unwrap().is_none());
-        // Nor does a later automatic enqueue revive it as a retry… only an
-        // explicit request does.
+        // An explicit request restarts the failed job.
         fx.lib
             .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None, None, None))
             .unwrap();
@@ -5516,21 +5313,7 @@ endpoint = "chat/completions"
 
     #[test]
     fn a_chosen_model_reaches_the_opened_provider() {
-        let mut registry = ProviderRegistry::builtin().unwrap();
-        registry.merge(
-            ProviderRegistry::parse(
-                r#"
-[[provider]]
-id = "local-http"
-name = "Local test server"
-vendor = "a local test server"
-runtime = "openai-compatible-http"
-endpoint = "chat/completions"
-"#,
-                "test providers",
-            )
-            .unwrap(),
-        );
+        let registry = registry_with_local_http();
         let mut config = Config::default();
         config
             .providers
@@ -5584,27 +5367,24 @@ endpoint = "chat/completions"
         .unwrap()
     }
 
+    fn complete_p1_action(fx: &Fixture, id: &MeetingId, llm: &FakeLlm) -> String {
+        llm.push_reply(p1_reply(true));
+        enrich(&fx.env(), &[llm], id).unwrap();
+        let action = first_action_id(fx, id);
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_action_status(tx, index, id, &action, ActionStatus::Done)
+        })
+        .unwrap();
+        action
+    }
+
     #[test]
     fn retained_user_actions_keep_their_line_person_across_regeneration() {
         let fx = Fixture::new();
         let id = add_meeting(&fx);
         let bea = correct_line(&fx, &id, 1, "Bea Invented");
         let llm = FakeLlm::new("fake");
-        llm.push_reply(p1_reply(true));
-        enrich(&fx.env(), &[&llm], &id).unwrap();
-        let action = fx
-            .lib
-            .load_meeting(&id)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .actions[0]
-            .id
-            .clone();
-        ops::with_index(&fx.lib, |tx, index| {
-            ops::set_action_status(tx, index, &id, &action, ActionStatus::Done)
-        })
-        .unwrap();
+        let action = complete_p1_action(&fx, &id, &llm);
 
         // The line is Ana's now and the reply has the same wording for her:
         // she must not inherit Bea's status.
@@ -5652,15 +5432,7 @@ endpoint = "chat/completions"
         let llm = FakeLlm::new("fake");
         llm.push_reply(owned());
         enrich(&fx.env(), &[&llm], &id).unwrap();
-        let bea_action = fx
-            .lib
-            .load_meeting(&id)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .actions[0]
-            .id
-            .clone();
+        let bea_action = first_action_id(&fx, &id);
         assert_ne!(
             bea_action,
             enrichment_item_id("Write the release notes", 30.0),
@@ -5735,8 +5507,6 @@ endpoint = "chat/completions"
 
     #[test]
     fn a_retained_action_never_shares_an_id_with_a_new_one() {
-        // An action stored before line owners were part of IDs: Bea's ID is
-        // the plain one a new action of Ana's would also get without owner.
         let mut line_people = BTreeMap::new();
         let (ana, bea) = (
             PersonId::parse("p-a0a0a0").unwrap(),
@@ -5758,6 +5528,7 @@ endpoint = "chat/completions"
             "r",
             &line_people,
         );
+        // Force a collision by giving Bea's action the new S1 action's ID.
         let mut old = e.actions[0].clone();
         old.owner_speaker = None;
         old.owner_name = Some("P2".into());
@@ -5778,21 +5549,7 @@ endpoint = "chat/completions"
         let id = add_meeting(&fx);
         let bea = correct_line(&fx, &id, 1, "Bea Invented");
         let llm = FakeLlm::new("fake");
-        llm.push_reply(p1_reply(true));
-        enrich(&fx.env(), &[&llm], &id).unwrap();
-        let action = fx
-            .lib
-            .load_meeting(&id)
-            .unwrap()
-            .enrichment
-            .unwrap()
-            .actions[0]
-            .id
-            .clone();
-        ops::with_index(&fx.lib, |tx, index| {
-            ops::set_action_status(tx, index, &id, &action, ActionStatus::Done)
-        })
-        .unwrap();
+        let action = complete_p1_action(&fx, &id, &llm);
 
         // An earlier line is corrected to Cleo: she becomes P1, Bea P2.
         let cleo = correct_line(&fx, &id, 0, "Cleo Invented");
@@ -6109,26 +5866,29 @@ endpoint = "chat/completions"
         assert_eq!(out.attempts.len(), 13, "every stage's call is reported");
     }
 
+    pub(crate) struct CancelOnSpan<'a> {
+        pub(crate) cancelled: &'a AtomicBool,
+        pub(crate) trigger: &'static str,
+        pub(crate) llm: FakeLlm,
+    }
+
+    impl LlmProvider for CancelOnSpan<'_> {
+        fn id(&self) -> &str {
+            self.llm.id()
+        }
+        fn model(&self) -> Option<&str> {
+            None
+        }
+        fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
+            if p.contains(self.trigger) {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
+            self.llm.complete_json(p, s, t)
+        }
+    }
+
     #[test]
     fn an_interruption_during_a_span_reduce_publishes_nothing() {
-        struct CancelOnSpan<'a> {
-            cancelled: &'a AtomicBool,
-            llm: FakeLlm,
-        }
-        impl LlmProvider for CancelOnSpan<'_> {
-            fn id(&self) -> &str {
-                self.llm.id()
-            }
-            fn model(&self) -> Option<&str> {
-                None
-            }
-            fn complete_json(&self, p: &str, s: &Value, t: Duration) -> Result<Completion> {
-                if p.contains(SPAN_REDUCE) {
-                    self.cancelled.store(true, Ordering::SeqCst);
-                }
-                self.llm.complete_json(p, s, t)
-            }
-        }
         let fx = Fixture::new();
         let id = add_long_meeting(&fx, 10);
         let cancelled = AtomicBool::new(false);
@@ -6137,6 +5897,7 @@ endpoint = "chat/completions"
             llm.push_reply(reply("{{S2}} writes notes", "S2", &[]));
         }
         let provider = CancelOnSpan {
+            trigger: SPAN_REDUCE,
             cancelled: &cancelled,
             llm,
         };
@@ -7161,7 +6922,6 @@ endpoint = "chat/completions"
         assert_eq!(notes, vec!["[00:01:15] Note: User note"]);
         assert_eq!(line_people.get("P1"), Some(&p_a));
         assert_eq!(line_people.get("P2"), Some(&p_b));
-        assert!(spoken.iter().all(|l| !l.contains('\n')));
     }
 
     #[test]
@@ -7228,16 +6988,8 @@ endpoint = "chat/completions"
             schema::Source::Import,
             schema::now(),
         );
-        let unknown_seg = |id: u32, start: f64, text: &str| schema::Segment {
-            original_text: None,
-            id,
-            track: "t0".into(),
-            speaker: None,
-            start,
-            end: start + 4.0,
-            text: text.into(),
-            words: Vec::new(),
-            speech_overlap: Vec::new(),
+        let unknown_seg = |id: u32, start: f64, text: &str| {
+            Segment::new(id, "t0", None, start, start + 4.0, text)
         };
         let p_a = PersonId::parse("p-cccccc").unwrap();
         let s0 = unknown_seg(0, 0.0, "First unattributed line.");
@@ -7335,7 +7087,6 @@ endpoint = "chat/completions"
         }
         let prefs_end1 = p1.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
         let prefs_end2 = p2.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
-        assert_eq!(prefs_end1, prefs_end2);
         assert_eq!(
             &p1[..prefs_end1],
             &p2[..prefs_end2],

@@ -238,7 +238,6 @@ mod tests {
             tail.trim();
             at += *len as u64;
             assert_eq!(tail.end(), at);
-            assert!(tail.retained() <= cap);
             assert_eq!(tail.retained(), cap.min(at as usize));
             assert!(tail.buf.len() <= 2 * cap + 2_345, "bounded storage");
             let from = tail.start();

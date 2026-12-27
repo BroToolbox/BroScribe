@@ -365,12 +365,6 @@ impl Run<'_> {
                     input.pass = None;
                     input.processed = generation;
                     report(&mut input).generation = generation;
-                    // Deferred during this pass: retried after a wait.
-                    self.tried_deferred.extend(input.deferred.iter().cloned());
-                    if input.requested > input.processed {
-                        save(tx, lease, None, &input)?;
-                        return Ok(Step::Continue(None));
-                    }
                     return self.finish(tx, lease, &mut input);
                 }
                 (None, _) => match next_deferred {

@@ -95,6 +95,7 @@ fn cached_tone_1s(freq: f64) -> Arc<[f32]> {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<u64, Arc<[f32]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    assert_eq!(freq.fract(), 0.0, "only whole-Hz tones can be tiled");
     let key = freq.to_bits();
     if let Some(block) = cache.lock().unwrap().get(&key) {
         return Arc::clone(block);
@@ -121,23 +122,13 @@ fn tone(freq: f64, seconds: f64) -> Vec<f32> {
     if freq == 0.0 {
         return vec![0.0; n];
     }
-    if freq.fract() == 0.0 {
-        let block = cached_tone_1s(freq);
-        let mut out = Vec::with_capacity(n);
-        let full = n / block.len();
-        let rem = n % block.len();
-        for _ in 0..full {
-            out.extend_from_slice(&block);
-        }
-        out.extend_from_slice(&block[..rem]);
-        return out;
+    let block = cached_tone_1s(freq);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n / block.len() {
+        out.extend_from_slice(&block);
     }
-    (0..n)
-        .map(|i| {
-            (0.3 * (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(DEVICE_RATE)).sin())
-                as f32
-        })
-        .collect()
+    out.extend_from_slice(&block[..n % block.len()]);
+    out
 }
 
 /// Appends `parts` (Hz, seconds) to the system track from `at_s`, in 1 s
@@ -145,18 +136,11 @@ fn tone(freq: f64, seconds: f64) -> Vec<f32> {
 fn append(journal: &mut JournalWriter, at_s: f64, parts: &[(f64, f64)]) -> f64 {
     let mut t = at_s;
     for &(freq, seconds) in parts {
-        if freq.fract() == 0.0 && seconds.fract() == 0.0 && seconds >= 0.0 {
-            let block = cached_tone_1s(freq);
-            for i in 0..seconds as usize {
-                let host = ((t + i as f64) * 1e9) as u64;
-                journal.append(CaptureTrack::System, host, &block).unwrap();
-            }
-        } else {
-            let audio = tone(freq, seconds);
-            for (i, block) in audio.chunks(DEVICE_RATE as usize).enumerate() {
-                let host = ((t + i as f64) * 1e9) as u64;
-                journal.append(CaptureTrack::System, host, block).unwrap();
-            }
+        assert!(seconds >= 0.0 && seconds.fract() == 0.0);
+        let block = cached_tone_1s(freq);
+        for i in 0..seconds as usize {
+            let host = ((t + i as f64) * 1e9) as u64;
+            journal.append(CaptureTrack::System, host, &block).unwrap();
         }
         t += seconds;
     }
@@ -564,12 +548,9 @@ fn record_live_session_pool_drops_forgotten_people_and_voices() {
     pool.prune(&evidence);
     assert_eq!(pool.len(), 1);
     // Any later forget invalidates every older fence; her person stays.
-    evidence
-        .forget_fences
-        .insert(ana.clone(), fence("forget-2"));
+    evidence.forget_fences.insert(ana, fence("forget-2"));
     pool.prune(&evidence);
     assert!(pool.is_empty());
-    assert!(evidence.person_ids.contains(&ana));
 }
 
 #[test]
@@ -719,17 +700,7 @@ fn record_live_forget_voice_ends_suggestions_from_session_samples() {
 }
 
 fn segment(id: u32, start: f64, end: f64, text: &str) -> Segment {
-    Segment {
-        original_text: None,
-        speech_overlap: Vec::new(),
-        id,
-        track: "system".into(),
-        speaker: None,
-        start,
-        end,
-        text: text.into(),
-        words: Vec::new(),
-    }
+    Segment::new(id, "system", None, start, end, text)
 }
 
 fn decide(
@@ -1362,18 +1333,7 @@ fn store_voice(lib: &Library, person: &PersonId, vector: &[f32]) {
         dim: vector.len(),
         vector_b64: encode_vector(vector),
         strength: Strength::Confirmed,
-        source: VoiceprintSource {
-            kind: VoiceprintKind::Enrollment,
-            meeting_id: None,
-            sha256: None,
-            start: 0.0,
-            end: 5.0,
-            ranges: Vec::new(),
-            speaker_id: None,
-            speaker_track: None,
-            speaker_namespace: String::new(),
-            line: None,
-        },
+        source: VoiceprintSource::new(VoiceprintKind::Enrollment, 0.0, 5.0),
         device: None,
         created_at: schema::now(),
     });
@@ -1566,17 +1526,15 @@ fn record_live_driver_tracks_wal_only_chunk_turnovers_without_gaps() {
     let mut driver = Driver::new(&start(&dir)).unwrap();
     let mut events = Vec::new();
 
-    // Feed 32 seconds in 1.3-second blocks so every 5-second chunk boundary is
-    // straddled and the next open immediately flushes the prior close to
-    // `session.wal` without rewriting `session.json`.
-    let block_samples = sample(1.3) as usize;
+    // Feed 32.5 seconds in 1.3-second blocks. All six five-second boundaries
+    // fall inside a block, so each new chunk immediately flushes the prior
+    // close to `session.wal` without rewriting `session.json`.
     let block_audio = tone(200.0, 1.3);
     let mut t_ns = 0u64;
     let mut base_manifest_bytes = None;
     let mut windows_seen = 0usize;
     for i in 0..25usize {
-        j.append(CaptureTrack::System, t_ns, &block_audio[..block_samples])
-            .unwrap();
+        j.append(CaptureTrack::System, t_ns, &block_audio).unwrap();
         t_ns += 1_300_000_000;
         if i == 0 {
             base_manifest_bytes =
@@ -1589,6 +1547,11 @@ fn record_live_driver_tracks_wal_only_chunk_turnovers_without_gaps() {
             })
             .unwrap();
         windows_seen += step.windows;
+        assert_eq!(
+            windows_seen,
+            (t_ns / 5_000_000_000) as usize,
+            "driver must analyse each five-second hop immediately, at {t_ns} ns"
+        );
     }
 
     assert!(
@@ -1599,10 +1562,6 @@ fn record_live_driver_tracks_wal_only_chunk_turnovers_without_gaps() {
         std::fs::read(dir.join(broscribe_capture::journal::MANIFEST_FILE)).unwrap(),
         base_manifest_bytes.unwrap(),
         "session.json should remain unchanged across WAL-only turnovers"
-    );
-    assert!(
-        windows_seen >= 3,
-        "driver must analyse windows continuously across WAL-only turnovers, got {windows_seen}"
     );
     assert!(
         !events

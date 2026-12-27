@@ -53,8 +53,8 @@ use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, admit_auto_job, auto_enrich_applies,
-    bind_generation_input, bind_publication, changed_since, check_cancelled,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, admit_auto_job, append_transcript_and_notes,
+    auto_enrich_applies, bind_generation_input, bind_publication, changed_since, check_cancelled,
     check_llm_confirmation, check_request, chunk_lines, claim_refusal, date_line,
     generate_in_parts, job_confirmation, language_line, meeting_duration, meeting_speakers,
     neutralise_tags, open_llm_providers_at, publish, remap_to_current, require_job_confirmation,
@@ -160,7 +160,6 @@ fn request_input(
     interactive: bool,
     provider_confirmation: Option<&str>,
 ) -> Result<TemplateJobInput> {
-    templates::validate_id(template_id)?;
     let template = templates::get(data_dir, template_id)?;
     let input = TemplateJobInput {
         meeting_id: meeting_id.clone(),
@@ -632,14 +631,7 @@ impl Frame<'_> {
                 format_hms(part.to_s)
             ));
         }
-        p.push_str("\n<transcript>\n");
-        p.push_str(&neutralise_tags(transcript));
-        p.push_str("\n</transcript>\n");
-        if !notes.is_empty() {
-            p.push_str("\n## Notes\n<notes>\n");
-            p.push_str(&neutralise_tags(notes));
-            p.push_str("\n</notes>\n");
-        }
+        append_transcript_and_notes(&mut p, transcript, notes);
         p
     }
 

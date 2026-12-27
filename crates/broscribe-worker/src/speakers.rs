@@ -135,16 +135,6 @@ fn run_with_heartbeat(
         },
     )?;
     std::thread::scope(|scope| {
-        struct Stop<'a> {
-            done: &'a AtomicBool,
-            thread: std::thread::Thread,
-        }
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.done.store(true, Ordering::Release);
-                self.thread.unpark();
-            }
-        }
         let heartbeat_out = Arc::clone(&out);
         let (busy_since, pending_ms, done) = (&busy_since, &pending_ms, &done);
         let heartbeat = scope.spawn(move || {
@@ -166,9 +156,9 @@ fn run_with_heartbeat(
                 std::thread::park_timeout(heartbeat_interval);
             }
         });
-        let _stop = Stop {
+        let _stop = crate::Stop {
             done,
-            thread: heartbeat.thread().clone(),
+            reporter: heartbeat.thread().clone(),
         };
         let busy = |on: bool| {
             let at = if on {

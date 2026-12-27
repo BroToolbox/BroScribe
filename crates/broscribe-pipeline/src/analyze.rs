@@ -423,15 +423,11 @@ pub fn tokens_to_words(tokens: &[AsrToken], offset_s: f64) -> Vec<Word> {
                 .filter(|&e| e > start)
                 .unwrap_or(start + DEFAULT_WORD_S),
         };
-        let starts_word = t.text.starts_with(['\u{2581}', ' ']) || words.is_empty();
+        let starts_word = t.text.starts_with(['\u{2581}', ' ']);
         let piece = t.text.trim_start_matches(['\u{2581}', ' ']);
         match words.last_mut() {
-            Some(last) if !starts_word => {
-                last.text.push_str(piece);
-                last.end = last.end.max(end);
-            }
             // A bare `▁` token opens a word that the next pieces fill.
-            Some(last) if last.text.is_empty() => {
+            Some(last) if !starts_word || last.text.is_empty() => {
                 last.text.push_str(piece);
                 last.end = last.end.max(end);
             }

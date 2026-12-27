@@ -218,16 +218,6 @@ struct RawPerson {
 }
 
 #[derive(Deserialize)]
-struct RawParticipant {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    is_self: bool,
-}
-
-#[derive(Deserialize)]
 struct RawHint {
     #[serde(default)]
     name: Option<String>,
@@ -260,7 +250,7 @@ struct RawMeeting {
     #[serde(default)]
     tracks: Option<String>,
     #[serde(default)]
-    participants: Vec<RawParticipant>,
+    participants: Vec<SourcePersonHint>,
     #[serde(default)]
     speaker_hints: Vec<RawHint>,
 }

@@ -482,10 +482,7 @@ fn entry_meeting(
     hash: &EntryHash,
     source_id: Option<&str>,
 ) -> Result<Option<usize>> {
-    let hashes: Vec<&str> = std::iter::once(&hash.sha256)
-        .chain(&hash.legacy)
-        .map(String::as_str)
-        .collect();
+    let hashes: Vec<_> = hash.hashes().collect();
     let same = |sha: &Option<String>| sha.as_deref().is_some_and(|sha| hashes.contains(&sha));
     let by_sha = known.first(|m| same(&m.sha256) || same(&m.source_sha256));
     let by_source = source_id.and_then(|sid| known.first(|m| manifest_source_id(m) == Some(sid)));
@@ -708,7 +705,7 @@ fn run_sealed(
     redact_decode_errors: bool,
 ) -> Result<BatchSummary> {
     summary.people_seeded = seed_people(env, manifest, batch.created_at)?;
-    let mut run = Run {
+    let run = Run {
         env,
         queue,
         model,
@@ -1051,7 +1048,7 @@ pub(crate) fn resume_batches_for_worker(
     let mut failed_by_job: BTreeMap<JobId, MeetingFailure> = BTreeMap::new();
     for batch in list_batches(&queue)? {
         let batch_id = batch.id.clone();
-        let mut run = Run {
+        let run = Run {
             env,
             queue: queue.clone(),
             model: embedder.model_id().to_owned(),
@@ -1110,9 +1107,7 @@ fn same_job_revision(a: &Job, b: &Job) -> bool {
         && a.lease == b.lease
 }
 
-/// Whether `batch` lists any job this profile cannot run (matching
-/// `finish_batch`'s profile gate). Checked only for peers whose vote is
-/// missing, avoiding per-job reads when every peer already voted.
+/// Whether this batch or a peer lists a job this profile cannot run.
 fn peer_has_foreign_profile_job(queue: &Queue, lib: &Library, batch: &BatchFile) -> Result<bool> {
     for member in &batch.jobs {
         match queue.get(member) {
@@ -1185,9 +1180,6 @@ fn fail_unavailable_reembeds(
     failed_by_job: &mut BTreeMap<JobId, MeetingFailure>,
 ) -> BTreeMap<JobId, AccountingError> {
     let mut accounting_errors = BTreeMap::new();
-    if unavailable.is_empty() {
-        return accounting_errors;
-    }
     let lib = env.lib;
     for (id, votes) in unavailable {
         let Some(first) = votes.values().next() else {
@@ -1204,7 +1196,7 @@ fn fail_unavailable_reembeds(
         let error = Error::InvalidInput(first.job_error.clone());
         let error_text = error.to_string();
         let attempt = lib.write(|tx| {
-            queue.fail_if_unchanged(tx, &first.job, env.probe, &error_text, |current| {
+            queue.fail_if_unchanged(tx, &first.job, env.probe, &error_text, |_| {
                 let batches = list_batches(queue)?;
                 if batches
                     .iter()
@@ -1230,12 +1222,9 @@ fn fail_unavailable_reembeds(
                     if !b.sealed || !b.phase1_complete {
                         continue;
                     }
-                    if let Some(vote) = votes.get(&b.id) {
-                        if vote.checkpoint_mark != live_mark
-                            || !same_job_revision(&vote.job, current)
-                        {
-                            return Ok(false);
-                        }
+                    // All votes match the first, whose revision and mark
+                    // were checked under the queue lock.
+                    if votes.contains_key(&b.id) {
                         agreed_eligible = true;
                         continue;
                     }
@@ -1586,24 +1575,11 @@ impl Run<'_, '_> {
             )?;
             (analysis, people, speakers, decoded.info.created_at, None)
         } else {
-            let language = entry
-                .language
-                .as_ref()
-                .or(env.config.default_language.as_ref());
-            let languages: Vec<_> = language
-                .map(|lang| LanguageSpan {
-                    lang: lang.clone(),
-                    from_s: 0.0,
-                    to_s: f64::MAX,
-                })
-                .into_iter()
-                .collect();
+            let languages = import_languages(env, entry, f64::MAX);
             let created_at = env.decoders.probe(path).ok().and_then(|i| i.created_at);
-            // Stream every multi-track import (Reference, Copy, and Move) so at
-            // most one independent track's PCM is held in RAM at a time. Copy
-            // and Move spill each track's decoded 16 kHz PCM into a private
-            // auto-unlinked temp file inside the job directory for streaming
-            // multi-track encoding.
+            // Stream Reference and Copy so only one track's PCM is in RAM
+            // at a time. For encoding, Copy spills each decoded 16 kHz track
+            // to a private, auto-unlinked temp file inside the job directory.
             let mut per_track: Vec<
                 Option<(
                     Vec<crate::hints::HintPerson>,
@@ -1672,17 +1648,7 @@ impl Run<'_, '_> {
             meeting.title_source = Some(schema::TitleSource::User);
         }
         meeting.duration_s = analysis.duration_s;
-        if let Some(lang) = entry
-            .language
-            .clone()
-            .or_else(|| env.config.default_language.clone())
-        {
-            meeting.languages.push(LanguageSpan {
-                lang,
-                from_s: 0.0,
-                to_s: analysis.duration_s,
-            });
-        }
+        meeting.languages = import_languages(env, entry, analysis.duration_s);
         meeting.participants = self.participants(entry);
         meeting.hotwords = env.config.hotwords.clone();
         meeting.tracks = if entry.sources.is_empty() {
@@ -1711,8 +1677,7 @@ impl Run<'_, '_> {
             echo_report: analysis.echo_report,
         };
         let mut ext = crate::finish::audio_ext(path);
-        let owned_audio = source_audio.filter(|_| handling != Handling::Reference);
-        let staged = if let Some(mut staged_pcm) = owned_audio {
+        let staged = if let Some(mut staged_pcm) = source_audio {
             let encoder = self
                 .encoder
                 .ok_or_else(|| Error::Internal("analysis needs an encoder".into()))?;
@@ -1984,7 +1949,7 @@ impl Run<'_, '_> {
     /// analyzed. Jobs whose analysis failed are left out (phase 1 reported
     /// them).
     fn finish_batch(
-        &mut self,
+        &self,
         summary: &mut BatchSummary,
         embedder: &dyn broscribe_models::SpeakerEmbedder,
         resuming: bool,
@@ -1992,12 +1957,8 @@ impl Run<'_, '_> {
         let Some(batch) = load_batch(&self.queue, &self.batch)? else {
             return Ok(Phase3Outcome::default());
         };
-        for id in &batch.jobs {
-            match self.queue.get(id) {
-                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(Phase3Outcome::default()),
-                Ok(_) | Err(Error::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
+        if peer_has_foreign_profile_job(&self.queue, self.env.lib, &batch)? {
+            return Ok(Phase3Outcome::default());
         }
         if !batch.sealed || !batch.phase1_complete {
             summary.rerun_requested = true;
@@ -2101,7 +2062,6 @@ impl Run<'_, '_> {
             });
         }
         self.env.say("enrolling people from hints");
-        self.people = self.env.lib.list_people()?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_PHASE2.take() {
             hook();
