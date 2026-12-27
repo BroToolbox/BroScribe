@@ -583,8 +583,9 @@ impl Job {
 
     /// When a scheduler applying `retry_delay` (by attempts spent) may take
     /// the job, seen at `at`: its `not_before`, and, once an attempt was
-    /// spent, `retry_delay(attempts)` after its last update (a stamp ahead
-    /// of `at`, after the clock went back, counts from `at`). `None` when no
+    /// spent, `retry_delay(attempts)` after its last update. A future stamp
+    /// after a clock rollback skips the retry delay so each scan doesn't
+    /// push the deadline back again. `None` when no
     /// claim will ever take it ([`Self::claimable_state`]) or the time lies
     /// past the calendar's range.
     fn due_at(
@@ -595,11 +596,11 @@ impl Job {
         if !self.claimable_state() {
             return None;
         }
-        let retry = if self.attempts == 0 {
+        let retry = if self.attempts == 0 || self.updated_at > at {
             at
         } else {
             let delay = TimeDelta::from_std(retry_delay(self.attempts)).ok()?;
-            self.updated_at.min(at).checked_add_signed(delay)?
+            self.updated_at.checked_add_signed(delay)?
         };
         Some(self.not_before.map_or(retry, |t| t.max(retry)))
     }
@@ -7338,6 +7339,28 @@ mod tests {
             "the earlier of retry and not_before"
         );
         drop(holder);
+    }
+
+    #[test]
+    fn clock_rollback_does_not_keep_postponing_a_retry() {
+        let (_tmp, lib, q) = setup();
+        let me = Probe::new(100, &[]);
+        let failed = enqueue(&lib, &q, "failed");
+        let h = q.claim(&lib, &failed, &me).unwrap().unwrap();
+        h.fail(&lib, "transient").unwrap();
+        h.release(&lib).unwrap();
+        let mut snapshot = q.snapshot().unwrap();
+        snapshot.at = snapshot.jobs[0].updated_at - TimeDelta::hours(1);
+        for _ in 0..2 {
+            let work = snapshot.pending_work(&me, &|_| Duration::from_secs(10));
+            assert_eq!(work.runnable, std::slice::from_ref(&failed));
+            snapshot.at += TimeDelta::seconds(10);
+        }
+        let later = snapshot.at + TimeDelta::minutes(1);
+        snapshot.jobs[0].not_before = Some(later);
+        let work = snapshot.pending_work(&me, &default_retry_delay);
+        assert!(work.runnable.is_empty());
+        assert_eq!(work.wake_at, Some(later));
     }
 
     fn finished(lib: &Library, q: &Queue, kind: &str, key: &str, probe: &Probe) -> JobId {

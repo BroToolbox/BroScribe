@@ -2485,7 +2485,8 @@ impl Index {
         page_size: usize,
         after: Option<&CatalogCursor>,
     ) -> Result<CatalogPage<PersonSearchHit>> {
-        self.catalog_page(text, page_size, after, |terms, after, take| {
+        let terms = self.catalog_words(text)?;
+        self.catalog_page(terms, page_size, after, |terms, after, take| {
             let (name, id) = match after {
                 Some(CatalogKey::Person(name, id)) => (name.as_str(), id.as_str()),
                 Some(_) => return Err(invalid_key()),
@@ -2549,7 +2550,8 @@ impl Index {
         page_size: usize,
         after: Option<&CatalogCursor>,
     ) -> Result<CatalogPage<(String, u32)>> {
-        self.catalog_page(text, page_size, after, |terms, after, take| {
+        let terms = self.catalog_words(text)?;
+        self.catalog_page(terms, page_size, after, |terms, after, take| {
             let key = match after {
                 Some(CatalogKey::Tag(key)) => key.as_str(),
                 Some(_) => return Err(invalid_key()),
@@ -2576,20 +2578,12 @@ impl Index {
         })
     }
 
-    pub(super) fn catalog_page<T>(
-        &self,
-        text: &str,
-        page_size: usize,
-        after: Option<&CatalogCursor>,
-        rows: impl FnOnce(&str, Option<&CatalogKey>, i64) -> Result<Vec<(T, CatalogKey)>>,
-    ) -> Result<CatalogPage<T>> {
-        if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
-            return Err(Error::InvalidInput(format!(
-                "page size must be 1 to {MAX_PAGE_SIZE}, not {page_size}"
-            )));
-        }
+    fn catalog_words(&self, text: &str) -> Result<String> {
         let folded = fold_search_text(text);
         let mut words: Vec<_> = search_words(&folded).map(str::to_owned).collect();
+        if words.is_empty() {
+            return Ok(String::new());
+        }
         if open_word(text)
             && let Some(last) = words.last_mut()
         {
@@ -2597,8 +2591,6 @@ impl Index {
             last.push('*');
         }
         let terms: BTreeSet<_> = words.into_iter().collect();
-        let terms = serde_json::to_string(&terms)
-            .map_err(|error| Error::Internal(format!("search terms: {error}")))?;
         self.conn
             .create_scalar_function(
                 "search_has_word",
@@ -2614,6 +2606,24 @@ impl Index {
                 },
             )
             .map_err(db)?;
+        serde_json::to_string(&terms)
+            .map_err(|error| Error::Internal(format!("search terms: {error}")))
+    }
+
+    /// Bind the cursor to the expression used for ranking: folded words for
+    /// people and tags, the full FTS query for generated text.
+    pub(super) fn catalog_page<T>(
+        &self,
+        terms: String,
+        page_size: usize,
+        after: Option<&CatalogCursor>,
+        rows: impl FnOnce(&str, Option<&CatalogKey>, i64) -> Result<Vec<(T, CatalogKey)>>,
+    ) -> Result<CatalogPage<T>> {
+        if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
+            return Err(Error::InvalidInput(format!(
+                "page size must be 1 to {MAX_PAGE_SIZE}, not {page_size}"
+            )));
+        }
         self.read_snapshot_without_vectors(|| {
             let revision = self.read_revision()?;
             if let Some(after) = after {
@@ -2630,7 +2640,7 @@ impl Index {
                     });
                 }
             }
-            let mut rows = if terms == "[]" {
+            let mut rows = if terms.is_empty() {
                 Vec::new()
             } else {
                 rows(&terms, after.map(|after| &after.key), page_size as i64 + 1)?

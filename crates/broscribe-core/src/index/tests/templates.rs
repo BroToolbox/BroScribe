@@ -234,6 +234,13 @@ fn generated_pages_hold_every_match_once_when_ranks_tie() {
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     rebuild(&lib);
     let idx = reader(&lib);
+    // Same folded words, but FTS ranks a phrase and two AND terms differently.
+    let first = idx.search_generated_page("orbit-budget", 2, None).unwrap();
+    let cursor = first.next_cursor.as_ref().unwrap();
+    assert!(matches!(
+        idx.search_generated_page("orbit budget", 2, Some(cursor)),
+        Err(error) if error.code() == CURSOR_MISMATCH
+    ));
     let mut found = Vec::new();
     let mut after = None;
     loop {

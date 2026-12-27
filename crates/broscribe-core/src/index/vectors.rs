@@ -1150,9 +1150,12 @@ fn decode_vector(b: &[u8], dim: usize) -> Result<Vec<f32>> {
 
 /// Scales `v` to unit length (left as is when all zeros).
 pub fn normalize(v: &mut [f32]) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    // Both the square of a finite component and the norm can exceed f32.
+    let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
     if norm > 0.0 {
-        v.iter_mut().for_each(|x| *x /= norm);
+        for x in v {
+            *x = (f64::from(*x) / norm) as f32;
+        }
     }
 }
 
@@ -1938,6 +1941,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cache.count(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn extreme_finite_vectors_keep_their_direction_after_storage() {
+        for x in [1e30, 1e-30, f32::MAX, f32::from_bits(1)] {
+            let mut v = [x, 0.0];
+            normalize(&mut v);
+            assert_eq!(dot_blob(&encode_vector(&v), &[1.0, 0.0]), Some(1.0));
+        }
+        let mut v = [f32::MAX; 2];
+        normalize(&mut v);
+        assert_eq!(v, [std::f32::consts::FRAC_1_SQRT_2; 2]);
     }
 
     #[test]

@@ -983,8 +983,9 @@ impl Index {
         limit: Option<usize>,
     ) -> Result<Vec<GeneratedHit>> {
         let before = self.unindexed()?;
+        let query = label_fts_query(text, prefix).unwrap_or_default();
         let rows = self.read_snapshot_without_vectors(|| {
-            self.generated_rows(kinds, text, prefix, None, limit, before)
+            self.generated_rows(kinds, &query, None, limit, before)
         })?;
         Ok(rows.into_iter().map(|(hit, _)| hit).collect())
     }
@@ -1045,8 +1046,9 @@ impl Index {
         use GeneratedKind::*;
         let kinds = [Summary, Template, Note, Bookmark, SavedNote];
         let before = self.unindexed()?;
-        self.catalog_page(text, page_size, after, |_, after, take| {
-            self.generated_rows(&kinds, text, true, after, Some(take as usize), before)
+        let query = label_fts_query(text, true).unwrap_or_default();
+        self.catalog_page(query, page_size, after, |query, after, take| {
+            self.generated_rows(&kinds, query, after, Some(take as usize), before)
         })
     }
 
@@ -1113,8 +1115,7 @@ impl Index {
     fn generated_rows(
         &self,
         kinds: &[GeneratedKind],
-        text: &str,
-        prefix: bool,
+        q: &str,
         after: Option<&CatalogKey>,
         limit: Option<usize>,
         mut pending: PendingRepair,
@@ -1124,15 +1125,15 @@ impl Index {
         let now = self.unindexed()?;
         pending.rebuild |= now.rebuild;
         pending.meetings.extend(now.meetings);
-        let Some(q) = label_fts_query(text, prefix) else {
+        if q.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         // Stream narrow ranked candidates in explicit `(score, mid, item)`
         // order so selection never depends on unordered CTE scan order
         // (including under `PRAGMA reverse_unordered_selects = ON`), probing
         // `meetings`, `template_results`, and `enrichments` lazily until
         // `limit` non-orphan rows are collected.
-        let sql = Self::generated_candidates_sql(kinds, q.clone(), after, &pending)?;
+        let sql = Self::generated_candidates_sql(kinds, q.to_owned(), after, &pending)?;
         if limit == Some(0) {
             return Ok(Vec::new());
         }

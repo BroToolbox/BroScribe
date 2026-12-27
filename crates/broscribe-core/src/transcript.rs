@@ -8,8 +8,8 @@
 //!   person over the segment's speaker; a merged member shows as its
 //!   group's kept speaker ([`ops::effective_speaker`]), with the diarized
 //!   one kept as `original_speaker`.
-//! - **Label:** a corrected line shows its person's name; every other line
-//!   (and a corrected line whose person has no name) shows its shown
+//! - **Label:** a corrected line shows its person's name, or `Unknown`
+//!   (the overlap label for overlapping speech) if unavailable. Other lines use the
 //!   speaker's label ([`render::speaker_label`]: the person, else
 //!   `Unknown (mic)` or `Voice N`, `Unknown` without a speaker).
 //! - **Provenance:** whether a line correction or the speaker attributes
@@ -307,6 +307,7 @@ impl PreparedTranscript {
         };
         let label = match (&person_name, a.line) {
             (Some(name), true) => name.clone(),
+            (None, true) if !overlapping_speech => render::speaker_label(meeting, None, people),
             _ => speaker_label.clone(),
         };
         TranscriptSegment {
@@ -427,7 +428,8 @@ impl TranscriptLine {
         } else if self.overlapping_speech {
             OVERLAP_LABEL.to_owned()
         } else {
-            render::speaker_label_as(meeting, self.speaker, people, NameStyle::Json)
+            let speaker = self.speaker.filter(|_| self.line_person.is_none());
+            render::speaker_label_as(meeting, speaker, people, NameStyle::Json)
         }
     }
 
@@ -673,6 +675,40 @@ mod tests {
         GroupOrigin, Person, Segment, Speaker, SpeakerGroup, UtterancePerson, now, sha256_hex,
         tests::sample_meeting,
     };
+
+    #[test]
+    fn missing_corrected_person_never_labels_the_line_as_its_speaker() {
+        let mut meeting = sample_meeting();
+        let people = PeopleLookup::new([Person::new(
+            meeting.speakers[0].person_id.clone().unwrap(),
+            "Morgan",
+        )]);
+        let missing = PersonId::parse("p-b2b2b2").unwrap();
+        let fp = ops::segment_fingerprint(&meeting.segments[0]);
+        meeting.utterance_people.push(UtterancePerson {
+            track: fp.track,
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256,
+            person_id: missing.clone(),
+            at: now(),
+            live_decision: None,
+        });
+        for expected in ["Unknown", OVERLAP_LABEL] {
+            let rows = transcript(&meeting, &people, &TranscriptFilter::default());
+            let row = &rows[0];
+            assert_eq!(row.line_person(), Some(&missing));
+            assert_eq!(row.label, expected);
+            assert_eq!(row.diarized_speaker(), meeting.segments[0].speaker);
+            if !row.overlapping_speech {
+                assert_eq!(row.speaker_label, "Morgan");
+            }
+            let lines = merge_lines(&rows);
+            assert_eq!(lines[0].json_speaker_label(&meeting, &people), expected);
+            assert!(!line_matches(&lines[0], "morgan"));
+            meeting.segments[0].speech_overlap = vec![[1.0, 2.5]];
+        }
+    }
 
     #[test]
     fn prepared_transcript_page_matches_full_transcript_across_filters() {

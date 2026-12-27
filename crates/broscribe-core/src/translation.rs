@@ -117,11 +117,12 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// The translation of `segment`, or `None` when it has none or the
+    /// The nonblank translation of `segment`, or `None` when it has none or the
     /// segment changed since (ID, track, times or text differ).
     pub fn text(&self, segment: &Segment) -> Option<&'a str> {
         let t = self.by_id.get(&segment.id)?;
-        (t.track == segment.track
+        (!t.text.trim().is_empty()
+            && t.track == segment.track
             && t.start.to_bits() == segment.start.to_bits()
             && t.end.to_bits() == segment.end.to_bits()
             && t.source_text_sha256 == sha256_hex(segment.text.as_bytes()))
@@ -146,9 +147,9 @@ pub enum Line<'a> {
 pub struct View<'a> {
     pub translation: &'a TranscriptTranslation,
     lookup: Lookup<'a>,
-    segments: HashMap<u32, &'a Segment>,
-    /// Lines whose ID another line has too: no ID says which one is meant.
-    repeated: usize,
+    segments: &'a [Segment],
+    /// None for shared IDs: a caller cannot say which segment it means.
+    by_id: HashMap<u32, Option<&'a Segment>>,
 }
 
 impl<'a> View<'a> {
@@ -162,17 +163,23 @@ impl<'a> View<'a> {
                 meeting.id, meeting.id
             ))
         })?;
-        let segments: HashMap<_, _> = meeting.segments.iter().map(|s| (s.id, s)).collect();
+        let mut by_id = HashMap::with_capacity(meeting.segments.len());
+        for segment in &meeting.segments {
+            by_id
+                .entry(segment.id)
+                .and_modify(|s| *s = None)
+                .or_insert(Some(segment));
+        }
         Ok(Self {
             translation,
             lookup: Lookup::new(translation),
-            repeated: meeting.segments.len() - segments.len(),
-            segments,
+            segments: &meeting.segments,
+            by_id,
         })
     }
 
     pub fn line(&self, segment_id: u32) -> Line<'a> {
-        let Some(segment) = self.segments.get(&segment_id) else {
+        let Some(Some(segment)) = self.by_id.get(&segment_id) else {
             return Line::Stale;
         };
         match self.lookup.text(segment) {
@@ -185,16 +192,10 @@ impl<'a> View<'a> {
     /// How many lines have no current translation: changed since, translated
     /// to nothing, or not told apart by their ID.
     pub fn stale_lines(&self) -> usize {
-        let changed = self
-            .segments
-            .keys()
-            .filter(|&&id| match self.line(id) {
-                Line::Current(text) => text.trim().is_empty(),
-                Line::Stale => true,
-                Line::Blank => false,
-            })
-            .count();
-        changed + self.repeated
+        self.segments
+            .iter()
+            .filter(|s| !s.text.trim().is_empty() && self.line(s.id) == Line::Stale)
+            .count()
     }
 
     /// The reading's header: the language, who translated and when, and how
@@ -394,8 +395,22 @@ mod tests {
         assert_eq!(view.line(9), Line::Stale);
         assert_eq!(view.header([1, 2, 3])["stale_segments"], 1);
         assert_eq!(view.stale_lines(), 1);
+        m.translations.get_mut("es").unwrap().segments[0].text = "  ".into();
+        let view = View::new(&m, "es").unwrap();
+        assert_eq!(view.line(1), Line::Stale);
+        assert_eq!(view.header([1, 2, 3])["stale_segments"], 2);
+        assert_eq!(view.stale_lines(), 2);
+        m.translations.get_mut("es").unwrap().segments[0].text = "es:hello".into();
         // A damaged file: a blank line that shares a translated line's ID.
         m.segments.push(segment(1, " "));
         assert_eq!(View::new(&m, "es").unwrap().stale_lines(), 2);
+        // Even when the last segment matches the saved translation, neither
+        // occurrence can be translated by ID.
+        m.segments.pop();
+        m.segments.insert(0, segment(1, "another line"));
+        let view = View::new(&m, "es").unwrap();
+        assert_eq!(view.line(1), Line::Stale);
+        assert_eq!(view.header([1, 1, 2, 3])["stale_segments"], 3);
+        assert_eq!(view.stale_lines(), 3);
     }
 }
