@@ -247,6 +247,9 @@ class GenerateTests(unittest.TestCase):
             "build.rs": 'const SHERPA_ONNX_STATIC_LIBS: &[&str] = &[\n    "alpha",\n    "beta",\n];\n',
         })
         ws.depend(ws.app, sys_crate)
+        # A stray fonts/ folder beside NATIVE_LICENSES.toml is unrelated to the native libraries.
+        (ws.root / "fonts").mkdir()
+        (ws.root / "fonts/stray.ttf").write_bytes(b"font")
         text = "Synthetic native licence\n"
         (ws.root / "licenses").mkdir()
         (ws.root / "licenses" / "alpha.txt").write_bytes(text.encode("utf-8"))
@@ -384,10 +387,6 @@ class GenerateTests(unittest.TestCase):
         ws = Workspace(self)
         alpha = ws.crate("alpha", "MIT/Apache-2.0", {"LICENSE": MIT_TEXT}, version="1.0.0")
         ws.depend(ws.app, alpha)
-        # Ensure a stray fonts/ folder beside NATIVE_LICENSES.toml does not crash native_components.
-        stray_fonts = ws.root / "fonts"
-        stray_fonts.mkdir()
-        (stray_fonts / "stray.ttf").write_bytes(b"font")
         with tempfile.TemporaryDirectory() as out_dir:
             out = Path(out_dir)
             sbom_path = out / "broscribe.spdx.json"

@@ -62,7 +62,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from desktop_artifacts import build_roots, builder_paths, forbidden_paths, upstream_paths
+from desktop_artifacts import build_roots, builder_paths, forbidden_paths, sha256_file, upstream_paths
 
 # One wrapper for every native tool (hdiutil, codesign, xcrun, spctl, ditto),
 # so the offline tests can replace them all. Bounded: a stuck tool fails the check.
@@ -120,14 +120,6 @@ class Bundle:
     def read(self, relative: str) -> bytes:
         source = self.files[relative]
         return self.zip.read(source) if self.zip else source.read_bytes()
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def check_bundle(bundle: Bundle, forbid: list[str], require_complete: bool, *,

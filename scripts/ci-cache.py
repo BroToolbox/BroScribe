@@ -219,17 +219,20 @@ def default_cargo_registry_dir() -> Path:
     return Path.home() / ".cargo" / "registry"
 
 
+def _clear_registry_destination(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
+
+
 def stage_registry(cargo_home: Path, stage_dir: Path) -> list[str]:
     """Move `<cargo_home>/registry/{index,cache}` into `<stage_dir>` for cross-OS caching."""
     src_registry = cargo_home / "registry"
     present = [sub for sub in REGISTRY_SUBDIRS if (src_registry / sub).is_dir()]
     if not present:
         raise FileNotFoundError(f"no Cargo registry index/cache found under {src_registry}")
-    if stage_dir.exists() or stage_dir.is_symlink():
-        if stage_dir.is_dir() and not stage_dir.is_symlink():
-            shutil.rmtree(stage_dir)
-        else:
-            stage_dir.unlink()
+    _clear_registry_destination(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     moved: list[str] = []
     for sub in present:
@@ -251,11 +254,7 @@ def unpack_registry(stage_dir: Path, dest_registry_dir: Path | None = None) -> l
             if not src_sub.is_dir() or src_sub.is_symlink():
                 continue
             dst_sub = dest / sub
-            if dst_sub.exists() or dst_sub.is_symlink():
-                if dst_sub.is_dir() and not dst_sub.is_symlink():
-                    shutil.rmtree(dst_sub)
-                else:
-                    dst_sub.unlink()
+            _clear_registry_destination(dst_sub)
             shutil.move(str(src_sub), str(dst_sub))
             moved.append(sub)
         shutil.rmtree(stage_dir)
@@ -384,11 +383,6 @@ def prune_target_dir_with_stats(target_dir: Path, repo_root: Path | None = None)
                     freed += _remove_path(entry, removed)
 
     return removed, freed
-
-
-def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Path]:
-    removed, _ = prune_target_dir_with_stats(target_dir, repo_root=repo_root)
-    return removed
 
 
 def main(argv: list[str] | None = None) -> int:

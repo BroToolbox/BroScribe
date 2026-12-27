@@ -836,7 +836,6 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
             (notes_dir / "pt-BR.md").unlink()
             missing = prepare.check_tag_readiness(repo)
             self.assertFalse(missing["should_tag"])
-            (notes_dir / "pt-BR.md").write_text("- Nova interface.\n", encoding="utf-8")
 
             # Verify GitHub slug parsing and CI check helper.
             self.assertEqual(

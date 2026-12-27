@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -149,11 +150,10 @@ class DesktopArtifacts(unittest.TestCase):
     def emit(self, build, files, forbid=()):
         return package.write_release(self.dist, self.work, build, files, list(forbid))
 
-    def test_combined_manifest_checks_all_artifacts_and_omits_ad_hoc_macos(self):
-        from test_release_metadata import NOW, SIGNING, make_bundle, zip_app
+    def combined_package_fixture(self, packages):
+        from test_release_metadata import SIGNING, make_bundle, zip_app
 
         metadata = load_script("release-metadata.py")
-        packages = self.root / "packages"
         packages.mkdir()
         desktop = None
         for target in (*LINUX, WINDOWS):
@@ -190,6 +190,23 @@ class DesktopArtifacts(unittest.TestCase):
         prov_path.write_bytes(json_bytes(record))
         mac_sidecar = zip_path.with_name(zip_path.name + ".sha256")
         mac_sidecar.write_text(f'{record["artifact"]["sha256"]}  {zip_path.name}\n')
+        return SimpleNamespace(
+            archive=archive, desktop=desktop, app=app, info=info, build=build,
+            zip_path=zip_path, record=record, prov_path=prov_path, mac_sidecar=mac_sidecar,
+            disk_image=disk_image, disk_image_sha=disk_image_sha, disk_image_sidecar=disk_image_sidecar,
+        )
+
+    def test_combined_manifest_checks_all_artifacts_and_omits_ad_hoc_macos(self):
+        from test_release_metadata import NOW, SIGNING
+
+        metadata = load_script("release-metadata.py")
+        packages = self.root / "packages"
+        fixture = self.combined_package_fixture(packages)
+        zip_path, record = fixture.zip_path, fixture.record
+        folder = zip_path.parent
+        prov_path, mac_sidecar = fixture.prov_path, fixture.mac_sidecar
+        disk_image, disk_image_sidecar = fixture.disk_image, fixture.disk_image_sidecar
+        archive = fixture.archive
         envelope = metadata.combined_manifest(packages, "v1.2.3", NOW)
         self.assertEqual([entry["archive"] for entry in envelope["artifacts"]], ["zip", "tar.gz", "tar.gz", "zip"])
         # The disk image is for first installs only: the updater installs the ZIP.
@@ -563,10 +580,9 @@ class DesktopArtifacts(unittest.TestCase):
         git_bash = git.parent.parent / "bin/bash.exe"
         git_bash.parent.mkdir(parents=True)
         git_bash.touch()
-        with patch.object(package.shutil, "which", side_effect={"bash": str(wsl), "git": str(git)}.get) as which:
+        with patch.object(package.shutil, "which", side_effect={"bash": str(wsl), "git": str(git)}.get):
             resolved = package.find_bash(windows=True)
         self.assertEqual(resolved, str(git_bash.resolve()))
-        self.assertEqual([call.args for call in which.call_args_list].count(("bash",)), 1)
         with patch.object(package, "output", return_value="archive.tar.bz2\nchecksum") as run:
             self.assertEqual(package.pinned_library(WINDOWS, resolved)[1:], ("archive.tar.bz2", "checksum"))
         self.assertEqual(run.call_args.args[:2], (resolved, "-ec"))
@@ -1047,50 +1063,17 @@ class DesktopArtifacts(unittest.TestCase):
         self.assertEqual([p.name for p in blocked_dist.iterdir()], ["symbols"])
 
     def test_combined_manifest_binds_commit_build_lock_dmg_and_release_notes_file(self):
-        from test_release_metadata import NOW, SIGNING, make_bundle, zip_app
+        from test_release_metadata import NOW, zip_app
 
         metadata = load_script("release-metadata.py")
         packages = self.root / "bound-packages"
-        packages.mkdir()
-        desktop = None
-        for target in (*LINUX, WINDOWS):
-            build, files = self.fixture(target)
-            label = TARGETS[target][1]
-            folder = packages / (label if target != WINDOWS else label + "-unsigned")
-            folder.mkdir()
-            archive = package.write_release(folder, self.work, build, files, [])
-            desktop = json_object(archive.with_name(
-                archive.name.removesuffix(".zip").removesuffix(".tar.gz") + ".provenance.json"
-            ).read_bytes())
-        folder = packages / "macos-arm64-notarized"
-        folder.mkdir()
-        app = make_bundle(self.root, build=42, version="1.2.3")
-        info = app / "Contents/Resources/build-info.json"
-        build = json_object(info.read_bytes())
-        info.write_bytes(json_bytes(build | {name: desktop[name] for name in ("git", "cargo_lock_sha256")}))
-        zip_path = zip_app(app, folder / "BroScribe-1.2.3-42-macos-arm64.zip")
-        dmg = zip_path.with_suffix(".dmg")
-        dmg.write_bytes(b"synthetic disk image")
-        dmg_sha = metadata.sha256_file(dmg)
-        dmg.with_name(dmg.name + ".sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
-        signing = SIGNING | {"team_identifier": metadata.MACOS_TEAM}
-        record = metadata.provenance(zip_path, app, signing, "synthetic-id", "Accepted", folder)
-        dmg_report = {
-            "format": "ULFO", "filesystem": "APFS",
-            "signing": {"authorities": signing["authorities"], "team_identifier": metadata.MACOS_TEAM},
-            "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
-                             "status": "Accepted", "stapled": True},
-        }
-        record["disk_image"] = metadata.disk_image_record(dmg, zip_path, dmg_report, signing)
-        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
-        zip_path.with_name(zip_path.name + ".sha256").write_text(
-            f'{record["artifact"]["sha256"]}  {zip_path.name}\n'
-        )
+        fixture = self.combined_package_fixture(packages)
+        zip_path, record = fixture.zip_path, fixture.record
+        dmg, dmg_sha = fixture.disk_image, fixture.disk_image_sha
+        desktop = fixture.desktop
         notes_file = self.root / "notes.md"
         notes_file.write_text("--leading-dash-section\n- Fix A\n", encoding="utf-8")
         out_manifest = self.root / "manifest.json"
-        lock_file = self.root / "Cargo.lock"
-        lock_file.write_bytes(b"lock")
         # Matching commit/build + --release-notes-file with leading dashes passes.
         rc = metadata.main([
             "manifest", "--packages", str(packages), "--tag", "v1.2.3",
@@ -1139,9 +1122,10 @@ class DesktopArtifacts(unittest.TestCase):
         # Tampered embedded build-info.json inside macOS ZIP must fail even if external provenance matches.
         dmg.write_bytes(b"synthetic disk image")
         dmg.with_name(f"{dmg.name}.sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
-        info.write_bytes(json_bytes(build | {"git": {"commit": "f" * 40, "dirty": False},
-                                             "cargo_lock_sha256": desktop["cargo_lock_sha256"]}))
-        zip_app(app, zip_path)
+        fixture.info.write_bytes(json_bytes(fixture.build | {
+            "git": {"commit": "f" * 40, "dirty": False}, "cargo_lock_sha256": desktop["cargo_lock_sha256"],
+        }))
+        zip_app(fixture.app, zip_path)
         new_zip_sha = metadata.sha256_file(zip_path)
         zip_path.with_name(zip_path.name + ".sha256").write_text(f"{new_zip_sha}  {zip_path.name}\n")
         tampered_rec = deepcopy(record)

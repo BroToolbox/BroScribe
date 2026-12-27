@@ -261,21 +261,10 @@ def validate(folder: Path, commit: str) -> dict:
     return manifest
 
 
-def pixel_map(manifest: dict | None) -> dict | None:
+def pixel_map(manifest: dict | None) -> dict[str, str] | None:
     """Image name to pixel hash for a current manifest, or None when incomplete."""
-    try:
-        images = manifest["images"]
-        if not isinstance(images, dict) or set(images) != set(IMAGES):
-            return None
-        hashes = {}
-        for name in IMAGES:
-            digest = images[name]["pixels_sha256"]
-            if not isinstance(digest, str) or not digest:
-                return None
-            hashes[name] = digest
-        return hashes
-    except (KeyError, TypeError):
-        return None
+    hashes = published_pixel_map(manifest)
+    return hashes if hashes is not None and set(hashes) == set(IMAGES) else None
 
 
 def published_pixel_map(manifest: dict | None) -> dict[str, str] | None:
@@ -363,7 +352,6 @@ def _hmac_sha256(key: bytes, message: str) -> bytes:
 def _sign_sigv4(
     *,
     method: str,
-    host: str,
     canonical_uri: str,
     headers: dict[str, str],
     payload_sha256: str,
@@ -486,7 +474,6 @@ def upload_r2(
             }
             _, authorization = _sign_sigv4(
                 method="PUT",
-                host=host,
                 canonical_uri=canonical_uri,
                 headers=signed_headers_map,
                 payload_sha256=payload_sha256,
@@ -516,25 +503,15 @@ def upload_r2(
             except urllib.error.HTTPError as error:
                 code = error.code
                 error.close()
-                if code in TRANSIENT_HTTP_STATUS and attempt < retries:
-                    delay = retry_delay * attempt
-                    if time.monotonic() + delay >= deadline:
-                        raise Invalid(
-                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
-                        ) from None
-                    time.sleep(delay)
-                    continue
-                raise Invalid(f"R2 upload of {name} failed with HTTP {code}") from None
+                if code not in TRANSIENT_HTTP_STATUS or attempt >= retries:
+                    raise Invalid(f"R2 upload of {name} failed with HTTP {code}") from None
             except (urllib.error.URLError, TimeoutError, OSError) as error:
-                if attempt < retries:
-                    delay = retry_delay * attempt
-                    if time.monotonic() + delay >= deadline:
-                        raise Invalid(
-                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
-                        ) from None
-                    time.sleep(delay)
-                    continue
-                raise Invalid(f"R2 upload of {name} failed: {type(error).__name__}") from None
+                if attempt >= retries:
+                    raise Invalid(f"R2 upload of {name} failed: {type(error).__name__}") from None
+            delay = retry_delay * attempt
+            if time.monotonic() + delay >= deadline:
+                raise Invalid(f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline")
+            time.sleep(delay)
 
     return f"{clean_public_url}/{clean_prefix}", to_upload
 

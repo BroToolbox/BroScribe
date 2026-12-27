@@ -515,14 +515,11 @@ def extract_repo_url(changelog_text: str) -> str:
     return DEFAULT_REPO_URL
 
 
-def render_release_section(
-    version: Version,
-    release_date: str,
-    intro: str,
+def release_subsections(
     existing_sections: dict[str, list[str]],
     included_commits: list[ClassifiedCommit],
     mentioned_prs: set[str],
-) -> str:
+) -> list[str]:
     merged: dict[str, list[str]] = {k: list(v) for k, v in existing_sections.items()}
 
     for item in included_commits:
@@ -532,18 +529,28 @@ def render_release_section(
             continue
         merged.setdefault(item.section, []).append(item.bullet)
 
-    lines: list[str] = [f"## [{version}] - {release_date}"]
-    if intro:
-        lines.extend(["", intro])
-
+    lines: list[str] = []
     ordered_headings = [h for h in CANONICAL_SECTIONS if merged.get(h)]
     extra_headings = [h for h in merged if h not in CANONICAL_SECTIONS and merged.get(h)]
 
     for heading in [*ordered_headings, *extra_headings]:
-        entries = merged[heading]
         lines.extend(["", f"### {heading}", ""])
-        lines.extend(entries)
+        lines.extend(merged[heading])
+    return lines
 
+
+def render_release_section(
+    version: Version,
+    release_date: str,
+    intro: str,
+    existing_sections: dict[str, list[str]],
+    included_commits: list[ClassifiedCommit],
+    mentioned_prs: set[str],
+) -> str:
+    lines = [f"## [{version}] - {release_date}"]
+    if intro:
+        lines.extend(["", intro])
+    lines.extend(release_subsections(existing_sections, included_commits, mentioned_prs))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1249,9 +1256,8 @@ def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: b
     return res.stdout.strip()
 
 
-def cmd_plan(args: argparse.Namespace) -> int:
-    repo = Path(args.repo).resolve()
-    plan = build_release_plan(
+def plan_from_args(repo: Path, args: argparse.Namespace) -> ReleasePlan:
+    return build_release_plan(
         repo,
         bump=args.bump,
         explicit_version=args.version or None,
@@ -1259,6 +1265,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
         repo_url=args.repo_url or None,
         include_internal=args.include_internal,
     )
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    plan = plan_from_args(Path(args.repo).resolve(), args)
     payload = {
         "current_version": str(plan.current_version),
         "next_version": str(plan.next_version),
@@ -1309,14 +1319,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
                     f"Check out {args.base} first."
                 )
 
-    plan = build_release_plan(
-        repo,
-        bump=args.bump,
-        explicit_version=args.version or None,
-        release_date=args.date or None,
-        repo_url=args.repo_url or None,
-        include_internal=args.include_internal,
-    )
+    plan = plan_from_args(repo, args)
     if args.open_pr and not args.force:
         branch = f"release/v{plan.next_version}"
         exists = run_git(repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
@@ -1540,21 +1543,9 @@ def render_nightly_notes(
     if intro:
         lines.extend(["", intro])
 
-    merged: dict[str, list[str]] = {k: list(v) for k, v in existing_sections.items()}
-    for item in included:
-        if not item.section or not item.bullet:
-            continue
-        if item.pr_number and item.pr_number in mentioned_prs:
-            continue
-        merged.setdefault(item.section, []).append(item.bullet)
-
-    ordered_headings = [h for h in CANONICAL_SECTIONS if merged.get(h)]
-    extra_headings = [h for h in merged if h not in CANONICAL_SECTIONS and merged.get(h)]
-
-    if ordered_headings or extra_headings:
-        for heading in [*ordered_headings, *extra_headings]:
-            lines.extend(["", f"### {heading}", ""])
-            lines.extend(merged[heading])
+    sections = release_subsections(existing_sections, included, mentioned_prs)
+    if sections:
+        lines.extend(sections)
     elif not intro:
         fallback = (
             f"No user-facing changes recorded since `{previous_tag}`."

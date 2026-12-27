@@ -645,17 +645,22 @@ DESKTOP_TARGETS = {
 ENVELOPE_ASSET = "broscribe-update.json"
 
 
-def _resolve_release_version(tag: str, channel: str, version: str | None) -> str:
+def _resolve_release_version(tag: str, channel: str, version: str | None, *, assets: bool = False) -> str:
     if channel == "stable":
         if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
+            if assets:
+                raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
             raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
         if version is not None and version != tag[1:]:
-            raise MetadataError(f"expected version {version} disagrees with release tag {tag}")
+            label = "version" if assets else "expected version"
+            raise MetadataError(f"{label} {version} disagrees with release tag {tag}")
         return tag[1:]
     if channel == "nightly":
         if tag != "nightly":
             raise MetadataError("nightly packages require --tag nightly")
         if version is None or not RELEASE_VERSION.fullmatch(version):
+            if assets:
+                raise MetadataError("a nightly release requires --version MAJOR.MINOR.PATCH")
             raise MetadataError("nightly packages require --expected-version MAJOR.MINOR.PATCH")
         return version
     raise MetadataError("--packages supports only the stable and nightly channels")
@@ -670,16 +675,8 @@ def release_layout(tag: str, assets: list[str], envelope: bool | None = None, *,
     (`macos-arm64-adhoc`) never a disk image. All share one build, and nothing
     else is allowed except `broscribe-update.json` (required when `envelope`
     is True, refused when False, optional when None)."""
-    if tag == "nightly":
-        if version is None or not RELEASE_VERSION.fullmatch(version):
-            raise MetadataError("a nightly release requires --version MAJOR.MINOR.PATCH")
-        release_ver = version
-    else:
-        if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
-            raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
-        if version is not None and version != tag[1:]:
-            raise MetadataError(f"version {version} disagrees with release tag {tag}")
-        release_ver = tag[1:]
+    channel = "nightly" if tag == "nightly" else "stable"
+    release_ver = _resolve_release_version(tag, channel, version, assets=True)
     if len(set(assets)) != len(assets):
         raise MetadataError("release contains duplicate asset names")
     names = set(assets)

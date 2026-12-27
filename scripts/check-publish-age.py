@@ -261,7 +261,6 @@ class Index:
 
     def _download_via_urllib(self, url: str, name: str) -> str:
         req = Request(url, headers={"User-Agent": USER_AGENT})
-        last_error: str | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 with urlopen(req, timeout=30) as response:
@@ -281,14 +280,12 @@ class Index:
                     time.sleep(min(2.0 ** attempt, 8.0))
                     continue
                 raise CheckError(last_error) from None
-        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
     def _download(self, name: str) -> str:
         if any(os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
             return self._download_via_urllib(f"{self.base_url}/{index_path(name)}", name)
         path = f"{self._base_path}/{index_path(name)}"
         headers = {"User-Agent": USER_AGENT, "Connection": "keep-alive"}
-        last_error: str | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
                 conn = self._connection()
@@ -319,7 +316,6 @@ class Index:
                 time.sleep(delay)
                 continue
             raise CheckError(f"index.crates.io returned HTTP {status} for {name}")
-        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
     def _index_text(self, name: str, local: Path | None) -> str:
         if self.offline:
@@ -397,23 +393,24 @@ def local_manifests(root: Path, workspace_toml: dict) -> list[Path]:
     return manifests
 
 
+def read_manifest(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise CheckError(f"{path}: {error}") from None
+
+
 def allowed_local_packages(root: Path) -> set[str] | None:
     """Package names permitted to appear with `source = None` in Cargo.lock."""
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return None
-    try:
-        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise CheckError(f"{manifest}: {error}") from None
+    workspace_toml = read_manifest(manifest)
     allowed: set[str] = set()
     for path in local_manifests(root, workspace_toml):
         if not path.is_file():
             continue
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as error:
-            raise CheckError(f"{path}: {error}") from None
+        data = read_manifest(path)
         if name := data.get("package", {}).get("name"):
             allowed.add(name)
     return allowed
@@ -424,10 +421,7 @@ def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return {}
-    try:
-        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise CheckError(f"{manifest}: {error}") from None
+    workspace_toml = read_manifest(manifest)
     workspace = workspace_toml.get("workspace", {})
     shared = workspace.get("dependencies", {})
     manifests = local_manifests(root, workspace_toml)
@@ -445,10 +439,7 @@ def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
     for path in manifests:
         if not path.is_file():
             continue
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as error:
-            raise CheckError(f"{path}: {error}") from None
+        data = read_manifest(path)
         member = data.get("package", {}).get("name", str(path.parent))
         tables = [data] + list(data.get("target", {}).values())
         for table in tables:

@@ -10,8 +10,6 @@ from gi.repository import GLib
 
 
 def walk(node, depth=0):
-    if node is None:
-        return
     yield node, depth
     for child in node:
         if child is not None:

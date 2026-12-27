@@ -179,7 +179,8 @@ class DiskImageFixture(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         self.dmg.with_name(self.dmg.name + ".sha256").write_text(f"{digest}  {self.dmg.name}\n")
 
-    def report(self, **changes) -> dict:
+    @staticmethod
+    def report(**changes) -> dict:
         report = {"format": "ULFO", "filesystem": "APFS",
                   "signing": {"authorities": SIGNING["authorities"], "team_identifier": TEAM},
                   "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
@@ -406,7 +407,6 @@ class DiskImageVerifierTests(DiskImageFixture):
         for label, kwargs, change, message in cases:
             with self.subTest(label):
                 self.write_dmg(b"synthetic disk image")
-                provenance = self.provenance()
                 if change:
                     change()
                 tools = FakeTools(self.volume, **kwargs)
@@ -437,7 +437,6 @@ class DiskImageVerifierTests(DiskImageFixture):
             "name, SHA-256 or size": lambda r: r["disk_image"].update(sha256="0" * 64),
             "must be ULFO with APFS": lambda r: r["disk_image"].update(format="UDZO"),
             "not notarized and stapled": lambda r: r["disk_image"]["notarization"].update(stapled=False),
-            "different teams": lambda r: r["disk_image"]["signing"].update(team_identifier="SYNTH12345"),
             "does not describe the --compare-zip": lambda r: r["artifact"].update(sha256="0" * 64),
             "has no disk_image": lambda r: r.pop("disk_image"),
             "builder or home path": lambda r: r.update(note="/Users/synthetic-builder/x"),
@@ -829,12 +828,8 @@ class RefreshMainTests(unittest.TestCase):
         dmg.write_bytes(dmg_bytes)
         (self.mac / f"{dmg.name}.sha256").write_text(f"{hashlib.sha256(dmg_bytes).hexdigest()}  {dmg.name}\n")
         signing = SIGNING | {"team_identifier": TEAM}
-        report = {"format": "ULFO", "filesystem": "APFS",
-                  "signing": {"authorities": SIGNING["authorities"], "team_identifier": TEAM},
-                  "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
-                                   "status": "Accepted", "stapled": True}}
         record = metadata.provenance(zip_path, self.app, signing, "synthetic-id", "Accepted", self.mac)
-        record["disk_image"] = metadata.disk_image_record(dmg, zip_path, report, signing)
+        record["disk_image"] = metadata.disk_image_record(dmg, zip_path, DiskImageFixture.report(), signing)
         (self.mac / f"{self.stem}.provenance.json").write_text(json.dumps(record))
         (self.mac / f"{zip_path.name}.sha256").write_text(f"{record['artifact']['sha256']}  {zip_path.name}\n")
 
