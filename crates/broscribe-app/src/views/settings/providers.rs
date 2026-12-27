@@ -473,6 +473,9 @@ pub struct ProvidersView {
     consent_text: Option<String>,
     /// The commands running, by provider.
     running: BTreeMap<String, Vec<ProviderOp>>,
+    /// Only one test can run per provider. Keep it busy until it finishes,
+    /// but discard its wait and reply once its provider has been disabled.
+    outdated_tests: std::collections::BTreeSet<String>,
     /// The last outcome of each control, by provider.
     results: BTreeMap<(String, ProviderControl), ProviderResult>,
     _state_observer: Subscription,
@@ -618,6 +621,7 @@ impl ProvidersView {
             consent_origin: None,
             consent_text: None,
             running: BTreeMap::new(),
+            outdated_tests: Default::default(),
             results: BTreeMap::new(),
             _state_observer,
         }
@@ -666,6 +670,13 @@ impl ProvidersView {
     /// control's last outcome.
     fn tell(&mut self, id: String, control: ProviderControl, outcome: ProviderResult) {
         self.results.insert((id, control), outcome);
+    }
+
+    fn invalidate_test(&mut self, id: &str) {
+        self.results.remove(&(id.to_owned(), ProviderControl::Test));
+        if self.running(id).contains(&ProviderOp::Test) {
+            self.outdated_tests.insert(id.to_owned());
+        }
     }
 
     pub(crate) fn summary_rows(&self, config: &Config) -> Vec<&ProviderRow> {
@@ -2210,10 +2221,8 @@ impl ProvidersView {
                     }
                     Err(e) => Err(ProviderText::Failed(op.failed(), ProviderCause::command(e))),
                 };
-                if op == ProviderOp::Disable && text.is_ok() {
-                    // The Test button goes with the provider: so does its
-                    // last outcome.
-                    this.results.remove(&(id.clone(), ProviderControl::Test));
+                if matches!(op, ProviderOp::Disable | ProviderOp::Remove) && committed {
+                    this.invalidate_test(&id);
                 }
                 if key_invalidated {
                     this.prune_stale_model_state(cx);
@@ -2225,7 +2234,7 @@ impl ProvidersView {
                     this.setup_focus.remove(&id);
                     this.remove_focus.retain(|(row_id, _), _| row_id != &id);
                     this.tell(String::new(), ProviderControl::Key, text);
-                } else {
+                } else if op != ProviderOp::Test || !this.outdated_tests.remove(&id) {
                     this.tell(id, op.control(), text);
                 }
                 let current_rev = this.state.read(cx).provider_key_revision();
@@ -2304,6 +2313,9 @@ impl ProvidersView {
         control: ProviderControl,
         cx: &App,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        if control == ProviderControl::Test && self.outdated_tests.contains(id) {
+            return None;
+        }
         let line = control.line_id(id);
         if let Some(op) = self.running(id).iter().find(|op| op.control() == control) {
             return Some(kit::status_line(
@@ -4807,6 +4819,28 @@ pub(crate) mod tests {
         assert!(!has(&disabled, "provider-result-remote"), "{disabled:?}");
         assert!(has(&disabled, "provider-consent-result-remote"));
         assert!(has(&disabled, "provider-key-result-remote"));
+
+        // Reverse the completion order: the disable succeeds before the
+        // test of the previous configuration returns.
+        window
+            .update(cx, |this, _, cx| {
+                this.test("remote".into(), cx);
+                assert_eq!(this.running("remote"), [ProviderOp::Test]);
+                this.invalidate_test("remote");
+                assert!(
+                    this.control_line("remote", "Remote", ProviderControl::Test, cx)
+                        .is_none()
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert!(this.running("remote").is_empty());
+                assert_eq!(this.result("remote", ProviderControl::Test), None);
+                assert!(this.outdated_tests.is_empty());
+            })
+            .unwrap();
     }
 
     #[gpui::test]

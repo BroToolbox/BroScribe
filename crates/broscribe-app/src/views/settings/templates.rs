@@ -3,7 +3,7 @@
 //! The editor sends instructions on stdin and keeps each draft bound to the
 //! version it opened, including when a save is refused or returns late.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 
 use crate::ui::kit::Checkbox;
@@ -114,14 +114,24 @@ const FALLBACK_TEMPLATE_ID: &str = "template";
 /// A free ID for a copy of `id`: `<id>-copy`, `<id>-copy-2`, … within the
 /// 40-character limit.
 pub fn duplicate_id(id: &str, taken: &[String]) -> String {
-    let stem: String = id.chars().take(30).collect();
-    let mut candidate = format!("{stem}-copy");
-    let mut n = 2;
-    while taken.contains(&candidate) {
-        candidate = format!("{stem}-copy-{n}");
+    let taken: HashSet<_> = taken.iter().map(String::as_str).collect();
+    let mut n = 1usize;
+    loop {
+        let suffix = if n == 1 {
+            "-copy".to_owned()
+        } else {
+            format!("-copy-{n}")
+        };
+        let mut candidate: String = id
+            .chars()
+            .take(templates::ID_MAX_CHARS - suffix.len())
+            .collect();
+        candidate.push_str(&suffix);
+        if !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
         n += 1;
     }
-    candidate
 }
 
 // ---- Settings → Templates ----
@@ -193,6 +203,10 @@ enum Feedback {
 }
 
 impl Feedback {
+    fn is_deletion(&self) -> bool {
+        matches!(self, Self::Named(Key::SettingsTemplatesDeleteDone, _, None))
+    }
+
     fn text_in(&self, locale: Locale) -> String {
         match self {
             Self::Label(key) => i18n::t_in(locale, *key).into(),
@@ -353,6 +367,11 @@ impl TemplatesSettings {
             this.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
+                }
+                if let Ok(templates) = &list {
+                    this.row_status.retain(|id, (_, message)| {
+                        !message.is_deletion() || !templates.iter().any(|t| &t.id == id)
+                    });
                 }
                 this.templates = Some(list);
                 cx.notify();
@@ -1756,7 +1775,7 @@ impl Render for TemplatesSettings {
                                 Feedback::Named(Key::SettingsTemplatesSummaryCleared, _, None) => {
                                     summary_default.is_none()
                                 }
-                                _ => true,
+                                _ => !message.is_deletion(),
                             })
                             .map(|(kind, message)| {
                                 kit::status_line(
@@ -1772,10 +1791,7 @@ impl Render for TemplatesSettings {
         el = el.child(card);
         let finished_deletions = self.row_status.iter().filter(|(id, (kind, message))| {
             *kind == StatusKind::Done
-                && matches!(
-                    message,
-                    Feedback::Named(Key::SettingsTemplatesDeleteDone, _, None)
-                )
+                && message.is_deletion()
                 && !list.iter().any(|template| &template.id == *id)
         });
         el.children(finished_deletions.map(|(id, (kind, words))| {
@@ -1797,6 +1813,16 @@ mod tests {
     use super::*;
     use crate::views::person_picker::fixtures;
     use crate::views::template_catalog::test_support::{fake_cli, log};
+    #[test]
+    fn duplicate_id_reserves_room_for_the_entire_numbered_suffix() {
+        let stem = "x".repeat(30);
+        let mut taken = vec![format!("{stem}-copy")];
+        taken.extend((2..10_000).map(|n| format!("{stem}-copy-{n}")));
+        let id = duplicate_id(&stem, &taken);
+        templates::validate_id(&id).unwrap();
+        assert_eq!(id, format!("{}-copy-10000", "x".repeat(29)));
+    }
+
     #[test]
     fn helpers_build_stdin_args_and_free_ids() {
         let stdin: serde_json::Value =
@@ -1835,6 +1861,38 @@ mod tests {
             view.load(cx);
             view
         }
+    }
+
+    #[gpui::test]
+    fn restoring_a_template_retires_its_deletion_notice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let view = cx.new(|cx| TemplatesSettings::loaded(state, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.row_status.insert(
+                "retro".into(),
+                (
+                    StatusKind::Done,
+                    Feedback::Named(
+                        Key::SettingsTemplatesDeleteDone,
+                        TemplateName::Literal("Retro".into()),
+                        None,
+                    ),
+                ),
+            );
+            view.load(cx);
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.row_status.contains_key("retro")));
+        templates::save_user(&data, "retro", "Retro", "", "Write a summary.").unwrap();
+        view.update(cx, |view, cx| view.load(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.template("retro").is_some());
+            assert!(!view.row_status.contains_key("retro"));
+        });
     }
 
     #[gpui::test]

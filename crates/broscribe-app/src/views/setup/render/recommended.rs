@@ -411,7 +411,7 @@ impl SetupAssistant {
                             i18n::fmt(Key::SetupStepsOcrButton, &[("bytes", &bytes)], cx)
                         })
                         .outline()
-                        .disabled(self.busy || running || catalog.has_action_in_flight())
+                        .disabled(self.busy || catalog.is_busy(cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.download_linux_ocr(cx);
                         })),

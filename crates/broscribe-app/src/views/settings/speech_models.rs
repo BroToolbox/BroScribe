@@ -331,9 +331,7 @@ impl SettingsView {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let text = if row.is_built_in
-                        && proxy == i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy)
-                    {
+                    let text = if proxy == i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy) {
                         i18n::t_in(locale, Key::SpeechModelsFleursProxy)
                     } else {
                         proxy
@@ -1984,6 +1982,7 @@ mod tests {
                     "roles": ["asr"],
                     "runtime": "whisper",
                     "runtime_label": "whisper.cpp · GGML",
+                    "score_proxy_note": i18n::t_in(Locale::EnUs, Key::SpeechModelsFleursProxy),
                     "accuracy": 4,
                     "speed": 3,
                     "language_scores": {"pt": 5},
@@ -1996,6 +1995,7 @@ mod tests {
                 {
                     "id": "custom-unmeasured",
                     "display_name": "Custom Unmeasured",
+                    "score_proxy_note": "Synthetic score note.",
                     "roles": ["asr"],
                     "runtime": "onnx",
                     "bytes": 100_000_000,
@@ -2044,6 +2044,14 @@ mod tests {
             assert!(tree.nodes.iter().any(|n| n.name == "PT unmeasured"));
             let (_, summary) = tree.read(tree.find("settings-speech-languages-summary"));
             assert!(summary.contains("Portuguese"), "{summary}");
+            for locale in [Locale::FrFr, Locale::PtBr] {
+                i18n::apply_locale(locale, cx);
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let (_, note) = tree.read(tree.find("settings-speech-fleurs-note"));
+                assert!(note.contains(i18n::t_in(locale, Key::SpeechModelsFleursProxy)));
+                assert!(note.contains("Synthetic score note."));
+            }
+            i18n::apply_locale(Locale::EnUs, cx);
         });
 
         // Recommended filter shows both qualifying models (fast-eu + balanced), hides custom-unmeasured.

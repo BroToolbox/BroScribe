@@ -3162,15 +3162,23 @@ impl IntegrationsView {
                     cx,
                     move |this, cx| {
                         // The dialog can outlive its page and its sign-in.
-                        let asked = this.model.google_revoke.take();
-                        if asked.is_none() || asked != this.model.google_sign_in() {
+                        let Some(asked) = this.model.google_revoke.take() else {
+                            return;
+                        };
+                        if Some(asked) != this.model.google_sign_in() {
                             return;
                         }
+                        // The cached sign-in can change again before the CLI takes its lock.
                         this.run(
                             Operation::new(Card::provider(id), Action::SignOutRevoke),
-                            ["integrations", "logout", id.as_str(), "--revoke-at-google"]
-                                .map(OsString::from)
-                                .into(),
+                            vec![
+                                "integrations".into(),
+                                "logout".into(),
+                                id.as_str().into(),
+                                "--revoke-at-google".into(),
+                                "--generation".into(),
+                                asked.to_string().into(),
+                            ],
                             None,
                             cx,
                         );
@@ -5279,7 +5287,9 @@ mod tests {
                         let append = |line: &str| {
                             crate::test_support::append_log_line(&marker, line);
                         };
-                        if full.contains("logout google --revoke-at-google") {
+                        if req.joined()
+                            == "integrations logout google --revoke-at-google --generation 4"
+                        {
                             append("revoke");
                             cli_result_raw(0, revoked.as_bytes())
                         } else if full.contains("setup google --clear-client-secret") {

@@ -1851,12 +1851,16 @@ struct ReadingCheckJob {
 #[derive(Clone, Debug, PartialEq)]
 struct ReadingCheck {
     ready: bool,
+    speech_s: Option<f64>,
     warnings: Vec<String>,
 }
 
 fn reading_check(v: &Value) -> ReadingCheck {
     ReadingCheck {
         ready: v["ready"].as_bool() == Some(true),
+        speech_s: v["checks"]["speech_s"]
+            .as_f64()
+            .filter(|s| s.is_finite() && *s >= 0.0),
         warnings: check_warnings(v),
     }
 }
@@ -1867,7 +1871,10 @@ enum ReadingFeedback {
     /// Recording 2 may follow; the warnings are not fatal.
     Ready { warnings: Vec<String> },
     /// Not enough clear speech: recording 1 must be done again.
-    NotReady { warnings: Vec<String> },
+    NotReady {
+        speech_s: Option<f64>,
+        warnings: Vec<String>,
+    },
     /// The check itself failed.
     Failed(SetupCause),
 }
@@ -1891,10 +1898,20 @@ fn try_failure_in(locale: Locale, cause: &str) -> String {
 fn reading_feedback_lines(locale: Locale, feedback: &ReadingFeedback) -> Vec<(bool, String)> {
     let (mut lines, warnings) = match feedback {
         ReadingFeedback::Ready { warnings } => (Vec::new(), warnings),
-        ReadingFeedback::NotReady { warnings } => (
-            vec![(true, i18n::t_in(locale, Key::SetupVoiceNotReady).to_owned())],
-            warnings,
-        ),
+        ReadingFeedback::NotReady { speech_s, warnings } => {
+            let retry = i18n::t_in(locale, Key::SetupVoiceNotReady);
+            let message = if let Some(seconds) = speech_s {
+                let detected = i18n::fmt_in(
+                    locale,
+                    Key::SetupVoiceDetectedSpeech,
+                    &[("speech", &speech_seconds(locale, *seconds))],
+                );
+                format!("{detected} {retry}")
+            } else {
+                retry.to_owned()
+            };
+            (vec![(true, message)], warnings)
+        }
         ReadingFeedback::Failed(e) => {
             return vec![(
                 true,
@@ -2957,7 +2974,9 @@ pub struct SetupAssistant {
     advance_generation: u64,
     /// A Continue/Finish progress write is in flight.
     advancing: bool,
-    /// "Set up later" is being saved, and Setup closes after it.
+    /// Clearing a previous deferral belongs to the window, across step changes.
+    resuming: bool,
+    /// "Set up later" is queued or being saved, and Setup closes after it.
     deferring: bool,
 
     // Language and speech model
@@ -3347,6 +3366,7 @@ impl SetupAssistant {
             narrow: Self::is_narrow(window),
             advance_generation: 0,
             advancing: false,
+            resuming: false,
             deferring: false,
             state,
             deps,
@@ -3462,9 +3482,10 @@ impl SetupAssistant {
         self.capture.is_some()
     }
 
-    /// Whether a step, a recording rule or "Set up later" is being saved.
+    /// Whether a step, a recording rule or a change to deferral is being saved.
     fn saving(&self) -> bool {
         self.advancing
+            || self.resuming
             || self.deferring
             || self.policy_saving
             || (self.step == Step::Voice && self.me_refreshing)
@@ -3729,10 +3750,11 @@ impl SetupAssistant {
     }
 
     pub(crate) fn clear_deferral(&mut self, cx: &mut Context<Self>) {
-        if !self.state.read(cx).config().setup.defer_assistant {
+        if self.resuming || self.deferring || !self.state.read(cx).config().setup.defer_assistant {
             return;
         }
-        self.advancing = true;
+        self.resuming = true;
+        cx.notify();
         let task = update_config(
             &self.state,
             |config| config.setup.defer_assistant = false,
@@ -3741,9 +3763,12 @@ impl SetupAssistant {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.advancing = false;
+                this.resuming = false;
                 if let Err(text) = result {
                     this.progress_error = Some(Outcome::ProgressFailed(text));
+                }
+                if std::mem::take(&mut this.deferring) {
+                    this.set_up_later(cx);
                 }
                 cx.notify();
             });
@@ -3752,6 +3777,12 @@ impl SetupAssistant {
     }
 
     pub(crate) fn set_up_later(&mut self, cx: &mut Context<Self>) {
+        // A window-close request can arrive while the footer is disabled.
+        // Decide whether a write is needed only after the resume settles.
+        if self.resuming {
+            self.deferring = true;
+            return;
+        }
         if self.saving() {
             return;
         }
@@ -5811,6 +5842,7 @@ impl SetupAssistant {
         self.voice_outcome = None;
         if clip.samples.is_empty() || clip.sample_rate == 0 {
             self.reading_feedback = Some(ReadingFeedback::NotReady {
+                speech_s: None,
                 warnings: Vec::new(),
             });
             self.sync_passage_language_from_config(cx);
@@ -5879,6 +5911,7 @@ impl SetupAssistant {
                     }
                 } else {
                     ReadingFeedback::NotReady {
+                        speech_s: check.speech_s,
                         warnings: check.warnings,
                     }
                 }
@@ -7393,6 +7426,43 @@ mod tests {
         let footer = visual.debug_bounds("setup-footer").unwrap();
         assert!(body.size.height > px(0.) && body.bottom() <= footer.top());
         assert!(footer.bottom() <= px(480.) && footer.right() <= px(640.));
+    }
+
+    #[gpui::test]
+    fn setup_later_waits_for_resume_across_an_immediate_step_change(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_fake_cli(cx, dir.path(), |_, _| Ok(serde_json::json!({})));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (config, ()) = Config::update(&data, |config| {
+            config.setup.defer_assistant = true;
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |state, cx| state.set_config(config, cx));
+        cx.update(gpui::init);
+        let window =
+            cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
+        window
+            .update(cx, |setup, window, cx| {
+                setup.accessibility =
+                    Arc::new(broscribe_platform::fakes::FakeAppUiReader::default());
+                setup.notifier = Arc::new(broscribe_platform::fakes::FakeNotifier::default());
+                setup.clear_deferral(cx);
+                setup.request_step(Step::Permissions, window, cx);
+                assert_eq!(setup.step, Step::Permissions);
+                assert!(setup.saving());
+                setup.request_close(window, cx);
+                assert!(setup.deferring);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |setup, _, _| {
+                assert!(!setup.saving());
+                assert!(setup.progress_error.is_none());
+            })
+            .unwrap();
+        assert!(Config::load(&data).unwrap().setup.defer_assistant);
     }
 
     #[gpui::test]
@@ -8954,7 +9024,7 @@ mod tests {
                         ),
                         (
                             "echo-full_aec",
-                            "Cancel echo fully, Removes the other side's sound from your track as you speak.",
+                            "Reduce echo, Reduces echo from your speakers when BroScribe processes the recording.",
                             echo[2],
                         ),
                     ],
@@ -11002,7 +11072,7 @@ mod tests {
         answer(serde_json::json!({
             "ready": false, "usable_parts": 2, "required_parts": 4,
             "checks": {
-                "duration_s": 20.0, "speech_s": 9.0, "speech_rms_dbfs": -44.0,
+                "duration_s": 20.0, "speech_s": 7.96, "speech_rms_dbfs": -44.0,
                 "noise_rms_dbfs": -62.0, "noise_reference_s": 2.0,
                 "snr_db": 18.0, "clipped_fraction": 0.0,
                 "warnings": quiet_short
@@ -11030,6 +11100,7 @@ mod tests {
                 assert_eq!(
                     this.reading_feedback,
                     Some(ReadingFeedback::NotReady {
+                        speech_s: Some(7.96),
                         warnings: quiet_short.clone()
                     })
                 );
@@ -11044,7 +11115,10 @@ mod tests {
                     [
                         (
                             true,
-                            i18n::t_in(Locale::EnUs, Key::SetupVoiceNotReady).to_owned()
+                            format!(
+                                "The first recording contained 7.9 s of detected speech. {}",
+                                i18n::t_in(Locale::EnUs, Key::SetupVoiceNotReady)
+                            )
                         ),
                         (true, warning_text(Locale::EnUs, "low_level").to_owned()),
                         (true, warning_text(Locale::EnUs, "short_speech").to_owned()),
@@ -13779,7 +13853,10 @@ mod tests {
                 ));
                 assert!(d.retry_save_completion(state.clone(), fp.clone(), cx));
                 assert!(!d.retry_save_completion(state.clone(), fp.clone(), cx));
+                assert!(!d.running());
+                assert!(!d.retry_linux_ocr(state.clone(), cx));
             });
+            assert!(state.read_with(cx, |state, cx| state.model_catalog().read(cx).is_busy(cx)));
             cx.run_until_parked();
             state.read_with(cx, |s, _| {
                 let saved = Config::load(&s.paths().data_dir).unwrap();

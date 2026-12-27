@@ -535,31 +535,22 @@ fn replacement_spec_in(locale: Locale, pending: &Pending) -> ConfirmSpec {
     };
     let from = Release::from(&update.from);
     let to = Release::from(&update.to);
-    let label = |release: &Release, show_build: bool| {
-        let version = if show_build {
-            release.label_in(locale)
-        } else {
-            release.version.clone()
-        };
-        if from.target != to.target
-            && let Some(key) = architecture(&release.target)
-        {
-            i18n::fmt_in(
-                locale,
-                Key::UpdateReleaseTarget,
-                &[
-                    ("release", &version),
-                    ("architecture", i18n::t_in(locale, key)),
-                ],
-            )
-        } else {
-            version
-        }
+    let label = |release: &Release| {
+        let target = architecture(&release.target)
+            .map_or(release.target.as_str(), |key| i18n::t_in(locale, key));
+        i18n::fmt_in(
+            locale,
+            Key::UpdateReleaseTarget,
+            &[
+                ("release", &release.label_in(locale)),
+                ("architecture", target),
+            ],
+        )
     };
     let (destination, replaced, title, action, warning, changes) = if install {
         (
-            label(&to, from.version == to.version),
-            label(&from, true),
+            label(&to),
+            label(&from),
             Key::UpdateConfirmInstall,
             Key::UpdateConfirmRestart,
             Key::UpdateConfirmInstallWarning,
@@ -567,8 +558,8 @@ fn replacement_spec_in(locale: Locale, pending: &Pending) -> ConfirmSpec {
         )
     } else {
         (
-            label(&from, true),
-            label(&to, true),
+            label(&from),
+            label(&to),
             Key::UpdateConfirmRollback,
             Key::UpdateActionRollback,
             Key::UpdateConfirmRollbackWarning,
@@ -2282,24 +2273,30 @@ impl UpdateView {
         cx.notify();
     }
 
+    /// Settings and the main card require fresh evidence that the agent can admit an install.
+    fn installable_update(&self, cx: &App) -> Option<&Expectation> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.phase != Phase::Ready
+            || self.last_status_failed
+            || !snapshot.admission_known
+            || snapshot.admission_held
+            || snapshot.agent_running != Some(true)
+            || self.recording(cx)
+        {
+            return None;
+        }
+        match &snapshot.state {
+            UpdateState::Staged(update) => Some(update),
+            _ => None,
+        }
+    }
+
     /// Shows the install confirmation for exactly the staged update the
-    /// last status reported; nothing is sent yet. Not while the agent holds
-    /// an install admission: no install can take one until that hold ends
-    /// (Finish recovery), so it would only be refused.
+    /// last status reported; nothing is sent yet.
     pub fn request_install(&mut self, cx: &mut Context<Self>) {
-        if self.phase != Phase::Ready || self.recording(cx) {
-            return;
+        if let Some(update) = self.installable_update(cx) {
+            self.ask(Pending::Install(update.clone()), cx);
         }
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let UpdateState::Staged(update) = &snapshot.state else {
-            return;
-        };
-        if snapshot.admission_held || snapshot.agent_running != Some(true) {
-            return;
-        }
-        self.ask(Pending::Install(update.clone()), cx);
     }
 
     /// Shows the rollback confirmation for exactly the installed update the
@@ -2798,6 +2795,7 @@ impl UpdateView {
 
     fn install_wait_reason(&self, cx: &App) -> &'static str {
         let reason = match self.snapshot.as_ref() {
+            Some(s) if self.last_status_failed || !s.admission_known => Key::UpdateWaitStatus,
             Some(s) if s.agent_running != Some(true) => Key::UpdateWaitAgent,
             Some(s) if s.admission_held => Key::UpdateWaitRecovery,
             _ if self.recording(cx) => Key::UpdateWaitInstall,
@@ -3094,10 +3092,7 @@ impl UpdateView {
                         .child(self.replacement_button(
                             true,
                             "updates-install",
-                            !idle
-                                || snapshot.agent_running != Some(true)
-                                || snapshot.admission_held
-                                || self.recording(cx),
+                            self.installable_update(cx).is_none(),
                             self.install_wait_reason(cx),
                             cx,
                         ))
@@ -3284,11 +3279,7 @@ impl UpdateView {
                         return None;
                     }
                     state.staged = Some(release);
-                    state.enabled = self.phase == Phase::Ready
-                        && !self.last_status_failed
-                        && self.snapshot.as_ref().is_some_and(|s| {
-                            s.admission_known && !s.admission_held && s.agent_running == Some(true)
-                        });
+                    state.enabled = self.installable_update(cx).is_some();
                 } else {
                     state = self.banner_state(cx)?;
                     state.enabled = self.phase == Phase::Ready && !state.skipping;
@@ -4904,21 +4895,23 @@ mod tests {
 
     #[test]
     fn replacements_name_their_exact_target_and_signer() {
-        let install = replacement_spec_in(Locale::EnUs, &Pending::Install(exact(10, 11)));
+        let mut update = exact(10, 11);
+        update.to.version = "1.3.0".into();
+        let install = replacement_spec_in(Locale::EnUs, &Pending::Install(update));
         assert_eq!(
             install.title.1.as_ref(),
-            "Install BroScribe 1.2.0 (build 11)?"
+            "Install BroScribe 1.3.0 (build 11) for Apple silicon?"
         );
         assert!(install.warning.unwrap().1.contains("Recording stays off"));
         assert!(
             install.changes[0]
                 .1
-                .contains("Replaces 1.2.0 (build 10). Signed by TEAMID1234.")
+                .contains("Replaces 1.2.0 (build 10) for Apple silicon. Signed by TEAMID1234.")
         );
         let rollback = replacement_spec_in(Locale::EnUs, &Pending::Rollback(exact(10, 11)));
         assert_eq!(
             rollback.title.1.as_ref(),
-            "Roll back to BroScribe 1.2.0 (build 10)?"
+            "Roll back to BroScribe 1.2.0 (build 10) for Apple silicon?"
         );
         assert!(
             rollback
@@ -5663,6 +5656,44 @@ mod tests {
             );
         });
         assert_eq!(ran(dir.path(), "update install"), 0);
+    }
+
+    #[gpui::test]
+    fn installing_waits_for_a_fresh_admission_read(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        set_pending(dir.path(), staged(10, 11), "11");
+        let view = cx.new(|cx| UpdateView::new(synthetic_cli(dir.path()), cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, cx| view.card_state(cx).unwrap().enabled));
+
+        set_step_error(dir.path(), "status", "io", "synthetic");
+        for failed in [true, false] {
+            if !failed {
+                set_step_json(
+                    dir.path(),
+                    "status",
+                    &json!({
+                        "update": staged(10, 11), "agent": {"running": true}
+                    }),
+                );
+            }
+            view.update(cx, |view, cx| view.refresh(cx));
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert_eq!(view.last_status_failed, failed);
+                assert!(view.staged_release().is_some());
+                assert!(!view.card_state(cx).unwrap().enabled);
+                view.request_install(cx);
+                assert!(view.pending().is_none());
+            });
+        }
+        clear_step_reply(dir.path(), "status");
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.request_install(cx);
+            assert_eq!(view.pending(), Some(&Pending::Install(exact(10, 11))));
+        });
     }
 
     #[gpui::test]
@@ -7761,10 +7792,13 @@ exec sleep 60
         set_pending(dir.path(), staged(10, 11), "11");
         let (view, cx) = modal_window(cx, cli);
         for (button, title) in [
-            ("updates-install", "Install BroScribe 1.2.0 (build 11)?"),
+            (
+                "updates-install",
+                "Install BroScribe 1.2.0 (build 11) for Apple silicon?",
+            ),
             (
                 "updates-rollback",
-                "Roll back to BroScribe 1.2.0 (build 10)?",
+                "Roll back to BroScribe 1.2.0 (build 10) for Apple silicon?",
             ),
         ] {
             cx.update(draw_and_read);

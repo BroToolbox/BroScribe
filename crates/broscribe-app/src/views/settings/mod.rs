@@ -1286,10 +1286,15 @@ fn open_retention_confirm_dialog<V: 'static>(
             // An answer for a previous check must never save the proposed policy.
             let guard = request.guard;
             let current = view
-                .update(cx, |this, _| {
+                .update(cx, |this, cx| {
                     let guard = guard(this);
+                    if guard.generation != generation {
+                        return false;
+                    }
                     guard.confirming = false;
-                    guard.generation == generation
+                    guard.status = Some(RetentionStatus::Saving);
+                    cx.notify();
+                    true
                 })
                 .unwrap_or(false);
             if current {
@@ -15271,6 +15276,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             HOLD_NEXT_RETENTION_WRITE.with(|next| next.borrow().is_none()),
             "the confirmed save is the one held"
         );
+        assert!(view.read_with(vcx, |this, _| this.retention.is_in_progress()));
         assert_eq!(saved_retention(&data_dir), Retention::KeepForever);
 
         // Meanwhile the agent restarts on another library.

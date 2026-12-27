@@ -3847,7 +3847,14 @@ pub mod tests {
             .map(|n| n.name.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(dump.contains("no agent has the BroScribe skill."), "{dump}");
+        assert!(
+            dump.contains("Off. The BroScribe skill isn’t installed."),
+            "{dump}"
+        );
+        assert!(
+            dump.contains("Other local tools may still have access to your meetings."),
+            "{dump}"
+        );
         assert!(!dump.contains("Terminal command"), "{dump}");
     }
 

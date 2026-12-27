@@ -1417,14 +1417,40 @@ fn preview_spec_in(
 #[derive(Debug)]
 pub(super) enum CommandFeedback {
     Notice(StatusKind, Key),
+    UnreadableFolders { count: u64, jobs: bool },
     Failed(Failure),
     Report(Request, Rc<Value>),
 }
 
 impl CommandFeedback {
+    fn empty_retention(answer: &Value) -> Self {
+        let count = answer["unreadable"].as_u64().unwrap_or(0);
+        let jobs = answer["unreadable_jobs"].as_u64().unwrap_or(0) > 0;
+        if count > 0 {
+            Self::UnreadableFolders { count, jobs }
+        } else if jobs {
+            Self::Notice(StatusKind::Attention, Key::MaintenanceNothingDueUnreadable)
+        } else {
+            Self::Notice(StatusKind::Info, Key::MaintenanceNothingDue)
+        }
+    }
+
     pub(super) fn render_in(&self, locale: Locale, operation: Operation) -> Feedback {
         match self {
             Self::Notice(kind, key) => vec![(*kind, t_in(locale, *key).into())],
+            Self::UnreadableFolders { count, jobs } => {
+                let mut lines = vec![(
+                    StatusKind::Attention,
+                    plural_in(locale, PluralKey::RetentionUnreadableFolders, *count),
+                )];
+                if *jobs {
+                    lines.push((
+                        StatusKind::Attention,
+                        t_in(locale, Key::MaintenanceUnreadableJobs).into(),
+                    ));
+                }
+                lines
+            }
             Self::Failed(cause) => vec![(
                 StatusKind::Failed,
                 failure_text(operation.failed_in(locale), &cause.text_in(locale), ""),
@@ -1564,17 +1590,7 @@ impl SettingsView {
                 }
                 match preview_spec_in(&request, &answer, crate::i18n::locale(cx)) {
                     Ok(_) if operation == Retention && !retention_has_work(&answer) => {
-                        let feedback = if answer["unreadable_jobs"]
-                            .as_u64()
-                            .is_some_and(|count| count > 0)
-                        {
-                            CommandFeedback::Notice(
-                                StatusKind::Attention,
-                                Key::MaintenanceNothingDueUnreadable,
-                            )
-                        } else {
-                            CommandFeedback::Notice(StatusKind::Info, Key::MaintenanceNothingDue)
-                        };
+                        let feedback = CommandFeedback::empty_retention(&answer);
                         this.maintenance.feedback.insert(operation, feedback);
                     }
                     Ok(spec) => match confirmation_args(&request, &answer) {
@@ -2028,6 +2044,7 @@ fn display_report(operation: Operation, value: &Value) -> Value {
                     &[
                         "status",
                         "code",
+                        "reason",
                         "message",
                         "person_id",
                         "person_name",
@@ -3053,6 +3070,7 @@ mod tests {
                     }
                 }
             });
+            let report = display_report(Repair, &report);
             for locale in Locale::ALL {
                 let (kind, words) = repair_feedback_in(locale, scope, &report).unwrap();
                 assert_eq!(kind, StatusKind::Attention);
@@ -3390,6 +3408,26 @@ mod tests {
         assert!(lines[1].1.contains("1 library file could not be indexed"));
         assert_eq!(lines[2].0, StatusKind::Attention);
         assert!(lines[2].1.contains("1 of 3 missing vectors saved"));
+    }
+
+    #[test]
+    fn unreadable_folders_warn_even_when_there_is_no_retention_work() {
+        for jobs in [0, 1] {
+            let preview = json!({"unreadable": 2, "unreadable_jobs": jobs, "pending": []});
+            assert!(!retention_has_work(&preview));
+            let feedback = CommandFeedback::empty_retention(&preview);
+            for locale in Locale::ALL {
+                let lines = feedback.render_in(locale, Retention);
+                assert_eq!(lines.len(), 1 + jobs);
+                assert_eq!(
+                    lines[0],
+                    (
+                        StatusKind::Attention,
+                        plural_in(locale, PluralKey::RetentionUnreadableFolders, 2)
+                    )
+                );
+            }
+        }
     }
 
     #[test]
