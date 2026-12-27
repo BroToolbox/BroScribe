@@ -191,7 +191,7 @@ jobs:
           enableCrossOsArchive: true
 
   macos:
-    name: macOS arm64 ${{ github.event_name == 'pull_request' && format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) || '(clippy, tests)' }}
+    name: macOS arm64 ${{ matrix.suite == 'full' && '(clippy, tests)' || format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) }}
     strategy:
       fail-fast: false
       matrix:
@@ -452,7 +452,7 @@ jobs:
   # PowerShell matcher tests, Clippy, shipping feature gate, workspace tests,
   # shipping package check, and third-party licence inventory.
   windows:
-    name: Windows x86-64 MSVC ${{ github.event_name == 'pull_request' && format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) || '(clippy and tests)' }}
+    name: Windows x86-64 MSVC ${{ matrix.suite == 'full' && '(clippy and tests)' || format('({0}) [PR {1} tree {2}]', matrix.suite, github.event.number, needs.supply-chain.outputs.tree) }}
     strategy:
       fail-fast: false
       matrix:

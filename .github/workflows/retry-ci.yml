@@ -26,7 +26,7 @@ jobs:
       checks: read
       pull-requests: read
     steps:
-      - name: Retry only a confirmed allocation failure and its dependent gate
+      - name: Retry only confirmed allocation failures and the dependent gate
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -49,20 +49,25 @@ jobs:
           require(jobs["total_count"] == len(jobs["jobs"]), "Incomplete job list.")
           failed = [j for j in jobs["jobs"] if j["conclusion"] not in ("success", "skipped")
                     and j["name"] != "BroScribe CI"]
-          require(len(failed) == 1, "Expected a single unsuccessful platform job.")
-          job = failed[0]
-          require(job["conclusion"] == "cancelled" and job["runner_id"] in (0, None) and job["steps"] == []
-                  and job["labels"] in (["macos-15"], ["windows-2025"]), "Not an unallocated native job.")
-          jid = int(job["id"])
-          annotations = json.loads(api(f"check-runs/{jid}/annotations"))
-          require(any(a["annotation_level"] == "failure" and
-                      "The job was not acquired by Runner of type hosted" in a["message"]
-                      for a in annotations), "No GitHub runner allocation error.")
+          require(failed, "No unsuccessful platform jobs.")
+          for job in failed:
+              require(job["conclusion"] == "cancelled" and job["runner_id"] in (0, None) and job["steps"] == []
+                      and job["labels"] in (["macos-15"], ["windows-2025"]), "Not an unallocated native job.")
+              jid = int(job["id"])
+              annotations = json.loads(api(f"check-runs/{jid}/annotations"))
+              require(any(a["annotation_level"] == "failure" and
+                          "The job was not acquired by Runner of type hosted" in a["message"]
+                          for a in annotations), "No GitHub runner allocation error.")
           if run["event"] == "pull_request":
               require(len(run["pull_requests"]) == 1, "No unique current PR.")
               number = int(run["pull_requests"][0]["number"])
               pr = json.loads(api(f"pulls/{number}"))
               require(pr["state"] == "open" and pr["head"]["sha"] == run["head_sha"]
                       and pr["base"]["ref"] == "main", "PR closed, retargeted or updated.")
-          print(f"Retrying job {jid} once.")
-          api(f"actions/jobs/{jid}/rerun", "--method", "POST")
+          # A job rerun starts a new attempt immediately. Request multiple
+          # verified allocation failures together to avoid racing that attempt.
+          print(f"Retrying {len(failed)} unallocated job(s) once.")
+          if len(failed) == 1:
+              api(f"actions/jobs/{failed[0]['id']}/rerun", "--method", "POST")
+          else:
+              api(f"actions/runs/{rid}/rerun-failed-jobs", "--method", "POST")

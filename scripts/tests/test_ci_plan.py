@@ -64,8 +64,6 @@ class PlanTests(unittest.TestCase):
             self.assertEqual("full", select())
         with patch.dict(run, event="workflow_dispatch"):
             self.assertEqual("full", select())
-        with patch.dict(proof, **jobs(f" [PR 7 tree {SHA}]")):
-            self.assertEqual("full", select())
         for job in proof["jobs"]:
             if " [PR " in job["name"]:
                 with patch.dict(job, conclusion="skipped"):
@@ -106,12 +104,13 @@ class RecoveryTests(unittest.TestCase):
         annotation = {"annotation_level": "failure",
                       "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
 
-        def posts(*other_jobs):
+        def posts(*other_jobs, second_annotations=()):
             attempt = [job, {"name": "BroScribe CI", "conclusion": "failure"}, *other_jobs]
             results = {
                 "actions/runs/17": run,
                 "actions/runs/17/jobs?per_page=100": {"total_count": len(attempt), "jobs": attempt},
                 "check-runs/22/annotations": [annotation],
+                "check-runs/23/annotations": list(second_annotations),
                 "pulls/7": pr,
             }
             sent = []
@@ -134,6 +133,12 @@ class RecoveryTests(unittest.TestCase):
         for runner_id in (0, None):
             with patch.dict(job, runner_id=runner_id):
                 self.assertEqual([(f"repos/{SLUG}/actions/jobs/22/rerun", ["--method", "POST"])], posts())
+        second = dict(job, id=23, name="macOS arm64 (integration)")
+        self.assertEqual([(f"repos/{SLUG}/actions/runs/17/rerun-failed-jobs", ["--method", "POST"])],
+                         posts(second, second_annotations=[annotation]))
+        self.assertEqual([], posts(second))  # Every cancellation needs its own allocation evidence.
+        self.assertEqual([], posts(second, {"name": ci.WINDOWS, "conclusion": "failure"},
+                                   second_annotations=[annotation]))
         # A Windows test failure alongside an unallocated Mac needs a fix before retrying.
         self.assertEqual([], posts({"name": ci.WINDOWS, "conclusion": "failure"}))
         for obj, change in [(job, {"runner_id": 1}), (job, {"steps": [{}]}), (job, {"conclusion": "failure"}),
