@@ -3846,7 +3846,7 @@ mod tests {
             assert!(
                 tree.read(tree.find("template-toggle-5"))
                     .1
-                    .contains(i18n::t(Key::TemplatesStatusUnavailable, cx))
+                    .contains(i18n::t(i18n::Key::TemplatesStatusUnavailable, cx))
             );
             assert!(tree.all("template-not-run-5").is_empty());
             assert_eq!(tree.all("template-check-again-5").len(), 1);
