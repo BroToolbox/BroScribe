@@ -1484,6 +1484,25 @@ impl JournalWriter {
         &self.dir
     }
 
+    /// Ledger or writer startup failed before any capture could open. Avoid
+    /// a second manifest write (the disk may be full) and remove only our
+    /// unchanged initial manifest and empty directories.
+    pub(crate) fn remove_unstarted(self) -> Result<()> {
+        let root = self.dir.parent().expect("journal below its root");
+        let Some(store) = broscribe_core::cleanup::StoreRoot::open(root)? else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(&self.manifest)
+            .map_err(|e| Error::Internal(format!("serializing new recording journal: {e}")))?;
+        if store.remove_file(&self.dir.join(MANIFEST_FILE), &full_bytes_mark(&bytes))? {
+            for track in Track::ALL {
+                let _ = fs::remove_dir(self.dir.join(track.as_str()));
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
+        Ok(())
+    }
+
     pub fn manifest(&self) -> &SessionManifest {
         &self.manifest
     }
@@ -1814,6 +1833,18 @@ impl JournalWriter {
         if self.paused {
             return Ok(false);
         }
+        self.append_unpaused(track, host_start_ns, samples)?;
+        Ok(true)
+    }
+
+    /// The recorder has already excluded every paused interval by sample
+    /// time. A delayed pre-pause callback remains valid while paused.
+    pub(crate) fn append_unpaused(
+        &mut self,
+        track: Track,
+        host_start_ns: u64,
+        samples: &[f32],
+    ) -> Result<()> {
         let Some(rate) = self.segment(track).map(|s| s.sample_rate) else {
             return Err(Error::Internal(format!(
                 "{} audio before its first segment",
@@ -1821,7 +1852,7 @@ impl JournalWriter {
             )));
         };
         if samples.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
         let t = track.index();
         if let Some(expected) = self.expected_ns[t]
@@ -1880,8 +1911,7 @@ impl JournalWriter {
             }
         }
         self.expected_ns[t] = Some(host);
-        self.settle()?;
-        Ok(true)
+        self.settle()
     }
 
     /// Frames lost before reaching the journal.
@@ -2096,15 +2126,20 @@ impl JournalWriter {
         self.write_or_restore(|m| m.track_pauses[index].to_ns = None)
     }
 
-    pub fn pause(&mut self, host_ns: u64) -> Result<()> {
-        if self.paused {
-            return Ok(());
-        }
+    fn close_for_pause(&mut self) -> Result<()> {
         for track in Track::ALL {
             self.close(track)?;
             self.next_after_gap[track.index()] = true;
             self.expected_ns[track.index()] = None;
         }
+        Ok(())
+    }
+
+    pub fn pause(&mut self, host_ns: u64) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        self.close_for_pause()?;
         self.manifest.pauses.push(PauseSpan {
             from_ns: host_ns,
             to_ns: None,
@@ -2120,6 +2155,8 @@ impl JournalWriter {
         if !self.paused {
             return Ok(());
         }
+        // Late pre-pause audio may have reopened a chunk.
+        self.close_for_pause()?;
         if let Some(span) = self.manifest.pauses.last_mut() {
             span.to_ns = Some(host_ns.max(span.from_ns));
         }
@@ -2184,7 +2221,7 @@ impl JournalWriter {
             return Ok(());
         }
         self.manifest.meta.meeting_app_seen = true;
-        self.save()
+        self.write_or_restore(|m| m.meta.meeting_app_seen = false)
     }
 
     /// Replaces the current explicit decision without duplicating the person.
@@ -2503,6 +2540,8 @@ mod tests {
                 .is_err()
         );
         assert!(w.add_tag("unsaved").is_err());
+        assert!(w.mark_meeting_app_seen().is_err());
+        assert!(!w.manifest().meta.meeting_app_seen);
         assert!(w.manifest().participants.is_empty());
         assert!(w.manifest().meta.tags.is_empty());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2512,6 +2551,9 @@ mod tests {
         assert!(on_disk.participants.is_empty());
         assert!(on_disk.meta.tags.is_empty());
         assert_eq!(on_disk.bookmarks.len(), 1);
+        assert!(!on_disk.meta.meeting_app_seen);
+        w.mark_meeting_app_seen().unwrap();
+        assert!(load_manifest(&dir).unwrap().meta.meeting_app_seen);
     }
 
     /// R18A-5: a note, bookmark or language change whose write failed is
