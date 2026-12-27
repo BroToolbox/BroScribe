@@ -1747,8 +1747,7 @@ fn record_live_evidence_reads_the_uncalibrated_me_policy() {
 #[test]
 fn record_live_evidence_tolerates_voiceprints_io_error_and_invalidates_rejected_readers() {
     use broscribe_core::schema::{
-        Assignment, Meeting, Person, Segment, Source, Speaker, Strength, Voiceprint,
-        VoiceprintKind, VoiceprintSource,
+        Meeting, Person, Source, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
     };
     use broscribe_core::{SpeakerId, ops};
 
@@ -1761,35 +1760,12 @@ fn record_live_evidence_tolerates_voiceprints_io_error_and_invalidates_rejected_
         Source::Recording,
         broscribe_core::schema::now(),
     );
-    let mut s1 = Speaker::new(SpeakerId::new(1).unwrap(), "system");
-    s1.assignment = Assignment::Auto;
-    s1.person_id = Some(ana.id.clone());
-    s1.clean_speech = vec![[0.0, 2.0]];
-    source_meeting.speakers.push(s1);
-    source_meeting.segments.push(Segment::new(
-        0,
-        "system",
-        Some(SpeakerId::new(1).unwrap()),
-        0.0,
-        2.0,
+    let cap_vp = broscribe_core::test_support::confirmed_caption_sample(
+        &mut source_meeting,
+        &ana.id,
+        "vp-ana-cap",
         "Synthetic line.",
-    ));
-    let mut cap_vp = Voiceprint {
-        id: "vp-ana-cap".into(),
-        model: "tone".into(),
-        dim: 2,
-        vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
-        source: VoiceprintSource {
-            meeting_id: Some(source_meeting.id.clone()),
-            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: broscribe_core::schema::now(),
-    };
-    cap_vp
-        .source
-        .set_speaker(&source_meeting, SpeakerId::new(1).unwrap());
+    );
     let bia_vp = Voiceprint {
         id: "vp-bia-enroll".into(),
         model: "tone".into(),

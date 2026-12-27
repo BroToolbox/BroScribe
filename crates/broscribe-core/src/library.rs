@@ -4301,16 +4301,8 @@ mod tests {
     }
 
     fn prop_config() -> proptest::test_runner::Config {
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .is_ok_and(|v| !v.is_empty() && v != "0");
-                if long { 256 } else { 32 }
-            });
         proptest::test_runner::Config {
-            cases,
+            cases: crate::test_support::proptest_cases(32, 256),
             source_file: Some(file!()),
             ..Default::default()
         }

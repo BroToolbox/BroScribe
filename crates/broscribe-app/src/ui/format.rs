@@ -862,17 +862,8 @@ mod prop_tests {
     use proptest::prelude::*;
 
     fn prop_config(long_cases: u32) -> ProptestConfig {
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { long_cases } else { 64 }
-            });
         ProptestConfig {
-            cases,
+            cases: broscribe_core::test_support::proptest_cases(64, long_cases),
             source_file: Some(file!()),
             ..ProptestConfig::default()
         }

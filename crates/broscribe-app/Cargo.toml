@@ -51,7 +51,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+broscribe-core = { workspace = true, features = ["test-no-fsync", "test-support"] }
 broscribe-platform = { workspace = true, features = ["test-support"] }
 broscribe-platform-native = { workspace = true, features = ["test-support"] }
 broscribe-updates = { workspace = true, features = ["test-support"] }

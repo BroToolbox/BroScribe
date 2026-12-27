@@ -1650,31 +1650,9 @@ fn index_caption_source(
     sample_id: &str,
     text: &str,
 ) {
-    use broscribe_core::schema::{Assignment, Segment, Speaker};
-
-    let id = SpeakerId::new(1).unwrap();
-    let mut speaker = Speaker::new(id, "system");
-    speaker.assignment = Assignment::Auto;
-    speaker.person_id = Some(person.id.clone());
-    speaker.clean_speech = vec![[0.0, 2.0]];
-    meeting.speakers.push(speaker);
-    meeting
-        .segments
-        .push(Segment::new(0, "system", Some(id), 0.0, 2.0, text));
-    let mut sample = Voiceprint {
-        id: sample_id.into(),
-        model: "tone".into(),
-        dim: 2,
-        vector_b64: encode_vector(&[1.0, 0.0]),
-        source: VoiceprintSource {
-            meeting_id: Some(meeting.id.clone()),
-            ..VoiceprintSource::new(VoiceprintKind::Captions, 0.0, 2.0)
-        },
-        device: None,
-        strength: Strength::Confirmed,
-        created_at: broscribe_core::schema::now(),
-    };
-    sample.source.set_speaker(meeting, id);
+    let sample = broscribe_core::test_support::confirmed_caption_sample(
+        meeting, &person.id, sample_id, text,
+    );
     ops::with_index(lib, |tx, index| {
         tx.save_person(person)?;
         index.upsert_person(tx, person)?;

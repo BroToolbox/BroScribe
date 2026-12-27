@@ -44,20 +44,8 @@ use crate::testutil::{execution, models, write_wav};
 use crate::worker::{WorkerOptions, work_queue};
 
 fn proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-    let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-        && let Ok(parsed) = raw.parse::<u32>()
-    {
-        parsed
-    } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0")
-    {
-        long_cases
-    } else {
-        default_cases
-    };
     ProptestConfig {
-        cases,
+        cases: broscribe_core::test_support::proptest_cases(default_cases, long_cases),
         max_shrink_iters: 256,
         ..ProptestConfig::default()
     }
@@ -1290,28 +1278,9 @@ impl EngineHarness {
             ..Processing::default()
         };
 
-        let dir = self
-            .lib
-            .write(|tx| {
-                let dir = tx.create_meeting_dir(&meeting)?;
-                let audio_path = dir.join("audio.wav");
-                write_fast_wav(&audio_path, n);
-                let bytes = fs::read(&audio_path).unwrap();
-                let sha = schema::sha256_hex(&bytes);
-                meeting.recording = Some(Recording {
-                    state: RecordingState::Available,
-                    handling: Handling::Copy,
-                    path: PathBuf::from("audio.wav"),
-                    original_path: None,
-                    sha256: sha,
-                    source_sha256: None,
-                    sources: Vec::new(),
-                    bytes: bytes.len() as u64,
-                    retention_override: None,
-                    delete_after: None,
-                });
-                tx.save_meeting(&meeting)?;
-                Ok(dir)
+        let dir =
+            broscribe_core::test_support::write_legacy_recording(&self.lib, &mut meeting, |path| {
+                write_fast_wav(path, n)
             })
             .unwrap();
 

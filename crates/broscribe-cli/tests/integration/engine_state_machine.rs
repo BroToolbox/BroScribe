@@ -25,7 +25,7 @@ use broscribe_core::maintenance::ModeLease;
 use broscribe_core::ops;
 use broscribe_core::queue::{JobId, JobState, Queue, RECORD_FINAL_KIND};
 use broscribe_core::schema::{
-    self, Handling, Meeting, Processing, ProcessingStatus, Recording, RecordingState, Source,
+    self, Handling, Meeting, Processing, ProcessingStatus, RecordingState, Source,
 };
 use broscribe_core::{Library, MeetingId};
 use broscribe_ipc::{
@@ -51,20 +51,8 @@ use proptest::prelude::*;
 use serde_json::Value;
 
 fn proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-    let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-        && let Ok(parsed) = raw.parse::<u32>()
-    {
-        parsed
-    } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0")
-    {
-        long_cases
-    } else {
-        default_cases
-    };
     ProptestConfig {
-        cases,
+        cases: broscribe_core::test_support::proptest_cases(default_cases, long_cases),
         max_shrink_iters: 256,
         failure_persistence: Some(Box::new(
             proptest::test_runner::FileFailurePersistence::Direct(
@@ -965,30 +953,12 @@ impl FullHarness {
                     status: ProcessingStatus::Done,
                     ..Processing::default()
                 };
-                let dir = self
-                    .lib
-                    .write(|tx| {
-                        let dir = tx.create_meeting_dir(&meeting)?;
-                        let audio_path = dir.join("audio.wav");
-                        write_fast_wav(&audio_path, n);
-                        let bytes = fs::read(&audio_path).unwrap();
-                        let sha = schema::sha256_hex(&bytes);
-                        meeting.recording = Some(Recording {
-                            state: RecordingState::Available,
-                            handling: Handling::Copy,
-                            path: PathBuf::from("audio.wav"),
-                            original_path: None,
-                            sha256: sha,
-                            source_sha256: None,
-                            sources: Vec::new(),
-                            bytes: bytes.len() as u64,
-                            retention_override: None,
-                            delete_after: None,
-                        });
-                        tx.save_meeting(&meeting)?;
-                        Ok(dir)
-                    })
-                    .unwrap();
+                let dir = broscribe_core::test_support::write_legacy_recording(
+                    &self.lib,
+                    &mut meeting,
+                    |path| write_fast_wav(path, n),
+                )
+                .unwrap();
                 let lib_store = Store::library(self.lib.root());
                 let _ = fs::remove_file(lib_store.file(&Owner::Meeting(id.clone())));
                 if let Ok(Some(legacy)) = ledger::migrated_ledger(&self.lib, &dir, &meeting) {

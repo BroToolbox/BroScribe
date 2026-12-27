@@ -33,17 +33,8 @@ use proptest::prelude::*;
 const APPS: &[&str] = &["teams", "zoom", "meet"];
 
 fn prop_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
-                .ok()
-                .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { default_cases }
-        });
     ProptestConfig {
-        cases,
+        cases: broscribe_core::test_support::proptest_cases(default_cases, long_cases),
         source_file: Some(file!()),
         ..ProptestConfig::default()
     }

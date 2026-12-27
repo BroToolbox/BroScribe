@@ -42,6 +42,8 @@ pub mod retention;
 pub mod schema;
 pub mod secret;
 pub mod templates;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod transcript;
 pub mod translation;
 pub mod uninstall;
