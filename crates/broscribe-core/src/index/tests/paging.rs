@@ -215,6 +215,66 @@ fn search_pages_equal_keyword_listing_and_fused_rankings() {
 }
 
 #[test]
+fn narrow_transcript_filters_keep_global_rank_across_interleaved_rows() {
+    let (_tmp, lib) = paging_library();
+    cache_vectors(&lib);
+    // The two Nov 2 meetings have identical starts and tied lines. Give
+    // them a second, independent filter for the unrestricted MATCH plan.
+    // Reverse the row order within each segment and interleave other days.
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    conn.execute_batch(
+        "UPDATE meetings SET app_fold = 'pair' WHERE id IN ('m-000005', 'm-000006');
+         INSERT INTO tags SELECT id, 'Pair', 'pair' FROM meetings WHERE app_fold = 'pair';
+         UPDATE utterances SET id = 10000 + 100 * segment_id - id;
+         UPDATE utterances SET text = 'budget budget line' WHERE meeting_id = 'm-000005' AND segment_id = 1;
+         INSERT INTO utterances (meeting_id, segment_id, start_s, end_s, text, window_id)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 4100)
+             SELECT 'm-000003', i+1, i, i+1, 'budget', 'other' FROM n;
+         INSERT INTO utterances_fts(utterances_fts) VALUES('rebuild');",
+    ).unwrap();
+    drop(conn);
+    let check = |r: &Index| {
+        for base in [
+            budget(SearchMode::Keyword),
+            SearchQuery {
+                prefix: true,
+                ..text("bud")
+            },
+            budget(SearchMode::Hybrid),
+        ] {
+            let control = SearchQuery {
+                app: Some("Pair".into()),
+                ..base.clone()
+            };
+            let expected = r.search(&control).unwrap();
+            assert!(expected.len() >= 2);
+            for q in [
+                SearchQuery {
+                    since: Some(ts("2026-11-02T10:00:00+01:00")),
+                    until: Some(ts("2026-11-03T09:00:00Z")),
+                    ..base.clone()
+                },
+                SearchQuery {
+                    tag: Some("PAIR".into()),
+                    ..base.clone()
+                },
+            ] {
+                assert_eq!(all_pages(1, |p| r.search_page(&q, p)), expected);
+                assert_eq!(r.search(&q).unwrap(), expected);
+                assert_eq!(
+                    r.search_best_meeting_hits(&q, &HashSet::new(), 2).unwrap(),
+                    r.search_best_meeting_hits(&control, &HashSet::new(), 2)
+                        .unwrap()
+                );
+            }
+        }
+    };
+    check(&reader(&lib));
+    downgrade_to_v11(&lib);
+    check(&Index::open_unmigrated(lib.root()).unwrap());
+}
+
+#[test]
 fn action_pages_equal_the_unpaged_order_and_filters() {
     let (_tmp, lib) = paging_library();
     use crate::manual_actions::{Create, create};
