@@ -191,6 +191,10 @@ fn daemon_with(tmp: &Path, worker: WorkerCommand, accessory: Option<WorkerComman
     cfg.accessory_cooldown = Duration::from_millis(20);
     cfg.reader_poll = Duration::from_millis(20);
     cfg.accessory = accessory;
+    daemon_from_config(cfg)
+}
+
+fn daemon_from_config(cfg: DaemonConfig) -> Daemon {
     let admission = Arc::new(
         broscribe_core::maintenance::ModeLease::acquire(
             &cfg.data_dir,
@@ -370,12 +374,12 @@ async fn kick_queue_reports_pending_ids_without_finished_jobs() {
     let d = daemon(tmp.path());
     let lib = profile_library(tmp.path());
     let queue = Queue::open(lib.root()).unwrap();
-    let (pending, done) = lib
+    let pending = lib
         .write(|tx| {
             let pending = queue.enqueue(tx, "synthetic", "pending", serde_json::json!({}))?;
             let done = queue.enqueue(tx, "synthetic", "finished", serde_json::json!({}))?;
             queue.set_state(tx, &done, JobState::Done, None)?;
-            Ok((pending, done))
+            Ok(pending)
         })
         .unwrap();
     let result = d
@@ -384,12 +388,6 @@ async fn kick_queue_reports_pending_ids_without_finished_jobs() {
         .outcome
         .unwrap();
     assert_eq!(result["job_ids"], serde_json::json!([pending]));
-    assert!(
-        !result["job_ids"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!(done))
-    );
 }
 
 /// The scheduler forwards the worker's own progress text (counts, never
@@ -987,10 +985,7 @@ async fn record_reader_launches_accessory_restarts_after_exit_and_publishes_obse
     d.finish().await;
 }
 
-#[tokio::test]
-async fn record_sample_cancel_is_scoped_and_discards_without_persisting_audio() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = daemon(tmp.path());
+async fn start_enrollment_sample(d: &Daemon) -> tokio::task::JoinHandle<Response> {
     let mic = Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000));
     d.set_setup_devices(
         Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
@@ -1013,6 +1008,14 @@ async fn record_sample_cancel_is_scoped_and_discards_without_persisting_audio() 
     })
     .await
     .unwrap();
+    sample
+}
+
+#[tokio::test]
+async fn record_sample_cancel_is_scoped_and_discards_without_persisting_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = daemon(tmp.path());
+    let sample = start_enrollment_sample(&d).await;
     d.handle(Request::new(Call::CaptureSampleStop {
         session: "other-sample".into(),
         discard: true,
@@ -1076,28 +1079,7 @@ async fn record_helper_samples_are_reclaimed_when_requester_is_gone() {
     assert!(!done.parent().unwrap().exists());
 
     // The sweep before admitting a capture spares the active capture's samples.
-    let mic = Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000));
-    d.set_setup_devices(
-        Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
-        mic.clone(),
-    );
-    let sample_daemon = d.clone();
-    let active = tokio::spawn(async move {
-        sample_daemon
-            .handle(Request::new(Call::CaptureSample {
-                session: "active-sample".into(),
-                seconds: 30.0,
-                purpose: "enrollment".into(),
-            }))
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while mic.started.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let active = start_enrollment_sample(&d).await;
     let kept = backdated_sample(
         &root,
         &format!(
@@ -2755,22 +2737,7 @@ async fn retention_loop_compacts_on_compact_every_without_spinning_on_poll_every
     cfg.poll_every = Duration::from_millis(20);
     cfg.compact_every = Duration::from_secs(1);
     cfg.retention_every = Duration::from_secs(60);
-    let admission = Arc::new(
-        broscribe_core::maintenance::ModeLease::acquire(
-            &cfg.data_dir,
-            broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-        )
-        .unwrap(),
-    );
-    let d = Daemon::new(cfg, Arc::new(Engine), Arc::new(Probe), admission).unwrap();
-    d.set_setup_devices(
-        Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
-        Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
-    );
-    d.set_reader_monitor(Arc::new(
-        broscribe_platform::fakes::FakeMicUsageMonitor::default(),
-    ));
-    d.finish_startup();
+    let d = daemon_from_config(cfg);
 
     let lib = profile_library(tmp.path());
     let owned: Vec<(String, Vec<f32>)> = (0..40usize)

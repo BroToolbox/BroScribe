@@ -263,18 +263,13 @@ impl PreviewBoard {
                 kept.push(Span { from: b, ..*s });
             }
         }
-        kept.extend(
-            w.spans
-                .iter()
-                .filter(|s| s.to_sample > s.from_sample)
-                .map(|s| Span {
-                    epoch: w.epoch,
-                    from: s.from_sample.max(a),
-                    to: s.to_sample.min(b),
-                    voice: s.voice,
-                    overlap: s.overlap,
-                }),
-        );
+        kept.extend(w.spans.iter().map(|s| Span {
+            epoch: w.epoch,
+            from: s.from_sample.max(a),
+            to: s.to_sample.min(b),
+            voice: s.voice,
+            overlap: s.overlap,
+        }));
         kept.retain(|s| s.to > s.from);
         self.spans[i] = kept;
         self.covered[i].push((a, b));

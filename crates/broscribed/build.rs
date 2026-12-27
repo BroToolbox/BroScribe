@@ -68,6 +68,7 @@ const RC_HELP: &str =
     "Install the Windows 10 or 11 SDK (x64 tools) or set RC to the resource compiler's executable";
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let target = |key: &str| std::env::var(key).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -127,14 +128,11 @@ fn main() {
             result.success(),
             "compile the Windows agent version resource"
         );
-        println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rustc-link-arg-bins={}", res.display());
         println!("cargo:rustc-link-arg-bins={}", agent_res.display());
         // GUI subsystem so logon (Run key) and direct launches never allocate a
         // console window whose close button would stop the agent mid-recording.
         println!("cargo:rustc-link-arg-bin=broscribed=/SUBSYSTEM:WINDOWS");
         println!("cargo:rustc-link-arg-bin=broscribed=/ENTRY:mainCRTStartup");
-    } else {
-        println!("cargo:rerun-if-changed=build.rs");
     }
 }

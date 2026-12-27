@@ -159,9 +159,7 @@ fn classify_compact_audio(samples: &[f32]) -> AudioEncoding {
 
 #[inline]
 fn quantize_sample_i16(s: f32) -> i16 {
-    (s * PCM_I16_SCALE)
-        .round()
-        .clamp(-PCM_I16_SCALE, PCM_I16_SCALE) as i16
+    (s * PCM_I16_SCALE).round() as i16
 }
 
 fn write_header(buf: &mut Vec<u8>, track: u8, kind: u8, start: u64, count: u32) {
@@ -309,6 +307,14 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
     if n > MAX_FRAME_SAMPLES {
         return Err(invalid(format!("live frame of {n} samples is too long")));
     }
+    let audio_track = || -> io::Result<Track> {
+        let track = Track::from_index(header[4])
+            .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+        start_sample
+            .checked_add(n as u64)
+            .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
+        Ok(track)
+    };
     match header[5] {
         KIND_KEEPALIVE => {
             if n != 0 {
@@ -317,11 +323,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             Ok(Some(Frame::Keepalive))
         }
         KIND_AUDIO => {
-            let track = Track::from_index(header[4])
-                .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
-            start_sample
-                .checked_add(n as u64)
-                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
+            let track = audio_track()?;
             #[cfg(target_endian = "little")]
             let samples = {
                 let mut samples = vec![0.0f32; n];
@@ -360,11 +362,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             })))
         }
         KIND_AUDIO_I16 => {
-            let track = Track::from_index(header[4])
-                .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
-            start_sample
-                .checked_add(n as u64)
-                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
+            let track = audio_track()?;
             let mut samples = Vec::with_capacity(n);
             let mut buf = [0u8; 65_536];
             let mut rem = n;
@@ -388,11 +386,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             })))
         }
         KIND_AUDIO_SILENCE => {
-            let track = Track::from_index(header[4])
-                .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
-            start_sample
-                .checked_add(n as u64)
-                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
+            let track = audio_track()?;
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
                 start_sample,

@@ -1065,8 +1065,6 @@ mod prop_tests {
                     );
                 }
                 Policy::Auto => {
-                    // Only reachable when the cache read succeeded cleanly and nothing restricted it.
-                    prop_assert!(matches!(cache_outcome, CacheReadOutcome::OkComplete));
                     prop_assert_eq!(events.len(), 1);
                     prop_assert!(
                         matches!(

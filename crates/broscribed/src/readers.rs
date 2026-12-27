@@ -654,7 +654,6 @@ fn merge_roster(
     let mut by_email: HashMap<String, usize> = HashMap::with_capacity(union.len());
     let mut by_name_any: HashMap<String, usize> = HashMap::with_capacity(union.len());
     let mut by_name_no_email: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut union_folded: Vec<String> = Vec::with_capacity(union.len() + snapshot.len());
 
     for (idx, old) in union.iter().enumerate() {
         if let Some(email) = old.email.as_deref() {
@@ -663,12 +662,8 @@ fn merge_roster(
         let folded = folded_name(&old.name);
         by_name_any.entry(folded.clone()).or_insert(idx);
         if old.email.is_none() {
-            by_name_no_email
-                .entry(folded.clone())
-                .or_default()
-                .push(idx);
+            by_name_no_email.entry(folded).or_default().push(idx);
         }
-        union_folded.push(folded);
     }
 
     for member in snapshot {
@@ -698,7 +693,7 @@ fn merge_roster(
                     .entry(key)
                     .and_modify(|cur| *cur = (*cur).min(idx))
                     .or_insert(idx);
-                if let Some(indices) = by_name_no_email.get_mut(&union_folded[idx]) {
+                if let Some(indices) = by_name_no_email.get_mut(&folded) {
                     indices.retain(|&i| i != idx);
                 }
             }
@@ -713,8 +708,7 @@ fn merge_roster(
                     .or_default()
                     .push(idx);
             }
-            by_name_any.entry(folded.clone()).or_insert(idx);
-            union_folded.push(folded);
+            by_name_any.entry(folded).or_insert(idx);
             union.push(member.clone());
         }
     }

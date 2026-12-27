@@ -914,26 +914,14 @@ mod tests {
             AutoStopReason::MicReleasedTimeout,
         ] {
             let released = notice(reason, false, "Zoom");
-            assert_eq!(
-                released.title,
-                broscribe_platform_native::NativePlatform::notification_title(
-                    "Recording Stopped Automatically",
-                    "Recording stopped automatically"
-                )
-            );
+            assert_eq!(released.title, ended.title);
             assert_eq!(
                 released.body,
                 "Zoom released the microphone. BroScribe is transcribing it."
             );
         }
         let held = notice(AutoStopReason::CallEnded, true, "Zoom");
-        assert_eq!(
-            held.title,
-            broscribe_platform_native::NativePlatform::notification_title(
-                "Recording Stopped Automatically",
-                "Recording stopped automatically"
-            )
-        );
+        assert_eq!(held.title, ended.title);
         assert_eq!(
             held.body,
             "Zoom showed the call ended. BroScribe is transcribing it. Zoom still has \

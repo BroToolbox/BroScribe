@@ -61,6 +61,7 @@ use broscribe_ipc::{Event, IpcError, Track, WorkerProblem};
 use serde_json::Value;
 
 use crate::bus::EventBus;
+pub(crate) use crate::live::sample_at as sample;
 use crate::live::{Life, LiveSettings, RestartPolicy, WorkerProcess};
 use crate::shutdown::Shutdown;
 use crate::worker_cmd::WorkerCommand;
@@ -74,10 +75,6 @@ const RATE: u32 = broscribe_ipc::live::LIVE_RATE;
 
 pub(crate) fn seconds(sample: u64) -> f64 {
     sample as f64 / f64::from(RATE)
-}
-
-pub(crate) fn sample(seconds: f64) -> u64 {
-    (seconds.max(0.0) * f64::from(RATE)).round() as u64
 }
 
 use crate::daemon::lock;
@@ -295,17 +292,26 @@ impl LivePreview {
             .and_then(|l| evidence_fingerprint_tolerant(l).ok());
         *lock(&self.library) = lib.clone();
         if let Some(fingerprint) = fingerprint {
-            let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
-            let names = |id: &str| {
-                if let Some(cached) = seen.borrow().get(id) {
-                    return cached.clone();
-                }
-                let resolved = self.name(lib.as_ref(), &fingerprint, id);
-                seen.borrow_mut().insert(id.to_owned(), resolved.clone());
-                resolved
-            };
+            let names = self.batch_names(lib.as_ref(), &fingerprint);
             let changed = lock(&self.board).refresh_evidence(&fingerprint, &names);
             self.publish_turns(changed);
+        }
+    }
+
+    /// Probe each person's file only once per board update.
+    fn batch_names(
+        &self,
+        lib: Option<&Library>,
+        evidence: &str,
+    ) -> impl Fn(&str) -> Option<String> {
+        let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
+        move |id| {
+            if let Some(cached) = seen.borrow().get(id) {
+                return cached.clone();
+            }
+            let resolved = self.name(lib, evidence, id);
+            seen.borrow_mut().insert(id.to_owned(), resolved.clone());
+            resolved
         }
     }
 
@@ -372,15 +378,7 @@ impl LivePreview {
     /// An analysed window: revises the turns it covers (published).
     fn on_window(&self, window: &SpeakerWindow) {
         let lib = self.library();
-        let seen = std::cell::RefCell::new(HashMap::<String, Option<String>>::new());
-        let names = |id: &str| {
-            if let Some(cached) = seen.borrow().get(id) {
-                return cached.clone();
-            }
-            let resolved = self.name(lib.as_ref(), &window.evidence, id);
-            seen.borrow_mut().insert(id.to_owned(), resolved.clone());
-            resolved
-        };
+        let names = self.batch_names(lib.as_ref(), &window.evidence);
         let changed = lock(&self.board).ingest_window(window, &names);
         self.publish_turns(changed);
     }

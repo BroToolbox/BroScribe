@@ -761,17 +761,12 @@ async fn run_job(s: &Arc<Shared>, job: Job, batch: Vec<Job>, recover_moves: bool
                     }
                     let target = {
                         let mut current = lock(&*current2);
-                        match line.job_id.as_deref() {
+                        match line
+                            .job_id
+                            .as_deref()
+                            .filter(|&id| id != current.0.id.as_str())
+                        {
                             None => {
-                                if line.message.is_some() {
-                                    current.1 = line.message.clone();
-                                }
-                                LineTarget::Current {
-                                    job: Box::new(current.0.clone()),
-                                    advanced: false,
-                                }
-                            }
-                            Some(id) if id == current.0.id.as_str() => {
                                 if line.message.is_some() {
                                     current.1 = line.message.clone();
                                 }
@@ -2155,6 +2150,20 @@ pub(crate) mod tests {
     async fn manifest_sibling_failure_never_charges_selected_deferred_job_or_hijacks_its_events() {
         use broscribe_core::queue::MANIFEST_KIND;
 
+        fn script_bodies(lines: &[serde_json::Value]) -> (String, String) {
+            let sh = lines
+                .iter()
+                .map(|l| format!("printf '%s\\n' '{l}'"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let ps = lines
+                .iter()
+                .map(|l| format!("Write-Output '{l}'"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            (sh, ps)
+        }
+
         // 1. Selected deferred job J (`Analyzed, 0`) alongside a discovered
         // manifest sibling F that emits an accounting `(io)` failure while
         // `broscribe-worker` exits 0 (`requested_failed == 0`).
@@ -2201,17 +2210,7 @@ pub(crate) mod tests {
                 "message":"could not record the unavailable re-embedding attempt: dir_sync failed (io)"
             }),
         ];
-        let sh = lines
-            .iter()
-            .map(|l| format!("printf '%s\\n' '{l}'"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let ps = lines
-            .iter()
-            .map(|l| format!("Write-Output '{l}'"))
-            .collect::<Vec<_>>()
-            .join("; ");
-
+        let (sh, ps) = script_bodies(&lines);
         let daemon = daemon_with(tmp.path(), script_worker(tmp.path(), &sh, &ps));
         let queue = Queue::open(daemon.shared.lib.root()).unwrap();
         let selected_j = queue.get(&job_j).unwrap();
@@ -2325,17 +2324,7 @@ pub(crate) mod tests {
                 "message":"meeting m-3 recording file is missing (internal)"
             }),
         ];
-        let sh2 = lines2
-            .iter()
-            .map(|l| format!("printf '%s\\n' '{l}'"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let ps2 = lines2
-            .iter()
-            .map(|l| format!("Write-Output '{l}'"))
-            .collect::<Vec<_>>()
-            .join("; ");
-
+        let (sh2, ps2) = script_bodies(&lines2);
         let daemon2 = daemon_with(tmp2.path(), script_worker(tmp2.path(), &sh2, &ps2));
         let queue2 = Queue::open(daemon2.shared.lib.root()).unwrap();
         let selected_j2 = queue2.get(&job_j2).unwrap();
@@ -2849,42 +2838,17 @@ pub(crate) mod tests {
         let s2 = "s-rerank-2";
         let s_revoked = "s-revoked";
         let jroot = d.shared.cfg.journal_root();
-        let j1 = d
-            .shared
-            .lib
-            .write(|tx| {
+        let [j1, _j2, j_rev] = [s1, s2, s_revoked].map(|session| {
+            d.shared.lib.write(|tx| {
                 queue.enqueue(
                     tx,
                     RECORD_FINAL_KIND,
-                    s1,
-                    serde_json::json!({ "session_id": s1, "journal_dir": jroot.join(s1) }),
+                    session,
+                    serde_json::json!({ "session_id": session, "journal_dir": jroot.join(session) }),
                 )
             })
-            .unwrap();
-        let _j2 = d
-            .shared
-            .lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    s2,
-                    serde_json::json!({ "session_id": s2, "journal_dir": jroot.join(s2) }),
-                )
-            })
-            .unwrap();
-        let j_rev = d
-            .shared
-            .lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    RECORD_FINAL_KIND,
-                    s_revoked,
-                    serde_json::json!({ "session_id": s_revoked, "journal_dir": jroot.join(s_revoked) }),
-                )
-            })
-            .unwrap();
+            .unwrap()
+        });
         // Mark s_revoked as REVOKED (terminal finished).
         let probe = d.shared.probe.as_ref();
         let lease = queue.claim(&d.shared.lib, &j_rev, probe).unwrap().unwrap();
@@ -2990,23 +2954,11 @@ pub(crate) mod tests {
             if attempt < MAX_ATTEMPTS {
                 lease.fail(&d.shared.lib, "transient").unwrap();
                 lease.release(&d.shared.lib).unwrap();
-                // Backdate updated_at so the next attempt can claim immediately.
-                let mut job = queue.get(&job_id).unwrap();
-                job.updated_at -= chrono::TimeDelta::hours(1);
-                let job_path = d
-                    .shared
-                    .lib
-                    .root()
-                    .join(".queue")
-                    .join(job_id.as_str())
-                    .join("job.json");
-                std::fs::write(&job_path, serde_json::to_vec(&job).unwrap()).unwrap();
             } else {
                 // Simulate a hard crash without releasing the lease.
                 std::mem::forget(lease);
             }
         }
-        // d.shared.probe uses PID 1 (different from dead_probe's 999_999, which is not alive).
         let snap = queue.snapshot().unwrap();
         let job = queue.get(&job_id).unwrap();
         assert_eq!(job.state, JobState::Running);

@@ -164,15 +164,14 @@ impl LiveQueue {
                 .min();
             if let Some((_, track)) = next {
                 let t = track.index();
-                if let Some(frame) = q.frames[t].pop_front() {
-                    q.samples[t] -= frame.samples.len();
-                    let gap = q.gaps[t].take().map(|(from, to)| Gap {
-                        track,
-                        from_sample: from,
-                        to_sample: to,
-                    });
-                    return Popped::Frame(frame, gap);
-                }
+                let frame = q.frames[t].pop_front().expect("selected a nonempty track");
+                q.samples[t] -= frame.samples.len();
+                let gap = q.gaps[t].take().map(|(from, to)| Gap {
+                    track,
+                    from_sample: from,
+                    to_sample: to,
+                });
+                return Popped::Frame(frame, gap);
             }
             if q.closed {
                 return Popped::Closed;
@@ -1017,6 +1016,27 @@ mod tests {
         assert_eq!(std::fs::metadata(path).unwrap().len(), 1_000_000);
     }
 
+    fn received_bytes(root: &std::path::Path, name: &str, queue: &LiveQueue) -> Vec<u8> {
+        let path = root.join(name);
+        let worker = TimingWorker::new().command(&["save-stdin", "0", path.to_str().unwrap()]);
+        let mut child = worker
+            .std_command(root, &[])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
+        send_frames(
+            stdin,
+            "synthetic-live",
+            queue,
+            &EventBus::new(8),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(child.wait().unwrap().success());
+        std::fs::read(path).unwrap()
+    }
+
     /// Every worker the sender feeds, a restarted one included, gets every
     /// language span before the audio popped after it.
     #[test]
@@ -1028,26 +1048,8 @@ mod tests {
         queue.set_language(sample_at(0.02), "pt");
         queue.push(frame(Track::Mic, 320, 160));
         queue.close();
-        let fixture = TimingWorker::new();
         let received = |name: &str| {
-            let path = tmp.path().join(name);
-            let worker = fixture.command(&["save-stdin", "0", path.to_str().unwrap()]);
-            let mut child = worker
-                .std_command(tmp.path(), &[])
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
-            send_frames(
-                stdin,
-                "synthetic-live",
-                &queue,
-                &EventBus::new(8),
-                Duration::from_secs(5),
-                &AtomicBool::new(false),
-            );
-            assert!(child.wait().unwrap().success());
-            let bytes = std::fs::read(path).unwrap();
+            let bytes = received_bytes(tmp.path(), name, &queue);
             let mut r = bytes.as_slice();
             std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap())
                 .collect::<Vec<_>>()
@@ -1097,25 +1099,7 @@ mod tests {
         });
         queue.close();
 
-        let path = tmp.path().join("compact-wire");
-        let worker = TimingWorker::new().command(&["save-stdin", "0", path.to_str().unwrap()]);
-        let mut child = worker
-            .std_command(tmp.path(), &[])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
-        send_frames(
-            stdin,
-            "synthetic-live",
-            &queue,
-            &EventBus::new(8),
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-        );
-        assert!(child.wait().unwrap().success());
-
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = received_bytes(tmp.path(), "compact-wire", &queue);
         // 1600-sample i16 frame (20 + 3200 B) + 1600-sample silence frame (20 B).
         assert_eq!(bytes.len(), (20 + 1600 * 2) + 20);
         let mut r = bytes.as_slice();
@@ -1193,10 +1177,7 @@ mod tests {
             }),
             preview: None,
         };
-        let task = tokio::spawn(async move {
-            supervise(run).await;
-            let _ = fixture;
-        });
+        let task = tokio::spawn(supervise(run));
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if matches!(
@@ -1421,7 +1402,7 @@ mod tests {
         std::fs::write(&marker, "").unwrap();
         let worker = fixture.command(&["stopped", marker.to_str().unwrap(), &ready]);
         test_support::FAILS_TO_START.set(Some(0));
-        let run = supervised(worker, LiveSettings::default(), Some(fixture));
+        let run = supervised(worker, LiveSettings::default());
         run.until(Duration::from_secs(10), |p| {
             matches!(
                 p,
@@ -1468,11 +1449,7 @@ mod tests {
         }
     }
 
-    fn supervised(
-        worker: WorkerCommand,
-        settings: LiveSettings,
-        fixture: Option<TimingWorker>,
-    ) -> Supervised {
+    fn supervised(worker: WorkerCommand, settings: LiveSettings) -> Supervised {
         let tmp = tempfile::tempdir().unwrap();
         let states = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&states);
@@ -1482,11 +1459,7 @@ mod tests {
         });
         let run = live_run(tmp.path(), worker, settings, on_preview);
         let stop = Arc::clone(&run.stop);
-        let task = tokio::spawn(async move {
-            supervise(run).await;
-            // Keep the executable until every child has been reaped.
-            let _ = fixture;
-        });
+        let task = tokio::spawn(supervise(run));
         Supervised {
             _tmp: tmp,
             states,
@@ -1549,7 +1522,6 @@ mod tests {
                 restart_backoff_max: Duration::from_millis(10),
                 ..Default::default()
             },
-            Some(fixture),
         );
         run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Unavailable { .. })
@@ -1671,7 +1643,6 @@ mod tests {
                 restart_backoff_max: Duration::from_millis(10),
                 ..Default::default()
             },
-            Some(fixture),
         );
         run.until(Duration::from_secs(10), |p| {
             matches!(p, PreviewState::Unavailable { .. })
@@ -1720,7 +1691,6 @@ mod tests {
                 restart_backoff_max: Duration::from_millis(10),
                 ..Default::default()
             },
-            Some(fixture),
         );
         run.until(Duration::from_secs(20), |p| {
             matches!(p, PreviewState::Restarting { .. })
