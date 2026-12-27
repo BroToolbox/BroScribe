@@ -135,8 +135,8 @@ def _paeth(a: int, b: int, c: int) -> int:
     return b if pb <= pc else c
 
 
-def rgba(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> tuple[int, int, bytes]:
-    """Decode an 8-bit RGB or RGBA PNG to width, height and RGBA bytes.
+def describe(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> dict:
+    """Hash the file and its decoded RGBA pixels without storing a second image.
 
     The dimensions are checked against `size` (None: any up to 8192) from
     IHDR, before any image data is inflated.
@@ -159,8 +159,12 @@ def rgba(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> tuple[i
         raise Invalid("PNG image data has the wrong size")
     if not inflater.eof or inflater.unused_data:
         raise Invalid("PNG image data does not end with its zlib stream")
+    pixels = hashlib.sha256()
+    zeros = bytes(stride)
+    if channels == 3:
+        out = bytearray(width * 4)
+        out[3::4] = b"\xff" * width
     previous = bytearray(stride)
-    rows = []
     for y in range(height):
         start = y * (stride + 1)
         kind = raw[start]
@@ -169,7 +173,11 @@ def rgba(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> tuple[i
             for i in range(channels, stride):
                 line[i] = (line[i] + line[i - channels]) & 0xFF
         elif kind == 2:
-            line = bytearray((x + p) & 0xFF for x, p in zip(line, previous))
+            # Solid backgrounds often repeat the entire previous row.
+            if line == zeros:
+                line = previous
+            else:
+                line = bytearray((x + p) & 0xFF for x, p in zip(line, previous))
         elif kind == 3:
             for i in range(stride):
                 left = line[i - channels] if i >= channels else 0
@@ -180,26 +188,21 @@ def rgba(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> tuple[i
                     left, corner = line[i - channels], previous[i - channels]
                 else:
                     left = corner = 0
-                line[i] = (line[i] + _paeth(left, previous[i], corner)) & 0xFF
+                # With equal neighbours above, the Paeth predictor is exactly left.
+                up = previous[i]
+                predictor = left if up == corner else _paeth(left, up, corner)
+                line[i] = (line[i] + predictor) & 0xFF
         elif kind != 0:
             raise Invalid(f"unknown PNG filter {kind}")
-        rows.append(bytes(line))
         previous = line
-    pixels = b"".join(rows)
-    if channels == 3:
-        out = bytearray(width * height * 4)
-        out[0::4], out[1::4], out[2::4] = pixels[0::3], pixels[1::3], pixels[2::3]
-        out[3::4] = b"\xff" * (width * height)
-        pixels = bytes(out)
-    return width, height, pixels
-
-
-def describe(data: bytes, size: tuple[int, int] | None = (WIDTH, HEIGHT)) -> dict:
-    """The manifest entry of one image, which must be `size` (None: any)."""
-    width, height, pixels = rgba(data, size)
+        if channels == 3:
+            out[0::4], out[1::4], out[2::4] = line[0::3], line[1::3], line[2::3]
+            pixels.update(out)
+        else:
+            pixels.update(line)
     return {
         "sha256": hashlib.sha256(data).hexdigest(),
-        "pixels_sha256": hashlib.sha256(pixels).hexdigest(),
+        "pixels_sha256": pixels.hexdigest(),
         "width": width,
         "height": height,
     }

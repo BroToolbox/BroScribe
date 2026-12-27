@@ -155,12 +155,20 @@ class Decoder(unittest.TestCase):
             pixels = bytes((x * 37 + y * 11 + c * 5) & 0xFF
                            for y in range(height) for x in range(width) for c in range(channels))
             data = encode(width, height, pixels, channels, filters=(0, 1, 2, 3, 4))
-            _, _, rgba = shots.rgba(data, None)
             if channels == 3:
                 expected = b"".join(pixels[i:i + 3] + b"\xff" for i in range(0, len(pixels), 3))
             else:
                 expected = pixels
-            self.assertEqual(expected, rgba)
+            self.assertEqual(hashlib.sha256(expected).hexdigest(), shots.describe(data, None)["pixels_sha256"])
+
+    def test_up_repeats_a_row_before_paeth_uses_it(self):
+        for channels in (3, 4):
+            row = bytes([12, 34, 56, 78][:channels]) * 7
+            pixels = row * 2 + bytes(reversed(row))
+            plain = encode(7, 3, pixels, channels)
+            filtered = encode(7, 3, pixels, channels, filters=(0, 2, 4))
+            self.assertEqual(shots.describe(plain, None)["pixels_sha256"],
+                             shots.describe(filtered, None)["pixels_sha256"])
 
     def test_rgb_and_rgba_of_the_same_picture_hash_alike(self):
         rgb = bytes([1, 2, 3]) * 12
