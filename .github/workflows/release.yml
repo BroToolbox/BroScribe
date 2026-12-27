@@ -368,7 +368,7 @@ jobs:
             [[ "$attempt" -lt 3 ]] || exit 1
             sleep $((attempt * 5))
           done
-          git checkout --quiet --detach FETCH_HEAD
+          git -c checkout.workers=0 checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
       - name: Check release identity, changelog and monotonic build number
@@ -543,16 +543,33 @@ jobs:
           CHECKOUT_TOKEN: ${{ github.token }}
         run: *checkout_release
 
+      - name: Native Windows prerequisites
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-msvc-env.ps1
+
       - name: Native Linux prerequisites
+        id: linux-prereqs
         if: runner.os == 'Linux'
+        background: true
         run: &linux_prerequisites |
           set -euo pipefail
+          sudo tee /etc/dpkg/dpkg.cfg.d/broscribe-unsafe-io >/dev/null <<<'force-unsafe-io'
+          printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
+            'path-exclude=/usr/share/locale/*' | sudo tee /etc/dpkg/dpkg.cfg.d/broscribe-no-docs >/dev/null
+          printf '%s\n' \
+            'Acquire::Retries "3";' \
+            'Acquire::http::Timeout "30";' \
+            'Acquire::Languages "none";' \
+            'Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";' \
+            'Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";' \
+            | sudo tee /etc/apt/apt.conf.d/80-broscribe-retries >/dev/null
           for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
-              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            if sudo apt-get -o APT::Update::Error-Mode=any update -qq \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
                 libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
                 libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
+                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg >/dev/null; then
               break
             fi
             [[ "$attempt" -lt 3 ]] || exit 1
@@ -561,22 +578,28 @@ jobs:
           done
           echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
-      - name: Native Windows prerequisites
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/windows-msvc-env.ps1
-
-      - name: Install the pinned native toolchain and verify inputs
+      - name: Install the pinned native toolchain
+        id: rust-toolchain
+        background: true
         run: |
           set -euo pipefail
           scripts/install-rust.sh
           rustc -vV | grep -Fx "host: $RELEASE_TARGET"
-          command -v cmake
-          third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
           # Pre-fetch all locked crates for this target (including workspace
           # dev-dependencies) so offline `cargo metadata` in third-party-notices.py
           # succeeds even though `build` runs in parallel with `verify`.
           cargo fetch --locked --target "$RELEASE_TARGET"
+
+      - name: Fetch and verify sherpa-onnx
+        id: sherpa
+        background: true
+        run: third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
+
+      - name: Wait for background build prerequisites
+        wait: [linux-prereqs, rust-toolchain, sherpa]
+
+      - name: Verify CMake prerequisite
+        run: command -v cmake
 
       - name: Build unsigned macOS bundle
         if: runner.os == 'macOS'
@@ -804,6 +827,8 @@ jobs:
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified artifact, checksum and provenance
+        id: upload-artifact
+        background: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}${{ steps.macos.outputs.status && format('-{0}', steps.macos.outputs.status) || '' }}${{ steps.windows_sign.outputs.status && format('-{0}', steps.windows_sign.outputs.status) || '' }}
@@ -812,6 +837,8 @@ jobs:
           compression-level: 0
 
       - name: Upload workflow debug symbols
+        id: upload-symbols
+        background: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-symbols-${{ matrix.platform }}
@@ -828,6 +855,9 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - name: Wait for artifact uploads
+        wait: [upload-artifact, upload-symbols]
+
   verify:
     name: Verify ${{ matrix.platform }} (clippy, tests)
     needs: preflight
@@ -841,21 +871,25 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
             sherpa: osx-arm64
+            cache_lane: macos
             timeout_minutes: 120
           - platform: linux-x86_64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             sherpa: linux-x64
+            cache_lane: ""
             timeout_minutes: 120
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             sherpa: linux-aarch64
+            cache_lane: ""
             timeout_minutes: 120
           - platform: windows-x64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
             sherpa: win-x64
+            cache_lane: windows-clippy-and-tests
             timeout_minutes: 120
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -871,32 +905,92 @@ jobs:
           CHECKOUT_TOKEN: ${{ github.token }}
         run: *checkout_release
 
-      - name: Native Linux prerequisites
-        if: runner.os == 'Linux'
-        run: *linux_prerequisites
-
-      - name: Cleanup matcher (Windows PowerShell 5.1)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
-      - name: Cleanup matcher (PowerShell 7)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
       - name: Native Windows prerequisites
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/windows-msvc-env.ps1
 
-      - name: Install the pinned native toolchain and verify inputs
+      # Read-only verification (no secrets, no uploaded artifacts) restores
+      # Cargo caches without saving; main-only saves in ci.yml ensure only
+      # main populates the shared caches that ref-scoped fallback resolves.
+      - name: Restore Cargo cache (macOS and Windows)
+        id: cargo-cache
+        if: matrix.cache_lane != ''
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.os == 'Windows' && format('{0}/bs', runner.temp) || 'target' }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache_lane }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache_lane }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui*/**') }}-
+
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Native Linux prerequisites
+        id: linux-prereqs
+        if: runner.os == 'Linux'
+        background: true
+        run: *linux_prerequisites
+
+      - name: Cleanup matcher (Windows PowerShell 5.1)
+        id: ps5-cleanup
+        if: runner.os == 'Windows'
+        background: true
+        run: powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; $env:PSModulePath = Join-Path $PSHOME Modules; & crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1'
+
+      - name: Cleanup matcher (PowerShell 7)
+        id: ps7-cleanup
+        if: runner.os == 'Windows'
+        background: true
+        run: pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; $env:PSModulePath = Join-Path $PSHOME Modules; & crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1'
+
+      - name: Install the pinned native toolchain
+        id: rust-toolchain
+        background: true
         run: |
           set -euo pipefail
           scripts/install-rust.sh rustfmt clippy
           rustc -vV | grep -Fx "host: $RELEASE_TARGET"
-          command -v cmake
-          third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
+
+      - name: Fetch and verify sherpa-onnx
+        id: sherpa
+        background: true
+        run: third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
+
+      - name: Wait for background verification setup
+        wait: [cargo-cache, registry-cache, linux-prereqs, ps5-cleanup, ps7-cleanup, rust-toolchain, sherpa]
+
+      - name: Unpack shared Cargo registry cache
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/ci-cache.py unpack-registry .ci-cargo-registry
+          else
+            python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry
+          fi
+
+      - name: Normalize vendored GPUI mtimes for cache hits
+        if: matrix.cache_lane != ''
+        env:
+          CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$CARGO_TARGET_DIR"
+          else
+            python3 scripts/ci-cache.py normalize-vendor-mtimes --target-dir "$CARGO_TARGET_DIR"
+          fi
+
+      - name: Verify CMake prerequisite
+        run: command -v cmake
 
       - name: Lint and test the native workspace
         run: |
@@ -940,6 +1034,8 @@ jobs:
         run: *checkout_release
 
       - name: Build update signer from the reviewed checkout
+        id: update-signer
+        background: true
         run: |
           set -euo pipefail
           scripts/install-rust.sh
@@ -948,22 +1044,31 @@ jobs:
           git diff --exit-code -- Cargo.lock
 
       - name: Download verified macOS package
+        id: download-macos
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: macos-arm64-*
           path: downloads/macos-arm64-stage
 
       - name: Download verified Linux packages
+        id: download-linux
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
           path: downloads
 
       - name: Download verified Windows package
+        id: download-windows
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-x64-*
           path: downloads/windows-x64-stage
+
+      - name: Wait for update signer and verified packages
+        wait: [update-signer, download-macos, download-linux, download-windows]
 
       - name: Normalize downloaded packages
         run: &normalize_packages |
@@ -1294,6 +1399,8 @@ jobs:
         run: *checkout_with_tags
 
       - name: Build update signer from the reviewed checkout
+        id: update-signer
+        background: true
         run: |
           set -euo pipefail
           scripts/install-rust.sh
@@ -1302,22 +1409,31 @@ jobs:
           git diff --exit-code -- Cargo.lock
 
       - name: Download verified macOS package
+        id: download-macos
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: macos-arm64-*
           path: downloads/macos-arm64-stage
 
       - name: Download verified Linux packages
+        id: download-linux
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
           path: downloads
 
       - name: Download verified Windows package
+        id: download-windows
+        background: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-x64-*
           path: downloads/windows-x64-stage
+
+      - name: Wait for update signer and verified packages
+        wait: [update-signer, download-macos, download-linux, download-windows]
 
       - name: Normalize downloaded packages
         run: *normalize_packages

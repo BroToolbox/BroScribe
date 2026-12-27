@@ -25,14 +25,38 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_only_artifact_actions_pinned_by_full_sha(self):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
-        allowed = {"upload-artifact", "download-artifact", "attest-build-provenance"}
+        allowed = {"upload-artifact", "download-artifact", "attest-build-provenance", "cache/restore"}
         seen = set()
         for action in actions:
-            match = re.fullmatch(r"actions/([a-z-]+)@[0-9a-f]{40}", action)
+            match = re.fullmatch(r"actions/([a-z-]+(?:/[a-z-]+)?)@[0-9a-f]{40}", action)
             self.assertIsNotNone(match, f"unpinned or non-GitHub action: {action}")
             self.assertIn(match.group(1), allowed)
             seen.add(match.group(1))
         self.assertEqual(allowed, seen)
+        # Only the read-only, secret-free `verify` job may restore CI caches (never save).
+        self.assertNotIn("actions/cache/save", self.workflow)
+        for job_name, body in self.jobs.items():
+            if job_name == "verify":
+                self.assertIn("actions/cache/restore@", body)
+            else:
+                self.assertNotIn("actions/cache", body, f"cache action must stay out of {job_name}")
+        ci_restore = re.search(r"actions/cache/restore@([0-9a-f]{40})",
+                               (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")).group(1)
+        for pin in re.findall(r"actions/cache/restore@([0-9a-f]{40})", self.jobs["verify"]):
+            self.assertEqual(ci_restore, pin)
+        # strategy.matrix is expanded before a runner is allocated, so runner/env/secrets
+        # contexts are rejected by GitHub Actions at workflow parse time.
+        invalid_strategy_ctx = re.compile(r"(?s)\$\{\{(?:(?!\}\}).)*\b(?:runner|env|secrets)\.")
+        self.assertRegex("${{ format('{0}/bs', runner.temp) }}", invalid_strategy_ctx)
+        for wf_path in sorted((REPO / ".github/workflows").glob("*.yml")):
+            wf_text = wf_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"(?m)^    strategy:\n((?:      [^\n]*\n|\n)*)", wf_text):
+                block = match.group(1)
+                self.assertNotRegex(
+                    block,
+                    invalid_strategy_ctx,
+                    f"invalid context in strategy block of {wf_path.name}",
+                )
         self.assertIn('RUST_TOOLCHAIN: "1.100.0"', self.header)
         for job in ("build", "verify", "draft", "publish_nightly"):
             self.assertIn("          scripts/install-rust.sh", self.jobs[job])
