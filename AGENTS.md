@@ -43,6 +43,8 @@ Read [docs/design.md](docs/design.md) first. It is the source of truth for what 
 ## Workflow
 
 - Conventional commit messages (`feat:`, `fix:`, `docs:`, `chore:`…), small and focused.
+- For a fresh, short-lived worktree with one verification run, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `CARGO_INCREMENTAL=0` in the build shell before the first Cargo command. These CI settings keep line numbers in backtraces and reduce build artifacts. Keep the defaults for repeated edits or interactive debugging. Respect existing job limits and use a separate writable target per worktree.
+- Cancel superseded reviews before retrying them. Include the revision with the review request so a late result can be checked against the current diff.
 - During iteration, check the changed module first. For example, use `rustfmt --edition 2024 --check crates/broscribe-core/src/intervals.rs` and `cargo test -p broscribe-core --lib intervals::tests` for the interval index. Check that the filter ran the intended tests. For an integration test use `--test <target>` instead of `--lib`.
 - When agents share a worktree, coordinate one final workspace run on the combined changes. Share its output with reviewers. Run the checks sequentially in the same target directory so Cargo can reuse dependencies. Wait for command completion through the runner when available. Rerun after further edits.
 - Before finishing a change, run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. The default tests use fakes and small fixtures; tests that need downloaded models are `#[ignore]`d and run explicitly.
