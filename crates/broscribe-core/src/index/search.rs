@@ -174,6 +174,15 @@ pub struct SearchHit {
 }
 
 impl SearchHit {
+    fn apply_meeting_details(&mut self, row: &MeetingRowDetails, status: ProcessingStatus) {
+        if !row.import_kind.is_meeting() {
+            self.speaker_name.clear();
+            self.speaker_display_name = None;
+        }
+        self.meeting_details = row.clone();
+        self.meeting_processing_status = status;
+    }
+
     /// The indexed attribution as shown to a person reading the search result.
     pub fn display_speaker_name(&self) -> String {
         self.speaker_display_name
@@ -1408,12 +1417,7 @@ impl Index {
                         hit.meeting_id
                     ))
                 })?;
-            if !details.row.import_kind.is_meeting() {
-                hit.speaker_name.clear();
-                hit.speaker_display_name = None;
-            }
-            hit.meeting_details = details.row.clone();
-            hit.meeting_processing_status = details.status;
+            hit.apply_meeting_details(&details.row, details.status);
         }
         Ok(())
     }
@@ -1774,18 +1778,41 @@ impl Index {
             if hits.is_empty() {
                 return Ok(Vec::new());
             }
-            self.fill_search_details(hits.iter_mut(), &voices)?;
+            // Person filters can disagree between utterances and meetings. Old
+            // or backfilling indexes can resolve import kinds outside SQLite.
+            let defer_details = q.person.is_none()
+                && self.version == super::INDEX_SCHEMA_VERSION
+                && matches!(
+                    super::schema::has_mark(&self.conn, super::schema::MEETINGS_BACKFILL),
+                    Ok(false)
+                );
+            if !defer_details {
+                self.fill_search_details(hits.iter_mut(), &voices)?;
+            }
             let ids: Vec<MeetingId> = hits.iter().map(|h| h.meeting_id.clone()).collect();
             let ids_json = serde_json::to_string(&ids)
                 .map_err(|e| Error::Internal(e.to_string()))?;
-            let mut matched: HashMap<MeetingId, MeetingHit> = self
-                .search_meetings_in_snapshot(&filters, &voices, Some(ids_json))?
-                .into_iter()
-                .map(|m| (m.meeting_id.clone(), m))
-                .collect();
+            let matched = self
+                .search_meetings_in_snapshot(&filters, &voices, Some(ids_json))
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|m| (m.meeting_id.clone(), m))
+                        .collect::<HashMap<_, _>>()
+                });
+            let reuse_details = defer_details && matched.as_ref().is_ok_and(|rows| {
+                hits.iter().all(|hit| rows.contains_key(&hit.meeting_id))
+            });
+            if defer_details && !reuse_details {
+                // Preserve the original first error even for a missing winner.
+                self.fill_search_details(hits.iter_mut(), &voices)?;
+            }
+            let mut matched = matched?;
             let mut out = Vec::with_capacity(hits.len());
-            for hit in hits {
+            for mut hit in hits {
                 if let Some(meeting) = matched.remove(&hit.meeting_id) {
+                    if reuse_details {
+                        hit.apply_meeting_details(&meeting.row, meeting.processing_status);
+                    }
                     out.push((meeting, hit));
                 }
             }
