@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     person_merge::{self, MergePeople, PersonPair},
-    transcript_edits::{empties_line, text_position},
+    transcript_edits::{emptied_line_segments, text_position},
     *,
 };
 
@@ -403,6 +403,12 @@ fn note_contradicted(
     Ok(())
 }
 
+fn attachment_pairs(meeting: &Meeting) -> impl Iterator<Item = (u32, u32)> {
+    crate::transcript::emptied_edit_attachments(meeting)
+        .into_iter()
+        .flat_map(|(visible, cleared)| cleared.into_iter().map(move |id| (visible, id)))
+}
+
 fn line_maps(meeting: &Meeting) -> LineMaps {
     meeting
         .generated()
@@ -489,6 +495,8 @@ struct MeetingChange {
     separated: Option<Change<Vec<[SpeakerId; 2]>>>,
     participants: Option<Change<Vec<Participant>>>,
     segments: BTreeMap<u32, Change<Option<Segment>>>,
+    // (visible neighbour, cleared segment) before Restore split a named line.
+    restore_attachments: BTreeSet<(u32, u32)>,
     lines: Option<Change<Vec<UtterancePerson>>>,
     unchanged_lines: Vec<UtterancePerson>,
     group_rejections: BTreeMap<SpeakerId, Vec<PersonId>>,
@@ -623,6 +631,7 @@ impl MeetingChange {
             separated: Change::between(before.separated, after.separated),
             participants: Change::between(before.participants, after.participants),
             segments,
+            restore_attachments: BTreeSet::new(),
             lines: Change::between(before.lines, after.lines),
             unchanged_lines: Vec::new(),
             group_rejections: BTreeMap::new(),
@@ -748,6 +757,25 @@ impl MeetingChange {
             || self.live.is_some()
     }
 
+    fn emptied_segments(&self, meeting: &Meeting, redo: bool, retry: bool) -> BTreeSet<u32> {
+        let spellings = self
+            .segments
+            .iter()
+            .filter_map(|(&id, change)| {
+                let (from, to) = change.sides(redo);
+                let (from, to) = (from.as_ref()?, to.as_ref()?);
+                if change.moves_speech()
+                    || from.text == to.text
+                    || (retry && meeting.segments.iter().find(|s| s.id == id) == Some(to))
+                {
+                    return None;
+                }
+                Some((id, to.text.as_str()))
+            })
+            .collect();
+        emptied_line_segments(meeting, &spellings)
+    }
+
     fn apply(
         &self,
         meeting: &mut Meeting,
@@ -784,31 +812,8 @@ impl MeetingChange {
                 change.replace(action, redo, retry)?;
             }
         }
-        let mut spellings = BTreeMap::new();
-        let mut attachments = BTreeSet::new();
-        for (&id, change) in &self.segments {
-            let (Some(from), Some(to)) = change.sides(redo) else {
-                continue;
-            };
-            if change.moves_speech()
-                || from.text == to.text
-                || (retry && meeting.segments.contains(to))
-            {
-                continue;
-            }
-            // Undo of Restore puts back a cleared sentence. It lost its
-            // line name on deletion, so check its attachment to the final turn.
-            if !redo
-                && to.original_text.is_some()
-                && to.text.is_empty()
-                && meeting.import_kind.is_meeting()
-            {
-                attachments.insert(id);
-            } else {
-                spellings.insert(id, to.text.as_str());
-            }
-        }
-        if empties_line(meeting, &spellings) {
+        let mut emptied = self.emptied_segments(meeting, redo, retry);
+        if !emptied.is_empty() && (redo || self.restore_attachments.is_empty()) {
             return Err(changed());
         }
         let mut destinations = HashMap::new();
@@ -862,14 +867,13 @@ impl MeetingChange {
                 (None, None) => {}
             }
         }
-        if !attachments.is_empty() {
-            for id in crate::transcript::emptied_edit_attachments(meeting)
-                .into_values()
-                .flatten()
-            {
-                attachments.remove(&id);
+        if !emptied.is_empty() {
+            for (visible, id) in attachment_pairs(meeting) {
+                if self.restore_attachments.contains(&(visible, id)) {
+                    emptied.remove(&id);
+                }
             }
-            if !attachments.is_empty() {
+            if !emptied.is_empty() {
                 return Err(changed());
             }
         }
@@ -2029,6 +2033,16 @@ impl ReviewCapture {
             if let Some(mut change) =
                 MeetingChange::between(MeetingState::of(before), MeetingState::of(&after))
             {
+                // Restore can give a previously cleared sentence its own unnamed
+                // line. Only allow Undo to remove that line with its original support.
+                if before.import_kind.is_meeting() && !change.segments.is_empty() {
+                    let emptied = change.emptied_segments(&after, false, false);
+                    if !emptied.is_empty() {
+                        change.restore_attachments = attachment_pairs(before)
+                            .filter(|(_, id)| emptied.contains(id))
+                            .collect();
+                    }
+                }
                 for request in &self.manual_confirmations {
                     if request.revision.meeting() == id
                         && request.input["removal_stamps"].is_array()

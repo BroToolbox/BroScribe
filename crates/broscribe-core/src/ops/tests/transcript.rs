@@ -695,16 +695,54 @@ fn spelling_edits_refuse_indistinguishable_segments() {
     assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
 }
 
-#[test]
-fn history_cannot_empty_a_line_after_its_remaining_words_were_edited_away() {
-    let mut m = meeting(MA, 1, vec![spk(1, None), spk(2, None)]);
+fn three_sentences(named: &[u32]) -> (TempDir, Library, Meeting) {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
     m.segments = vec![
         seg(1, 1, 0.0, "Alpha"),
         seg(2, 1, 2.0, "Bravo"),
-        seg(3, 2, 4.0, "Other line"),
+        seg(3, 1, 4.0, "Charlie"),
     ];
+    let (tmp, lib) = setup(vec![(Person::new(pid(BIA), BIA_NAME), vec![])], vec![m]);
+    let m = attribute(&lib, named, Some(BIA)).unwrap();
+    (tmp, lib, m)
+}
+
+#[test]
+fn clearing_the_middle_sentence_does_not_split_a_named_line() {
+    let (_tmp, lib, m) = three_sentences(&[1, 2, 3]);
+    edit_segment(&lib, &m, 1, "").unwrap();
+    let mut first = edit_segment(&lib, &m, 0, "").unwrap();
+    first.replay(&lib, false).unwrap();
+    first.replay(&lib, true).unwrap();
+    let saved = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(saved.segments[0].text, "");
+    assert_eq!(saved.segments[2].text, "Charlie");
+    assert_eq!(
+        effective_attribution(&saved)[2].line_person(),
+        Some(&pid(BIA))
+    );
+}
+
+#[test]
+fn silent_other_turn_cannot_carry_a_deleted_sentence() {
+    let mut m = meeting(MA, 1, vec![spk(1, None), spk(2, None)]);
+    m.segments = vec![
+        seg(1, 1, 0.0, "Alpha"),
+        seg(2, 2, 2.0, " "),
+        seg(3, 1, 4.0, "Charlie"),
+    ];
+    let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+    assert!(matches!(
+        edit_segment(&lib, &m, 0, ""),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+}
+
+#[test]
+fn history_cannot_empty_a_line_after_its_remaining_words_were_edited_away() {
     for redo in [false, true] {
-        let (_tmp, lib) = setup(vec![], vec![m.clone()]);
+        let (_tmp, lib, m) = three_sentences(&[3]);
         let mut history = edit_segment(&lib, &m, 0, "").unwrap();
         if redo {
             history.replay(&lib, false).unwrap();

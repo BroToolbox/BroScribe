@@ -400,54 +400,66 @@ pub fn plan_line_text_edits(
 
 /// Groups segment indices of `meeting` into chronological runs sharing one
 /// displayed line key `(effective_speaker, line_person, overlapping_speech)`.
-/// When `include_empty` is false, matches `transcript::merge_lines` exactly.
-fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<usize>> {
+/// Only include hidden segments if this batch is editing them. A previously
+/// cleared sentence lost its name and must not split a visible named line.
+fn chronological_line_runs(
+    meeting: &Meeting,
+    edits: Option<&BTreeMap<u32, &str>>,
+) -> Vec<Vec<usize>> {
     let attribution = super::effective_attribution(meeting);
-    let mut order: Vec<usize> = (0..meeting.segments.len())
-        .filter(|&i| include_empty || !meeting.segments[i].text.trim().is_empty())
-        .collect();
+    let mut order: Vec<usize> = (0..meeting.segments.len()).collect();
     order.sort_by(|&a, &b| {
         crate::transcript::compare_segments(&meeting.segments[a], &meeting.segments[b])
     });
-    let key_of = |i: usize| {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut current = None;
+    for i in order {
         let seg = &meeting.segments[i];
-        (
+        let turn = (
             seg.speaker.map(|id| effective_speaker(meeting, id)),
-            attribution[i].line_person().cloned(),
             !seg.speech_overlap.is_empty(),
-        )
-    };
-    let mut runs = Vec::new();
-    let mut start = 0;
-    while start < order.len() {
-        let key = key_of(order[start]);
-        let mut end = start + 1;
-        while meeting.import_kind.is_meeting() && end < order.len() && key_of(order[end]) == key {
-            end += 1;
+        );
+        if seg.text.trim().is_empty() && edits.is_none_or(|batch| !batch.contains_key(&seg.id)) {
+            // Restore cannot attach a cleared sentence across another turn,
+            // even if the intervening segment has no visible text.
+            if edits.is_some() && current.is_some_and(|(previous, _)| previous != turn) {
+                current = None;
+            }
+            continue;
         }
-        runs.push(order[start..end].to_vec());
-        start = end;
+        let key = (turn, attribution[i].line_person());
+        if meeting.import_kind.is_meeting()
+            && current == Some(key)
+            && let Some(run) = runs.last_mut()
+        {
+            run.push(i);
+        } else {
+            runs.push(vec![i]);
+        }
+        current = Some(key);
     }
     runs
 }
 
-/// A cleared segment needs another piece of its displayed line to carry the
-/// words. Check the whole batch against the current grouping, including on replay.
-pub(super) fn empties_line(meeting: &Meeting, edits: &BTreeMap<u32, &str>) -> bool {
+/// Edited segment IDs whose displayed line would lose all of its words.
+pub(super) fn emptied_line_segments(
+    meeting: &Meeting,
+    edits: &BTreeMap<u32, &str>,
+) -> BTreeSet<u32> {
+    let mut emptied = BTreeSet::new();
     if edits.values().all(|text| !text.trim().is_empty()) {
-        return false;
+        return emptied;
     }
-    chronological_line_runs(meeting, true)
-        .into_iter()
-        .any(|run| {
-            run.iter()
-                .any(|&i| edits.contains_key(&meeting.segments[i].id))
-                && run.into_iter().all(|i| {
-                    let s = &meeting.segments[i];
-                    let text = edits.get(&s.id).copied().unwrap_or(&s.text);
-                    text.trim().is_empty()
-                })
-        })
+    for run in chronological_line_runs(meeting, Some(edits)) {
+        if run.iter().all(|&i| {
+            let seg = &meeting.segments[i];
+            let text = edits.get(&seg.id).copied().unwrap_or(&seg.text);
+            text.trim().is_empty()
+        }) {
+            emptied.extend(run.into_iter().map(|i| meeting.segments[i].id));
+        }
+    }
+    emptied
 }
 
 /// Plans fingerprints of every edited segment belonging to the displayed
@@ -834,7 +846,7 @@ fn apply_transcript_text_edits_inner(
         .iter()
         .map(|(i, text)| (meeting.segments[*i].id, text.as_str()))
         .collect();
-    if empties_line(&meeting, &new_text) {
+    if !emptied_line_segments(&meeting, &new_text).is_empty() {
         return Err(Error::InvalidInput(
             "Transcript text can't be empty.".into(),
         ));
@@ -1286,7 +1298,7 @@ pub fn line_word_slots_at(meeting: &Meeting, seg_indices: &[usize]) -> Vec<LineW
 
 fn check_split_contiguity(meeting: &Meeting, indices: &[usize]) -> Result<()> {
     if indices.len() > 1
-        && !chronological_line_runs(meeting, false)
+        && !chronological_line_runs(meeting, None)
             .iter()
             .any(|run| run.windows(indices.len()).any(|window| window == indices))
     {
@@ -1966,7 +1978,7 @@ impl MergeLinesSpec {
         from: &[SegmentFingerprint],
     ) -> Option<bool> {
         let indices = SegmentLookup::for_count(meeting, into.len() + from.len());
-        let runs = chronological_line_runs(meeting, false);
+        let runs = chronological_line_runs(meeting, None);
         let resolve = |fps: &[SegmentFingerprint]| -> Option<usize> {
             let indices = indices.resolve_unique(fps).ok()?;
             runs.iter().position(|run| *run == indices)
@@ -2046,7 +2058,7 @@ pub fn plan_line_merge(
         return Err(Error::InvalidInput("no transcript line given".into()));
     }
     let wanted = resolve_segment_indices(meeting, first_line_segment_ids)?;
-    let runs = chronological_line_runs(meeting, false);
+    let runs = chronological_line_runs(meeting, None);
     let at = runs
         .iter()
         .position(|run| wanted.iter().all(|idx| run.contains(idx)))
@@ -2632,7 +2644,7 @@ fn merge_lines_locked(
         &meeting,
         first.iter().chain(&second).map(|&i| meeting.segments[i].id),
     )?;
-    let runs = chronological_line_runs(&meeting, false);
+    let runs = chronological_line_runs(&meeting, None);
     let first_at = runs.iter().position(|r| *r == first).ok_or_else(stale)?;
     let second_at = runs.iter().position(|r| *r == second).ok_or_else(stale)?;
     if second_at != first_at + 1 {
@@ -4935,7 +4947,7 @@ mod tests {
             s1.clean_speech,
             vec![[1.0, 9.0], [12.0, 14.0], [15.0, 18.0]]
         );
-        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        assert_eq!(chronological_line_runs(&merged, None).len(), 1);
         // The core op never queues search vectors; its caller does.
         let queue = crate::queue::Queue::open(lib.root()).unwrap();
         assert!(queue.list(crate::queue::VECTORS_KIND).unwrap().is_empty());
@@ -5173,7 +5185,7 @@ mod tests {
         let (_, mut edit) = recorded_merge(&lib, &m.id, &spec);
         let merged = lib.load_meeting(&m.id).unwrap();
         assert!(merged.utterance_people.is_empty());
-        assert_eq!(chronological_line_runs(&merged, false).len(), 1);
+        assert_eq!(chronological_line_runs(&merged, None).len(), 1);
         edit.replay(&lib, false).unwrap();
         assert_eq!(
             evidence(&lib.load_meeting(&m.id).unwrap()),
@@ -5192,7 +5204,7 @@ mod tests {
                 .iter()
                 .all(|up| up.person_id == bob.id)
         );
-        let runs = chronological_line_runs(&merged, false);
+        let runs = chronological_line_runs(&merged, None);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 3);
         edit.replay(&lib, false).unwrap();
@@ -5701,7 +5713,7 @@ mod tests {
         assert!(!outcome.speaker_removed);
         let after = lib.load_meeting(&m.id).unwrap();
         assert_eq!(after.utterance_people.len(), 2);
-        assert_eq!(chronological_line_runs(&after, false).len(), 1);
+        assert_eq!(chronological_line_runs(&after, None).len(), 1);
 
         // Equal `start` tie-breaker uses chronological_line_runs order regardless of argument order.
         let mut tied = test_meeting();
