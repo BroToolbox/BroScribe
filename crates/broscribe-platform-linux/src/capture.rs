@@ -934,6 +934,17 @@ fn attribute_helpers(
     }
 }
 
+fn is_playback_stream(node: &Node) -> bool {
+    node.properties.get("media.class").map(String::as_str) == Some("Stream/Output/Audio")
+        && !forwards_audio(node)
+}
+
+fn playback_pid(node: &Node, clients: &HashMap<u32, HashMap<String, String>>) -> Option<u32> {
+    process_property(node, clients, "application.process.id")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+}
+
 /// Playback streams recorded through per-application monitors (node id →
 /// monitor target): every `Stream/Output/Audio` node except forwarding
 /// outputs ([`forwards_audio`]), BroScribe's own processes (`own`) and the
@@ -944,20 +955,21 @@ fn capture_targets(
     nodes: &HashMap<u32, Node>,
     clients: &HashMap<u32, HashMap<String, String>>,
     excluded: &[u32],
-    mut own: impl FnMut(u32) -> bool,
+    own: &mut OwnProcesses<impl Fn(u32) -> bool>,
 ) -> Result<HashMap<u32, TargetIdentity>> {
+    own.begin_revision(nodes, clients);
     let mut targets = HashMap::new();
     for (id, node) in nodes {
-        if node.properties.get("media.class").map(String::as_str) != Some("Stream/Output/Audio")
-            || forwards_audio(node)
-        {
+        if !is_playback_stream(node) {
             continue;
         }
-        let pid = process_property(node, clients, "application.process.id")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|pid| *pid != 0);
-        match pid {
-            Some(pid) if excluded.binary_search(&pid).is_ok() || own(pid) => continue,
+        match playback_pid(node, clients) {
+            Some(pid)
+                if excluded.binary_search(&pid).is_ok()
+                    || own.is_own(pid, *id, node.generation) =>
+            {
+                continue;
+            }
             Some(_) => {}
             None if excluded.is_empty() => {}
             None => {
@@ -1070,26 +1082,45 @@ impl SystemAudioCapture for LinuxSystemAudioCapture {
 /// [`is_own_process`]: crate::process_tree::is_own_process
 struct OwnProcesses<F> {
     probe: F,
-    known: HashMap<u32, bool>,
-    seen: HashSet<u32>,
+    known: HashMap<u32, PlaybackOwner>,
+}
+struct PlaybackOwner {
+    is_own: bool,
+    streams: Vec<(u32, u64)>,
 }
 impl<F: Fn(u32) -> bool> OwnProcesses<F> {
     fn new(probe: F) -> Self {
         Self {
             probe,
             known: HashMap::new(),
-            seen: HashSet::new(),
         }
     }
-    fn is_own(&mut self, pid: u32) -> bool {
-        self.seen.insert(pid);
-        let probe = &self.probe;
-        *self.known.entry(pid).or_insert_with(|| probe(pid))
+    /// A PID can be reused between two revisions. Keep the cached answer
+    /// only when at least one of its previous streams is still present.
+    fn begin_revision(
+        &mut self,
+        nodes: &HashMap<u32, Node>,
+        clients: &HashMap<u32, HashMap<String, String>>,
+    ) {
+        self.known.retain(|pid, owner| {
+            let continuing = owner.streams.iter().any(|&(id, generation)| {
+                nodes.get(&id).is_some_and(|node| {
+                    node.generation == generation
+                        && is_playback_stream(node)
+                        && playback_pid(node, clients) == Some(*pid)
+                })
+            });
+            owner.streams.clear();
+            continuing
+        });
     }
-    /// Forgets the processes not asked about since the last call.
-    fn end_revision(&mut self) {
-        let seen = std::mem::take(&mut self.seen);
-        self.known.retain(|pid, _| seen.contains(pid));
+    fn is_own(&mut self, pid: u32, id: u32, generation: u64) -> bool {
+        let owner = self.known.entry(pid).or_insert_with(|| PlaybackOwner {
+            is_own: (self.probe)(pid),
+            streams: Vec::new(),
+        });
+        owner.streams.push((id, generation));
+        owner.is_own
     }
 }
 
@@ -1370,9 +1401,8 @@ fn system_worker(
                     &graph.nodes.borrow(),
                     &graph.clients.borrow(),
                     excluded,
-                    |pid| own.is_own(pid),
+                    &mut own,
                 )?;
-                own.end_revision();
                 let removed = stale_monitors(
                     monitors.iter().map(|(&id, m)| (id, m.target.as_ref())),
                     &targets,
@@ -1720,8 +1750,8 @@ mod tests {
             (13, playback(Some("700"), "71")), // excluded by the caller
             (14, playback(None, "81")),        // anonymous
         ]);
-        let own = |pid| pid == 500;
-        let targets = capture_targets(&nodes, &HashMap::new(), &[], own).unwrap();
+        let mut own = OwnProcesses::new(|pid| pid == 500);
+        let targets = capture_targets(&nodes, &HashMap::new(), &[], &mut own).unwrap();
         assert_eq!(
             targets,
             HashMap::from([
@@ -1731,10 +1761,10 @@ mod tests {
             ])
         );
         // With explicit exclusions an anonymous stream cannot be attributed.
-        assert!(capture_targets(&nodes, &HashMap::new(), &[700], own).is_err());
+        assert!(capture_targets(&nodes, &HashMap::new(), &[700], &mut own).is_err());
         let mut identified = nodes;
         identified.remove(&14);
-        let targets = capture_targets(&identified, &HashMap::new(), &[700], own).unwrap();
+        let targets = capture_targets(&identified, &HashMap::new(), &[700], &mut own).unwrap();
         assert_eq!(
             targets,
             HashMap::from([(12, TargetIdentity::Serial("61".to_owned()))])
@@ -1774,8 +1804,8 @@ mod tests {
             (22, filter),
             (23, loopback),
         ]);
-        let own = |pid| pid == 500;
-        let targets = capture_targets(&nodes, &HashMap::new(), &[], own).unwrap();
+        let mut own = OwnProcesses::new(|pid| pid == 500);
+        let targets = capture_targets(&nodes, &HashMap::new(), &[], &mut own).unwrap();
         assert_eq!(
             targets,
             HashMap::from([(11, TargetIdentity::Serial("61".to_owned()))])
@@ -1921,9 +1951,7 @@ mod tests {
             (12, playback(Some("600"), "61")),
         ]);
         for _ in 0..3 {
-            let targets =
-                capture_targets(&nodes, &HashMap::new(), &[], |pid| own.is_own(pid)).unwrap();
-            own.end_revision();
+            let targets = capture_targets(&nodes, &HashMap::new(), &[], &mut own).unwrap();
             assert_eq!(
                 targets,
                 HashMap::from([(12, TargetIdentity::Serial("61".to_owned()))])
@@ -1936,10 +1964,33 @@ mod tests {
         };
         assert_eq!(sorted(probes.borrow().as_slice()), [500, 600]);
         let without_500 = HashMap::from([(12, playback(Some("600"), "61"))]);
-        capture_targets(&without_500, &HashMap::new(), &[], |pid| own.is_own(pid)).unwrap();
-        own.end_revision();
-        capture_targets(&nodes, &HashMap::new(), &[], |pid| own.is_own(pid)).unwrap();
-        own.end_revision();
+        capture_targets(&without_500, &HashMap::new(), &[], &mut own).unwrap();
+        capture_targets(&nodes, &HashMap::new(), &[], &mut own).unwrap();
         assert_eq!(sorted(probes.borrow().as_slice()), [500, 500, 600]);
+    }
+
+    #[test]
+    fn a_recycled_playback_pid_is_rechecked_when_its_last_stream_changes() {
+        let ours = Cell::new(false);
+        let mut own = OwnProcesses::new(|_| ours.get());
+        let mut nodes = HashMap::from([
+            (11, playback(Some("500"), "51")),
+            (12, playback(Some("500"), "52")),
+        ]);
+        let mut count = |nodes: &HashMap<u32, Node>| {
+            capture_targets(nodes, &HashMap::new(), &[], &mut own)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(&nodes), 2);
+        ours.set(true);
+        nodes.get_mut(&11).unwrap().generation = 1;
+        assert_eq!(count(&nodes), 2, "one stream still connects the revisions");
+        nodes.remove(&12);
+        nodes.get_mut(&11).unwrap().generation = 2;
+        assert_eq!(count(&nodes), 0);
+        ours.set(false);
+        nodes.get_mut(&11).unwrap().generation = 3;
+        assert_eq!(count(&nodes), 1);
     }
 }

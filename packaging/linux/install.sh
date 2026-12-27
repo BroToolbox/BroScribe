@@ -11,6 +11,10 @@ if [ "${1:-}" = --uninstall ]; then
     exec "$source_dir/uninstall.sh" "$@"
 fi
 [ "$#" -eq 0 ] || { echo "Usage: install.sh [--uninstall [options]]" >&2; exit 2; }
+case ${HOME:-} in
+    /*) ;;
+    *) echo "HOME must be an absolute path." >&2; exit 1 ;;
+esac
 prefix="$HOME/.local/lib/broscribe"
 case ${XDG_DATA_HOME:-} in
     /*) data=$XDG_DATA_HOME ;;

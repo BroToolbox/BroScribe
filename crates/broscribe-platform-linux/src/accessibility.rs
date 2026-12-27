@@ -169,14 +169,31 @@ async fn app_for_pid(connection: &zbus::Connection, pid: u32) -> Result<ObjectRe
         .get_children()
         .await
         .map_err(|e| dbus_error("listing accessible applications", e))?;
+    find_app_by_pid(apps, pid, async |name| {
+        dbus.call("GetConnectionUnixProcessID", &(name,)).await
+    })
+    .await
+}
+
+async fn find_app_by_pid(
+    apps: Vec<ObjectRefOwned>,
+    pid: u32,
+    lookup: impl AsyncFn(&str) -> zbus::Result<u32>,
+) -> Result<ObjectRefOwned> {
+    let mut timeout = None;
     for app in apps.into_iter().take(1024) {
         let Some(name) = app.name_as_str() else {
             continue;
         };
-        let app_pid: zbus::Result<u32> = dbus.call("GetConnectionUnixProcessID", &(name,)).await;
-        if app_pid.is_ok_and(|p| p == pid) {
-            return Ok(app);
+        match lookup(name).await {
+            Ok(found) if found == pid => return Ok(app),
+            Err(error) if transient_dbus(&error) => timeout = Some(error),
+            _ => {}
         }
+    }
+    // A vanished application can be skipped, but a timeout may hide our target.
+    if let Some(error) = timeout {
+        return Err(dbus_error("resolving AT-SPI application process", error));
     }
     Err(Error::NotFound(format!("AT-SPI application for pid {pid}")))
 }
@@ -1436,6 +1453,34 @@ mod tests {
         let failed: zbus::Result<String> = Err(zbus::Error::Failure("gone".into()));
         assert_eq!(read(failed, &mut incomplete), None);
         assert!(incomplete.read_failed);
+    }
+
+    #[test]
+    fn a_pid_lookup_timeout_is_retryable_unless_a_later_app_matches() {
+        let app = |name: &'static str| {
+            atspi::ObjectRef::new_owned(
+                zbus::names::UniqueName::try_from(name).unwrap(),
+                zbus::zvariant::ObjectPath::try_from("/app").unwrap(),
+            )
+        };
+        let find = |names: &[&'static str]| {
+            futures::executor::block_on(find_app_by_pid(
+                names.iter().copied().map(app).collect(),
+                42,
+                async |name| match name {
+                    ":1.1" => Err(zbus::Error::InputOutput(Arc::new(
+                        std::io::ErrorKind::TimedOut.into(),
+                    ))),
+                    ":1.2" => Err(zbus::Error::Failure("gone".into())),
+                    _ => Ok(42),
+                },
+            ))
+        };
+        assert!(broscribe_platform::is_ax_transient(
+            &find(&[":1.1", ":1.2"]).unwrap_err()
+        ));
+        assert!(matches!(find(&[":1.2"]), Err(Error::NotFound(_))));
+        assert_eq!(find(&[":1.1", ":1.3"]).unwrap().name_as_str(), Some(":1.3"));
     }
 
     #[test]

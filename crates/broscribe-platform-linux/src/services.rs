@@ -697,7 +697,7 @@ async fn deliver<S: NotificationServer>(
     // after it has yielded, so the cancellation is observed.
     let mut cancelled = cancelled.fuse();
     let mut expired = FutureExt::fuse(async_io::Timer::after(lifetime));
-    loop {
+    let action = loop {
         let wake = {
             let next = server.next_signal().fuse();
             futures::pin_mut!(next);
@@ -708,33 +708,28 @@ async fn deliver<S: NotificationServer>(
             }
         };
         match wake {
-            // Withdrawn or replaced (possibly while `Notify` was in flight).
-            Wake::Cancelled => {
-                let _ = server.close(remote).await;
-                return;
-            }
-            Wake::Expired | Wake::Signal(None) => break,
+            Wake::Cancelled | Wake::Expired | Wake::Signal(None) => break None,
             Wake::Signal(Some(ServerSignal::Action(received, action)))
                 if received == remote
                     && ((notification.opens_on_click && action == "default")
                         || notification.actions.iter().any(|a| a.id == action)) =>
             {
-                if registry.take(&id, generation) {
-                    let _ = server.close(remote).await;
-                    report(if notification.opens_on_click && action == "default" {
-                        "open"
-                    } else {
-                        action.as_str()
-                    });
-                }
-                return;
+                break Some(action);
             }
-            Wake::Signal(Some(ServerSignal::Closed(received))) if received == remote => break,
+            Wake::Signal(Some(ServerSignal::Closed(received))) if received == remote => break None,
             Wake::Signal(Some(_)) => {}
         }
-    }
-    if registry.take(&id, generation) {
-        let _ = server.close(remote).await;
+    };
+    // Withdrawal can race any wakeup. This worker still owns its remote id
+    // even if it no longer has the right to invoke the callback.
+    let claimed = registry.take(&id, generation);
+    let _ = server.close(remote).await;
+    if claimed && let Some(action) = action {
+        report(if notification.opens_on_click && action == "default" {
+            "open"
+        } else {
+            action.as_str()
+        });
     }
 }
 
@@ -883,14 +878,27 @@ fn unit_contents(executable: &str, env: &[(&str, String)]) -> Result<String> {
 
 /// [`CARRIED_ENVIRONMENT`] variables set in this process, made absolute.
 fn carried_environment() -> Result<Vec<(&'static str, String)>> {
+    carried_environment_from(&crate::LinuxPaths::new().xdg_homes(), |name| {
+        std::env::var_os(name)
+    })
+}
+
+fn carried_environment_from(
+    xdg_homes: &[(&str, &Path)],
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<(&'static str, String)>> {
     let mut env = Vec::new();
     for name in CARRIED_ENVIRONMENT {
-        let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) else {
+        let Some(value) = lookup(name).filter(|v| !v.is_empty()) else {
             continue;
         };
+        // LinuxPaths ignores relative XDG overrides. Only explicit BroScribe
+        // paths are relative to the installer's working directory.
         let path = PathBuf::from(value);
         let path = if path.is_absolute() {
             path
+        } else if let Some((_, resolved)) = xdg_homes.iter().find(|(key, _)| *key == name) {
+            resolved.to_path_buf()
         } else {
             std::env::current_dir()?.join(path)
         };
@@ -924,8 +932,7 @@ impl Autostart for LinuxAutostart {
                 text.as_str(),
                 DESKTOP_ENTRY | PREVIOUS_DESKTOP_ENTRY | LEGACY_DESKTOP_ENTRY
             ) && LinuxDaemon::with_executable(self.executable.clone())
-                .unit_path
-                .is_file()),
+                .unit_installed()?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -944,7 +951,7 @@ impl Autostart for LinuxAutostart {
             write_config(&self.path(), self.contents().as_bytes())
         } else {
             let daemon = LinuxDaemon::with_executable(self.executable.clone());
-            if daemon.unit_path.is_file() {
+            if daemon.unit_installed()? {
                 daemon.uninstall(registration)?;
             }
             if known_desktop_entry(&self.path())? {
@@ -1098,6 +1105,7 @@ async fn systemd_registered_profile() -> Option<RegisteredProfile> {
 struct ServiceEnvironment {
     environment: Vec<String>,
     inherited: Vec<String>,
+    /// An empty value is systemd's default. None means the lookup failed.
     working_dir: Option<String>,
 }
 
@@ -1126,7 +1134,7 @@ async fn systemd_service_environment(installed: bool) -> Option<ServiceEnvironme
         return Some(ServiceEnvironment {
             environment: Vec::new(),
             inherited,
-            working_dir: None,
+            working_dir: Some(String::new()),
         });
     }
     let unit: zbus::zvariant::OwnedObjectPath = load_login_unit(|method, name| {
@@ -1234,7 +1242,7 @@ fn restart_library(
         return Ok(library.to_path_buf());
     }
     let cwd = match working_dir {
-        None | Some("" | "~") => home.as_path(),
+        Some("" | "~") => home.as_path(),
         Some(path) if Path::new(path).is_absolute() => Path::new(path),
         _ => {
             return Err(Error::InvalidInput(
@@ -1313,7 +1321,7 @@ fn installed_unit_profile(text: &str, inherited: &[String]) -> Option<Registered
     {
         return None;
     }
-    registered_profile(&entries, inherited, None)
+    registered_profile(&entries, inherited, Some(""))
 }
 
 fn unquote_unit(quoted: &str, dollar: bool) -> Option<String> {
@@ -1399,6 +1407,13 @@ impl LinuxDaemon {
             executable,
             unit_path: config_dir().join("systemd/user/broscribed.service"),
             systemctl: user_systemctl(PathBuf::from("systemctl"), LOGIN_MANAGER_TIMEOUT),
+        }
+    }
+    fn unit_installed(&self) -> Result<bool> {
+        match fs::metadata(&self.unit_path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(&self.unit_path, error)),
         }
     }
     fn installed_profile(&self) -> Result<Option<PathBuf>> {
@@ -1535,7 +1550,7 @@ impl LinuxDaemon {
     fn agent_status(&self) -> Result<AgentServiceStatus> {
         Ok(if self.is_running()? {
             AgentServiceStatus::Running
-        } else if self.unit_path.is_file() {
+        } else if self.unit_installed()? {
             AgentServiceStatus::Stopped
         } else {
             AgentServiceStatus::NotInstalled
@@ -1712,6 +1727,7 @@ mod tests {
         actions: bool,
         default_action: bool,
         signals: futures::channel::mpsc::UnboundedReceiver<ServerSignal>,
+        before_signal: Option<Box<dyn FnOnce() + Send>>,
     }
     impl NotificationServer for FakeServer {
         async fn capabilities(&mut self) -> Result<Vec<String>> {
@@ -1734,7 +1750,11 @@ mod tests {
             Ok(())
         }
         async fn next_signal(&mut self) -> Option<ServerSignal> {
-            self.signals.next().await
+            let signal = self.signals.next().await?;
+            if let Some(before_signal) = self.before_signal.take() {
+                before_signal();
+            }
+            Some(signal)
         }
     }
     fn server(
@@ -1751,6 +1771,7 @@ mod tests {
             actions: true,
             default_action: true,
             signals,
+            before_signal: None,
         };
         (server, signal)
     }
@@ -1949,6 +1970,33 @@ mod tests {
     }
 
     #[test]
+    fn withdrawal_as_the_action_becomes_ready_still_closes_the_remote() {
+        let registry = Arc::new(Registry::default());
+        let log = ServerLog::default();
+        let (mut fake, signal) = server(&log, 7);
+        // Withdraw in the very poll that returns the action, so the action
+        // wins select! after its callback has been removed.
+        let withdraw = registry.clone();
+        fake.before_signal = Some(Box::new(move || withdraw.withdraw("ask")));
+        let (callback, outcomes) = recorder();
+        let thread = spawn_delivery(
+            &registry,
+            prompt("ask"),
+            callback,
+            move || async move { Ok(fake) },
+            WAIT * 12,
+        )
+        .unwrap();
+        assert_eq!(outcomes.recv_timeout(WAIT).unwrap().action, DELIVERED);
+        signal
+            .unbounded_send(ServerSignal::Action(7, "record".into()))
+            .unwrap();
+        thread.join().unwrap();
+        assert_eq!(log.entries(), ["notify ask", "close 7"]);
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[test]
     fn a_replacement_closes_the_previous_prompt_of_the_same_id() {
         let registry = Arc::new(Registry::default());
         let log = ServerLog::default();
@@ -2100,6 +2148,16 @@ mod tests {
             installed_unit_profile(&unit.replace("Restart=on-failure", "Restart=always"), &[])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unit_inspection_distinguishes_a_missing_unit_from_a_failed_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (daemon, calls) = fake_daemon(tmp.path(), 0);
+        assert!(!daemon.unit_installed().unwrap());
+        fs::write(tmp.path().join("config"), "").unwrap();
+        assert!(daemon.unit_installed().is_err());
+        assert!(calls.entries().is_empty());
     }
 
     #[test]
@@ -2628,9 +2686,31 @@ mod tests {
             restart_library(&unit, &manager, Some("!/missing"), Some(config), default).is_err()
         );
         assert_eq!(
-            restart_library(&[], &manager[..1], None, Some(config), default).unwrap(),
+            restart_library(&[], &manager[..1], Some(""), Some(config), default).unwrap(),
             Path::new("/synthetic/home/configured")
         );
+        assert!(restart_library(&unit, &manager, None, Some(config), default).is_err());
+        assert!(restart_library(&[], &manager[..1], None, Some(config), default).is_err());
+    }
+
+    #[test]
+    fn carried_environment_preserves_resolved_xdg_homes_and_explicit_overrides() {
+        let homes = [
+            ("XDG_DATA_HOME", Path::new("/synthetic/home/.local/share")),
+            ("XDG_CONFIG_HOME", Path::new("/synthetic/home/.config")),
+            ("XDG_CACHE_HOME", Path::new("/synthetic/home/.cache")),
+        ];
+        let env = carried_environment_from(&homes, |_| Some("relative".into())).unwrap();
+        let entries = env.into_iter().collect::<HashMap<_, _>>();
+        for (key, resolved) in homes {
+            assert_eq!(Path::new(&entries[key]), resolved);
+        }
+        for key in ["BROSCRIBE_DATA_DIR", "BROSCRIBE_LIBRARY"] {
+            assert_eq!(
+                Path::new(&entries[key]),
+                std::env::current_dir().unwrap().join("relative")
+            );
+        }
     }
 
     #[test]

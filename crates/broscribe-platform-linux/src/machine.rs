@@ -30,6 +30,16 @@ impl LinuxPaths {
             home,
         }
     }
+    pub(crate) fn xdg_homes(&self) -> [(&'static str, &Path); 3] {
+        [
+            ("XDG_DATA_HOME", self.data.parent().expect("XDG data home")),
+            (
+                "XDG_CACHE_HOME",
+                self.cache.parent().expect("XDG cache home"),
+            ),
+            ("XDG_CONFIG_HOME", self.config.as_path()),
+        ]
+    }
 }
 impl Default for LinuxPaths {
     fn default() -> Self {
@@ -66,15 +76,8 @@ impl AppPaths for LinuxPaths {
         self.home.join("BroScribe")
     }
     fn uninstall_retry_env(&self) -> Vec<(&'static str, &Path)> {
-        let mut env: Vec<(&'static str, &Path)> = vec![
-            ("HOME", self.home.as_path()),
-            ("XDG_DATA_HOME", self.data.parent().expect("XDG data home")),
-            (
-                "XDG_CACHE_HOME",
-                self.cache.parent().expect("XDG cache home"),
-            ),
-            ("XDG_CONFIG_HOME", self.config.as_path()),
-        ];
+        let mut env = vec![("HOME", self.home.as_path())];
+        env.extend(self.xdg_homes());
         if let Some(runtime) = self.runtime.as_deref() {
             env.push(("XDG_RUNTIME_DIR", runtime));
         }
@@ -236,18 +239,24 @@ impl SystemInfo for LinuxSystemInfo {
     }
     fn free_disk_bytes(&self, path: &Path) -> Result<u64> {
         let mut ancestor = path;
-        while !ancestor.exists() {
+        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        loop {
+            if ancestor.as_os_str().is_empty() {
+                ancestor = Path::new(".");
+            }
+            let name = CString::new(ancestor.as_os_str().as_bytes())
+                .map_err(|_| Error::InvalidInput("disk path contains NUL".into()))?;
+            // SAFETY: valid NUL-terminated path and writable statvfs storage.
+            if unsafe { libc::statvfs(name.as_ptr(), info.as_mut_ptr()) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound || ancestor == Path::new(".") {
+                return Err(Error::io_at(ancestor, error));
+            }
             ancestor = ancestor
                 .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-        }
-        let name = CString::new(ancestor.as_os_str().as_bytes())
-            .map_err(|_| Error::InvalidInput("disk path contains NUL".into()))?;
-        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: valid NUL-terminated path and writable statvfs storage.
-        if unsafe { libc::statvfs(name.as_ptr(), info.as_mut_ptr()) } != 0 {
-            return Err(Error::io_at(ancestor, std::io::Error::last_os_error()));
+                .ok_or_else(|| Error::io_at(ancestor, error))?;
         }
         // SAFETY: statvfs succeeded.
         let info = unsafe { info.assume_init() };
@@ -258,6 +267,21 @@ impl SystemInfo for LinuxSystemInfo {
             .map(usize::from)
             .unwrap_or(1)
     }
+}
+
+#[test]
+fn disk_space_does_not_skip_invalid_or_inaccessible_components() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        LinuxSystemInfo.free_disk_bytes(&dir.path().join("bad\0leaf")),
+        Err(Error::InvalidInput(_))
+    ));
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    assert!(matches!(
+        LinuxSystemInfo.free_disk_bytes(&file.join("child")),
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotADirectory
+    ));
 }
 
 #[derive(Default)]
