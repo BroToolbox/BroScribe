@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use broscribe_capture::disk::{DiskGuard, journal_bytes_per_second};
 use broscribe_capture::journal;
+use broscribe_capture::resample::MAX_RESAMPLE_RATE;
 use broscribe_core::activity::{FINAL_SAVE_FAILED, final_save_recovery};
 use broscribe_core::config::Config;
 use broscribe_core::library::{MeetingCandidateCache, TolerantMeetingLookup};
@@ -1413,6 +1415,25 @@ impl Daemon {
                     &s.cfg.cache_dir,
                 );
                 maintain_lifecycle(s);
+                // Device rates are unknown until capture starts. Allow for both
+                // tracks at the resampler limit so a high-rate session won't hit
+                // the time-based disk stop while waiting for housekeeping.
+                let info = lock(&s.system_info).clone();
+                let free = |path: &std::path::Path| {
+                    info.as_ref()
+                        .and_then(|info| info.immediate_free_disk_bytes(path).ok())
+                        .unwrap_or(0)
+                };
+                let rate = journal_bytes_per_second(&[MAX_RESAMPLE_RATE; 2]);
+                let guard = DiskGuard::default();
+                // Recovery and recording stop write final jobs to the library,
+                // which can be on a different volume from the audio journal.
+                if guard.check(free(&s.cfg.journal_root()), rate).level
+                    != broscribe_ipc::DiskLevel::Ok
+                    || free(s.lib.root()) < guard.warn_free_bytes
+                {
+                    sweep_orphan_temps(s);
+                }
                 recover_sessions(s);
                 rebuild_stopped(s);
                 scheduler::restore_stopped(s);
@@ -1425,8 +1446,7 @@ impl Daemon {
         });
     }
 
-    /// Supplies machine facts (free disk space for idle vector-cache
-    /// compaction); without it, compaction defers safely.
+    /// Supplies disk space for startup cleanup and idle vector-cache compaction.
     pub fn set_system_info(&self, info: Arc<dyn broscribe_platform::SystemInfo>) {
         *lock(&self.shared.system_info) = Some(info);
     }
@@ -1497,13 +1517,13 @@ impl Daemon {
     /// detection poller.
     pub fn start_background(&self) {
         let startup = self.clone();
-        tokio::task::spawn_blocking(move || startup.finish_startup());
+        let startup = tokio::task::spawn_blocking(move || startup.finish_startup());
         tokio::spawn(crate::detection::run(self.clone()));
         tokio::spawn(crate::dictation::run(Arc::clone(&self.shared)));
         let s = Arc::clone(&self.shared);
         *lock(&self.shared.scheduler_task) = Some(tokio::spawn(scheduler::run(s)));
         let s = Arc::clone(&self.shared);
-        tokio::spawn(retention_loop(s));
+        tokio::spawn(retention_loop(s, startup));
         tokio::spawn(crate::integrations::run(Arc::clone(&self.shared)));
         tokio::spawn(crate::reminders::run(
             Arc::clone(&self.shared),
@@ -3208,10 +3228,6 @@ fn maintain_lifecycle(s: &Arc<Shared>) {
     }
     retire_absent_discards(s);
     register_interrupted_discards(s);
-    // Atomic-write temps of writers that died long ago (never a live one).
-    if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
-        tracing::warn!(code = error.code(), "removing abandoned temporary files");
-    }
     let mut swept_provisional = false;
     if let Ok(Some(queue)) = broscribe_core::queue::Queue::open_existing(s.lib.root()) {
         match s
@@ -6752,6 +6768,15 @@ fn install_locked<'a>(
 
 // ---- retention ----
 
+fn sweep_orphan_temps(s: &Shared) {
+    if s.is_shutting_down() || !s.lib.profile_location_confirmed() {
+        return;
+    }
+    if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
+        tracing::warn!(code = error.code(), "removing abandoned temporary files");
+    }
+}
+
 /// Retention and housekeeping at startup, then every `retention_every`.
 /// Between those passes an index shown current is checked at the queue's
 /// re-scan cadence (`poll_every`, 30 s by default), so one another process
@@ -6763,9 +6788,16 @@ fn install_locked<'a>(
 /// published only when it changed; never per status or meter, and never a
 /// session or capture lock. An index already shown pending or failed is
 /// left to the next pass rather than repaired at every poll.
-async fn retention_loop(s: Arc<Shared>) {
+async fn retention_loop(s: Arc<Shared>, startup: tokio::task::JoinHandle<()>) {
+    let mut startup = Some(startup);
     loop {
         run_retention(Arc::clone(&s)).await;
+        // The worker can finish (or fail to launch) before recovery. Let it
+        // run concurrently, but never let the full-library temp sweep take
+        // the writer ahead of startup.
+        if let Some(startup) = startup.take() {
+            let _ = startup.await;
+        }
         if s.shutdown.is_triggered() {
             return;
         }
@@ -6781,8 +6813,8 @@ async fn retention_loop(s: Arc<Shared>) {
                     retry_journal_recovery(&swept);
                 }
             }
-            // Report legacy markers and sweep abandoned atomic-write temporaries.
             maintain_lifecycle(&swept);
+            sweep_orphan_temps(&swept);
             maintain_index(&swept);
             compact_vectors(&swept);
         })
@@ -7581,6 +7613,9 @@ pub(crate) mod tests {
             Arc::new(broscribe_platform::devices::FakeDeviceInfo::default()),
             Arc::new(broscribe_platform::fakes::FakeMicCapture::new(16000)),
         );
+        daemon.set_system_info(Arc::new(
+            broscribe_platform::fakes::FakeSystemInfo::default(),
+        ));
         daemon.finish_startup();
         daemon
     }
@@ -15260,9 +15295,87 @@ pub(crate) mod tests {
             installing.outcome.unwrap_err().code,
             IpcError::RECORDING_ACTIVE
         );
+        let stale = abandoned_temp(d.shared.lib.root());
+        d.set_system_info(Arc::new(broscribe_platform::fakes::FakeSystemInfo {
+            // Above 1 GiB, but two 192 kHz tracks would hit the 15-minute stop.
+            free_disk_bytes: 1300 * 1024 * 1024,
+            ..Default::default()
+        }));
         d.finish_startup();
+        assert!(!stale.exists(), "reclaim space before admitting capture");
         start(&d).await;
         d.finish().await;
+        let last = abandoned_temp(d.shared.lib.root());
+        sweep_orphan_temps(&d.shared);
+        assert!(last.is_file(), "no new sweep during shutdown");
+    }
+
+    fn abandoned_temp(root: &std::path::Path) -> PathBuf {
+        let path = root.join(".fixture.tmp-4294967295-0000abcd");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn retention_sweeps_temps_without_blocking_recording_start() {
+        struct TempProbe(Gate);
+        impl ProcessProbe for TempProbe {
+            fn current_pid(&self) -> u32 {
+                std::process::id()
+            }
+            fn is_alive(&self, pid: u32) -> bool {
+                if pid == u32::MAX {
+                    self.0.pass();
+                }
+                pid == self.current_pid()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let stale = abandoned_temp(lib.root());
+        let mut d = daemon_with_worker(
+            tmp.path(),
+            Arc::new(Engine::default()),
+            WorkerCommand::new(tmp.path().join("missing-worker")),
+        );
+        assert!(!d.shared.startup_pending());
+        assert!(stale.is_file(), "startup recovery must not scan for temps");
+        // Even when the worker fails to spawn, housekeeping runs. Stall
+        // its first sweep inside the writer and actually start a recording.
+        let (entered, reached) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let shared = Arc::get_mut(&mut d.shared).unwrap();
+        shared.cfg.accessory = Some(shared.cfg.worker.clone());
+        shared.cfg.retention_every = Duration::from_millis(50);
+        shared.probe = Arc::new(TempProbe(Gate(Mutex::new(Some((entered, resume))))));
+        d.set_reader_monitor(Arc::new(
+            broscribe_platform::fakes::FakeMicUsageMonitor::default(),
+        ));
+        d.start_background();
+        until("checking the stale temp", || reached.try_recv().is_ok()).await;
+        start(&d).await;
+        release.send(()).unwrap();
+        until("the first retention sweep", || !stale.exists()).await;
+        let next = abandoned_temp(lib.root());
+        until("the periodic retention sweep", || !next.exists()).await;
+        d.finish().await;
+    }
+
+    #[test]
+    fn temp_sweep_requires_a_confirmed_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        drop(broscribe_core::maintenance::ModeLease::acquire(&data, Duration::ZERO).unwrap());
+        std::fs::write(data.join(".broscribe-profile-location"), "0".repeat(64)).unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert!(!d.shared.lib.profile_location_confirmed());
+        let stale = abandoned_temp(d.shared.lib.root());
+        sweep_orphan_temps(&d.shared);
+        assert!(stale.is_file());
     }
 
     /// SH23: an agent is identified by its build, not its version: two
