@@ -377,15 +377,18 @@ pub fn inspect_folder(root: &Path) -> Result<PayloadIdentity> {
 /// Whether target triple `target` names this process's architecture and
 /// operating system (`aarch64-apple-darwin` on Apple silicon Macs).
 pub fn target_matches_host(target: &str) -> bool {
-    let os = match std::env::consts::OS {
-        "macos" => "apple-darwin",
-        "linux" => "linux",
-        "windows" => "windows",
-        _ => return false,
-    };
-    let mut parts = target.splitn(2, '-');
-    parts.next() == Some(std::env::consts::ARCH)
-        && parts.next().is_some_and(|rest| rest.contains(os))
+    let mut parts = target.split('-');
+    if parts.next() != Some(std::env::consts::ARCH) {
+        return false;
+    }
+    // Desktop targets use arch-vendor-os[-abi]. In arch-linux-android,
+    // `linux` is not the OS component.
+    matches!(
+        (std::env::consts::OS, parts.next(), parts.next()),
+        ("macos", Some("apple"), Some("darwin"))
+            | ("linux", Some(_), Some("linux"))
+            | ("windows", Some(_), Some("windows"))
+    )
 }
 
 #[cfg(test)]
@@ -403,6 +406,10 @@ mod tests {
         };
         assert!(target_matches_host(&format!("{arch}-{os}")));
         assert!(!target_matches_host(&format!("{arch}x-{os}")));
+        assert!(!target_matches_host(&format!("{arch}-linux-android")));
+        assert!(!target_matches_host(&format!("{arch}-unknown-notlinux")));
+        assert!(!target_matches_host(&format!("{arch}-pc-notwindows-msvc")));
+        assert!(!target_matches_host(&format!("{arch}-apple-darwinx")));
         assert!(!target_matches_host("riscv64gc-unknown-none-elf"));
         assert!(!target_matches_host(arch));
     }

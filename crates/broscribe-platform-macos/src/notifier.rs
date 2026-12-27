@@ -15,14 +15,24 @@ use broscribe_platform::{Error, Notifier, Result};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_foundation::{NSArray, NSError, NSObject, NSSet, NSString};
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSObject, NSProcessInfo, NSSet, NSString,
+};
 use objc2_user_notifications::*;
 
 fn bundled() -> bool {
-    std::env::current_exe().is_ok_and(|path| {
-        path.components()
-            .any(|part| part.as_os_str().to_string_lossy().ends_with(".app"))
-    })
+    let bundle = NSBundle::mainBundle();
+    let id = bundle.bundleIdentifier().map(|id| id.to_string());
+    bundle
+        .bundleURL()
+        .to_file_path()
+        .is_some_and(|path| notification_bundle(&path, id.as_deref()))
+}
+
+fn notification_bundle(path: &std::path::Path, id: Option<&str>) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && matches!(id, Some("org.broscribe.BroScribe" | "org.broscribe.Agent"))
 }
 
 pub(crate) fn authorization_status() -> Option<&'static str> {
@@ -59,7 +69,8 @@ type Callback = Arc<dyn Fn(NotificationAction) + Send + Sync>;
 const MAX_CALLBACKS: usize = 256;
 
 struct Registration {
-    id: Arc<str>,
+    id: String,
+    generation: Arc<str>,
     callback: Callback,
     pending: Option<Notification>,
 }
@@ -73,48 +84,89 @@ impl Callbacks {
         notification: Notification,
         callback: Callback,
     ) -> (Arc<str>, Option<Registration>) {
-        self.remove(&notification.id);
+        // A delivered banner stays clickable until the replacement is authorized.
+        self.0
+            .retain(|entry| entry.id != notification.id || entry.pending.is_none());
         let displaced = if self.0.len() == MAX_CALLBACKS {
             self.0.pop_front().filter(|entry| entry.pending.is_some())
         } else {
             None
         };
-        // The allocation identifies this post even if a replacement reuses
-        // both its public ID and the same callback.
-        let id: Arc<str> = Arc::from(notification.id.as_str());
+        let generation: Arc<str> = NSProcessInfo::processInfo()
+            .globallyUniqueString()
+            .to_string()
+            .into();
         self.0.push_back(Registration {
-            id: id.clone(),
+            id: notification.id.clone(),
+            generation: generation.clone(),
             callback,
             pending: Some(notification),
         });
-        (id, displaced)
+        (generation, displaced)
     }
 
     fn update_pending_text(&mut self, id: &str, title: String, body: String) {
-        if let Some(post) = self.0.iter_mut().find(|entry| entry.id.as_ref() == id)
-            && let Some(notification) = &mut post.pending
+        if let Some(notification) = self
+            .0
+            .iter_mut()
+            .filter_map(|entry| entry.pending.as_mut())
+            .find(|post| post.id == id)
         {
             notification.title = title;
             notification.body = body;
         }
     }
 
-    fn finish(&mut self, id: &Arc<str>, allowed: bool) -> Option<(Notification, Callback)> {
-        let index = self.0.iter().position(|entry| Arc::ptr_eq(&entry.id, id))?;
+    fn finish(&mut self, generation: &str, allowed: bool) -> Option<(Notification, Callback)> {
+        let index = self
+            .0
+            .iter()
+            .position(|entry| entry.generation.as_ref() == generation)?;
         let notification = self.0[index].pending.take()?;
         // Only a posted banner needs its callback for a future click.
         let callback = if allowed {
-            self.0[index].callback.clone()
+            let callback = self.0[index].callback.clone();
+            self.0.retain(|entry| {
+                entry.id != notification.id || entry.generation.as_ref() == generation
+            });
+            callback
         } else {
             self.0.remove(index)?.callback
         };
         Some((notification, callback))
     }
 
-    fn remove(&mut self, id: &str) -> Option<Callback> {
-        let index = self.0.iter().position(|entry| entry.id.as_ref() == id)?;
+    fn take_response(&mut self, id: &str, generation: &str) -> Option<Callback> {
+        let index = self.0.iter().position(|entry| {
+            entry.id == id && entry.generation.as_ref() == generation && entry.pending.is_none()
+        })?;
         self.0.remove(index).map(|entry| entry.callback)
     }
+
+    fn withdraw(&mut self, id: &str) {
+        self.0.retain(|entry| entry.id != id);
+    }
+}
+
+// Keep the public request ID stable for replacement and withdrawal. A
+// response carries the generation of the banner that was actually clicked.
+const GENERATION_KEY: &str = "broscribe-generation";
+
+fn set_generation(content: &UNMutableNotificationContent, generation: &str) {
+    let key = NSString::from_str(GENERATION_KEY);
+    let value = NSString::from_str(generation);
+    let info = NSDictionary::from_slices(&[&*key], &[&*value]);
+    // SAFETY: immutable string keys and values are valid property-list
+    // objects. The framework takes an untyped copy of the dictionary.
+    unsafe { content.setUserInfo(info.cast_unchecked()) };
+}
+
+fn response_generation(content: &UNNotificationContent) -> Option<String> {
+    content
+        .userInfo()
+        .objectForKey(&NSString::from_str(GENERATION_KEY))?
+        .downcast_ref::<NSString>()
+        .map(ToString::to_string)
 }
 
 #[derive(Default)]
@@ -152,7 +204,8 @@ define_class!(
         ) {
             let request = response.notification().request();
             let id = request.identifier().to_string();
-            let category = request.content().categoryIdentifier().to_string();
+            let content = request.content();
+            let category = content.categoryIdentifier().to_string();
             let identifier = response.actionIdentifier().to_string();
             // SAFETY: these constants are provided by the linked framework.
             let (default, dismiss) = unsafe {
@@ -162,12 +215,13 @@ define_class!(
                 )
             };
             let action = reported_action(&identifier, &category, &default, &dismiss);
-            let callback = self
-                .ivars()
-                .callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
+            let callback = response_generation(&content).and_then(|generation| {
+                self.ivars()
+                    .callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_response(&id, &generation)
+            });
             let callback = callback.or_else(|| {
                 self.ivars()
                     .unmatched_action
@@ -549,14 +603,15 @@ fn with_callbacks<T>(f: impl FnOnce(&mut Callbacks) -> T) -> Option<T> {
     })
 }
 
-fn finish_authorization(id: Arc<str>, allowed: bool) {
+fn finish_authorization(generation: Arc<str>, allowed: bool) {
     dispatch2::DispatchQueue::main().exec_async(move || {
-        let Some((notification, callback)) = with_callbacks(|c| c.finish(&id, allowed)).flatten()
+        let Some((notification, callback)) =
+            with_callbacks(|c| c.finish(&generation, allowed)).flatten()
         else {
             return;
         };
         if allowed {
-            post_authorized(notification, callback);
+            post_authorized(notification, callback, &generation);
         } else {
             callback(NotificationAction {
                 id: notification.id,
@@ -566,12 +621,13 @@ fn finish_authorization(id: Arc<str>, allowed: bool) {
     });
 }
 
-fn post_authorized(notification: Notification, callback: Callback) {
+fn post_authorized(notification: Notification, callback: Callback, generation: &str) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let category = update_categories(&center, |categories| {
         categories.register(&notification.actions, notification.preview)
     });
     let content = UNMutableNotificationContent::new();
+    set_generation(&content, generation);
     content.setTitle(&NSString::from_str(&notification.title));
     content.setBody(&NSString::from_str(&notification.body));
     content.setCategoryIdentifier(&NSString::from_str(&category.identifier()));
@@ -687,7 +743,7 @@ impl Notifier for MacNotifier {
             return Ok(NotificationDelivery::Denied);
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let (id, displaced) = with_delegate(&center, |delegate| {
+        let (generation, displaced) = with_delegate(&center, |delegate| {
             delegate
                 .callbacks
                 .lock()
@@ -698,23 +754,23 @@ impl Notifier for MacNotifier {
         // caller to show its fallback, outside the delegate and callback locks.
         if let Some(entry) = displaced {
             (entry.callback)(NotificationAction {
-                id: entry.id.to_string(),
+                id: entry.id,
                 action: "__post_failed".into(),
             });
         }
         let settings_center = center.clone();
         let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
             if !granted.as_bool() || !error.is_null() {
-                finish_authorization(id.clone(), false);
+                finish_authorization(generation.clone(), false);
                 return;
             }
-            let id = id.clone();
+            let generation = generation.clone();
             let settings = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
                 // SAFETY: Apple guarantees this settings object during the callback.
                 let settings = unsafe { settings.as_ref() };
                 let visible = settings.authorizationStatus() == UNAuthorizationStatus::Authorized
                     && settings.alertSetting() == UNNotificationSetting::Enabled;
-                finish_authorization(id.clone(), visible);
+                finish_authorization(generation.clone(), visible);
             });
             settings_center.getNotificationSettingsWithCompletionHandler(&settings);
         });
@@ -748,11 +804,7 @@ impl Notifier for MacNotifier {
             ));
         }
         // Even a banner whose callback aged out can still be in the center.
-        if with_callbacks(|c| {
-            c.remove(id);
-        })
-        .is_some()
-        {
+        if with_callbacks(|c| c.withdraw(id)).is_some() {
             let center = UNUserNotificationCenter::currentNotificationCenter();
             let identifiers = NSArray::from_retained_slice(&[NSString::from_str(id)]);
             center.removePendingNotificationRequestsWithIdentifiers(&identifiers);
@@ -765,6 +817,23 @@ impl Notifier for MacNotifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_identity_requires_the_app_or_agent_bundle() {
+        use std::path::Path;
+
+        let app = Some("org.broscribe.BroScribe");
+        let agent = Some("org.broscribe.Agent");
+        for (path, id, eligible) in [
+            ("Renamed.APP", app, true),
+            ("Agent.app", agent, true),
+            ("work.app", None, false),
+            ("Other.app", Some("org.example.other"), false),
+            ("work.app/bin", app, false),
+        ] {
+            assert_eq!(notification_bundle(Path::new(path), id), eligible, "{path}");
+        }
+    }
 
     fn prompt(id: &str) -> Notification {
         Notification {
@@ -800,9 +869,39 @@ mod tests {
         );
         callbacks.update_pending_text("ask", "Later".into(), String::new());
         assert!(callbacks.finish(&current, false).is_none());
-        assert!(Arc::ptr_eq(&callbacks.remove("ask").unwrap(), &callback));
+        assert!(Arc::ptr_eq(
+            &callbacks.take_response("ask", &current).unwrap(),
+            &callback
+        ));
         assert_eq!(callbacks.finish(&other, false).unwrap().0, prompt("other"));
-        assert!(callbacks.remove("other").is_none());
+        assert!(callbacks.take_response("other", &other).is_none());
+    }
+
+    #[test]
+    fn an_old_banner_cannot_consume_a_replacement_callback() {
+        let mut callbacks = Callbacks::default();
+        let old: Callback = Arc::new(|_| {});
+        let new: Callback = Arc::new(|_| {});
+        let (first, _) = callbacks.insert(prompt("same"), old.clone());
+        callbacks.finish(&first, true).unwrap();
+        let content = UNMutableNotificationContent::new();
+        set_generation(&content, &first);
+        let clicked = response_generation(&content).unwrap();
+
+        let (second, _) = callbacks.insert(prompt("same"), new.clone());
+        callbacks.update_pending_text("same", "Updated".into(), String::new());
+        assert!(callbacks.take_response("same", &second).is_none());
+        assert!(Arc::ptr_eq(
+            &callbacks.take_response("same", &clicked).unwrap(),
+            &old
+        ));
+        let (posted, _) = callbacks.finish(&second, true).unwrap();
+        assert_eq!(posted.title, "Updated");
+        assert!(callbacks.take_response("same", &clicked).is_none());
+        assert!(Arc::ptr_eq(
+            &callbacks.take_response("same", &second).unwrap(),
+            &new
+        ));
     }
 
     #[test]
@@ -817,18 +916,18 @@ mod tests {
         for ordinal in 3..MAX_CALLBACKS {
             callbacks.insert(prompt(&format!("n-{ordinal}")), callback.clone());
         }
-        let (latest, _) = callbacks.insert(prompt("n-0"), replacement.clone());
+        let (latest, _) = callbacks.insert(prompt("n-0"), replacement);
         let (_, displaced) = callbacks.insert(prompt("new"), callback.clone());
-        assert!(displaced.is_some_and(|entry| Arc::ptr_eq(&entry.id, &evicted)));
+        assert!(displaced.is_some_and(|entry| Arc::ptr_eq(&entry.generation, &evicted)));
         let (_, displaced) = callbacks.insert(prompt("next"), callback.clone());
         assert!(displaced.is_none());
         assert_eq!(callbacks.0.len(), MAX_CALLBACKS);
         assert!(callbacks.finish(&evicted, true).is_none());
         assert!(callbacks.finish(&withdrawn, true).is_none());
-        assert!(Arc::ptr_eq(&callbacks.remove("n-0").unwrap(), &replacement));
+        callbacks.withdraw("n-0");
         assert!(callbacks.finish(&latest, true).is_none());
-        assert!(callbacks.remove("n-0").is_none());
-        assert!(callbacks.remove("new").is_some());
+        assert_eq!(callbacks.0.len(), MAX_CALLBACKS - 1);
+        assert!(callbacks.0.iter().any(|entry| entry.id == "new"));
     }
 
     fn action(id: &str, label: &str) -> NotificationActionSpec {

@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2051,12 +2053,17 @@ pub fn dialog_button_order_override() -> Option<crate::DialogButtonOrder> {
 pub struct FakeDialogButtonOrder {
     order: crate::DialogButtonOrder,
     previous: Option<crate::DialogButtonOrder>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl FakeDialogButtonOrder {
     pub fn new(order: crate::DialogButtonOrder) -> Self {
         let previous = DIALOG_BUTTON_ORDER.with(|cell| cell.replace(Some(order)));
-        Self { order, previous }
+        Self {
+            order,
+            previous,
+            _thread_bound: PhantomData,
+        }
     }
 
     pub fn order(&self) -> crate::DialogButtonOrder {
@@ -2190,12 +2197,16 @@ pub fn status_icon_place_override() -> Option<crate::StatusIconPlace> {
 #[derive(Debug)]
 pub struct FakeStatusIconPlace {
     previous: Option<crate::StatusIconPlace>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl FakeStatusIconPlace {
     pub fn new(place: crate::StatusIconPlace) -> Self {
         let previous = STATUS_ICON_PLACE.with(|cell| cell.replace(Some(place)));
-        Self { previous }
+        Self {
+            previous,
+            _thread_bound: PhantomData,
+        }
     }
 }
 

@@ -116,6 +116,15 @@ fn nobody_listening_fails_after_retrying_until_the_timeout() {
 }
 
 #[test]
+fn a_timeout_after_reaching_the_app_supersedes_earlier_absence() {
+    let mut failures = [ErrorKind::NotFound, ErrorKind::TimedOut].into_iter();
+    let result = retry_absent(Instant::now() + Duration::from_secs(5), || {
+        Err(failures.next().unwrap().into())
+    });
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+}
+
+#[test]
 fn a_live_listener_is_never_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let (sender, requests) = handoff_channel();
@@ -279,6 +288,7 @@ fn dropping_handoff_listener_after_socket_unlink_does_not_hang() {
         .unwrap();
     let socket = unix::location(dir.path()).unwrap();
     std::fs::remove_file(&socket.path).unwrap();
+    std::fs::write(&socket.path, b"replacement").unwrap();
     let started = Instant::now();
     drop(listener);
     assert!(
@@ -286,6 +296,7 @@ fn dropping_handoff_listener_after_socket_unlink_does_not_hang() {
         "drop took {:?} after socket unlink (expected wake-pipe join under PROBE_WAIT=200ms)",
         started.elapsed()
     );
+    assert_eq!(std::fs::read(&socket.path).unwrap(), b"replacement");
 }
 
 #[test]

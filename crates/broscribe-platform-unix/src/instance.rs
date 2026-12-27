@@ -8,7 +8,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
@@ -102,8 +102,53 @@ impl PidFile {
 
 impl Drop for PidFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(original) = self.file.metadata() {
+            unlink_if_unchanged(&self.path, &original);
+        }
         let _ = self.file.unlock();
+    }
+}
+
+// The runtime directory or an individual entry may have been replaced
+// while the process held its original files open.
+fn unlink_if_unchanged(path: &Path, original: &fs::Metadata) {
+    if let Ok(current) = fs::symlink_metadata(path)
+        && current.file_type() == original.file_type()
+        && current.dev() == original.dev()
+        && current.ino() == original.ino()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Keeps the filesystem identity of an app or daemon socket until shutdown.
+#[derive(Debug)]
+pub struct BoundSocket {
+    location: SocketLocation,
+    original: fs::Metadata,
+}
+
+impl BoundSocket {
+    /// Bind in a private directory after the caller has handled stale entries.
+    pub fn bind(location: SocketLocation) -> io::Result<(UnixListener, Self)> {
+        let listener = UnixListener::bind(&location.path)?;
+        // The socket descriptor's inode need not be the directory entry's.
+        let original = fs::symlink_metadata(&location.path)?;
+        if !original.file_type().is_socket() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "socket was replaced",
+            ));
+        }
+        let bound = Self { location, original };
+        fs::set_permissions(&bound.location.path, Permissions::from_mode(0o600))?;
+        Ok((listener, bound))
+    }
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        unlink_if_unchanged(&self.location.path, &self.original);
     }
 }
 
@@ -111,8 +156,8 @@ impl Drop for PidFile {
 /// Dropping removes the socket, then the pid file.
 #[derive(Debug)]
 pub struct Instance {
+    socket: BoundSocket,
     listener: UnixListener,
-    socket: SocketLocation,
     _pid_file: PidFile,
     // Never unlink this lock file: a waiter may already hold its inode.
     #[cfg(target_os = "linux")]
@@ -163,8 +208,7 @@ impl Instance {
         #[cfg(target_os = "linux")]
         let endpoint_lock = lock_endpoint(&socket.path)?;
         remove_stale_socket(&socket.path)?;
-        let listener = UnixListener::bind(&socket.path)?;
-        fs::set_permissions(&socket.path, Permissions::from_mode(0o600))?;
+        let (listener, socket) = BoundSocket::bind(socket)?;
         Ok(Self {
             listener,
             socket,
@@ -179,13 +223,7 @@ impl Instance {
     }
 
     pub fn socket(&self) -> &SocketLocation {
-        &self.socket
-    }
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket.path);
+        &self.socket.location
     }
 }
 
@@ -256,8 +294,6 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use super::*;
     use crate::dirs::SOCKET_NAME;
 
@@ -283,6 +319,26 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert!(PidFile::acquire(&path).is_err());
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn shutdown_preserves_replacement_socket_and_pid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = location(tmp.path());
+        let first = Instance::acquire_at(tmp.path(), loc.clone()).unwrap();
+        fs::rename(&loc.dir, tmp.path().join("old-run")).unwrap();
+        ensure_private_dir(&loc.dir).unwrap();
+        let _replacement = UnixListener::bind(&loc.path).unwrap();
+        let pid = loc.dir.join(PID_NAME);
+        fs::write(&pid, b"replacement").unwrap();
+        drop(first);
+        assert!(
+            fs::symlink_metadata(&loc.path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        assert_eq!(fs::read(pid).unwrap(), b"replacement");
     }
 
     #[test]

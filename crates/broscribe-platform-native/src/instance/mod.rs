@@ -69,27 +69,31 @@ impl InstanceChannel for NativeInstanceChannel {
 
     fn request(&self, request: HandoffRequest, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let mut absent = None;
         let word = request.word();
-        let answer = loop {
-            match platform::exchange(&self.data_dir, &word, deadline) {
-                Ok(answer) => break answer,
-                // The running app may still be starting: try again until
-                // the deadline.
-                Err(e) if platform::is_absent(&e) && Instant::now() + RETRY_PAUSE < deadline => {
-                    absent = Some(e);
-                    std::thread::sleep(RETRY_PAUSE);
-                }
-                // A retry pause that overran the deadline still means no app
-                // was there: report that, not a timeout that varies with load.
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut && absent.is_some() => {
-                    let e = absent.take().expect("checked above");
-                    return Err(Error::io("handing over to the running BroScribe", e));
-                }
-                Err(e) => return Err(Error::io("handing over to the running BroScribe", e)),
-            }
-        };
+        let answer = retry_absent(deadline, || {
+            platform::exchange(&self.data_dir, &word, deadline)
+        })
+        .map_err(|e| Error::io("handing over to the running BroScribe", e))?;
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
+    }
+}
+
+/// Retry while the app is starting. If the pause itself exhausts the
+/// budget, report absence. A subsequent exchange may have sent the request.
+fn retry_absent(
+    deadline: Instant,
+    mut exchange: impl FnMut() -> io::Result<String>,
+) -> io::Result<String> {
+    loop {
+        match exchange() {
+            Err(e) if platform::is_absent(&e) && Instant::now() + RETRY_PAUSE < deadline => {
+                std::thread::sleep(RETRY_PAUSE);
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            result => return result,
+        }
     }
 }
 

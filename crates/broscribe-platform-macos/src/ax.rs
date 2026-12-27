@@ -368,6 +368,21 @@ impl Walk<'_> {
             self.incomplete.read_failed = true;
         }
         let role = text(at(0).as_deref()).unwrap_or_default();
+        let document = if role == "AXWebArea" {
+            let url = document_url(at(9).as_deref());
+            let context = DocumentContext::new(url, self.identity(element), hidden.unwrap_or(true));
+            if !self.scope.permits(context.url()) {
+                // Keep only the identity, even when the rule requests document text.
+                return Ok(AxNode {
+                    role,
+                    document: Some(context),
+                    ..AxNode::default()
+                });
+            }
+            Some(context)
+        } else {
+            None
+        };
         let read_value = role != "AXWebArea" || self.scope.policy().document_text;
         let mut node = AxNode {
             role,
@@ -382,7 +397,7 @@ impl Walk<'_> {
             identifier: text(at(5).as_deref()).or_else(|| text(at(6).as_deref())),
             classes: class_list(at(7).as_deref()),
             frame: ax_frame(at(11).as_deref(), at(12).as_deref()),
-            document: None,
+            document,
             children: Vec::new(),
         };
         if node.role.is_empty() {
@@ -405,22 +420,10 @@ impl Walk<'_> {
         } else {
             hidden
         };
-        // Top-level windows carry their element identity (window-closed
-        // call ends); web documents their URL and element identity.
+        // Top-level windows carry their element identity for window-closed call ends.
         if node.role == "AXWindow" && depth == 1 {
             let id = self.identity(element);
             node.document = Some(DocumentContext::new(None, id, hidden.unwrap_or(true)));
-        }
-        if node.role == "AXWebArea" {
-            let id = self.identity(element);
-            let url = document_url(at(9).as_deref());
-            let context = DocumentContext::new(url, id, hidden.unwrap_or(true));
-            let permitted = self.scope.permits(context.url());
-            node.document = Some(context);
-            if !permitted {
-                // Another origin: identity only, nothing inside is read.
-                return Ok(node);
-            }
         }
         let children_slot = at(8);
         let children_arr = match children_array(children_slot.as_deref()) {
@@ -1118,6 +1121,9 @@ mod tests {
                 .element()
                 .is_some()
         );
+        let other_with_text = walk(&scope(&["https://other.example"], true));
+        assert_eq!(document(&other_with_text).value, None);
+        assert!(document(&other_with_text).children.is_empty());
         let with_text = walk(&scope(&[], true));
         assert_eq!(
             document(&with_text).value.as_deref(),

@@ -70,8 +70,9 @@ impl TileCacheKey {
 
 #[derive(Default)]
 struct VisualState {
+    capture_in_flight: bool,
     last_capture: Option<Instant>,
-    last_capture_ok: bool,
+    active_pid: Option<u32>,
     last_ocr: Option<Instant>,
     cache_epoch: u64,
     ocr_cache: HashMap<TileCacheKey, (Instant, Option<String>)>,
@@ -106,8 +107,9 @@ impl VisualCache {
                 state.speaking_cache.clear();
             }
         }
+        state.capture_in_flight = false;
         state.last_capture = None;
-        state.last_capture_ok = false;
+        state.active_pid = None;
         state.last_ocr = None;
         state.consecutive_failures = 0;
         state.backoff_until = None;
@@ -136,24 +138,26 @@ impl VisualCache {
         }
         let now = Instant::now();
         let epoch = {
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.backoff_until.is_some_and(|until| now < until) {
                 return Ok(VisualInspectOutcome::default());
             }
-            if state
-                .last_capture
-                .is_some_and(|last| now.duration_since(last) < MIN_CAPTURE_INTERVAL)
+            if state.capture_in_flight
+                || state
+                    .last_capture
+                    .is_some_and(|last| now.duration_since(last) < MIN_CAPTURE_INTERVAL)
             {
                 let results = cached_throttle_results(&state, pid, queries, now);
                 return Ok(VisualInspectOutcome {
                     captured: false,
-                    active: state.last_capture_ok,
+                    active: state.active_pid == Some(pid),
                     results,
                 });
             }
+            state.capture_in_flight = true;
             state.cache_epoch
         };
 
@@ -165,10 +169,11 @@ impl VisualCache {
         if state.cache_epoch != epoch {
             return Ok(VisualInspectOutcome::default());
         }
+        state.capture_in_flight = false;
         state.last_capture = Some(Instant::now());
         match captured {
             Ok(results) => {
-                state.last_capture_ok = true;
+                state.active_pid = Some(pid);
                 state.consecutive_failures = 0;
                 state.backoff_until = None;
                 Ok(VisualInspectOutcome {
@@ -179,7 +184,7 @@ impl VisualCache {
             }
             Err(CaptureAbort::Stale) => Ok(VisualInspectOutcome::default()),
             Err(CaptureAbort::Failed) => {
-                state.last_capture_ok = false;
+                state.active_pid = None;
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 if state.consecutive_failures >= MAX_FAILURES {
                     state.backoff_until = Some(Instant::now() + FAILURE_BACKOFF);
@@ -883,6 +888,12 @@ mod tests {
         };
         let first = cache
             .inspect_with(true, 7, std::slice::from_ref(&q), |c, pid, qs, _, epoch| {
+                let concurrent = c
+                    .inspect_with(true, 8, qs, |_, _, _, _, _| {
+                        panic!("another capture is already in flight");
+                    })
+                    .unwrap();
+                assert_eq!(concurrent, VisualInspectOutcome::default());
                 assert!(c.record_speaking(epoch, TileCacheKey::of(pid, &qs[0]), true));
                 Ok(vec![VisualTileResult {
                     tile_id: qs[0].tile_id.clone(),
@@ -894,6 +905,13 @@ mod tests {
         assert!(first.captured);
         assert!(first.active);
         assert_eq!(first.results.len(), 1);
+
+        let other = cache
+            .inspect_with(true, 8, std::slice::from_ref(&q), |_, _, _, _, _| {
+                panic!("throttle is shared across processes");
+            })
+            .unwrap();
+        assert_eq!(other, VisualInspectOutcome::default());
 
         // Immediate second tick is throttled: captured=false, active=true, held speaking.
         let second = cache
