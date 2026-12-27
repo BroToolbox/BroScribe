@@ -1096,6 +1096,9 @@ class DesktopArtifacts(unittest.TestCase):
         with self.assertRaisesRegex(metadata.MetadataError, "disagrees with Windows provenance signing status"):
             metadata.combined_manifest(packages, "v1.2.3", NOW)
         (packages / "windows-x64-authenticode-timestamped").rename(win_folder)
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record | {"signing": None}))
+        with self.assertRaisesRegex(metadata.MetadataError, "signing"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
         no_dmg_prov = deepcopy(record)
         no_dmg_prov.pop("disk_image")
         zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(no_dmg_prov))

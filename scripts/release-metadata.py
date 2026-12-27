@@ -845,9 +845,12 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                     or not is_hex(disk_image.get("sha256"), 64)
                     or sha256_file(dmg) != disk_image["sha256"]):
                 raise MetadataError(f"{dmg.name} disagrees with provenance disk_image")
-            if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
+            signing = record.get("signing")
+            if not isinstance(signing, dict):
+                raise MetadataError(f"{artifact.name} provenance is missing signing metadata")
+            if signing.get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
-            dmg_meta_problems = disk_image_problems(disk_image, record.get("signing"), MACOS_TEAM)
+            dmg_meta_problems = disk_image_problems(disk_image, signing, MACOS_TEAM)
             if dmg_meta_problems:
                 raise MetadataError("; ".join(dmg_meta_problems))
             artifacts.append(macos_update_artifact(artifact, record, url))
