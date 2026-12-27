@@ -1642,15 +1642,6 @@ impl AgentsView {
                 cx,
             );
         }
-        if skill_unreadable(status) {
-            return kit::status_line_role(
-                "agents-skill-status",
-                StatusKind::Attention,
-                Role::Alert,
-                i18n::t_in(locale, Key::SettingsAiToolsSkillUnreadable),
-                cx,
-            );
-        }
         if skill_switch_on(status) {
             if !status.skill_enabled {
                 return kit::status_line_role(
@@ -2005,7 +1996,21 @@ impl AgentsView {
                 switch,
                 cx,
             );
-            if !checking {
+            if skill_unreadable(status)
+                && !self
+                    .running
+                    .as_ref()
+                    .is_some_and(AgentsAction::is_skill_action)
+            {
+                if !self.status_loading {
+                    switch_row = switch_row.child(kit::retry_line(
+                        "agents-skill-status",
+                        i18n::t_in(locale, Key::SettingsAiToolsSkillUnreadable),
+                        cx,
+                        |this, _, cx| this.reload(cx),
+                    ));
+                }
+            } else if !checking {
                 switch_row = switch_row.child(self.skill_status_line(locale, status, cx));
             }
             for conflict in self.skill_conflict_lines(locale, status, cx) {
@@ -3830,6 +3835,9 @@ pub mod tests {
                 .name
                 .contains("couldn’t verify")
         );
+        let before_retry = commands(dir.path()).len();
+        click_id(visual, "agents-skill-status-retry");
+        assert_eq!(&commands(dir.path())[before_retry..], ["agents status"]);
         click_id(visual, "agents-skill-switch");
         assert_eq!(commands(dir.path()).last().unwrap(), "agents uninstall");
 
