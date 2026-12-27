@@ -830,15 +830,6 @@ fn apply_transcript_text_edits_inner(
     }
     ensure_unique_segment_ids(&meeting, all_segment_ids.iter().copied())?;
 
-    if resolved_plan.is_empty() {
-        return Ok(EditTextOutcome {
-            meeting_id: meeting.id,
-            segments: all_segment_ids,
-            changed: false,
-            followup_warnings: Vec::new(),
-        });
-    }
-
     let new_text: BTreeMap<_, _> = resolved_plan
         .iter()
         .map(|(i, text)| (meeting.segments[*i].id, text.as_str()))
@@ -851,11 +842,11 @@ fn apply_transcript_text_edits_inner(
 
     // Fingerprints cannot tell two existing copies apart, even if the
     // requested replacement would give one of them a unique spelling.
-    let sources: HashMap<_, _> = resolved_plan
-        .iter()
-        .map(|(i, _)| {
-            let s = &meeting.segments[*i];
-            (text_position(s, &s.text), *i)
+    let sources: HashMap<_, _> = seen_indices
+        .into_iter()
+        .map(|i| {
+            let s = &meeting.segments[i];
+            (text_position(s, &s.text), i)
         })
         .collect();
     // Edits can exchange words at one span, but their final fingerprints
@@ -4537,6 +4528,8 @@ mod tests {
 
     #[test]
     fn deleting_sentence_from_attributed_merged_line_keeps_edited_badge_and_restores() {
+        use crate::ops::{record_review_edit, set_utterance_people, with_index};
+        let model = "nemo-titanet-large";
         let mut m = test_meeting();
         let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
         m.segments[0].text = "Thank you for watching.".into();
@@ -4546,26 +4539,20 @@ mod tests {
         let fp0 = segment_fingerprint(&m.segments[0]);
         let fp1 = segment_fingerprint(&m.segments[1]);
         let (_tmp, lib) = merge_library(&m, &[&ana]);
-        super::super::with_index(&lib, |tx, idx| {
-            super::super::set_utterance_people(
-                tx,
-                idx,
-                &m.id,
-                &[fp0, fp1],
-                Some(ana.id.as_str()),
-                "nemo-titanet-large",
-            )
+        let attributed = with_index(&lib, |tx, idx| {
+            set_utterance_people(tx, idx, &m.id, &[fp0, fp1], Some(ana.id.as_str()), model)
         })
         .unwrap();
-
-        let attributed = lib.load_meeting(&m.id).unwrap();
         let edits = plan_line_text_edits(&attributed, &[0, 1], "Let's start.").unwrap();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].text, "");
-        super::super::with_index(&lib, |tx, idx| {
-            edit_transcript_text(tx, idx, &m.id, &edits, None, Some("nemo-titanet-large"))
+        let (_, deletion) = with_index(&lib, |tx, idx| {
+            record_review_edit(tx, idx, model, |tx, idx| {
+                edit_transcript_text(tx, idx, &m.id, &edits, None, Some(model))
+            })
         })
         .unwrap();
+        let mut deletion = deletion.unwrap();
 
         let after = lib.load_meeting(&m.id).unwrap();
         // Voice evidence on the emptied segment was dropped, leaving only segment 1 attributed.
@@ -4583,20 +4570,31 @@ mod tests {
 
         let restore_fps = plan_line_restore_fingerprints(&after, &lines[0].segment_ids).unwrap();
         assert_eq!(restore_fps.len(), 1);
-        super::super::with_index(&lib, |tx, idx| {
-            restore_transcript_text(
-                tx,
-                idx,
-                &m.id,
-                &restore_fps,
-                None,
-                Some("nemo-titanet-large"),
-            )
+        let (_, restore) = with_index(&lib, |tx, idx| {
+            record_review_edit(tx, idx, model, |tx, idx| {
+                restore_transcript_text(tx, idx, &m.id, &restore_fps, None, Some(model))
+            })
         })
         .unwrap();
+        let mut restore = restore.unwrap();
         let restored = lib.load_meeting(&m.id).unwrap();
         assert_eq!(restored.segments[0].text, "Thank you for watching.");
         assert_eq!(restored.segments[0].original_text, None);
+
+        restore.replay(&lib, false).unwrap();
+        let cleared = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(cleared.segments, after.segments);
+        assert_eq!(cleared.utterance_people, after.utterance_people);
+        deletion.replay(&lib, false).unwrap();
+        assert_eq!(
+            lib.load_meeting(&m.id).unwrap().utterance_people,
+            attributed.utterance_people
+        );
+        deletion.replay(&lib, true).unwrap();
+        restore.replay(&lib, true).unwrap();
+        let redone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(redone.segments, restored.segments);
+        assert_eq!(redone.utterance_people, restored.utterance_people);
     }
 
     #[test]

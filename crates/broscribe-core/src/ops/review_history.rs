@@ -784,15 +784,30 @@ impl MeetingChange {
                 change.replace(action, redo, retry)?;
             }
         }
-        let spellings = self
-            .segments
-            .iter()
-            .filter_map(|(&id, change)| {
-                let (from, to) = change.sides(redo);
-                let (from, to) = (from.as_ref()?, to.as_ref()?);
-                (!change.moves_speech() && from.text != to.text).then_some((id, to.text.as_str()))
-            })
-            .collect();
+        let mut spellings = BTreeMap::new();
+        let mut attachments = BTreeSet::new();
+        for (&id, change) in &self.segments {
+            let (Some(from), Some(to)) = change.sides(redo) else {
+                continue;
+            };
+            if change.moves_speech()
+                || from.text == to.text
+                || (retry && meeting.segments.contains(to))
+            {
+                continue;
+            }
+            // Undo of Restore puts back a cleared sentence. It lost its
+            // line name on deletion, so check its attachment to the final turn.
+            if !redo
+                && to.original_text.is_some()
+                && to.text.is_empty()
+                && meeting.import_kind.is_meeting()
+            {
+                attachments.insert(id);
+            } else {
+                spellings.insert(id, to.text.as_str());
+            }
+        }
         if empties_line(meeting, &spellings) {
             return Err(changed());
         }
@@ -845,6 +860,17 @@ impl MeetingChange {
                     meeting.segments.insert(at, seg);
                 }
                 (None, None) => {}
+            }
+        }
+        if !attachments.is_empty() {
+            for id in crate::transcript::emptied_edit_attachments(meeting)
+                .into_values()
+                .flatten()
+            {
+                attachments.remove(&id);
+            }
+            if !attachments.is_empty() {
+                return Err(changed());
             }
         }
         // Another edit may have claimed a restored line's name and samples.
