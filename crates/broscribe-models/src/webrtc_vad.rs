@@ -35,7 +35,10 @@ impl WebRtcVad {
             entry,
             "threshold",
             0.5,
-            |v| v > 0.0 && v < 1.0,
+            |v| {
+                let threshold = v as f32;
+                threshold > 0.0 && threshold < 1.0
+            },
             "strictly between 0 and 1",
         )?;
         let min_speech_s = validated_param(
@@ -314,6 +317,8 @@ mod tests {
     fn invalid_vad_parameters_are_rejected() {
         for (key, value) in [
             ("threshold", toml::Value::Float(0.0)),
+            ("threshold", toml::Value::Float(1e-50)),
+            ("threshold", toml::Value::Float(0.999_999_999)),
             ("threshold", toml::Value::Float(1.0)),
             ("min_speech_duration", toml::Value::Float(-0.1)),
             ("min_silence_duration", toml::Value::Float(-0.5)),

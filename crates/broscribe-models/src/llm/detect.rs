@@ -252,22 +252,30 @@ pub fn help_has_flag(help: &str, flag: &str) -> bool {
 /// Feature names a `features list` table reports as present (first column),
 /// skipping removed ones.
 pub fn listed_features(table: &str) -> Vec<String> {
-    table
-        .lines()
-        .filter_map(|l| {
-            let mut cols = l.split_whitespace();
-            let name = cols.next()?;
-            let rest: Vec<&str> = cols.collect();
-            let valid = name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-            (valid
-                && rest.len() >= 2
-                && matches!(rest.last(), Some(&"true" | &"false"))
-                && !rest.contains(&"removed"))
-            .then(|| name.to_string())
-        })
-        .collect()
+    parse_feature_list(table).unwrap_or_default()
+}
+
+/// No valid row means the probe failed. A table of removed features is valid.
+fn parse_feature_list(table: &str) -> Option<Vec<String>> {
+    let mut listed: Option<Vec<String>> = None;
+    for line in table.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.next() else { continue };
+        let rest: Vec<_> = cols.collect();
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || rest.len() < 2
+            || !matches!(rest.last(), Some(&"true" | &"false"))
+        {
+            continue;
+        }
+        let features = listed.get_or_insert_default();
+        if !rest.contains(&"removed") {
+            features.push(name.to_owned());
+        }
+    }
+    listed
 }
 
 /// Runs `path args` with no stdin in a private temp dir, the allow-listed
@@ -490,16 +498,12 @@ pub fn apply_features(entry: &ProviderEntry, table: &str, d: &mut Detection) {
     let Some(sw) = &entry.disable_features else {
         return;
     };
-    if !table.lines().any(|line| {
-        let columns: Vec<_> = line.split_whitespace().collect();
-        columns.len() >= 3 && matches!(columns.last(), Some(&"true" | &"false"))
-    }) {
+    let Some(listed) = parse_feature_list(table) else {
         d.status = Availability::Refused;
         d.reasons
             .push("could not establish feature switches: invalid or empty feature list".into());
         return;
-    }
-    let listed = listed_features(table);
+    };
     for f in &sw.features {
         if listed.contains(f) {
             d.disabled_features.push(f.clone());
@@ -613,6 +617,11 @@ mod tests {
         apply_features(codex, table, &mut d);
         assert_eq!(d.disabled_features, vec!["shell_tool", "unified_exec"]);
         assert!(d.not_applied.contains(&"--disable hooks".to_string()));
+
+        let mut d = blank(codex);
+        apply_features(codex, "hooks removed false", &mut d);
+        assert!(d.status.usable());
+        assert!(d.disabled_features.is_empty());
     }
 
     #[test]
@@ -622,6 +631,8 @@ mod tests {
         for table in [
             "",
             "error: feature listing is unavailable",
+            "error: unavailable false",
+            "hooks false",
             "Usage: codex features list",
         ] {
             let mut detection = blank(codex);

@@ -376,7 +376,7 @@ pub(crate) fn diarization_clustering_threshold(
     emb_entry: &ModelEntry,
 ) -> Result<f32> {
     if let Some(threshold) = emb_entry.param_f64("clustering_threshold")? {
-        if !threshold.is_finite() || threshold <= 0.0 || threshold > 2.0 {
+        if !threshold.is_finite() || (threshold as f32) <= 0.0 || threshold > 2.0 {
             return Err(Error::InvalidInput(format!(
                 "model {}: parameter `clustering_threshold` must be in (0, 2]",
                 emb_entry.id
@@ -909,7 +909,7 @@ mod tests {
         );
         assert!((diarization_clustering_threshold(diar, campplus).unwrap() - 0.7).abs() < 1e-6);
 
-        for bad in [0.0, -0.5, 2.01, f64::NAN] {
+        for bad in [0.0, 1e-50, -0.5, 2.01, f64::NAN] {
             let mut emb = campplus.clone();
             emb.params
                 .insert("clustering_threshold".into(), toml::Value::Float(bad));

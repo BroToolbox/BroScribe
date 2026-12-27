@@ -181,8 +181,7 @@ pub fn estimate_alignment(
     let hop = ((cfg.hop_s * fs) as usize).max(1);
     let max_lag = (cfg.max_lag_s * fs) as usize;
     let mut spans = Vec::new();
-    let mut start = 0usize;
-    loop {
+    for start in (0..len).step_by(hop) {
         let end = (start + window).min(len);
         // A short tail window is folded into the previous one's coverage.
         if end - start < window / 2 && start > 0 {
@@ -192,7 +191,6 @@ pub fn estimate_alignment(
         if end == len {
             break;
         }
-        start += hop;
     }
     let eval_span = |corr: &mut Correlator, (start, end): (usize, usize)| -> Option<WindowLag> {
         let sys = &system[start..end];
@@ -555,6 +553,20 @@ mod tests {
     }
 
     const RATE: u32 = 16_000;
+
+    #[test]
+    fn a_hop_past_the_track_keeps_only_the_first_window() {
+        let track = crate::synth::noise(3 * RATE as usize, -20.0, 41);
+        for hop_s in [3.0, 4.0, f64::MAX] {
+            let cfg = AlignConfig {
+                window_s: 2.0,
+                hop_s,
+                ..AlignConfig::default()
+            };
+            let alignment = estimate_alignment(&track, &track, RATE, &cfg).unwrap();
+            assert_eq!(alignment.windows.len(), 1);
+        }
+    }
 
     #[test]
     fn windows_equal_fresh_per_window_correlation() {

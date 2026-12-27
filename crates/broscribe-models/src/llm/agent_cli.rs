@@ -151,13 +151,27 @@ impl AgentCliProvider {
     /// The argument list for one call; `files` gives the paths of the
     /// placeholders that name files.
     fn argv(&self, files: &CallFiles, schema_json: &str, timeout: Duration) -> Vec<String> {
-        let subst = |v: &str| {
-            v.replace("{schema_file}", &files.schema.to_string_lossy())
-                .replace("{prompt_file}", &files.prompt.to_string_lossy())
-                .replace("{output_file}", &files.output.to_string_lossy())
-                .replace("{timeout_s}", &timeout.as_secs().to_string())
-                .replace("{model}", self.model.as_deref().unwrap_or_default())
-                .replace("{schema}", schema_json)
+        // Only scan the template. A model name or path can itself contain braces.
+        let subst = |template: &str| {
+            let mut value = String::with_capacity(template.len());
+            for part in template.split_inclusive('}') {
+                let Some(start) = part.find('{') else {
+                    value.push_str(part);
+                    continue;
+                };
+                let (literal, token) = part.split_at(start);
+                value.push_str(literal);
+                match token {
+                    "{schema_file}" => value.push_str(&files.schema.to_string_lossy()),
+                    "{prompt_file}" => value.push_str(&files.prompt.to_string_lossy()),
+                    "{output_file}" => value.push_str(&files.output.to_string_lossy()),
+                    "{timeout_s}" => value.push_str(&timeout.as_secs().to_string()),
+                    "{model}" => value.push_str(self.model.as_deref().unwrap_or_default()),
+                    "{schema}" => value.push_str(schema_json),
+                    _ => value.push_str(token),
+                }
+            }
+            value
         };
         let mut argv: Vec<String> = self.entry.subcommand.clone();
         if let Some(sw) = &self.entry.disable_features {
@@ -198,6 +212,17 @@ impl AgentCliProvider {
         };
         let argv = self.argv(&files, &schema_json, timeout);
         let uses = |p: &Path| argv.iter().any(|a| a.contains(&*p.to_string_lossy()));
+        // Detection and model selection can omit otherwise valid file arguments.
+        if self.entry.prompt_transport == PromptTransport::File && !uses(&files.prompt) {
+            return Err(Error::Unsupported(format!(
+                "{id}: missing prompt file argument"
+            )));
+        }
+        if self.entry.output == OutputSource::File && !uses(&files.output) {
+            return Err(Error::Unsupported(format!(
+                "{id}: missing output file argument"
+            )));
+        }
         if uses(&files.schema) {
             sandbox.write_private(SCHEMA_FILE, schema_json.as_bytes())?;
         }
@@ -579,11 +604,14 @@ mod tests {
             prompt: "/t/prompt.txt".into(),
             output: "/t/output.json".into(),
         };
-        let supported = codex_with_help("  -m <MODEL>\n", "model-q7");
+        let supported = codex_with_help("  -m <MODEL>\n", "local-{schema}");
         assert!(supported.detection().model_args_supported);
         let argv = supported.argv(&files, "{}", Duration::from_secs(600));
-        assert!(argv.windows(2).any(|w| w == ["-m", "model-q7"]), "{argv:?}");
-        assert_eq!(supported.model(), Some("model-q7"));
+        assert!(
+            argv.windows(2).any(|w| w == ["-m", "local-{schema}"]),
+            "{argv:?}"
+        );
+        assert_eq!(supported.model(), Some("local-{schema}"));
 
         let unsupported = codex_with_help("", "model-q7");
         assert!(!unsupported.detection().model_args_supported);
@@ -906,6 +934,38 @@ args = [
                     || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
                     "{name} passed to the child"
                 );
+            }
+        }
+
+        #[test]
+        fn omitted_file_arguments_prevent_launch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "true");
+            for transport in [
+                r#"prompt_transport = "file"
+model_args = ["--model", "{model}", "{prompt_file}"]"#,
+                r#"prompt_transport = "stdin"
+output = "file"
+args = [{ flag = "-o", values = ["{output_file}"], need = "optional" }]"#,
+            ] {
+                let e = entry(&format!(
+                    r#"
+[[provider]]
+id = "fake-cli"
+name = "Fake"
+vendor = "Nobody"
+runtime = "agent-cli"
+binary = "fakecli"
+{transport}
+"#
+                ));
+                let provider =
+                    AgentCliProvider::new(&e, &consented(), &search, None, &ctx()).unwrap();
+                let err = provider
+                    .complete_json(SECRET, &schema(), Duration::from_secs(5))
+                    .unwrap_err();
+                assert_eq!(err.code(), "unsupported", "{err}");
+                assert!(!tmp.path().join("log/argv").exists());
             }
         }
 
