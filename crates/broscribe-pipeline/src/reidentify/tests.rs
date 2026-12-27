@@ -314,6 +314,16 @@ impl Lab {
             .iter()
             .any(|r| r.item.meeting_id == *m && r.item.speaker_id == sid(s))
     }
+
+    // The review UI reconciles pending writes against files before the index is repaired.
+    fn indexed_for_review(&self, m: &MeetingId, s: u32) -> bool {
+        Index::open_readonly(self.lib().root())
+            .unwrap()
+            .review_queue(None)
+            .unwrap()
+            .iter()
+            .any(|r| r.meeting_id == *m && r.speaker_id == sid(s))
+    }
 }
 
 /// The reproduced gap: naming a speaker left its identical siblings, here
@@ -704,6 +714,10 @@ fn crash_after_meeting_file(lab: &Lab, a: &MeetingId, ana: &PersonId) {
         })
         .unwrap();
     lease.release(lab.lib()).unwrap();
+    assert!(
+        lab.indexed_for_review(a, 2),
+        "the index missed the saved name"
+    );
 }
 
 /// Restart after a crash between the meeting file and its derived state:
@@ -715,11 +729,11 @@ fn restart_repairs_a_partial_publication_and_counts_it_once() {
     let a = lab.meeting(&[e(0), e(0), e(0)]);
     let ana = lab.name(&a, 1, "Ana Invented").person_id;
     crash_after_meeting_file(&lab, &a, &ana);
-    assert!(lab.in_review(&a, 2), "the index missed the saved name");
+    assert!(!lab.in_review(&a, 2), "the file already names the speaker");
     assert!(lab.weak_samples(&ana).is_empty());
 
     lab.finish();
-    assert!(!lab.in_review(&a, 2));
+    assert!(!lab.indexed_for_review(&a, 2));
     assert_eq!(lab.state(&a, 3), (Assignment::Auto, Some(ana.clone())));
     let mut weak = lab.weak_samples(&ana);
     weak.sort();
@@ -761,7 +775,7 @@ fn unreadable_partial_publication_keeps_its_repair_checkpoint() {
     lease.release(lab.lib()).unwrap();
     std::fs::write(path, original).unwrap();
     lab.finish();
-    assert!(!lab.in_review(&a, 2));
+    assert!(!lab.indexed_for_review(&a, 2));
     assert_eq!(lab.state(&a, 3), (Assignment::Auto, Some(ana.clone())));
     assert_eq!(lab.weak_samples(&ana).len(), 2);
     assert_eq!(lab.status().report.unwrap().newly_named, 2);
@@ -868,7 +882,6 @@ fn a_model_switch_still_repairs_an_interrupted_publication_first() {
     let a = lab.meeting(&[e(0), e(0), e(0)]);
     let ana = lab.name(&a, 1, "Ana Invented").person_id;
     crash_after_meeting_file(&lab, &a, &ana);
-    assert!(lab.in_review(&a, 2));
     lab.configure(|c| c.profile.speaker_embedding = "another-embedder".into());
     let outs = lab.finish();
     assert_eq!(
@@ -877,7 +890,7 @@ fn a_model_switch_still_repairs_an_interrupted_publication_first() {
     );
     assert!(outs.iter().any(|o| o.changed.contains(&a)), "{outs:?}");
     assert!(
-        !lab.in_review(&a, 2),
+        !lab.indexed_for_review(&a, 2),
         "the saved name's index row is repaired"
     );
     assert_eq!(
