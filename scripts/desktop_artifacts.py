@@ -187,6 +187,12 @@ def path_needles(paths):
                  for group in (posix, windows))
 
 
+POSIX_PREFIXES = (
+    "/Users/", "/home/", "/private/var/folders/", "/__w/", "/root/",
+    "/private/tmp/", "/private/var/tmp/",
+)
+
+
 def common_paths(encoding: str) -> re.Pattern[bytes]:
     def literal(value: str) -> bytes:
         return re.escape(value.encode(encoding))
@@ -205,10 +211,7 @@ def common_paths(encoding: str) -> re.Pattern[bytes]:
     stops = [chr(code) for code in (*range(0x21), 0x7f)] + ["\"", "'"]
     boundary = either(*(literal(char) for char in stops), rb"\Z")
     # POSIX is case-sensitive, so lowercase /users/ API routes pass.
-    posix = either(*(literal(prefix) for prefix in (
-        "/Users/", "/home/", "/private/var/folders/", "/__w/", "/root/",
-        "/private/tmp/", "/private/var/tmp/",
-    ))) + component(b"/") + either(literal("/"), boundary)
+    posix = either(*(literal(prefix) for prefix in POSIX_PREFIXES)) + component(b"/") + either(literal("/"), boundary)
     backslash = either(literal("\\\\"), literal("\\"))
     separator = either(literal("/"), backslash)
     drive = b"[a-z]" + (b"\x00" if encoding == "utf-16le" else b"") + literal(":")
@@ -221,15 +224,100 @@ def common_paths(encoding: str) -> re.Pattern[bytes]:
 
 COMMON_PATHS = tuple(common_paths(encoding) for encoding in ENCODINGS)
 
+
+def _common_path_anchors() -> tuple[tuple[tuple[re.Pattern[bytes], int, int], ...],
+                                    tuple[tuple[re.Pattern[bytes], int, int], ...]]:
+    """Prefix-factored literal prefilters for COMMON_PATHS.
+
+    Factoring a shared literal prefix lets CPython's regex engine skip across
+    large binaries with memchr instead of running the full alternation at every
+    byte offset. Each entry is `(pattern, lookback_bytes, encoding_index)`.
+    """
+    assert all(prefix.startswith("/") for prefix in POSIX_PREFIXES)
+    posix_u8 = re.compile(
+        b"/" + b"(?:" + b"|".join(re.escape(p[1:].encode("utf-8")) for p in POSIX_PREFIXES) + b")"
+    )
+    posix_u16 = re.compile(
+        b"/\x00" + b"(?:" + b"|".join(re.escape(p[1:].encode("utf-16le")) for p in POSIX_PREFIXES) + b")"
+    )
+    win_users_u8 = re.compile(rb"users[/\\]")
+    win_drive_u8 = re.compile(rb"d:(?:/|\\\\?)a[/\\]")
+    win_users_u16 = re.compile(b"u\x00s\x00e\x00r\x00s\x00(?:/|\\\\)\x00")
+    win_drive_u16 = re.compile(b"d\x00:\x00(?:/\x00|\\\\\x00(?:\\\\\x00)?)a\x00(?:/|\\\\)\x00")
+    return (
+        ((posix_u8, 0, 0), (posix_u16, 0, 1)),
+        ((win_users_u8, 4, 0), (win_drive_u8, 0, 0), (win_users_u16, 8, 1), (win_drive_u16, 0, 1)),
+    )
+
+
+_POSIX_ANCHORS, _WINDOWS_ANCHORS = _common_path_anchors()
+# Longest possible COMMON_PATHS match after any anchor plus safety margin:
+# prefix (<= 21 chars) + 255 component chars + 2 separator chars, in UTF-8 / UTF-16LE.
+_MAX_FORWARD = (
+    max(len(p.encode("utf-8")) for p in POSIX_PREFIXES) + 255 + 32,
+    max(len(p.encode("utf-16le")) for p in POSIX_PREFIXES) + 510 + 64,
+)
+_WINDOW_SENTINELS = (b"A", b"A\x00")
+
 # Fixed strings that the common patterns misread. Rust packs string constants
 # back to back, so AT-SPI's D-Bus root object followed by another D-Bus path
 # reads as `.../accessible/root/org/...` in accesskit_unix's read-only data.
 NOT_PATHS = (b"/org/a11y/atspi/accessible/root",)
 
 
+def _scan_common_paths(data: bytes, folded: bytes | None) -> bytes | None:
+    n = len(data)
+    if not n:
+        return None
+    windows: tuple[list[tuple[int, int]], list[tuple[int, int]]] = ([], [])
+    for anchor, lookback, enc in _POSIX_ANCHORS:
+        forward = _MAX_FORWARD[enc]
+        win_list = windows[enc]
+        for match in anchor.finditer(data):
+            pos = match.start()
+            win_list.append((pos - lookback if pos > lookback else 0, min(n, pos + forward)))
+    if folded is None:
+        folded = data.lower()
+    for anchor, lookback, enc in _WINDOWS_ANCHORS:
+        forward = _MAX_FORWARD[enc]
+        win_list = windows[enc]
+        for match in anchor.finditer(folded):
+            pos = match.start()
+            win_list.append((pos - lookback if pos > lookback else 0, min(n, pos + forward)))
+
+    found: dict[bytes, None] = {}
+    for enc, pattern in enumerate(COMMON_PATHS):
+        spans = windows[enc]
+        if not spans:
+            continue
+        spans.sort()
+        cur_start, cur_end = spans[0]
+        merged: list[tuple[int, int]] = []
+        for start, end in spans[1:]:
+            if start <= cur_end:
+                if end > cur_end:
+                    cur_end = end
+            else:
+                merged.append((cur_start, cur_end))
+                cur_start, cur_end = start, end
+        merged.append((cur_start, cur_end))
+        sentinel = _WINDOW_SENTINELS[enc]
+        for start, end in merged:
+            if end == n:
+                for match in pattern.finditer(data, start, n):
+                    found[match.group()] = None
+            else:
+                # Appending a non-boundary byte ensures \Z only matches true EOF
+                # while every match anchored inside [start, end] ends well before end.
+                for match in pattern.finditer(data[start:end] + sentinel):
+                    found[match.group()] = None
+    return b", ".join(found) or None
+
+
 def forbidden_paths(paths, upstream=()):
     explicit_posix, explicit_windows = path_needles(paths)
     upstream_posix, upstream_windows = path_needles(upstream)
+    upstream_windows_folded = tuple(needle.lower() for needle in upstream_windows)
 
     def contains(data: bytes) -> bytes | None:
         """Return the first forbidden path found, or None."""
@@ -237,19 +325,42 @@ def forbidden_paths(paths, upstream=()):
         for needle in explicit_posix:
             if needle in data:
                 return needle
+        folded: bytes | None = None
         if explicit_windows:
             folded = data.lower()
             for needle in explicit_windows:
                 if needle in folded:
                     return needle
         for needle in upstream_posix:
-            data = data.replace(needle, b"\0" * len(needle))
-        for needle in upstream_windows:
-            data = re.sub(re.escape(needle), b"\0" * len(needle), data, flags=re.IGNORECASE)
+            if needle in data:
+                data = data.replace(needle, b"\0" * len(needle))
+                folded = None
+        if upstream_windows_folded:
+            if folded is None:
+                folded = data.lower()
+            buf: bytearray | None = None
+            folded_buf: bytearray | None = None
+            for needle in upstream_windows_folded:
+                haystack = folded_buf if folded_buf is not None else folded
+                pos = haystack.find(needle)
+                if pos != -1:
+                    if buf is None:
+                        buf = bytearray(data)
+                        folded_buf = bytearray(folded)
+                    nlen = len(needle)
+                    zeros = b"\0" * nlen
+                    while pos != -1:
+                        buf[pos:pos + nlen] = zeros
+                        folded_buf[pos:pos + nlen] = zeros
+                        pos = folded_buf.find(needle, pos + nlen)
+            if buf is not None:
+                data = bytes(buf)
+                folded = bytes(folded_buf)
         for needle in NOT_PATHS:
-            data = data.replace(needle, b"\0" * len(needle))
+            if needle in data:
+                data = data.replace(needle, b"\0" * len(needle))
+                folded = None
         # Report every distinct match, so one run shows each leak.
-        found = dict.fromkeys(match.group() for pattern in COMMON_PATHS for match in pattern.finditer(data))
-        return b", ".join(found) or None
+        return _scan_common_paths(data, folded)
 
     return contains

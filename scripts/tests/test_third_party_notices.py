@@ -8,6 +8,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from support import REPO, load_script
@@ -464,6 +465,49 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(len(infos), 1)
         self.assertEqual(infos[0]["licenseId"], "LicenseRef-utf8proc-Unicode-data")
         self.assertIn("Unicode Data Files License text", infos[0]["extractedText"])
+
+    def test_shipped_text_files_prunes_skip_dirs_and_preserves_sorted_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "LICENSE": MIT_TEXT,
+                "NOTICE": "Synthetic notice\n",
+                "licenses/extra.txt": "Extra licence text\n",
+                "licenses/ignored.rs": "// code file inside licenses dir\n",
+                "src/lib.rs": "pub fn f() {}\n",
+                "src/license.rs": "// code suffix ignored\n",
+                "vendor/sub/COPYING": "Vendored copying\n",
+                ".git/LICENSE": "Ignored git dir\n",
+                "target/debug/LICENSE": "Ignored target dir\n",
+                ".github/NOTICE": "Ignored github dir\n",
+            }
+            for rel, content in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            visited_dirs: list[str] = []
+            real_walk = notices.os.walk
+
+            def tracking_walk(top, *args, **kwargs):
+                for current, dirnames, filenames in real_walk(top, *args, **kwargs):
+                    visited_dirs.append(Path(current).relative_to(root).as_posix())
+                    yield current, dirnames, filenames
+
+            with mock.patch.object(notices.os, "walk", side_effect=tracking_walk):
+                found = notices.shipped_text_files(root)
+            expected = [
+                path.relative_to(root).as_posix()
+                for path in sorted(
+                    root / rel
+                    for rel in ("LICENSE", "NOTICE", "licenses/extra.txt", "vendor/sub/COPYING")
+                )
+            ]
+            self.assertEqual([item.relative for item in found], expected)
+            for skipped in notices.SKIP_DIRS:
+                self.assertFalse(
+                    any(d == skipped or d.startswith(skipped + "/") for d in visited_dirs),
+                    f"os.walk descended into skipped dir {skipped}: {visited_dirs}",
+                )
 
 
 if __name__ == "__main__":

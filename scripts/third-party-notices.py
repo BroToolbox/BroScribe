@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +63,7 @@ LICENSE_NAME = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense|thir
 CODE_SUFFIXES = {".rs", ".toml", ".py", ".c", ".h", ".cc", ".cpp", ".hpp", ".js", ".ts", ".json",
                  ".html", ".css", ".sh", ".yml", ".yaml", ".in", ".cmake", ".mk", ".go", ".java"}
 SKIP_DIRS = {".git", "target", ".github"}
+LICENSE_DIRS = frozenset({"licenses", "licences", "license", "licence"})
 
 # Phrases that identify a licence text, used to match shipped files to the
 # chosen licence when a package ships several files.
@@ -215,18 +217,34 @@ class Result:
 
 
 def shipped_text_files(root: Path) -> list[TextFile]:
+    matches: list[tuple[Path, str]] = []
+    root_str = str(root)
+    for current, dirnames, filenames in os.walk(root_str, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        rel_dir = os.path.relpath(current, root_str)
+        if rel_dir == ".":
+            dir_parts: tuple[str, ...] = ()
+            rel_prefix = ""
+        else:
+            dir_parts = Path(rel_dir).parts
+            rel_prefix = "/".join(dir_parts) + "/"
+        in_licenses_dir = any(p.lower() in LICENSE_DIRS for p in dir_parts)
+        for name in filenames:
+            if not (in_licenses_dir or LICENSE_NAME.match(name)):
+                continue
+            if Path(name).suffix.lower() in CODE_SUFFIXES:
+                continue
+            path = Path(current, name)
+            if not path.is_file():
+                continue
+            matches.append((path, rel_prefix + name))
+    matches.sort(key=lambda item: item[0])
     found = []
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root)
-        if any(part in SKIP_DIRS for part in relative.parts[:-1]) or not path.is_file():
-            continue
-        in_licenses_dir = any(p.lower() in ("licenses", "licences", "license", "licence") for p in relative.parts[:-1])
-        if not (LICENSE_NAME.match(path.name) or in_licenses_dir) or path.suffix.lower() in CODE_SUFFIXES:
-            continue
+    for path, rel_posix in matches:
         data = path.read_bytes()
         if len(data) > MAX_TEXT_BYTES:
             continue
-        found.append(TextFile(relative.as_posix(), data.decode("utf-8", errors="replace"), sha256_bytes(data)))
+        found.append(TextFile(rel_posix, data.decode("utf-8", errors="replace"), sha256_bytes(data)))
     return found
 
 

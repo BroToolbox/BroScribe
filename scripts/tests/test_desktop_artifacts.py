@@ -421,6 +421,112 @@ class DesktopArtifacts(unittest.TestCase):
                         self.assertTrue(scan((path + suffix).encode(encoding)))
         self.assertTrue(verify.forbidden_paths(("/private/tmp",))(b"/private/tmp/private/var/tmp\0"))
 
+    def test_prefiltered_forbidden_paths_matches_direct_regex_scan(self):
+        import random
+        import re
+        from desktop_artifacts import COMMON_PATHS, NOT_PATHS, path_needles
+
+        def reference_scan(paths, upstream=()):
+            explicit_posix, explicit_windows = path_needles(paths)
+            upstream_posix, upstream_windows = path_needles(upstream)
+
+            def contains(data: bytes) -> bytes | None:
+                for needle in explicit_posix:
+                    if needle in data:
+                        return needle
+                if explicit_windows:
+                    folded = data.lower()
+                    for needle in explicit_windows:
+                        if needle in folded:
+                            return needle
+                for needle in upstream_posix:
+                    data = data.replace(needle, b"\0" * len(needle))
+                for needle in upstream_windows:
+                    data = re.sub(re.escape(needle), b"\0" * len(needle), data, flags=re.IGNORECASE)
+                for needle in NOT_PATHS:
+                    data = data.replace(needle, b"\0" * len(needle))
+                found = dict.fromkeys(m.group() for p in COMMON_PATHS for m in p.finditer(data))
+                return b", ".join(found) or None
+
+            return contains
+
+        upstream = (
+            "/Users/runner/work/sherpa-onnx",
+            r"C:\a\sherpa-onnx",
+            r"C:\Users\runner\work\sherpa-onnx",
+            r"D:\a\sherpa-onnx\sherpa-onnx",
+        )
+        fast = forbidden_paths(["/opt/explicit/root", r"E:\Explicit\Root"], upstream=upstream)
+        ref = reference_scan(["/opt/explicit/root", r"E:\Explicit\Root"], upstream=upstream)
+
+        samples = [
+            b"",
+            b"plain binary without any paths",
+            b"/Users/alice",
+            b"/Users/alice/",
+            b"/home/bob\"tail",
+            b"/private/var/folders/ab/cd/e",
+            b"/private/tmp/x",
+            b"/private/var/tmp/x",
+            b"/__w/repo/src",
+            b"/root/file",
+            b"/org/a11y/atspi/accessible/root/org/foo",
+            b"C:\\Users\\Alice\\src",
+            b"c:/users/bob",
+            b"C:\\\\Users\\\\Alice\\\\src",
+            b"\\Users\\Alice",
+            b"\\\\Users\\\\Alice",
+            b"D:\\a\\BroScribe\\BroScribe",
+            b"d:/a/repo",
+            b"D:\\\\a\\\\repo",
+            b"d:/a\\mixed",
+            b"D:\\\\a/mixed",
+            b"C:\\Users\\" + b"a" * 255,
+            b"C:\\Users\\" + b"a" * 256,
+            b"C:\\Users\\" + b"a" * 255 + b"/",
+            b"C:\\Users\\" + b"a" * 256 + b"/",
+            b"C:\\Users\\" + b"a" * 255 + b" ",
+            b"C:\\Users\\x/Users/y",
+            b"c:\\A\\SHERPA-ONNX\\src\\foo.cc",
+            b"C:\\USERS\\RUNNER\\WORK\\SHERPA-ONNX\\a.cc",
+            b"D:\\a\\sherpa-onnx\\sherpa-onnx\\b.cc",
+            b"/Users/runner/work/sherpa-onnx/c.cc",
+            b"X" * 500 + b"C:\\Users\\Alice" + b"Y" * 500,
+            b"X" * 500 + b"/Users/alice" + b"\0" + b"Y" * 500,
+            b"X" * 500 + b"D:\\a\\proj",
+        ]
+        cases = list(samples)
+        for sample in samples:
+            u16 = sample.decode("latin1").encode("utf-16le")
+            cases.append(u16)
+            cases.append(b"Z" + u16)  # odd byte offset
+            cases.append(b"\0" * 16 + u16 + b"Q" * 400)
+
+        rng = random.Random(2026)
+        fragments = [
+            b"/Users/a", b"/home/b/", b"/private/tmp/c", b"C:\\Users\\d", b"D:\\a\\e",
+            b"D:\\\\a\\\\f", b"\\Users\\g", b"C:\\Users\\runner\\work\\sherpa-onnx",
+            b"/org/a11y/atspi/accessible/root", b"users/harmless", b"xxxx", b"\0", b" ", b"'", b'"',
+        ]
+        for _ in range(250):
+            chunk = b"".join(rng.choice(fragments) for _ in range(rng.randint(1, 10)))
+            cases.append(chunk)
+            if rng.random() < 0.4:
+                cases.append(chunk.decode("latin1").encode("utf-16le"))
+
+        for case in cases:
+            self.assertEqual(fast(case), ref(case), f"mismatch on {case[:80]!r}")
+
+        # Non-ASCII UTF-16LE Windows roots must not have individual code-unit bytes
+        # ASCII-folded (e.g. U+0142 'ł' is 0x42 0x01; folding 0x42 -> 0x62 would
+        # falsely match U+0162 'Ţ').
+        non_ascii_root = [r"C:\ł"]
+        fast_na = forbidden_paths(non_ascii_root)
+        ref_na = reference_scan(non_ascii_root)
+        for sample in (r"C:\ł", r"C:\Ţ"):
+            encoded = sample.encode("utf-16le")
+            self.assertEqual(fast_na(encoded), ref_na(encoded), sample)
+
     def test_symlinked_builder_roots_are_remapped_and_explicitly_refused(self):
         real = Path(self.tmp.name).resolve() / "physical"
         real.mkdir()
