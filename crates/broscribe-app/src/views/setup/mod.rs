@@ -8020,7 +8020,7 @@ mod tests {
             assert!(
                 tree.read(tree.find("setup-agent-status"))
                     .1
-                    .contains("older")
+                    .contains("incompatible")
             );
             tree.find("setup-agent-details");
             tree.find("setup-agent-location");

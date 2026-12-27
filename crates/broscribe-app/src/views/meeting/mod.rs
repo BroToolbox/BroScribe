@@ -19476,7 +19476,7 @@ mod lane_tests {
             .update(cx, |view, window, _| {
                 let row = view.transcript_cursor.unwrap();
                 assert_eq!(view.transcript_entries[row], Entry::Marker(2));
-                assert_eq!(view.focused_transcript_row(window), Some(row));
+                assert!(view.transcript_rows[row].is_focused(window));
             })
             .unwrap();
     }
