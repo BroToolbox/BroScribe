@@ -11,6 +11,22 @@ Install rustup and let `rust-toolchain.toml` select Rust 1.100.0. Use the
 [native prerequisites](docs/install.md) for your platform. Fetch the pinned
 sherpa-onnx libraries before building.
 
+For a fresh macOS worktree on the same APFS volume, you can reuse compiled
+registry dependencies from an idle checkout you built and trust. Before the
+first Cargo command creates `target/`, run
+`python3 scripts/seed-cargo.py /path/to/trusted/checkout` (Python 3.11+).
+Build outputs include executable code. Use only your own local builds with
+the default target directory. The tool checks the lockfile, workspace
+manifest, toolchain and Cargo config, then asks macOS for a copy-on-write
+clone. The two builds remain independent. Workspace crates, local GPUI
+patches and the sherpa and CMake native builds start fresh. The helper
+excludes the new cache from Time Machine. Skip this step for clean builds.
+
+This warms `target/debug/build` for the plain `cargo clippy` and `cargo test`
+commands in [AGENTS.md](AGENTS.md). Run `third_party/sherpa-onnx/fetch.sh`
+before those checks. The explicit `--target` builds below still compile
+target dependencies under `target/aarch64-apple-darwin/debug`.
+
 On Apple silicon:
 
 ```sh
