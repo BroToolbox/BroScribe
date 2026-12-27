@@ -562,6 +562,11 @@ pub fn replacement_matches(
     matches
 }
 
+/// An edit finds its segment by track, exact times and words.
+fn text_position<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
+    (&s.track, s.start.to_bits(), s.end.to_bits(), text)
+}
+
 /// Plans correcting the folded `query` to `with` in `lines`, the displayed
 /// lines of `meeting`. Only a match that is one piece of one segment is
 /// corrected. The others are counted and left alone.
@@ -573,16 +578,17 @@ pub fn plan_text_replacement<'a>(
     whole_words: bool,
 ) -> Result<TextReplacement> {
     let with = validate_replacement(query, with)?;
-    // An edit finds its segment by its track, times and words.
-    fn place<'a>(s: &'a Segment, text: &'a str) -> (&'a str, u64, u64, &'a str) {
-        (&s.track, s.start.to_bits(), s.end.to_bits(), text)
-    }
     let mut planned = Vec::new();
     let mut segments = std::collections::HashMap::new();
     let mut twins = std::collections::HashMap::<_, usize>::new();
     for segment in &meeting.segments {
-        segments.insert(segment.id, segment);
-        *twins.entry(place(segment, &segment.text)).or_default() += 1;
+        segments
+            .entry(segment.id)
+            .and_modify(|s| *s = None)
+            .or_insert(Some(segment));
+        *twins
+            .entry(text_position(segment, &segment.text))
+            .or_default() += 1;
     }
     let mut plan = TextReplacement::default();
     for line in lines {
@@ -595,14 +601,20 @@ pub fn plan_text_replacement<'a>(
             if matches.peek().is_none() {
                 break;
             }
-            let segment = *segments
+            let segment = segments
                 .get(id)
-                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?
+                .ok_or_else(|| {
+                    Error::InvalidInput("duplicate segment ID in transcript; reload".into())
+                })?;
             let text = segment.text.trim();
             if text.is_empty() {
                 continue;
             }
             let end = start + text.len();
+            if line.text.get(start..end) != Some(text) {
+                return Err(Error::InvalidInput("the transcript changed; reload".into()));
+            }
             let (mut edited, mut copied, mut count) = (String::new(), start, 0);
             while let Some(found) = matches.next_if(|found| found.start < end) {
                 // "1" is also found in "½", which holds more than a 1.
@@ -618,7 +630,7 @@ pub fn plan_text_replacement<'a>(
             }
             edited.push_str(&line.text[copied..end]);
             start = end + 1;
-            if count == 0 || twins[&place(segment, &segment.text)] > 1 {
+            if count == 0 || twins[&text_position(segment, &segment.text)] > 1 {
                 continue;
             }
             let Ok(text) = validate_transcript_text(&edited) else {
@@ -632,10 +644,10 @@ pub fn plan_text_replacement<'a>(
     }
     // Nor may an edit make its segment read like another one, edited or not.
     for (segment, text, _) in &planned {
-        *twins.entry(place(segment, text)).or_default() += 1;
+        *twins.entry(text_position(segment, text)).or_default() += 1;
     }
     for (segment, text, count) in &planned {
-        if twins[&place(segment, text)] > 1 {
+        if twins[&text_position(segment, text)] > 1 {
             plan.skipped += count;
             continue;
         }
@@ -814,7 +826,8 @@ fn apply_transcript_text_edits_inner(
         .iter()
         .map(|(idx, text)| (*idx, text.as_str()))
         .collect();
-    if new_text_by_idx.values().any(|text| text.is_empty()) {
+    let empties_text = new_text_by_idx.values().any(|text| text.is_empty());
+    if empties_text {
         for run in chronological_line_runs(&meeting, true) {
             let empties_here = run
                 .iter()
@@ -837,14 +850,26 @@ fn apply_transcript_text_edits_inner(
         }
     }
 
-    // Refuse emptying every remaining non-empty segment in the meeting.
-    let has_non_empty_result = meeting.segments.iter().enumerate().any(|(i, s)| {
-        let text = new_text_by_idx
-            .get(&i)
-            .copied()
-            .unwrap_or_else(|| s.text.trim());
-        !text.is_empty()
-    });
+    // Edits can exchange words at one span, but their final fingerprints
+    // must still distinguish each changed segment from every other one.
+    let destinations: HashMap<_, _> = resolved_plan
+        .iter()
+        .filter(|(i, text)| meeting.segments[*i].text != *text)
+        .map(|(i, text)| (text_position(&meeting.segments[*i], text), *i))
+        .collect();
+    let mut has_non_empty_result = false;
+    for (i, s) in meeting.segments.iter().enumerate() {
+        let text = new_text_by_idx.get(&i).copied().unwrap_or(&s.text);
+        has_non_empty_result |= !text.trim().is_empty();
+        if destinations
+            .get(&text_position(s, text))
+            .is_some_and(|&other| other != i)
+        {
+            return Err(Error::InvalidInput(
+                "the edit would create duplicate transcript segments".into(),
+            ));
+        }
+    }
     if !has_non_empty_result {
         return Err(Error::InvalidInput(
             "Transcript text can't be empty.".into(),
@@ -852,7 +877,7 @@ fn apply_transcript_text_edits_inner(
     }
 
     // Emptied text also withdraws samples of the meeting's other lines.
-    if new_text_by_idx.values().any(|text| text.is_empty()) {
+    if empties_text {
         super::check_sample_owners(&lib, &meeting)?;
     }
     // Preflight voiceprint ownership for any person with line attributions on
@@ -884,17 +909,15 @@ fn apply_transcript_text_edits_inner(
         }
     }
 
-    let mut changed = false;
+    let mut rekeys = HashMap::new();
     let mut line_fp_updates: Vec<(PersonId, SegmentFingerprint, SegmentFingerprint)> = Vec::new();
     let mut rekeyed_utterances: Vec<UtterancePerson> = Vec::new();
-    let mut empty_line_fps: Vec<SegmentFingerprint> = Vec::new();
 
     for &(idx, ref new_text) in &resolved_plan {
         let seg = &mut meeting.segments[idx];
         if seg.text == *new_text {
             continue;
         }
-        changed = true;
         let old_fp = segment_fingerprint(seg);
         match &seg.original_text {
             None => {
@@ -907,39 +930,13 @@ fn apply_transcript_text_edits_inner(
         }
         seg.words = realign_words(&seg.words, seg.start, seg.end, new_text);
         seg.text.clone_from(new_text);
-        let new_fp = segment_fingerprint(seg);
-        if new_text.is_empty() {
-            empty_line_fps.push(old_fp);
-        } else {
-            for up in &mut meeting.utterance_people {
-                if old_fp.matches_utterance(up) {
-                    up.text_sha256.clone_from(&new_fp.text_sha256);
-                    if up.live_decision.is_none() {
-                        line_fp_updates.push((
-                            up.person_id.clone(),
-                            old_fp.clone(),
-                            new_fp.clone(),
-                        ));
-                        // Editing text preserves the name, but cannot renew voice consent.
-                        let has_sample = match preflight_line_fps.get(&up.person_id) {
-                            Some(fps) => fps.contains(&old_fp),
-                            None => line_has_voice_sample(
-                                &lib,
-                                meeting_id,
-                                std::slice::from_ref(&old_fp),
-                                &up.person_id,
-                            )?,
-                        };
-                        if has_sample {
-                            rekeyed_utterances.push(up.clone());
-                        }
-                    }
-                }
-            }
-        }
+        rekeys.insert(
+            old_fp.key(),
+            (!new_text.is_empty()).then(|| segment_fingerprint(seg)),
+        );
     }
 
-    if !changed {
+    if rekeys.is_empty() {
         return Ok(EditTextOutcome {
             meeting_id: meeting.id,
             segments: all_segment_ids,
@@ -948,22 +945,43 @@ fn apply_transcript_text_edits_inner(
         });
     }
 
-    let before_utterance_people = meeting.utterance_people.clone();
-    if !empty_line_fps.is_empty() {
-        meeting
-            .utterance_people
-            .retain(|up| !empty_line_fps.iter().any(|fp| fp.matches_utterance(up)));
-    }
+    // Match each original attribution once, even if its new fingerprint
+    // is another edit's source (A -> B, B -> C).
+    let before_utterance_people = rekeys
+        .values()
+        .any(Option::is_none)
+        .then(|| meeting.utterance_people.clone());
+    meeting.utterance_people.retain_mut(|up| {
+        let Some(rekey) = rekeys.get(&up.fingerprint_key()) else {
+            return true;
+        };
+        let Some(new_fp) = rekey else {
+            return false;
+        };
+        let old_fp = SegmentFingerprint::from(&*up);
+        up.text_sha256.clone_from(&new_fp.text_sha256);
+        if up.live_decision.is_none() {
+            // Editing text preserves the name, but cannot renew voice consent.
+            if preflight_line_fps
+                .get(&up.person_id)
+                .is_some_and(|fps| fps.contains(&old_fp))
+            {
+                rekeyed_utterances.push(up.clone());
+            }
+            line_fp_updates.push((up.person_id.clone(), old_fp, new_fp.clone()));
+        }
+        true
+    });
 
     // Voice samples follow the new words before the meeting is saved. If it
     // isn't, they go back.
     tx.begin_transcript_merge(meeting_id)?;
     let published = (|| {
         rekey_line_samples(tx, &meeting, line_fp_updates)?;
-        if !empty_line_fps.is_empty() {
+        if let Some(before) = &before_utterance_people {
             let _ = live_speaker::line_evidence_changed(tx, &mut meeting)?;
             let revision = TranscriptRevision::capture(&meeting)?;
-            let _ = withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+            let _ = withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
         }
         mark_generated_stale(&mut meeting);
         // A replacement job must not bypass the sample cap on pending merge work.
@@ -2136,7 +2154,7 @@ pub(crate) fn speaker_referenced_in_generated(meeting: &Meeting, id: SpeakerId) 
 
 /// Highest speaker number still referenced anywhere in `meeting` (active speakers,
 /// forget revisions, segments, groups, separations or generated content).
-fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
+pub fn max_referenced_speaker_number(meeting: &Meeting) -> u32 {
     let mut max = meeting
         .speakers
         .iter()

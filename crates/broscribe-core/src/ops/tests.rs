@@ -461,6 +461,20 @@ fn identity_checks_apply_minimum_speech_and_group_distinct_meetings_by_person_id
 }
 
 #[test]
+fn indexed_checks_report_unreadable_pending_meetings_without_voice_profiles() {
+    let m = meeting(MA, 1, vec![spk(1, None)]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    lib.write(|tx| tx.mark_meetings([&m.id])).unwrap();
+    fs::write(
+        lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_JSON),
+        b"{",
+    )
+    .unwrap();
+    let checks = identity_checks_indexed(&lib, None, &Config::default()).unwrap();
+    assert_eq!(checks.unreadable_meetings, 1);
+}
+
+#[test]
 fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evidence() {
     let ana = pid(ANA);
     let bia = pid(BIA);
@@ -1745,6 +1759,47 @@ fn tags_show_in_index_search() {
 }
 
 #[test]
+fn pending_review_uses_current_candidates_before_grouping_and_counting() {
+    let ana = pid(ANA);
+    let mut first = meeting(MA, 1, vec![spk(1, Some(basis(0))), spk(2, Some(basis(1)))]);
+    first.speakers[0].assignment = Assignment::Confirmed;
+    first.speakers[0].person_id = Some(ana.clone());
+    let second = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![first.clone(), second],
+    );
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 2);
+
+    // Publish without the index upsert. The new candidate recurs in MB.
+    first.speakers[0].assignment = Assignment::None;
+    first.speakers[0].person_id = None;
+    first.speakers[1].assignment = Assignment::Confirmed;
+    first.speakers[1].person_id = Some(ana);
+    lib.write(|tx| tx.save_meeting(&first)).unwrap();
+    let pending = Index::pending_review_state(lib.root()).unwrap();
+    assert!(!pending.rebuild && pending.meetings.contains(&first.id));
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    let keys: Vec<_> = queue
+        .entries
+        .iter()
+        .map(|e| (e.item.meeting_id.clone(), e.item.speaker_id))
+        .collect();
+    assert_eq!(keys, [(mid(MB), sid(1)), (mid(MA), sid(1))]);
+    assert_eq!(queue.groups.unwrap()[0].occurrences.len(), 2);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    assert_eq!(voices_needing_names(&lib, &config).unwrap(), 1);
+    assert_eq!(
+        meeting_voice_review(&lib, &config, &first)
+            .unwrap()
+            .needs_names,
+        [sid(1)]
+    );
+}
+
+#[test]
 fn review_queue_includes_sample_text() {
     let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
     m.segments = vec![
@@ -1844,16 +1899,15 @@ fn review_separates_untranscribed_clusters_without_resolving_them() {
     m.speakers.retain(|s| s.id != sid(4));
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     assert!(
-        !review_queue(&lib, None)
+        review_queue(&lib, None)
             .unwrap()
             .iter()
-            .find(|r| r.item.speaker_id == sid(4))
-            .unwrap()
-            .without_transcript
+            .all(|r| r.item.speaker_id != sid(4))
     );
     let dir = lib.list_meeting_dirs().unwrap().pop().unwrap();
     std::fs::write(dir.join(crate::paths::MEETING_JSON), b"not-json").unwrap();
     let rows = review_queue(&lib, None).unwrap();
+    assert!(!rows.is_empty());
     assert!(
         rows.iter()
             .all(|r| !r.without_transcript && !r.too_short && r.sample_text_error.is_some())
@@ -2789,6 +2843,13 @@ fn forgetting_deletes_enrollment_audio_under_write_transaction() {
         let dir = lib.person_dir(&pid(ANA)).join("enrollment");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("synthetic.wav"), b"synthetic").unwrap();
+        fs::write(dir.join("take.WAV"), b"synthetic").unwrap();
+        let preview = preview_forget(&lib, ANA, anonymise, |_, _| {}).unwrap();
+        assert_eq!(preview.kept_readings, 2);
+        assert_eq!(
+            preview.kept_readings,
+            enrollment_files(&lib, &pid(ANA)).unwrap().len()
+        );
         let out = with_index(&lib, |tx, idx| {
             if anonymise {
                 forget_person(tx, idx, ANA)
@@ -4508,6 +4569,18 @@ fn line_corrections_are_refused_before_done_while_enriching_or_when_stale() {
     // An unknown e-mail is not a new person.
     let err = attribute(&lib, &[1], Some("nobody@example.com")).unwrap_err();
     assert_eq!(err.code(), "not_found");
+}
+
+#[test]
+fn line_label_allocation_reuses_a_gap_after_the_largest_number() {
+    let mut labels = BTreeMap::from([
+        ("P1".into(), pid(ANA)),
+        (format!("P{}", u32::MAX), pid(BIA)),
+    ]);
+    let label = attribution::person_label(&mut labels, &pid(CAI));
+    assert_eq!(label, "P2");
+    assert_eq!(labels["P1"], pid(ANA));
+    assert_eq!(labels[&label], pid(CAI));
 }
 
 #[test]
@@ -7843,9 +7916,24 @@ fn unconfirm_interrupted_after_voiceprints_save_still_clears_kept_sample() {
     );
     assert!(has_pending_unconfirms(&lib));
 
-    // Retry finds 0 remaining embeddings in voiceprints.json, yet still clears
-    // `sample/<id>/<model>` from `identity-checks.json` using persisted IDs and
-    // reports the full removed sample count from the interrupted attempt.
+    // The sample cleanup can complete while refreshing the recheck fails.
+    // The original receipt must survive until both stages have succeeded.
+    let job = Queue::open(lib.root())
+        .unwrap()
+        .job_dir(&learning::profile_job_id(&lib, MODEL))
+        .join(queue::JOB_JSON);
+    let saved = fs::read(&job).unwrap();
+    fs::write(&job, b"{").unwrap();
+    let err = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), "schema");
+    assert!(!kept_path.exists());
+    assert!(has_pending_unconfirms(&lib));
+    fs::write(job, saved).unwrap();
+
+    // Even with no remaining embeddings, retry reports the original count.
     let resumed = with_index(&lib, |tx, index| {
         unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
     })
@@ -8061,6 +8149,19 @@ fn merge_people_drains_pending_unconfirm_so_rejected_sample_is_not_copied_to_kee
             .all(|e| e.source.meeting_id.as_ref() != Some(&mid(MA))),
         "surviving profile Bia must never inherit Ana's rejected MA sample"
     );
+}
+
+#[test]
+fn strict_unconfirm_drain_rejects_a_directory_in_place_of_the_journal() {
+    let (_tmp, lib) = setup(Vec::new(), Vec::new());
+    let journal = pending_unconfirm_path(&lib);
+    fs::create_dir_all(&journal).unwrap();
+    let error = with_index(&lib, |tx, index| {
+        finish_pending_unconfirms_for_people(tx, index, &[&pid(ANA)])
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), "io");
+    assert!(journal.is_dir());
 }
 
 #[cfg(unix)]
@@ -8972,6 +9073,37 @@ fn retrying_saved_notes_repairs_interrupted_markdown_publication() {
         assert_eq!(md(&lib, MA).contains("A synthetic note"), body.is_some());
         assert!(Index::health_for(&lib).unwrap().is_current());
     }
+}
+
+#[test]
+fn transcript_undo_ignores_unrelated_damaged_merge_exclusions() {
+    let m = meeting(MA, 1, vec![spk(1, None)]);
+    let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    let edit = SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[0]),
+        text: "Revised line".into(),
+    };
+    let (_, receipt) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, &[edit], None, Some(MODEL))
+        })
+    })
+    .unwrap();
+    let path = person_merge::file(&lib, person_merge::SEPARATE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{").unwrap();
+    let mut receipt = receipt.unwrap();
+    receipt.replay(&lib, false).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().segments[0].text,
+        m.segments[0].text
+    );
+    receipt.replay(&lib, true).unwrap();
+    assert_eq!(
+        lib.load_meeting(&m.id).unwrap().segments[0].text,
+        "Revised line"
+    );
+    assert_eq!(fs::read(path).unwrap(), b"{");
 }
 
 #[test]

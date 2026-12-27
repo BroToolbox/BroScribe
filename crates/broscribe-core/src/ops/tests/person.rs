@@ -338,6 +338,53 @@ fn edits_keep_me_and_refuse_bad_values_without_writing() {
 }
 
 #[test]
+fn new_emails_need_one_separator_but_existing_values_are_preserved() {
+    let (_tmp, lib) = library();
+    let invalid = "a@@example.invalid";
+    let spec = PersonEditSpec {
+        add_emails: vec![invalid.into()],
+        ..Default::default()
+    };
+    assert_eq!(code(edit(&lib, &spec)), "invalid_input");
+    let create = with_index(&lib, |tx, index| {
+        add_person(
+            tx,
+            index,
+            &NewPersonSpec {
+                name: "Clara Fiction".into(),
+                emails: vec![invalid.into()],
+                ..Default::default()
+            },
+        )
+    });
+    assert_eq!(code(create), "invalid_input");
+    let mut legacy = lib.load_person(&pid(ANA)).unwrap();
+    legacy.emails.push(invalid.into());
+    lib.write(|tx| tx.save_person(&legacy)).unwrap();
+    let retained = edit(
+        &lib,
+        &PersonEditSpec {
+            emails: Some(legacy.emails.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(retained.person.emails, legacy.emails);
+}
+
+#[test]
+fn person_view_refuses_another_profiles_voiceprints() {
+    let (_tmp, lib) = library();
+    fs::copy(
+        lib.person_dir(&pid(ANA)).join(paths::VOICEPRINTS_JSON),
+        lib.person_dir(&pid(BIA)).join(paths::VOICEPRINTS_JSON),
+    )
+    .unwrap();
+    let index = Index::open_readonly(lib.root()).unwrap();
+    assert_eq!(code(person_view(&lib, &index, &pid(BIA))), "invalid_input");
+}
+
+#[test]
 fn person_view_reads_the_indexed_meetings_files_decide() {
     let (_tmp, lib) = library();
     // Ana is only a participant here: the index lists the meeting, its

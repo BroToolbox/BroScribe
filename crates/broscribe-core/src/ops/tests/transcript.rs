@@ -625,6 +625,52 @@ fn segment_positions_and_span_lookup_handle_duplicates_equal_spans_and_long_turn
 }
 
 #[test]
+fn edits_at_one_span_rekey_the_original_name_once_and_reject_collisions() {
+    let mut m = meeting(MA, 1, vec![spk(1, None)]);
+    m.segments = vec![
+        at(1, "t0", Some(1), 0.0, "Alpha"),
+        at(2, "t0", Some(1), 0.0, "Bravo"),
+    ];
+    let fp = segment_fingerprint(&m.segments[0]);
+    m.utterance_people.push(UtterancePerson {
+        track: fp.track,
+        start: fp.start,
+        end: fp.end,
+        text_sha256: fp.text_sha256,
+        person_id: pid(BIA),
+        at: schema::now(),
+        live_decision: None,
+    });
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(BIA), BIA_NAME), vec![])],
+        vec![m.clone()],
+    );
+    let edit = |i: usize, text: &str| SegmentTextEdit {
+        fingerprint: segment_fingerprint(&m.segments[i]),
+        text: text.into(),
+    };
+    let apply = |edits: &[SegmentTextEdit]| {
+        with_index(&lib, |tx, index| {
+            edit_transcript_text(tx, index, &m.id, edits, None, None)
+        })
+    };
+    for edits in [
+        vec![edit(0, "Bravo")],
+        vec![edit(0, "Charlie"), edit(1, "Charlie")],
+    ] {
+        assert_eq!(apply(&edits).unwrap_err().code(), "invalid_input");
+        assert_eq!(lib.load_meeting(&m.id).unwrap().segments, m.segments);
+    }
+    apply(&[edit(0, "Bravo"), edit(1, "Charlie")]).unwrap();
+    let saved = lib.load_meeting(&m.id).unwrap();
+    assert_eq!(saved.segments[0].text, "Bravo");
+    assert_eq!(saved.segments[1].text, "Charlie");
+    let names = effective_attribution(&saved);
+    assert_eq!(names[0].line_person(), Some(&pid(BIA)));
+    assert_eq!(names[1].line_person(), None);
+}
+
+#[test]
 fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     use crate::SpeakerId;
     use crate::ops::{
@@ -666,6 +712,10 @@ fn duplicate_segment_ids_rejected_by_transcript_mutation_planners_and_ops() {
     );
 
     // Every mutation planner must reject the ambiguous duplicate segment ID.
+    assert_dup_err(
+        plan_meeting_replacement(&m, "Alpha", "Delta", true),
+        "plan_meeting_replacement",
+    );
     assert!(
         plan_line_text_edits(&m, &[7, 8], "Charlie tail").is_err(),
         "plan_line_text_edits must reject ambiguous duplicate segment ID 7"

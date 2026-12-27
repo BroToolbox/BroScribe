@@ -1649,6 +1649,7 @@ fn run_indexed_checks(
     };
     let mut names = BTreeMap::new();
     let mut checks = IdentityChecks {
+        unreadable_meetings: unreadable_meeting_ids.len(),
         unreadable_profiles: unreadable_profile_ids.len(),
         ..IdentityChecks::default()
     };

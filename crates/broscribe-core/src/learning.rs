@@ -618,14 +618,11 @@ pub fn evidence_fingerprint_tolerant(lib: &Library) -> Result<Option<String>> {
 fn evidence_fingerprint_inner(lib: &Library, strict: bool) -> Result<Option<String>> {
     use sha2::{Digest, Sha256};
     let dir = lib.people_dir();
-    let mut ids: Vec<String> = match fs::read_dir(&dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| crate::PersonId::parse(n).is_ok())
-            .collect(),
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(Error::io_at(&dir, e)),
-    };
+    let mut ids: Vec<String> = crate::cleanup::entries(&dir)?
+        .into_iter()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| crate::PersonId::parse(n).is_ok())
+        .collect();
     ids.sort();
     let mut all = Sha256::new();
     for id in ids {

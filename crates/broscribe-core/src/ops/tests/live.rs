@@ -1397,6 +1397,13 @@ fn user_name_writes_refuse_control_characters() {
     })
     .unwrap();
     assert!(out.created);
+    assert_eq!(out.person_name, ANA_NAME);
+    assert!(
+        serde_json::to_value(&out)
+            .unwrap()
+            .get("person_name")
+            .is_none()
+    );
     assert_eq!(lib.load_person(&out.person_id).unwrap().name, ANA_NAME);
 }
 
@@ -1425,10 +1432,16 @@ fn non_finite_samples_never_rank_and_are_repaired_explicitly() {
     })
     .unwrap();
     // Read: the NaN and infinite samples are skipped; Bia has none left.
-    let people = load_person_samples(&lib, MODEL).unwrap();
+    let tracked = load_person_samples_tracked(&lib, MODEL).unwrap();
+    assert!(tracked.degraded && !tracked.cacheable);
+    assert!(load_person_samples_strict(&lib, MODEL).is_err());
+    let people = tracked.samples;
     assert_eq!(people.all().len(), 1);
     assert_eq!(people.all()[0].person_id, pid(ANA));
     assert_eq!(people.all()[0].confirmed.len(), 1);
+    let mut matched = meeting(MA, 10, vec![spk(1, Some(basis(1)))]);
+    resolve_meeting(&mut matched, MODEL, &people, Some(&thresholds()), None).unwrap();
+    assert_eq!(matched.speakers[0].assignment, Assignment::Suggested);
     let ranked = identity::rank(&basis(0), people.all(), &[], None, None);
     assert!(ranked.iter().all(|r| r.score.is_finite()));
     assert_eq!(ranked.len(), 1);

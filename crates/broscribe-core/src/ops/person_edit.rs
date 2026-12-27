@@ -616,8 +616,9 @@ fn validate_email(email: &str) -> Result<&str> {
         && !e
             .chars()
             .any(|c| c.is_whitespace() || names::is_name_control(c))
-        && e.split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+        && e.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
     if ok {
         Ok(e)
     } else {

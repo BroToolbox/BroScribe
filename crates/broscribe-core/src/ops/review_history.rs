@@ -3143,8 +3143,13 @@ impl ReviewEdit {
             change.replace(&mut current, redo, self.retrying)?;
             sidecars.push(current);
         }
-        let mut exclusions = load_exclusions(&lib)?;
-        replace(&self.exclusions, &mut exclusions, redo, self.retrying)?;
+        let exclusions = if let Some(change) = &self.exclusions {
+            let mut current = load_exclusions(&lib)?;
+            change.replace(&mut current, redo, self.retrying)?;
+            Some(current)
+        } else {
+            None
+        };
         // Redo removes a profile again. Refuse when a newer action linked
         // it to a meeting or live turn outside the original merge.
         if let Some(merge) = &self.merge
@@ -3531,7 +3536,7 @@ impl ReviewEdit {
             live_identity::write_sidecar(tx.root(), &sidecar)?;
         }
         super::person_edit::rerender_meetings(tx, index, &refresh)?;
-        if self.exclusions.is_some() {
+        if let Some(exclusions) = exclusions {
             fsutil::write_json_atomic(
                 &person_merge::file(&lib, person_merge::SEPARATE),
                 &exclusions,

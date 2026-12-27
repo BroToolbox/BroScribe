@@ -1046,8 +1046,13 @@ pub(super) fn person_label(labels: &mut BTreeMap<String, PersonId>, person: &Per
         .filter_map(|label| label.strip_prefix('P')?.parse::<u32>().ok())
         .max()
         .unwrap_or(0)
-        + 1;
-    let label = format!("P{next}");
+        .checked_add(1)
+        .unwrap_or(1);
+    // At u32::MAX, reuse a gap without overwriting an existing label.
+    let label = (u64::from(next)..)
+        .map(|n| format!("P{n}"))
+        .find(|label| !labels.contains_key(label))
+        .expect("a finite label map has a free number");
     labels.insert(label.clone(), person.clone());
     label
 }
