@@ -1057,7 +1057,7 @@ impl EngineHarness {
                 // Journal MUST still exist after a crash before commit (Property 6).
                 assert!(
                     journal_dir.exists(),
-                    "Property 6 violated: crash at RecordAfterRename lost journal {journal_dir:?}"
+                    "Property 6: crash at RecordAfterRename lost the journal"
                 );
                 self.sessions.push(SessionModel {
                     session_id,
@@ -2114,7 +2114,7 @@ impl EngineHarness {
                     lifecycle::retained_journal_is_finished(&orphan.dir).unwrap_or(false);
                 assert!(
                     finished || !orphan.dir.exists(),
-                    "Property 6 violated after {ctx}: saved session {sid} was recovered as unsaved"
+                    "Property 6 after {ctx}: a saved recording was recovered as unsaved"
                 );
             }
             if lifecycle::publication_blocked(self.lib.root(), &orphan.dir, &sid) {
@@ -2152,42 +2152,32 @@ impl EngineHarness {
             });
         }
 
-        // Property 6: no unsaved, non-discarded session recording was silently lost.
-        for s in &self.sessions {
-            if s.saved_meeting.is_none() && !s.discarded {
-                assert!(
-                    s.journal_dir.exists(),
-                    "Property 6 violated after {ctx}: unsaved recording journal {:?} for {} vanished during recovery",
-                    s.journal_dir,
-                    s.session_id
-                );
-                let manifest = journal::load_manifest(&s.journal_dir).unwrap_or_else(|error| {
-                    panic!(
-                        "Property 6 violated after {ctx}: cannot read unsaved journal {}: {error}",
-                        s.session_id
-                    )
-                });
-                assert_eq!(
-                    manifest.state,
-                    SessionState::Stopped,
-                    "Property 6 violated after {ctx}: crashed journal {} was not recovered to Stopped",
-                    s.session_id
-                );
-            }
-        }
-
-        // Also ensure no already-saved session has a fresh queued final job created by recovery.
-        for s in &self.sessions {
+        for (slot, s) in self.sessions.iter().enumerate() {
             if s.saved_meeting.is_some() {
                 let job_id = JobId::for_key(RECORD_FINAL_KIND, &s.session_id);
                 if let Ok(job) = queue.get(&job_id) {
                     assert_ne!(
                         job.state,
                         JobState::Queued,
-                        "Property 6 violated after {ctx}: saved session {} was re-queued as unsaved",
-                        s.session_id
+                        "Property 6 after {ctx}: recovery re-queued saved recording at slot {slot}"
                     );
                 }
+            } else if !s.discarded {
+                assert!(
+                    s.journal_dir.exists(),
+                    "Property 6 after {ctx}: recovery lost unsaved journal at slot {slot}"
+                );
+                let manifest = journal::load_manifest(&s.journal_dir).unwrap_or_else(|error| {
+                    panic!(
+                        "Property 6 after {ctx}: cannot read unsaved journal at slot {slot} ({})",
+                        error.code()
+                    )
+                });
+                assert_eq!(
+                    manifest.state,
+                    SessionState::Stopped,
+                    "Property 6 after {ctx}: crashed journal at slot {slot} was not stopped"
+                );
             }
         }
 

@@ -1332,7 +1332,7 @@ fn a_narrowing_refresh_stops_claiming_copies_of_the_routes_it_withdrew() {
             assert_eq!(route.cached_events, 1);
             assert!(route.last_success.is_some());
         } else {
-            assert_eq!(route.copy, RouteCopy::Empty, "{route:?}");
+            assert_eq!(route.copy, RouteCopy::Empty);
             assert_eq!(route.cached_events, 0);
             assert!(route.last_success.is_none());
         }

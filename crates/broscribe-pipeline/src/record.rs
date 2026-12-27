@@ -9215,7 +9215,7 @@ mod tests {
             let details = &activity.cleanup_details["recording-recovery"].text;
             assert!(
                 details.contains(&live.display().to_string()),
-                "same_session_unconsumed={same_session_unconsumed}: expected {live:?} in {details}"
+                "same_session_unconsumed={same_session_unconsumed}: cleanup omitted the sidecar path"
             );
         }
     }

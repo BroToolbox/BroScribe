@@ -672,9 +672,7 @@ impl FullHarness {
             .unwrap();
         let opts = self.worker_options();
         let provider = FakeModelProvider::default();
-        let mut events = Vec::new();
-        let mut collect = |ev: &broscribe_pipeline::worker::WorkerEvent| events.push(ev.clone());
-        let summary = work_queue(&self.env(), &provider, &opts, &mut collect).unwrap();
+        let summary = work_queue(&self.env(), &provider, &opts, &mut |_| {}).unwrap();
         self.reconcile_worker_summary(&summary);
         let saved = self
             .sessions
@@ -683,7 +681,10 @@ impl FullHarness {
             .and_then(|s| s.saved_meeting.as_ref());
         assert!(
             saved.is_some(),
-            "RecordAndSave worker did not publish {session_id}: summary={summary:?} events={events:?}"
+            "RecordAndSave did not publish the recording ({} done, {} failed, {} busy)",
+            summary.done,
+            summary.failed,
+            summary.busy
         );
     }
 
@@ -707,44 +708,34 @@ impl FullHarness {
             state.stopped.iter().map(|s| s.session_id.clone()).collect();
         let queue = Queue::open(self.lib.root()).unwrap();
 
-        for s in &self.sessions {
+        for (slot, s) in self.sessions.iter().enumerate() {
             if s.saved_meeting.is_some() {
-                // Property 6a: startup recovery MUST NEVER turn a saved recording back into unsaved!
                 assert!(
                     !stopped_ids.contains(&s.session_id),
-                    "Property 6 violated after {ctx}: Daemon startup recovery turned saved session {} back into unsaved (state.stopped={:?})",
-                    s.session_id,
-                    state.stopped,
+                    "Property 6 after {ctx}: saved recording at slot {slot} resurfaced as unsaved"
                 );
-                // Property 6b: no fresh Queued final job created for an already-saved recording.
                 let job_id = JobId::for_key(RECORD_FINAL_KIND, &s.session_id);
                 if let Ok(job) = queue.get(&job_id) {
                     assert_ne!(
                         job.state,
                         JobState::Queued,
-                        "Property 6 violated after {ctx}: saved session {} was re-queued after Daemon restart",
-                        s.session_id,
+                        "Property 6 after {ctx}: restart re-queued saved recording at slot {slot}"
                     );
                 }
             } else if !s.discarded && !s.corrupt_manifest {
-                // Property 6c: unsaved recording must NOT be lost!
                 assert!(
                     s.journal_dir.exists(),
-                    "Property 6 violated after {ctx}: unsaved journal {:?} vanished on Daemon startup recovery",
-                    s.journal_dir,
+                    "Property 6 after {ctx}: restart lost unsaved journal at slot {slot}"
                 );
                 let manifest = journal::load_manifest(&s.journal_dir).unwrap();
                 assert_eq!(
                     manifest.state,
                     SessionState::Stopped,
-                    "Property 6 violated after {ctx}: crashed journal {} not transitioned to Stopped",
-                    s.session_id,
+                    "Property 6 after {ctx}: crashed journal at slot {slot} was not stopped"
                 );
                 assert!(
                     stopped_ids.contains(&s.session_id),
-                    "Property 6 violated after {ctx}: unsaved recording {} missing from Daemon state.stopped ({:?})",
-                    s.session_id,
-                    state.stopped,
+                    "Property 6 after {ctx}: unsaved recording at slot {slot} missing from daemon state"
                 );
             }
         }
@@ -1453,7 +1444,7 @@ fn known_inplace_overwritten_open_chunk_truncated_by_startup_recovery() {
     assert_eq!(
         sha256_file(&chunk),
         Some(expected),
-        "Property 1 violated: startup recovery truncated in-place-overwritten outside chunk {chunk:?}"
+        "Property 1: startup recovery changed an externally overwritten chunk"
     );
 }
 

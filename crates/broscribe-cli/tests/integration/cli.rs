@@ -3654,8 +3654,8 @@ fn assert_pending(v: &Value, path: &Path, reason: &str) {
         items
             .iter()
             .any(|(p, r)| Path::new(p) == path && r == reason),
-        "{} {reason} not in {items:#?}",
-        path.display()
+        "expected the specified path with reason {reason} among {} pending items",
+        items.len()
     );
 }
 
