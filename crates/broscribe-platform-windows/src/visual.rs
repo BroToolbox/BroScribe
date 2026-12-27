@@ -149,12 +149,13 @@ fn find_window(pid: u32, queries: &[VisualTileQuery]) -> Option<(HWND, AxRect)> 
         pid,
         windows: Vec::new(),
     };
-    let _ = unsafe {
+    unsafe {
         EnumWindows(
             Some(collect_window),
             LPARAM((&mut state as *mut EnumState) as isize),
         )
-    };
+    }
+    .ok()?;
     select_unambiguous_window(state.windows, queries)
 }
 

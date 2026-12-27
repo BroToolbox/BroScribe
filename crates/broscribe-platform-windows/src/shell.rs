@@ -1010,7 +1010,7 @@ fn enable_agent_run(key: &RegKey, daemon: &Path, command: &[u16]) -> Result<()> 
 impl Autostart for WinAutostart {
     fn agent_status(&self) -> Result<broscribe_platform::AgentServiceStatus> {
         use broscribe_platform::AgentServiceStatus::*;
-        Ok(if self.is_running().unwrap_or(false) {
+        Ok(if self.is_running()? {
             Running
         } else if self.is_enabled()? {
             Stopped

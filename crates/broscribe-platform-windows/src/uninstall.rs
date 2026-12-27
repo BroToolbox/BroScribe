@@ -771,9 +771,15 @@ mod tests {
         assert!(line.len() < 512);
     }
 
+    enum ProfileCleanup {
+        Skip,
+        Runtime,
+        Data,
+    }
+
     fn run_real_after_exit_helper_case(
         system: &Path,
-        with_unknowns: bool,
+        cleanup: ProfileCleanup,
         foreign_reference: bool,
         share_mode: Option<(u32, &str)>,
     ) {
@@ -802,20 +808,28 @@ mod tests {
         );
         std::fs::write(&reference, &saved).unwrap();
         let profile = stable_path(&temp.path().join("profile"));
+        let marker = profile.join(".broscribe-profile");
+        let runner = profile.join("update-runner/broscribe-update-runner.exe");
+        let lock = profile.join("maintenance.lock");
         let unknowns = [
             profile.join("run/keep.txt"),
             profile.join("update-runner/keep.txt"),
         ];
+        let with_unknowns = !matches!(cleanup, ProfileCleanup::Skip);
+        let remove_data = matches!(cleanup, ProfileCleanup::Data);
         let deferred = with_unknowns.then(|| {
             for path in &unknowns {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(path, "synthetic unknown").unwrap();
             }
+            let id = "0123456789abcdef0123456789abcdef";
+            std::fs::write(&marker, format!(r#"{{"schema":1,"id":"{id}"}}"#)).unwrap();
+            std::fs::write(&runner, "synthetic runner").unwrap();
             DeferredProfile {
                 identity: directory_identity(&profile).unwrap().unwrap(),
                 data_dir: profile,
-                marker: None,
-                remove_data: false,
+                marker: Some(id.into()),
+                remove_data,
                 discard_unsaved: false,
                 remove_update_runner: true,
                 protection: RemovalProtection::default(),
@@ -893,6 +907,19 @@ mod tests {
             assert!(details.contains(&format!("removed: {}", plain_reference.display())));
         }
         if with_unknowns {
+            assert!(!runner.exists());
+            assert_eq!(marker.exists(), !remove_data);
+            assert!(lock.is_file());
+            if remove_data {
+                let expected = format!(
+                    "kept: profile admission lock: {}",
+                    plain_verbatim(&lock).display()
+                );
+                let locks = details
+                    .lines()
+                    .filter(|line| line.contains("maintenance.lock"));
+                assert!(locks.eq([expected.as_str()]), "{details}");
+            }
             for path in unknowns {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "synthetic unknown");
                 assert!(details.contains(plain_verbatim(&path).to_str().unwrap()));
@@ -912,24 +939,26 @@ mod tests {
 
     #[test]
     fn real_after_exit_helper_runs_an_empty_plan_and_does_not_count_surviving_targets() {
+        use ProfileCleanup::{Data, Runtime, Skip};
+
         let system = crate::native::system_directory().unwrap();
         let cases = [
-            ("empty_plan", false, false, None),
-            ("foreign_reference", true, true, None),
-            ("locked_share_none", true, false, Some((0, "checked"))),
-            ("locked_share_read", true, false, Some((1, "removed"))),
+            ("empty_plan", Skip, false, None),
+            ("foreign_reference", Data, true, None),
+            ("locked_share_none", Runtime, false, Some((0, "checked"))),
+            ("locked_share_read", Runtime, false, Some((1, "removed"))),
         ];
         std::thread::scope(|scope| {
             let handles: Vec<_> = cases
                 .into_iter()
-                .map(|(name, with_unknowns, foreign_reference, share_mode)| {
+                .map(|(name, cleanup, foreign_reference, share_mode)| {
                     let system = system.as_path();
                     (
                         name,
                         scope.spawn(move || {
                             run_real_after_exit_helper_case(
                                 system,
-                                with_unknowns,
+                                cleanup,
                                 foreign_reference,
                                 share_mode,
                             );

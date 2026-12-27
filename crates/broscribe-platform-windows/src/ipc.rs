@@ -258,21 +258,15 @@ impl WinPipeStream {
         bytes: &mut [u8],
         deadline: Option<Instant>,
     ) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         let Some(deadline) = deadline else {
             self.set_nonblocking(false)?;
             return read_handle(self.handle.0, bytes, false);
         };
         self.set_nonblocking(true)?;
-        let mut pause = Duration::from_millis(1);
-        loop {
-            match read_handle(self.handle.0, bytes, true) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(pause.min(remaining(deadline)?));
-                    pause = (pause * 2).min(MAX_POLL);
-                }
-                result => return result,
-            }
-        }
+        poll_pipe(deadline, || read_handle(self.handle.0, bytes, true))
     }
     /// Writes all of `bytes` before `deadline`.
     pub fn write_all_within(&mut self, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
@@ -286,17 +280,11 @@ impl WinPipeStream {
     /// and returns how many; `TimedOut` only when none was written, so a
     /// caller resuming after it never loses or repeats bytes.
     pub fn write_some_within(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
-        self.set_nonblocking(true)?;
-        let mut pause = Duration::from_millis(1);
-        loop {
-            match write_handle(self.handle.0, bytes) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(pause.min(remaining(deadline)?));
-                    pause = (pause * 2).min(MAX_POLL);
-                }
-                result => return result,
-            }
+        if bytes.is_empty() {
+            return Ok(0);
         }
+        self.set_nonblocking(true)?;
+        poll_pipe(deadline, || write_handle(self.handle.0, bytes))
     }
     /// One response line (lifecycle commands), bounded in time and size.
     pub fn read_line(&mut self, timeout: Duration, max_bytes: usize) -> io::Result<String> {
@@ -335,6 +323,24 @@ impl Write for WinPipeStream {
     // and can deadlock a request/response protocol, so it is not a flush here.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+fn poll_pipe(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        // Check before I/O, never after a successful partial transfer.
+        remaining(deadline)?;
+        match attempt() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(pause.min(remaining(deadline)?));
+                pause = (pause * 2).min(MAX_POLL);
+            }
+            result => return result,
+        }
     }
 }
 
@@ -728,6 +734,14 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
+
+    #[test]
+    fn expired_deadline_prevents_even_ready_pipe_io() {
+        let mut bytes = Vec::new();
+        let err = poll_pipe(Instant::now(), || bytes.write(b"request")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn session_end_watcher_handles_query_cancelled_and_waits_for_ack_on_confirmed_end_session() {

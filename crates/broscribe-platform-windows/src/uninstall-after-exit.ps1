@@ -648,6 +648,9 @@ function Get-DataCleanupNotes {
   $notes = foreach ($folder in ($dataTargets | Sort-Object -Unique)) {
     if ($null -eq (Attributes $folder)) { continue }
     "partial: data folder remains: " + $folder
+    if ($profileGuards.ContainsKey($folder)) {
+      "kept: profile admission lock: " + [IO.Path]::Combine($folder, 'maintenance.lock')
+    }
     if ($null -ne (Attributes ([IO.Path]::Combine($folder, 'updates')))) {
       foreach ($name in @('config.toml', 'libraries.json', '.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'updates')) {
         $path = [IO.Path]::Combine($folder, $name)
@@ -863,7 +866,7 @@ $receipt = $env:BROSCRIBE_UNINSTALL_RECEIPT
 $kept = [Collections.Generic.List[string]]::new()
 $keptParents = [Collections.Generic.List[string]]::new()
 $dataTargets = [Collections.Generic.List[string]]::new()
-$dataSeparate = @('run', 'cache', 'updates', 'update-runner', 'app-backups')
+$dataSeparate = @('run', 'cache', 'updates', 'update-runner', 'app-backups', 'maintenance.lock')
 $dataWithState = $dataSeparate + @('.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'config.toml', 'libraries.json')
 $updateGuard = $null
 $profileGuards = @{}
@@ -956,18 +959,19 @@ public static class BroScribeUninstallProfile {
     Lock-ProfileAdmission (Full-Path $path) $identity $marker
   }
   $removed = @()
+  # Data cleanup can delete the marker required to verify the runner's profile.
+  if ($runner) {
+    Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
+    Assert-ProfileTarget $runner
+    Remove-Owned $runner 'update-runner'
+    if ($null -eq (Attributes $runner)) { $removed += $runner }
+  }
   if ($target) {
     Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
     Assert-ProfileTarget $target
     if ($target -eq $data) { Remove-ProfileData $target }
     else { Remove-Owned $target 'run' }
     if ($null -eq (Attributes $target)) { $removed += $target }
-  }
-  if ($runner) {
-    Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
-    Assert-ProfileTarget $runner
-    Remove-Owned $runner 'update-runner'
-    if ($null -eq (Attributes $runner)) { $removed += $runner }
   }
   $removed += @(Clear-DefaultProfile $deadline | Where-Object { $null -eq (Attributes $_) })
   if ($root -and [IO.Directory]::Exists($root)) {

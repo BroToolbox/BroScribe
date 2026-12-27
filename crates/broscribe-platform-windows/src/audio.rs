@@ -123,8 +123,8 @@ fn start_worker(
                 );
             }
             if let Err(e) = run(worker_state.clone(), tx.clone()) {
-                let _ = tx.try_send(Err(crate::error("starting audio capture", &e)));
-                worker_state.fail(e);
+                worker_state.fail(&e);
+                let _ = tx.try_send(Err(e));
             }
         })?;
     match rx.recv() {
@@ -258,13 +258,16 @@ impl MicCapture for WinMicCapture {
                 if ring.dropped() != 0 {
                     break;
                 }
+                // Recheck stop and overruns between blocks even if the sink
+                // is slower than the live producer and the ring never empties.
                 let mut samples = Vec::new();
-                while let Some(time) = ring.pop(&mut samples) {
-                    let mut chunk = MicChunk::new(std::mem::take(&mut samples), rate);
+                if let Some(time) = ring.pop(&mut samples) {
+                    let mut chunk = MicChunk::new(samples, rate);
                     chunk.host_time = clock.instant(time);
                     sink(chunk);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
             drop(stream);
             xrun_log.log(&state.xruns, true);
@@ -697,6 +700,23 @@ fn created_at(pid: u32) -> Option<u64> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn microphone_privacy_refusal_survives_worker_startup() {
+        let result = start_worker("test-mic", |_, _| {
+            Err(microphone_error(
+                "building microphone stream",
+                cpal::Error::new(cpal::ErrorKind::PermissionDenied),
+            ))
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Service {
+                code: "microphone_privacy",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn xrun_is_ignored_while_every_other_stream_error_is_fatal() {
