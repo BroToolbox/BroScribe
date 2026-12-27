@@ -138,11 +138,12 @@ gpui_platform_windows = { path = "third_party/gpui_platform_windows-0.3.0" }
 [profile.dev.package."*"]
 debug = 0
 
-# Optimize only the measured hot third-party runtime dependencies in dev/test
-# builds (GPUI layout/rendering, DSP/AEC/FFT, SQLite, JSON/hashing/proptest,
+# Optimize only the measured hot runtime dependencies in dev/test builds
+# (GPUI layout/rendering/SVG/text, DSP/AEC/FFT, SQLite, JSON/hashing/proptest,
 # audio decoding, AST scans, and archive compression). Workspace crates remain
-# at opt-level = 0 for fast incremental builds and debugging, while cold
-# third-party crates stay at opt-level = 0 for fast clean CI builds.
+# at opt-level = 0 for fast incremental builds and debugging—except the pure
+# DSP crate `broscribe-dsp`, whose sample loops dominate pipeline test runtime—
+# while cold third-party crates stay at opt-level = 0 for fast clean CI builds.
 [profile.dev.package.gpui]
 opt-level = 2
 [profile.dev.package.gpui_platform_macos]
@@ -224,6 +225,30 @@ opt-level = 2
 [profile.dev.package.resvg]
 opt-level = 2
 [profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+[profile.dev.package.usvg]
+opt-level = 2
+[profile.dev.package.svgtypes]
+opt-level = 2
+[profile.dev.package.roxmltree]
+opt-level = 2
+[profile.dev.package.markdown]
+opt-level = 2
+[profile.dev.package.unicode-linebreak]
+opt-level = 2
+[profile.dev.package.cosmic-text]
+opt-level = 2
+[profile.dev.package.swash]
+opt-level = 2
+[profile.dev.package.ttf-parser]
+opt-level = 2
+[profile.dev.package.ropey]
+opt-level = 2
+[profile.dev.package.accesskit]
+opt-level = 2
+[profile.dev.package.broscribe-dsp]
 opt-level = 2
 [profile.dev.package.symphonia-core]
 opt-level = 2

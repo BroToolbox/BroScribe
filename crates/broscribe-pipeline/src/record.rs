@@ -9308,22 +9308,20 @@ mod tests {
                 .unwrap();
             w.append(CaptureTrack::Mic, 0, &speech(1.0, -18.0, 2))
                 .unwrap();
-            // Include a pause (3m..5m) and a second chunk ending at 10m (09:10).
-            w.pause(180_000_000_000).unwrap();
-            w.resume(300_000_000_000).unwrap();
-            w.append(
-                CaptureTrack::System,
-                599_000_000_000,
-                &speech(1.0, -18.0, 3),
-            )
-            .unwrap();
+            // Include a pause (3s..5s) and a second chunk ending at 10s (09:00:10)
+            // so the test exercises pause-adjusted recovery without synthesizing
+            // ten minutes of DSP audio per iteration.
+            w.pause(3_000_000_000).unwrap();
+            w.resume(5_000_000_000).unwrap();
+            w.append(CaptureTrack::System, 9_000_000_000, &speech(1.0, -18.0, 3))
+                .unwrap();
             let dir = w.dir().to_owned();
             std::mem::forget(w);
 
             let mut recovered = journal::recover(&dir).unwrap();
             assert_eq!(
                 recovered.stopped_at,
-                Some("2026-11-25T09:10:00Z".parse().unwrap())
+                Some("2026-11-25T09:00:10Z".parse().unwrap())
             );
             if legacy_recovered_stopped_at {
                 // Simulate a manifest recovered by an older version at noon.
