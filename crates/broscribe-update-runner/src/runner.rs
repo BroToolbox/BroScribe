@@ -161,14 +161,12 @@ pub struct RunnerDeps<'a> {
 
 /// The confirmed install admission while the agent is stopped: it holds
 /// nothing in memory then, and the persisted durable admission makes any
-/// agent that starts refuse every capture. Confirming refuses once an agent
-/// answers again, so no replacement step runs next to an agent the runner
-/// cannot reach.
+/// agent that starts refuse every capture. Each confirmation checks that
+/// the same admission is still held and the agent is still stopped.
 pub struct StoppedAgentLease<'a> {
     fence: u64,
     data_dir: &'a Path,
     listening: &'a (dyn Fn(&Path) -> Result<bool> + Sync),
-    recovering: bool,
 }
 
 impl<'a> StoppedAgentLease<'a> {
@@ -181,16 +179,16 @@ impl<'a> StoppedAgentLease<'a> {
             fence,
             data_dir,
             listening,
-            recovering: false,
         }
     }
 }
 
 fn require_durable_admission(data_dir: &Path, fence: u64) -> Result<()> {
-    if broscribe_platform_native::ipc::durable_install_fence(data_dir)? != Some(fence) {
+    if fence == 0 || broscribe_platform_native::ipc::durable_install_fence(data_dir)? != Some(fence)
+    {
         return Err(Error::Service {
             code: codes::ADMISSION_LOST,
-            message: "the interrupted update no longer holds its durable install admission".into(),
+            message: "the update no longer holds its durable install admission".into(),
         });
     }
     Ok(())
@@ -202,9 +200,6 @@ impl InstallLease for StoppedAgentLease<'_> {
     }
 
     fn confirm(&self) -> Result<()> {
-        if self.recovering {
-            require_durable_admission(self.data_dir, self.fence)?;
-        }
         if (self.listening)(self.data_dir)? {
             return Err(Error::Service {
                 code: codes::ADMISSION_LOST,
@@ -212,7 +207,7 @@ impl InstallLease for StoppedAgentLease<'_> {
                     .into(),
             });
         }
-        Ok(())
+        require_durable_admission(self.data_dir, self.fence)
     }
 }
 
@@ -396,7 +391,6 @@ fn step_with_updater(
                 message: "the recovery handoff does not match the interrupted replacement".into(),
             });
         }
-        require_durable_admission(&handoff.data_dir, handoff.fence)?;
         &HandoffAction::Recover
     } else {
         match &handoff.action {
@@ -415,6 +409,7 @@ fn step_with_updater(
     };
     // Orderly: the agent saves and exits; nothing records under the
     // durable admission, so no recording is cut short.
+    require_durable_admission(&handoff.data_dir, handoff.fence)?;
     deps.autostart.stop()?;
     wait_until(deps, "the agent to stop", || {
         Ok(!(deps.agent_listening)(&handoff.data_dir)?)
@@ -441,8 +436,7 @@ fn step_with_updater(
             },
         )?;
     }
-    let mut lease = StoppedAgentLease::new(handoff.fence, &handoff.data_dir, deps.agent_listening);
-    lease.recovering = recovery.is_some();
+    let lease = StoppedAgentLease::new(handoff.fence, &handoff.data_dir, deps.agent_listening);
     match action {
         HandoffAction::Install { expected } => {
             let installed = updater.install(expected, &lease, &Cancel::new())?;

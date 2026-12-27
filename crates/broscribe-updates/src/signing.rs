@@ -881,8 +881,17 @@ mod tests {
         assert_eq!(error.code(), codes::EXPIRED);
         let error = refused(&|m| m["artifacts"][0]["sha256"] = json!("AB".repeat(32)));
         assert_eq!(error.code(), codes::MANIFEST_INVALID);
-        let error = refused(&|m| m["artifacts"][0]["url"] = json!("http://updates.example/x.zip"));
-        assert_eq!(error.code(), codes::MANIFEST_INVALID);
+        for url in [
+            "http://updates.example/x.zip",
+            "https://updates.example:99999/x.zip",
+        ] {
+            let error = refused(&|m| m["artifacts"][0]["url"] = json!(url));
+            assert_eq!(error.code(), codes::MANIFEST_INVALID, "{url}");
+        }
+        for root in ["BroScribe.", "BroScribe ", "BröScribe", "Bro/Scribe"] {
+            let error = refused(&|m| m["artifacts"][0]["root"] = json!(root));
+            assert_eq!(error.code(), codes::MANIFEST_INVALID, "{root:?}");
+        }
         let error = refused(&|m| m["artifacts"][0]["entries"] = json!(0));
         assert_eq!(error.code(), codes::ARCHIVE_TOO_LARGE);
         let error = refused(&|m| m["version"] = json!("1.4"));

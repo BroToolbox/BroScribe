@@ -988,15 +988,18 @@ pub fn remove_owned_stage(
     state_dirs: &[PathBuf],
     platform: &dyn UpdatePlatform,
 ) -> Result<bool> {
-    if !matches!(
-        stage_claim(staging, None, |owner| state_dirs
-            .iter()
-            .any(|dir| same_path(dir, owner)))?,
-        StageClaim::Ours
-    ) {
+    let owns = |owner: &Path| state_dirs.iter().any(|dir| same_path(dir, owner));
+    if !matches!(stage_claim(staging, None, owns)?, StageClaim::Ours) {
         return Ok(false);
     }
-    let owner: StageOwner = read_json(staging, STAGE_OWNER)?.expect("owned staging has a record");
+    let owner = read_json::<StageOwner>(staging, STAGE_OWNER)?
+        .filter(|owner| owner.schema == 1 && owns(&owner.state_dir))
+        .ok_or_else(|| {
+            fail(
+                codes::RECOVERY_FAILED,
+                "the staging folder no longer has a matching owner record; nothing was changed",
+            )
+        })?;
     if let Some(journal) = StateDir::read_journal(&owner.state_dir)? {
         crate::updater::check_layout(&journal)?;
         if !same_path(&journal.staging, staging)

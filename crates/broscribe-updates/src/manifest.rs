@@ -438,15 +438,10 @@ fn valid_locale_tag(tag: &str) -> bool {
 
 /// One plain path component, safe on every platform.
 pub(crate) fn valid_root(root: &str) -> bool {
-    !root.is_empty()
-        && root.len() <= 255
-        && root != "."
-        && root != ".."
-        && !root.starts_with("._")
-        && root != "__MACOSX"
-        && !root.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
+    root.len() <= 255
+        && root.is_ascii()
+        && !root.contains('/')
+        && crate::archive::valid_component(root)
 }
 
 /// The artifact's SHA-256 as bytes (validated).

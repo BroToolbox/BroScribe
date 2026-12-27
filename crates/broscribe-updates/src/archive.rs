@@ -524,7 +524,7 @@ fn entry_parts(raw: &[u8], root: &str, limits: &Limits) -> Result<(Vec<String>, 
     Ok((parts, slash))
 }
 
-fn valid_component(part: &str) -> bool {
+pub(crate) fn valid_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."

@@ -104,6 +104,12 @@ pub trait BodySink: Write {
     /// that response are written.
     fn on_headers(&mut self, _validators: &ResponseValidators) {}
 
+    /// Like `on_headers`, with ETag presence preserved even when malformed
+    /// or duplicate fields cannot supply a usable validator.
+    fn on_response_headers(&mut self, validators: &ResponseValidators, _etag_present: bool) {
+        self.on_headers(validators);
+    }
+
     /// Resets the sink before streaming a full (`200 OK`) replacement body
     /// after a ranged request was answered with `200 OK` instead of `206`.
     fn reset(&mut self) -> Result<()> {
@@ -444,8 +450,7 @@ impl Transport for HttpsTransport {
                     ),
                 ));
             }
-            let validators = response_validators(response.headers());
-            sink.on_headers(&validators);
+            let validators = observe_response_headers(response.headers(), sink);
             // ureq's LimitReader fails on the EOF read once remaining reaches 0,
             // so pass `expected_remaining + 1` to allow an exact-length EOF read
             // (and connection reuse) while copy_bounded enforces `expected_remaining`.
@@ -492,8 +497,7 @@ impl Transport for HttpsTransport {
         if request.range.is_some() {
             sink.reset()?;
         }
-        let validators = response_validators(response.headers());
-        sink.on_headers(&validators);
+        let validators = observe_response_headers(response.headers(), sink);
         let wire_limit = if sent_target_headers && request.accept_gzip && request.range.is_none() {
             body_limit.saturating_add(GZIP_WIRE_HEADROOM)
         } else {
@@ -549,13 +553,18 @@ fn header_value(headers: &ureq::http::HeaderMap, name: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
-fn response_validators(headers: &ureq::http::HeaderMap) -> ResponseValidators {
-    ResponseValidators {
+fn observe_response_headers(
+    headers: &ureq::http::HeaderMap,
+    sink: &mut dyn BodySink,
+) -> ResponseValidators {
+    let validators = ResponseValidators {
         etag: header_value(headers, "etag").filter(|value| is_valid_etag(value)),
         last_modified: header_value(headers, "last-modified")
             .filter(|value| is_valid_http_date(value)),
         date: header_value(headers, "date").filter(|value| is_valid_http_date(value)),
-    }
+    };
+    sink.on_response_headers(&validators, headers.contains_key("etag"));
+    validators
 }
 
 fn check_content_encoding_identity(headers: &ureq::http::HeaderMap) -> Result<()> {
@@ -2111,34 +2120,39 @@ mod tests {
         updater2.discard().unwrap();
         drop(updater2);
 
-        // 2b. Weak ETag + strong Last-Modified/Date omits If-Range (RFC 9110 §13.1.5)
-        //     and still resets cleanly.
-        let archive_clone = archive.clone();
-        let drop_once = Arc::new(AtomicBool::new(true));
-        let drop_flag = drop_once.clone();
-        let weak_server = MockHttpServer::start(move |req| {
-            if req.header("range").is_some() {
-                assert_eq!(req.header("if-range"), None);
-                return MockResponse::ok(archive_clone.clone());
-            }
-            let mut resp = MockResponse::ok(archive_clone.clone())
-                .with_header("ETag", "W/\"weak-not-for-if-range\"")
-                .with_header("Last-Modified", lm_only)
-                .with_header("Date", lm_strong_date);
-            if drop_flag.swap(false, Ordering::SeqCst) {
+        // 2b. Even a weak, malformed or duplicate ETag rules out a date for If-Range.
+        for (etag, duplicate) in [
+            ("W/\"weak\"", None),
+            ("malformed", None),
+            ("\"first\"", Some("\"second\"")),
+        ] {
+            let archive_clone = archive.clone();
+            let server = MockHttpServer::start(move |req| {
+                if req.header("range").is_some() {
+                    return MockResponse::ok(archive_clone.clone());
+                }
+                let mut resp = MockResponse::ok(archive_clone.clone())
+                    .with_header("ETag", etag)
+                    .with_header("Last-Modified", lm_only)
+                    .with_header("Date", lm_strong_date);
+                if let Some(other) = duplicate {
+                    resp = resp.with_header("ETag", other);
+                }
                 resp.truncate_after = Some(total / 2);
-            }
-            resp
-        });
-        let transport_weak = HttpsTransport::for_loopback_test(github.addr, weak_server.addr);
-        let mut updater_weak =
-            Updater::open(&state_dir, &settings, &platform, &transport_weak).unwrap();
-        let staged_weak = updater_weak
-            .download(&offer, &Cancel::new(), &mut |_| {})
-            .unwrap();
-        assert_eq!(staged_weak.to, next);
-        updater_weak.discard().unwrap();
-        drop(updater_weak);
+                resp
+            });
+            let transport = HttpsTransport::for_loopback_test(github.addr, server.addr);
+            let mut updater = Updater::open(&state_dir, &settings, &platform, &transport).unwrap();
+            let staged = updater
+                .download(&offer, &Cancel::new(), &mut |_| {})
+                .unwrap();
+            assert_eq!(staged.to, next);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].header("range").is_some());
+            assert_eq!(requests[1].header("if-range"), None, "{etag}");
+            updater.discard().unwrap();
+        }
 
         // 2c. Last-Modified without Date (or with Date < LM + 1s) omits If-Range
         //     per RFC 9110 §13.1.5 strong Last-Modified rule.

@@ -2019,32 +2019,23 @@ impl Write for HashingSink<'_, '_> {
 
 impl BodySink for HashingSink<'_, '_> {
     fn on_headers(&mut self, validators: &ResponseValidators) {
-        if validators.etag.is_some() {
-            self.saw_etag = true;
+        self.on_response_headers(validators, validators.etag.is_some());
+    }
+
+    fn on_response_headers(&mut self, validators: &ResponseValidators, etag_present: bool) {
+        self.saw_etag |= etag_present;
+        if self.saw_etag {
+            // Once any ETag is seen, discard a date and never adopt another
+            // for this representation. Keep a strong tag across partial replies.
+            if self.if_range.as_deref().is_some_and(|v| !is_strong_etag(v)) {
+                self.if_range = None;
+            }
+            if validators.etag.is_none() {
+                return;
+            }
         }
-        match select_if_range(validators) {
-            Some(candidate) => {
-                // RFC 9110 §13.1.5: once an ETag has been seen for this
-                // representation, never adopt or downgrade to a Last-Modified
-                // If-Range on a subsequent 206 Partial Content response.
-                if self.saw_etag && !is_strong_etag(&candidate) {
-                    return;
-                }
-                self.if_range = Some(candidate);
-            }
-            None => {
-                // Preserve any previously accepted strong validator across 206
-                // responses that omit headers, unless an ETag (e.g. weak) later
-                // appears for a representation previously using HTTP-date.
-                if validators.etag.is_some()
-                    && self
-                        .if_range
-                        .as_deref()
-                        .is_some_and(|current| !is_strong_etag(current))
-                {
-                    self.if_range = None;
-                }
-            }
+        if let Some(candidate) = select_if_range(validators) {
+            self.if_range = Some(candidate);
         }
     }
 
@@ -2181,11 +2172,18 @@ mod tests {
 
         // 4. After another reset, a fresh 200 without ETag can adopt strong Last-Modified again.
         sink.reset().unwrap();
-        sink.on_headers(&ResponseValidators {
+        let dated = ResponseValidators {
             etag: None,
             last_modified: Some(lm.into()),
             date: Some(strong_date.into()),
-        });
+        };
+        sink.on_headers(&dated);
         assert_eq!(sink.if_range.as_deref(), Some(lm));
+
+        // An unusable ETag on a 206 also retires a date from an earlier response.
+        sink.on_response_headers(&dated, true);
+        assert_eq!(sink.if_range, None);
+        sink.on_headers(&dated);
+        assert_eq!(sink.if_range, None);
     }
 }
