@@ -326,6 +326,15 @@ struct Captured {
     by_agent: bool,
 }
 
+impl Captured {
+    fn microphone_changed(&self, other: &Self) -> bool {
+        // The default selector is None even when the OS changes inputs.
+        self.device_id != other.device_id
+            || (self.device_id.is_none()
+                && matches!((&self.device_name, &other.device_name), (Some(a), Some(b)) if a != b))
+    }
+}
+
 /// The setup capture the user's Ctrl-C (or a termination request) cancels;
 /// outside a capture the process ends as usual (exit status 130).
 static ACTIVE_CAPTURE: std::sync::Mutex<Option<CancelToken>> = std::sync::Mutex::new(None);
@@ -725,8 +734,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
             p.text
         ));
         let first = capture(ctx, a.device.as_deref(), seconds, "enrollment")?;
-        let passage = first.samples;
-        let analysis = analyze_reading(vad.as_mut(), &passage)?;
+        let analysis = analyze_reading(vad.as_mut(), &first.samples)?;
         if !analysis.ready() {
             return Err(too_few_parts(analysis.chunks.len(), &analysis.checks));
         }
@@ -742,7 +750,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         )?;
         // Both recordings describe one microphone, or the phrase confirms
         // nothing about the reading.
-        if second.device_id != first.device_id {
+        if first.microphone_changed(&second) {
             return Err(Error::InvalidInput(
                 "the microphone changed between the two recordings; nothing was saved, run it \
                  again with one microphone"
@@ -756,7 +764,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         });
         let device = first.device_name.or(first.device_id);
         (
-            passage,
+            first.samples,
             Some(second.samples),
             device,
             Some(analysis),
@@ -1822,6 +1830,22 @@ pub(super) fn voice_status(ctx: &mut Ctx<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_detects_a_changed_default_microphone() {
+        let capture = |id: Option<&str>, name: &str| Captured {
+            samples: Vec::new(),
+            device_id: id.map(str::to_owned),
+            device_name: Some(name.into()),
+            by_agent: false,
+        };
+        let first = capture(None, "Built-in");
+        assert!(first.microphone_changed(&capture(None, "Headset")));
+        assert!(!first.microphone_changed(&capture(None, "Built-in")));
+        let pinned = capture(Some("one"), "Headset");
+        assert!(pinned.microphone_changed(&capture(Some("two"), "Headset")));
+        assert!(!pinned.microphone_changed(&capture(Some("one"), "Renamed")));
+    }
 
     #[test]
     fn passages_fall_back_by_language() {

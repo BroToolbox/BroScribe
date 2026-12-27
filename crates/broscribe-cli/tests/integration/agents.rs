@@ -243,6 +243,27 @@ fn pair(a: &str, b: &str) -> (String, String) {
 }
 
 #[test]
+fn uninstall_reports_unreadable_skills_without_touching_them() {
+    let f = Fixture::new(&[]);
+    f.json(&["agents", "install"]);
+    let file = f.skill("agents");
+    let contents = [MARKER.as_bytes(), b"\n\xff"].concat();
+    std::fs::write(&file, &contents).unwrap();
+    // A non-directory parent also prevents inspection of this agent's skill.
+    std::fs::write(f.home().join(".claude"), b"keep").unwrap();
+    let removed = f.json(&["agents", "uninstall"]);
+    for item in ["skill:agents", "skill:claude"] {
+        assert!(
+            results(&removed).contains(&(item.to_owned(), false)),
+            "{removed}"
+        );
+    }
+    assert_eq!(std::fs::read(file).unwrap(), contents);
+    assert_eq!(std::fs::read(f.home().join(".claude")).unwrap(), b"keep");
+    assert!(!f.link().exists());
+}
+
+#[test]
 fn install_and_uninstall_link_and_skills() {
     let f = Fixture::new(&[("claude", "exit 0"), ("codex", "exit 0")]);
     let status = f.json(&["agents", "status"]);
@@ -509,6 +530,25 @@ fn mcp_enable_and_disable_register_with_detected_agents() {
     assert_eq!(off["agents"][1]["ok"], true);
     assert_eq!(f.json(&["mcp", "status"])["enabled"], false);
     assert_eq!(f.json(&["agents", "status"])["mcp"]["enabled"], false);
+}
+
+#[test]
+fn disable_only_accepts_a_missing_mcp_registration() {
+    let f = Fixture::new(&[
+        ("claude", "echo 'node: command not found' >&2; exit 1"),
+        (
+            "codex",
+            "echo 'MCP server broscribe: configuration file does not exist' >&2; exit 1",
+        ),
+        (
+            "gemini",
+            "echo \"MCP server 'broscribe' not found\" >&2; exit 1",
+        ),
+    ]);
+    let off = f.json(&["mcp", "disable"]);
+    assert_eq!(off["agents"][0]["ok"], false, "{off}");
+    assert_eq!(off["agents"][1]["ok"], false, "{off}");
+    assert_eq!(off["agents"][2]["ok"], true, "{off}");
 }
 
 #[test]

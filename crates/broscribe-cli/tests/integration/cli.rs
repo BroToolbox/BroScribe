@@ -1069,6 +1069,15 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         ),
         // Someone else's address, or a shared one, joins nobody.
         (
+            "Name,Manager e-mail,E-mail 1 - Value\nAna Example,cy@x.test,ana@x.test\n\
+             Bo Test,cy@x.test,bo@x.test\n",
+            &["Ana Example <ana@x.test>", "Bo Test <bo@x.test>"],
+        ),
+        (
+            "Name,Manager e-mail\nAna Example,cy@x.test\nBo Test,cy@x.test\n",
+            &["Ana Example", "Bo Test"],
+        ),
+        (
             "Name,E-mail,Manager e-mail\nAna Example,ana@x.test,cy@x.test\n\
              Bo Test,bo@x.test,cy@x.test\nCy Sample,cy@x.test,\n",
             &[
@@ -1312,14 +1321,9 @@ fn setup_people_file_saves_every_contact_under_their_own_name() {
         // A header alone, or with rows that name nobody.
         ("E-mail\n", &[]),
         ("Email,Notes\n,Call after five\n", &[]),
-        // Known limits, as before: the first e-mail column is the one read, a
+        // Known limits: the first contact e-mail column is the one read, a
         // label with more words is no first or last name, and a first row with
         // "mail" or "name" in it and no address is a header.
-        (
-            "Name,Manager e-mail,E-mail 1 - Value\nAna Example,cy@x.test,ana@x.test\n\
-             Bo Test,cy@x.test,bo@x.test\n",
-            &["Ana Example <cy@x.test>"],
-        ),
         (
             "Name,Home Email,Work Email\n,ana@x.test,\nBo Test,,bo@x.test\n",
             &["Bo Test", "ana@x.test <ana@x.test>"],
@@ -6718,7 +6722,9 @@ fn a_malformed_integration_table_disables_only_that_integration() {
     std::fs::create_dir_all(f.data_dir()).unwrap();
     std::fs::write(
         Config::path(&f.data_dir()),
-        "[integration.google]\nclient_id = 123\n\n[integration.microsoft-graph]\nclient_id = \"synthetic-client\"\n",
+        "[integration.google]\nclient_id = 123\n\n\
+         [integration.integration]\nclient_id = 456\n\n\
+         [integration.microsoft-graph]\nclient_id = \"synthetic-client\"\n",
     )
     .unwrap();
     let all = f.json(&["integrations", "status"]);
@@ -7910,6 +7916,13 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
     let pulled = v["models"].as_array().unwrap();
     assert_eq!(pulled.len(), 4, "{v}");
     assert!(pulled.iter().all(|m| m["outcome"] == "installed"), "{v}");
+    assert!(
+        v["completed_steps"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("models")),
+        "{v}"
+    );
     // The ASR model is the live model too: listed once, with both roles.
     assert_eq!(pulled[1]["id"], profile.asr.as_str(), "{v}");
     assert_eq!(
@@ -7951,7 +7964,7 @@ fn setup_pull_models_downloads_before_loading_the_new_embedder() {
 #[test]
 fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
     use broscribe_ipc::{
-        Call, Request, Response,
+        Call, IpcError, Request, Response,
         dictation::{DictationState, DictationStatus, DictationWorkerState},
     };
     use broscribe_models::{ModelStore, Registry, VerifiedMarker, store::InstalledFile};
@@ -8010,9 +8023,17 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
                     last_issue: None,
                     metrics: Default::default(),
                 };
-                // Only the downloaded ASR removal should contact the worker.
-                // The status RPC at the end keeps this test deterministic.
-                for expected in [Call::DictationUnload, Call::DictationStatus] {
+                // Only removal of a downloaded ASR and switching the default
+                // ASR should request an unload. Refuse the latter after save.
+                let status = serde_json::to_value(status).unwrap();
+                for (expected, outcome) in [
+                    (Call::DictationUnload, Ok(status.clone())),
+                    (
+                        Call::DictationUnload,
+                        Err(IpcError::new(IpcError::BUSY, "synthetic refusal")),
+                    ),
+                    (Call::DictationStatus, Ok(status)),
+                ] {
                     let connection =
                         tokio::time::timeout(Duration::from_secs(10), listener.accept())
                             .await
@@ -8026,7 +8047,7 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
                         .write_line(
                             Response {
                                 id: request.id,
-                                outcome: Ok(serde_json::to_value(&status).unwrap()),
+                                outcome,
                             }
                             .to_line()
                             .unwrap(),
@@ -8058,6 +8079,24 @@ fn unrelated_provider_and_model_commands_leave_active_dictation_alone() {
     assert!(!ok, "{reply}");
     assert_eq!(reply["error"]["code"], "dictation_busy");
     assert!(store.has_model_files(registry.require(asr_id).unwrap()));
+    let selected = "whisper-large-v3-turbo";
+    let (ok, reply) = run(&["models", "use", "asr", selected]);
+    assert!(!ok, "{reply}");
+    assert_eq!(reply["error"]["code"], IpcError::BUSY);
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("asr is now {selected}")),
+        "{reply}"
+    );
+    assert!(
+        message.contains("unloading the dictation worker failed"),
+        "{reply}"
+    );
+    assert!(message.contains("broscribe dictate unload"), "{reply}");
+    assert_eq!(
+        Config::load(&temp.path().join("data")).unwrap().profile.asr,
+        selected
+    );
     let (ok, status) = run(&["dictate", "status"]);
     assert!(ok, "{status}");
     assert_eq!(status["state"], "recording");
@@ -9759,7 +9798,7 @@ fn reprocess_never_sends_a_transcript_saved_while_that_was_off() {
     let id = recorded_meeting(&f, base);
     let (arrived_tx, arrived) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
-    let (search, _) = embedding_server_gated(Some(Gate {
+    let (search, _server) = embedding_server_gated(Some(Gate {
         arrived: arrived_tx,
         release: release_rx,
     }));

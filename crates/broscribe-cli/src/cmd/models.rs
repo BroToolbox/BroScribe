@@ -188,7 +188,7 @@ pub(crate) fn role_name(role: Role) -> String {
 fn parse_role(s: &str) -> Result<Role> {
     serde_json::from_value(json!(s.trim().replace('-', "_"))).map_err(|_| {
         Error::InvalidInput(format!(
-            "unknown role {s:?} (expected vad, asr, diarization, speaker_embedding, text_embedding or ocr)"
+            "unknown role {s:?} (expected vad, asr, diarization, speaker_embedding or text_embedding)"
         ))
     })
 }
@@ -982,7 +982,13 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             }
             let changed = previous != id;
             if changed && role == Role::Asr && config.dictation.asr_model.is_none() {
-                super::dictate::unload_for_model_change(&data_dir)?;
+                super::dictate::unload_for_model_change(&data_dir).map_err(|e| Error::Service {
+                    code: e.code(),
+                    message: format!(
+                        "asr is now {id}, but unloading the dictation worker failed ({e}). \
+                         Run `broscribe dictate unload` to retry."
+                    ),
+                })?;
             }
             let reembed = embedder
                 .zip(library)
@@ -1252,6 +1258,15 @@ mod tests {
 
     use super::*;
     use crate::Deps;
+
+    #[test]
+    fn unknown_role_suggests_only_selectable_models_use_roles() {
+        let error = parse_role("unknown").unwrap_err();
+        assert_eq!(error.code(), "invalid_input");
+        let message = error.to_string();
+        assert!(message.contains("text_embedding"), "{message}");
+        assert!(!message.contains("ocr"), "{message}");
+    }
 
     fn deps(root: &Path) -> Deps {
         Deps {

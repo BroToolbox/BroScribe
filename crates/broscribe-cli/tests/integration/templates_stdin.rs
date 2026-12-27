@@ -405,10 +405,20 @@ fn template_definitions_come_from_stdin() {
 
     // Editing a built-in saves an override; reset restores it.
     let original = ok(tmp, &["templates", "show", "bant"], "")["template"].clone();
+    let mut invalid = original.clone();
+    invalid["unknown"] = json!(false);
+    assert_eq!(
+        fails(
+            tmp,
+            &["templates", "edit", "bant", "--stdin"],
+            &json!({"baseline": invalid}).to_string()
+        ),
+        "invalid_input"
+    );
     let edited = ok(
         tmp,
         &["templates", "edit", "bant", "--stdin"],
-        r#"{"body": "Only the budget."}"#,
+        &json!({"body": "Only the budget.", "baseline": original}).to_string(),
     );
     assert_eq!(edited["template"]["overridden"], true);
     assert_eq!(edited["template"]["body"], "Only the budget.");

@@ -157,6 +157,29 @@ fn search_reads_query_and_person_from_stdin() {
 }
 
 #[test]
+fn query_filters_can_come_from_either_source_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed(&tmp.path().join("lib"));
+    for name in ["search", "meetings"] {
+        for (flag, stdin) in [
+            ("--tag", r#"{"tag":"other"}"#),
+            ("--topic", r#"{"topic":"other"}"#),
+        ] {
+            let (ok, v) = command(tmp.path(), name, &["--query-stdin", flag, "pricing"], stdin);
+            assert!(!ok, "{name} {flag}");
+            assert_eq!(v["error"]["code"], "invalid_input", "{v}");
+        }
+        let (ok, v) = command(
+            tmp.path(),
+            name,
+            &["--query-stdin", "--tag", "test"],
+            r#"{"topic":"pricing"}"#,
+        );
+        assert!(ok, "{v}");
+    }
+}
+
+#[test]
 fn an_unfinished_last_word_matches_only_with_prefix() {
     let tmp = tempfile::tempdir().unwrap();
     seed(&tmp.path().join("lib"));

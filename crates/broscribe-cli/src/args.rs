@@ -105,7 +105,7 @@ pub(crate) fn parse_clock(s: &str) -> Result<f64> {
         }
         total = total * 60.0 + v;
     }
-    Ok(total)
+    total.is_finite().then_some(total).ok_or_else(invalid)
 }
 
 /// `start-end` seconds, `start < end`.
@@ -182,6 +182,7 @@ mod tests {
         assert_eq!(parse_clock("10:00").unwrap(), 600.0);
         assert_eq!(parse_clock("42.5").unwrap(), 42.5);
         assert!(parse_clock("1:61").is_err());
+        assert!(parse_clock("1e308:00").is_err());
         assert_eq!(parse_range("12.5-40").unwrap(), (12.5, 40.0));
         assert!(parse_range("40-12").is_err());
     }

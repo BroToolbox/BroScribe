@@ -60,8 +60,8 @@ struct TemplateInput {
     baseline: Option<Baseline>,
 }
 
-/// The definition an editor opened: [`Template`] exactly as it serializes
-/// (`show`, `list` and `templates::get`).
+/// Accept a bare [`Template`] or a `show` / `list` row. Only the definition
+/// participates in the comparison.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline {
@@ -71,6 +71,10 @@ struct Baseline {
     body: String,
     builtin: bool,
     overridden: bool,
+    #[serde(rename = "auto")]
+    _auto: Option<bool>,
+    #[serde(rename = "definition_sha256")]
+    _definition_sha256: Option<String>,
 }
 
 impl Baseline {

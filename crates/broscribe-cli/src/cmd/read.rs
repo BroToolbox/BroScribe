@@ -41,13 +41,22 @@ struct SearchStdin {
     topic: Option<String>,
 }
 
+fn query_filter(name: &str, flag: Option<String>, stdin: Option<String>) -> Result<Option<String>> {
+    if flag.is_some() && stdin.is_some() {
+        return Err(Error::InvalidInput(format!(
+            "give {name} on stdin or with --{name}, not both"
+        )));
+    }
+    Ok(flag.or(stdin))
+}
+
 pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
     if a.query_stdin {
         let input: SearchStdin = ctx.input_json("search")?;
         a.query = input.query;
         a.person = input.person;
-        a.tag = input.tag.or(a.tag);
-        a.topic = input.topic.or(a.topic);
+        a.tag = query_filter("tag", a.tag, input.tag)?;
+        a.topic = query_filter("topic", a.topic, input.topic)?;
     }
     match a.scope {
         SearchInArg::Transcript => {}
@@ -269,8 +278,8 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
         let input: SearchStdin = ctx.input_json("meetings")?;
         a.query = input.query;
         a.person = input.person;
-        a.tag = input.tag.or(a.tag);
-        a.topic = input.topic.or(a.topic);
+        a.tag = query_filter("tag", a.tag, input.tag)?;
+        a.topic = query_filter("topic", a.topic, input.topic)?;
     }
     let now = ctx.deps.clock.now();
     let page = page_request(a.page.page_size, a.page.cursor.as_deref(), now)?;
