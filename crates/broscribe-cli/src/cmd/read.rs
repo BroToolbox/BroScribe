@@ -1,7 +1,9 @@
 //! Read commands: search, show, transcript, people. They take no lock and
 //! read the index through a short-lived read-only connection.
 
-use broscribe_core::index::{GeneratedKind, Index, MeetingHit, SearchHit, SearchMode, SearchQuery};
+use broscribe_core::index::{
+    GeneratedKind, Index, MeetingHit, PageCursor, SearchHit, SearchMode, SearchQuery,
+};
 use broscribe_core::render::{
     NameStyle, PeopleLookup, format_hms, speaker_label, speaker_label_as,
 };
@@ -19,8 +21,8 @@ use super::{meeting_id, speaker_id};
 use crate::args::parse_clock;
 use crate::cli::{MeetingsArgs, SearchArgs, SearchInArg, SearchModeArg, TranscriptArgs};
 use crate::query::{
-    SearchFilters, TranscriptPage, enrichment_view, generated_hits, page_request, page_value,
-    provenance, resolve_at, search_query,
+    SearchFilters, TranscriptPage, enrichment_view, generated_hits, page_request, provenance,
+    resolve_at, rows_value, search_query,
 };
 use crate::{Ctx, to_value};
 
@@ -102,34 +104,29 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
     }
     // A deferred backfill leaves the previous keyword index available.
     let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
-    let hit_value = |h: &SearchHit| -> Result<Value> {
-        let mut v = to_value(h)?;
-        v["timestamp"] = json!(format_hms(h.start));
-        Ok(v)
-    };
-    let (hits, mut value) = match &page {
-        None => {
-            let hits = index.search(&q)?;
-            let results = hits.iter().map(hit_value).collect::<Result<Vec<_>>>()?;
-            let mut out = serde_json::Map::new();
-            out.insert("results".into(), Value::Array(results));
-            (hits, Value::Object(out))
-        }
+    let (hits, revision, next) = match &page {
+        None => (index.search(&q)?, None, None),
         Some(request) => {
-            let mut hits = Vec::new();
-            let value = page_value("results", index.search_page(&q, request)?, |h| {
-                let v = hit_value(&h)?;
-                hits.push(h);
-                Ok(v)
-            })?;
-            (hits, value)
+            let page = index.search_page(&q, request)?;
+            (page.items, Some(page.revision), page.next_cursor)
         }
     };
-    value["query"] = json!(a.query);
-    value["mode"] = json!(q.mode);
-    value["note"] = json!(note);
-    let next = next_cursor(&value);
-    ctx.emit(value, |out| {
+    let render_json = || {
+        let results = hits
+            .iter()
+            .map(|h| {
+                let mut v = to_value(h)?;
+                v["timestamp"] = json!(format_hms(h.start));
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut value = rows_value("results", results, revision.as_ref(), next.as_ref());
+        value["query"] = json!(a.query);
+        value["mode"] = json!(q.mode);
+        value["note"] = json!(note);
+        Ok(value)
+    };
+    ctx.emit_try_lazy(render_json, |out| {
         if hits.is_empty() {
             writeln!(out, "No results.")?;
         }
@@ -148,7 +145,7 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
                 )
             )?;
         }
-        write_next_page(out, next.as_deref())
+        write_next_page(out, next.as_ref())
     })
 }
 
@@ -185,14 +182,8 @@ pub(super) fn plain_title(title: Option<&str>) -> String {
     title
 }
 
-/// The `next_cursor` of a page value ([`page_value`]); `None` on the last
-/// page and for unpaged reads.
-fn next_cursor(value: &Value) -> Option<String> {
-    value["next_cursor"].as_str().map(str::to_owned)
-}
-
 /// Human output's pointer to the next page, when there is one.
-fn write_next_page(out: &mut dyn std::io::Write, next: Option<&str>) -> std::io::Result<()> {
+fn write_next_page(out: &mut dyn std::io::Write, next: Option<&PageCursor>) -> std::io::Result<()> {
     match next {
         Some(cursor) => writeln!(out, "More: run again with --cursor {cursor}"),
         None => Ok(()),
@@ -306,49 +297,42 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
     ctx.try_review_index_upgrade(&lib)?;
     let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
     q.meeting_order = a.order.map(Into::into).unwrap_or_default();
+    let (hits, revision, next) = match &page {
+        None => (index.search_meetings(&q)?, None, None),
+        Some(request) => {
+            let page = index.search_meetings_page(&q, request)?;
+            (page.items, Some(page.revision), page.next_cursor)
+        }
+    };
     let meeting_row = |h: &MeetingHit| -> Result<Value> {
         let mut row = to_value(h)?;
         row["speakers_need_name"] = json!(h.row.unnamed_voice_count);
         Ok(row)
     };
-    let (hits, mut value): (Vec<MeetingHit>, Value) = match &page {
-        None => {
-            let hits = index.search_meetings(&q)?;
-            let rows = hits.iter().map(meeting_row).collect::<Result<Vec<_>>>()?;
-            let mut out = serde_json::Map::new();
-            out.insert("meetings".into(), Value::Array(rows));
-            (hits, Value::Object(out))
-        }
-        Some(request) => {
-            let mut hits = Vec::new();
-            let value = page_value("meetings", index.search_meetings_page(&q, request)?, |h| {
-                let v = meeting_row(&h)?;
-                hits.push(h);
-                Ok(v)
-            })?;
-            (hits, value)
-        }
+    let mut value = if ctx.json {
+        let rows = hits.iter().map(meeting_row).collect::<Result<Vec<_>>>()?;
+        rows_value("meetings", rows, revision.as_ref(), next.as_ref())
+    } else {
+        Value::Null
     };
     let transcript = if a.include_transcripts {
-        let rows = library_transcript_hits(ctx, &config, &lib, &index, &q, &hits, a.limit)?;
-        let rows = rows
-            .into_iter()
-            .map(|(meeting, hit)| {
-                let mut row = meeting_row(&meeting)?;
-                row["match"] = to_value(&hit)?;
-                Ok(row)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let matches = library_transcript_hits(ctx, &config, &lib, &index, &q, &hits, a.limit)?;
         if ctx.json {
+            let rows = matches
+                .into_iter()
+                .map(|(meeting, hit)| {
+                    let mut row = meeting_row(&meeting)?;
+                    row["match"] = to_value(&hit)?;
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>>>()?;
             value["transcript_matches"] = Value::Array(rows);
-            Vec::new()
-        } else {
-            rows
+            return ctx.emit_json(value);
         }
+        matches
     } else {
         Vec::new()
     };
-    let next = next_cursor(&value);
     ctx.emit(value, |out| {
         if hits.is_empty() && transcript.is_empty() {
             writeln!(out, "No meetings.")?;
@@ -374,18 +358,24 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
         }
         if !transcript.is_empty() {
             writeln!(out, "In transcripts:")?;
-            for row in transcript {
+            for (meeting, hit) in &transcript {
+                // Non-finite times previously rendered as zero via JSON null.
+                let start = if hit.start.is_finite() {
+                    hit.start
+                } else {
+                    0.0
+                };
                 writeln!(
                     out,
                     "{}  {}  [{}] {}",
-                    row["meeting_id"].as_str().unwrap_or(""),
-                    row["title"].as_str().unwrap_or("(untitled)"),
-                    format_hms(row["match"]["start"].as_f64().unwrap_or_default()),
-                    row["match"]["snippet"].as_str().unwrap_or("")
+                    meeting.meeting_id,
+                    meeting.title.as_deref().unwrap_or("(untitled)"),
+                    format_hms(start),
+                    hit.snippet
                 )?;
             }
         }
-        write_next_page(out, next.as_deref())
+        write_next_page(out, next.as_ref())
     })
 }
 
