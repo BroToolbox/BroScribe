@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use broscribe_platform::dictation::native::{DeliveryGeneration, target_matches};
+use broscribe_platform::dictation::native::DeliveryGeneration;
 use broscribe_platform::{
     CopyReason, DeliveryOptions, DeliveryOutcome, DictationOutput, Error, Result, TargetApp,
 };
@@ -12,15 +12,14 @@ use windows::Win32::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
     },
-    System::{
-        DataExchange::*,
-        Memory::*,
-        Ole::CF_UNICODETEXT,
-        Threading::*,
-        Variant::{VT_BOOL, VariantClear},
-    },
+    System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT, Threading::*, Variant::VT_BOOL},
     UI::{
-        Accessibility::{UIA_IsPasswordPropertyId, UIA_ProcessIdPropertyId},
+        Accessibility::{
+            IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+            UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UIA_HasKeyboardFocusPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+            UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_ValueIsReadOnlyPropertyId,
+        },
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -28,8 +27,8 @@ use windows::Win32::{
 use windows::core::{PCWSTR, w};
 
 use crate::dictation_policy::{
-    EXCLUDE_CLOUD, EXCLUDE_HISTORY, EXCLUDE_MONITOR, PrivacyMarker, Snapshot, SnapshotBudget,
-    delivery_state, is_elevated_target, skip_format, snapshot_with_privacy,
+    EXCLUDE_CLOUD, EXCLUDE_HISTORY, EXCLUDE_MONITOR, Field, Focus, PrivacyMarker, Snapshot,
+    SnapshotBudget, delivery_state, is_elevated_target, skip_format, snapshot_with_privacy,
 };
 use crate::native::{OwnedHandle, app_identity, process_path};
 
@@ -40,7 +39,7 @@ static CLIPBOARD: Mutex<Option<PendingRestore>> = Mutex::new(None);
 const SETTLE: Duration = Duration::from_millis(180);
 const ENTER_DELAY: Duration = Duration::from_millis(40);
 
-fn foreground() -> Result<(HWND, u32)> {
+fn foreground() -> Result<Focus> {
     let window = unsafe { GetForegroundWindow() };
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -49,52 +48,113 @@ fn foreground() -> Result<(HWND, u32)> {
             "Windows has no foreground dictation target".into(),
         ));
     }
-    if app_name(pid).eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let mut focused_pid = 0;
-        if unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_ok() && !gui.hwndFocus.is_invalid() {
-            unsafe { GetWindowThreadProcessId(gui.hwndFocus, Some(&mut focused_pid)) };
-        }
-        if focused_pid != 0 {
-            pid = focused_pid;
-        }
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let mut focused_pid = 0;
+    if unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_ok()
+        && gui.hwndActive == window
+        && !gui.hwndFocus.is_invalid()
+    {
+        unsafe { GetWindowThreadProcessId(gui.hwndFocus, Some(&mut focused_pid)) };
     }
-    Ok((window, pid))
+    if focused_pid != 0
+        && focused_pid != pid
+        && app_name(pid).eq_ignore_ascii_case("ApplicationFrameHost.exe")
+    {
+        pid = focused_pid;
+    }
+    Ok(Focus {
+        window: window.0 as usize as u64,
+        pid,
+        keyboard: (focused_pid == pid).then_some(gui.hwndFocus.0 as usize as u64),
+    })
 }
 
-fn secure(pid: u32) -> Result<bool> {
-    let _com = crate::Com::new()?;
-    let automation = crate::ui::ax::automation(Duration::from_millis(100))?;
-    let check = || unsafe {
+/// Ignore UIA defaults. A missing property is not evidence that an editor
+/// is enabled, writable, or safe to receive text.
+fn cached_bool(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<bool> {
+    unsafe {
+        let value = element.GetCachedPropertyValueEx(property, true).ok()?;
+        let variant = &*value.Anonymous.Anonymous;
+        if variant.vt != VT_BOOL {
+            return None;
+        }
+        match variant.Anonymous.boolVal {
+            VARIANT_TRUE => Some(true),
+            VARIANT_FALSE => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn field_cache(
+    automation: &IUIAutomation,
+    editor: bool,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    unsafe {
         let cache = automation.CreateCacheRequest()?;
         cache.AddProperty(UIA_IsPasswordPropertyId)?;
         cache.AddProperty(UIA_ProcessIdPropertyId)?;
-        let focused = automation.GetFocusedElementBuildCache(&cache)?;
-        if focused.CachedProcessId()? as u32 != pid {
-            return Ok(None);
-        }
-        let mut value = focused.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true)?;
-        let variant = &*value.Anonymous.Anonymous;
-        let password = if variant.vt == VT_BOOL {
-            match variant.Anonymous.boolVal {
-                VARIANT_TRUE => Some(true),
-                VARIANT_FALSE => Some(false),
-                _ => None,
+        if editor {
+            for property in [
+                UIA_ControlTypePropertyId,
+                UIA_HasKeyboardFocusPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_ValueIsReadOnlyPropertyId,
+            ] {
+                cache.AddProperty(property)?;
             }
-        } else {
-            None
-        };
-        VariantClear(&mut value)?;
-        Ok::<_, windows::core::Error>(password)
+        }
+        Ok(cache)
+    }
+}
+
+fn inspect(pid: u32, need_editor: bool) -> Result<Field> {
+    const TIMEOUT: Duration = Duration::from_millis(100);
+    let _com = crate::Com::new()?;
+    let automation = crate::ui::ax::automation(TIMEOUT)?;
+    let fetch = |editor| unsafe {
+        field_cache(&automation, editor)
+            .and_then(|cache| automation.GetFocusedElementBuildCache(&cache))
+            .map_err(|e| crate::error("checking Windows password protection", e))
     };
-    check()
-        .map_err(|e| crate::error("checking the focused Windows password field", e))?
-        .ok_or_else(|| {
-            Error::Unsupported("Windows UI Automation did not verify the focused field".into())
-        })
+    // Retry a rejected metadata request for protection only. Don't repeat a
+    // timed-out probe or ask again after receiving an inconclusive element.
+    let start = Instant::now();
+    let (focused, editor) = match fetch(need_editor) {
+        Ok(element) => (element, need_editor),
+        Err(_) if need_editor && start.elapsed() < TIMEOUT => (fetch(false)?, false),
+        Err(error) => return Err(error),
+    };
+    cached_field(&focused, pid, editor)
+}
+
+fn cached_field(focused: &IUIAutomationElement, pid: u32, editor: bool) -> Result<Field> {
+    match cached_bool(focused, UIA_IsPasswordPropertyId) {
+        Some(true) => return Ok(Field::Protected),
+        Some(false)
+            if unsafe { focused.CachedProcessId() }
+                .is_ok_and(|id| u32::try_from(id) == Ok(pid)) => {}
+        _ => {
+            return Err(Error::Unsupported(
+                "Windows UI Automation did not verify the focused field".into(),
+            ));
+        }
+    }
+    if !editor
+        || !unsafe { focused.CachedControlType() }
+            .is_ok_and(|role| role == UIA_EditControlTypeId || role == UIA_DocumentControlTypeId)
+        || cached_bool(focused, UIA_HasKeyboardFocusPropertyId) != Some(true)
+        || cached_bool(focused, UIA_IsEnabledPropertyId) != Some(true)
+        || cached_bool(focused, UIA_ValueIsReadOnlyPropertyId) != Some(false)
+    {
+        return Ok(Field::Other);
+    }
+    // Runtime IDs are opaque and only useful for the lifetime of the control.
+    // Keep at most 64 integers and never pass a COM object between threads.
+    Ok(crate::ui::ax::runtime_id_parts(focused, 64).map_or(Field::Other, Field::Editor))
 }
 
 fn process(pid: u32) -> windows::core::Result<OwnedHandle> {
@@ -418,39 +478,49 @@ fn restore(sequence: u32) -> Result<()> {
     Ok(())
 }
 
-fn still_target(target: &TargetApp) -> bool {
-    foreground().is_ok_and(|(hwnd, pid)| {
-        target.pid == pid && target.window_id == Some(hwnd.0 as usize as u64)
-    })
+fn target_state(
+    opts: &DeliveryOptions,
+    reason: Option<CopyReason>,
+) -> Result<(Option<Focus>, DeliveryOutcome)> {
+    delivery_state(
+        opts,
+        reason,
+        || foreground().ok(),
+        |pid, editor| inspect(pid, editor).unwrap_or(Field::Other),
+        elevated,
+    )
 }
 
-type Focus = Option<(HWND, u32)>;
-
-fn target_state(pinned: Focus, reason: Option<CopyReason>) -> Result<(Focus, DeliveryOutcome)> {
-    let mut focus = foreground().ok();
-    for _ in 0..3 {
-        let elevated =
-            focus == pinned && reason.is_none() && focus.is_some_and(|(_, pid)| elevated(pid));
-        let password = focus.and_then(|(_, pid)| secure(pid).ok());
-        let next = foreground().ok();
-        if focus == next {
-            return Ok((
-                focus,
-                delivery_state(pinned, focus, password, reason, elevated),
-            ));
-        }
-        focus = next;
+// A paste and its delayed Return each need a fresh UIA observation. Check
+// native keyboard focus again inside the generation fence just before input.
+fn send_keys(
+    opts: &DeliveryOptions,
+    generation: u64,
+    sequence: u32,
+    keys: &[VIRTUAL_KEY],
+) -> Result<DeliveryOutcome> {
+    let (focus, state) = target_state(opts, None)?;
+    if state != DeliveryOutcome::Pasted {
+        return Ok(state);
     }
-    Err(Error::Unsupported(
-        "Windows foreground kept changing during dictation delivery".into(),
-    ))
+    DELIVERY_GENERATION
+        .send_if_current(generation, || {
+            if foreground().ok() != focus {
+                return DeliveryOutcome::Copied(CopyReason::TargetChanged);
+            }
+            if unsafe { GetClipboardSequenceNumber() } == sequence && input(keys) {
+                DeliveryOutcome::Pasted
+            } else {
+                DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
+            }
+        })
+        .ok_or_else(|| Error::Unsupported("Windows dictation delivery was superseded".into()))
 }
 
 fn write_delivery(
-    pinned: Focus,
+    opts: &DeliveryOptions,
     mut reason: Option<CopyReason>,
     raw_text: &str,
-    trailing_space: bool,
     generation: u64,
     expected_sequence: u32,
     before: &Snapshot,
@@ -458,13 +528,13 @@ fn write_delivery(
     for _ in 0..3 {
         // UI Automation may call another process. Never query it while the
         // clipboard is open, including when switching to a copy fallback.
-        let (focus, state) = target_state(pinned, reason)?;
+        let (focus, state) = target_state(opts, reason)?;
         if state == DeliveryOutcome::SavedOnlySecureField {
             return Ok((state, expected_sequence));
         }
         let paste = state == DeliveryOutcome::Pasted;
         let mut paste_text;
-        let text = if paste && trailing_space && !raw_text.ends_with(char::is_whitespace) {
+        let text = if paste && opts.trailing_space && !raw_text.ends_with(char::is_whitespace) {
             paste_text = raw_text.to_owned();
             paste_text.push(' ');
             &paste_text
@@ -500,27 +570,24 @@ fn write_delivery(
 
 impl DictationOutput for WinDictationOutput {
     fn capture_target(&self) -> Result<TargetApp> {
-        let (window, pid) = foreground()?;
-        let target = TargetApp {
-            pid,
-            control: None,
-            window_id: Some(window.0 as usize as u64),
-            bundle_id: None,
-            app_name: app_name(pid),
-            secure_input: secure(pid).unwrap_or(false),
-        };
-        if !still_target(&target) {
-            return Err(Error::Unsupported(
-                "Windows foreground changed while capturing the target".into(),
-            ));
+        let focus = foreground()?;
+        let need_editor =
+            focus.pid != std::process::id() && focus.keyboard.is_some() && !elevated(focus.pid);
+        let field = inspect(focus.pid, need_editor).unwrap_or(Field::Other);
+        let mut target = focus.target(field);
+        target.app_name = app_name(focus.pid);
+        if foreground().ok() != Some(focus) {
+            // Do not discard a positive password result or pin a new target.
+            target.control = None;
+            target.secure_input = true;
         }
         Ok(target)
     }
 
     fn is_secure_input(&self) -> Result<bool> {
-        let (window, pid) = foreground()?;
-        let password = secure(pid)?;
-        Ok(foreground().ok() == Some((window, pid)) && password)
+        let focus = foreground()?;
+        let field = inspect(focus.pid, false)?;
+        Ok(matches!(field, Field::Protected) || foreground().ok() != Some(focus))
     }
 
     fn deliver(&self, text: &str, opts: &DeliveryOptions) -> Result<DeliveryOutcome> {
@@ -532,27 +599,7 @@ impl DictationOutput for WinDictationOutput {
         {
             return Ok(DeliveryOutcome::SavedOnlySecureField);
         }
-        let pinned = foreground().ok();
-        let target = pinned.map(|(window, pid)| TargetApp {
-            pid,
-            control: None,
-            window_id: Some(window.0 as usize as u64),
-            bundle_id: None,
-            app_name: String::new(),
-            secure_input: false,
-        });
-        let reason = if !opts.paste {
-            Some(CopyReason::CopyOnlyMode)
-        } else if target.as_ref().is_none_or(|target| {
-            opts.expected_target
-                .as_ref()
-                .is_some_and(|expected| !target_matches(expected, target))
-        }) {
-            Some(CopyReason::TargetChanged)
-        } else {
-            None
-        };
-        let (_, initial_state) = target_state(pinned, reason)?;
+        let (_, initial_state) = target_state(opts, None)?;
         if initial_state == DeliveryOutcome::SavedOnlySecureField {
             return Ok(initial_state);
         }
@@ -574,10 +621,9 @@ impl DictationOutput for WinDictationOutput {
             _ => None,
         };
         let (state, sequence) = write_delivery(
-            pinned,
+            opts,
             reason,
             &raw_text,
-            opts.trailing_space,
             generation,
             snapshot_sequence,
             &before,
@@ -590,40 +636,17 @@ impl DictationOutput for WinDictationOutput {
             return Ok(state);
         }
 
-        let target = target.expect("Windows paste target verified");
-        let paste = (|| {
-            let (_, state) = target_state(pinned, None)?;
-            if state != DeliveryOutcome::Pasted {
-                return Ok(state);
-            }
-            DELIVERY_GENERATION
-                .send_if_current(generation, || {
-                    if !still_target(&target) {
-                        return DeliveryOutcome::Copied(CopyReason::TargetChanged);
-                    }
-                    if unsafe { GetClipboardSequenceNumber() } == sequence
-                        && input(&[VK_CONTROL, VIRTUAL_KEY(b'V'.into())])
-                    {
-                        DeliveryOutcome::Pasted
-                    } else {
-                        DeliveryOutcome::Copied(CopyReason::PasteUnavailable)
-                    }
-                })
-                .ok_or_else(|| {
-                    Error::Unsupported("Windows dictation delivery was superseded".into())
-                })
-        })();
+        let paste = send_keys(
+            opts,
+            generation,
+            sequence,
+            &[VK_CONTROL, VIRTUAL_KEY(b'V'.into())],
+        );
         let outcome = match paste {
-            Ok(DeliveryOutcome::Copied(reason)) => write_delivery(
-                pinned,
-                Some(reason),
-                &raw_text,
-                false,
-                generation,
-                sequence,
-                &before,
-            )
-            .map(|(state, _)| state),
+            Ok(DeliveryOutcome::Copied(reason)) => {
+                write_delivery(opts, Some(reason), &raw_text, generation, sequence, &before)
+                    .map(|(state, _)| state)
+            }
             other => other,
         };
         match outcome {
@@ -650,25 +673,16 @@ impl DictationOutput for WinDictationOutput {
         }
         drop(pending);
         if opts.keep_clipboard || opts.press_enter {
-            let press_enter = opts.press_enter;
+            let enter = opts.press_enter.then(|| opts.clone());
             let restore_later = opts.keep_clipboard;
             let task = thread::Builder::new()
                 .name("dictation-clipboard-settle".into())
                 .spawn(move || {
                     let started = Instant::now();
-                    if press_enter {
+                    if let Some(opts) = enter {
                         thread::sleep(ENTER_DELAY);
-                        if DELIVERY_GENERATION.current(generation)
-                            && still_target(&target)
-                            && secure(target.pid).is_ok_and(|secure| !secure)
-                        {
-                            DELIVERY_GENERATION.send_if_current(generation, || {
-                                if still_target(&target)
-                                    && unsafe { GetClipboardSequenceNumber() } == sequence
-                                {
-                                    input(&[VK_RETURN]);
-                                }
-                            });
+                        if DELIVERY_GENERATION.current(generation) {
+                            let _ = send_keys(&opts, generation, sequence, &[VK_RETURN]);
                         }
                     }
                     if restore_later {
@@ -685,4 +699,83 @@ impl DictationOutput for WinDictationOutput {
         }
         Ok(DeliveryOutcome::Pasted)
     }
+}
+
+/// Resolve only our own hidden controls by handle. Never ask for global focus,
+/// send input, or open the clipboard in this test.
+#[test]
+fn native_editors_have_distinct_ids_and_explicit_protection() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    let _com = crate::Com::new().unwrap();
+    let automation = crate::ui::ax::automation(Duration::from_secs(2)).unwrap();
+    let cache = field_cache(&automation, true).unwrap();
+    let (ready, created) = std::sync::mpsc::channel();
+    // SAFETY: the fixture thread owns and services its own hidden window.
+    let ui = thread::spawn(move || unsafe {
+        let top = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            300,
+            180,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let controls = [0, 0, ES_READONLY, ES_PASSWORD].map(|flags| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(flags as u32),
+                0,
+                0,
+                200,
+                30,
+                Some(top),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .0 as usize
+        });
+        ready.send((GetCurrentThreadId(), controls)).unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            DispatchMessageW(&message);
+        }
+        DestroyWindow(top).unwrap();
+    });
+    let (owner, [first, second, readonly, password]) = created.recv().unwrap();
+    // Save any read errors until the fixture has shut down.
+    let read =
+        |hwnd| unsafe { automation.ElementFromHandleBuildCache(HWND(hwnd as *mut _), &cache) };
+    let id = |hwnd| crate::ui::ax::runtime_id_parts(&read(hwnd).ok()?, 64);
+    let ids = [first, first, second].map(id);
+    let elements = [first, readonly, password].map(read);
+    unsafe { PostThreadMessageW(owner, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+    ui.join().unwrap();
+
+    let [first_id, same_id, second_id] = ids.map(Option::unwrap);
+    let [plain, locked, protected] = elements.map(|element| element.unwrap());
+    assert_eq!(first_id, same_id);
+    assert_ne!(first_id, second_id);
+    assert_eq!(cached_bool(&plain, UIA_IsEnabledPropertyId), Some(true));
+    assert_eq!(
+        cached_bool(&plain, UIA_ValueIsReadOnlyPropertyId),
+        Some(false)
+    );
+    assert_eq!(
+        cached_bool(&locked, UIA_ValueIsReadOnlyPropertyId),
+        Some(true)
+    );
+    let field = |element| cached_field(element, std::process::id(), true).unwrap();
+    assert!(matches!(field(&plain), Field::Other)); // hidden and unfocused
+    assert!(matches!(field(&protected), Field::Protected));
 }

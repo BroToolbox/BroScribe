@@ -13,6 +13,17 @@ observed on a real system stays open here and *verify* in the design document.
 | Windows x64 | The full workspace suite passed natively with MSVC on Windows 11 x64. The uninstall clean-up matcher passes under Windows PowerShell 5.1 and PowerShell 7. Hosted CI (`windows-2025`, MSVC) passed Clippy, the fake/synthetic workspace tests and the release build on the 0.1.0 commit, and the release workflow built and verified the unsigned 0.1.0 ZIP (2026-11-27). | Authenticode, dependency redistribution, and clean-machine capture, playback, login, update, rollback and uninstall checks. |
 | Linux x64 and arm64 | The arm64 container suite and bounded desktop tests have run. Hosted x64 and arm64 container CI passed on the 0.1.0 commit, and the release workflow built and verified both 0.1.0 tar.gz archives (2026-11-27). | The supported Ubuntu desktop baseline, package dependencies and permissions, native capture, update, rollback and uninstall checks. |
 
+## Dictation delivery on the next release
+
+- [ ] On macOS and Windows, start in a synthetic editor. Switch fields or tabs
+  before paste and again between paste and Return. Check that neither key
+  reaches another editor. Include apps that reuse one control across tabs.
+  Record how often an unchanged writable editor needs manual paste per app.
+- [ ] On Windows, repeat with a rich text editor, a terminal, an elevated app,
+  a hosted window, disabled and read-only fields, and a password field.
+  A detected password must prevent copying too. Check that a newer
+  clipboard owner keeps its contents.
+
 ## Release 0.1.0 (published 2026-11-28)
 
 - [x] Every [CI lane](release.md#continuous-integration) passed on the release commit (`c3e2147`).
