@@ -22,9 +22,15 @@ pub const MANIFEST_FORMAT: &str = "broscribe-import-manifest";
 
 /// Partitions a folder's direct entries the same way the importer selects media.
 pub fn folder_media(path: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut recordings, mut skipped): (Vec<_>, Vec<_>) = std::fs::read_dir(path)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .partition(|path| is_media(path) && path.is_file());
+    let (mut recordings, mut skipped) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(path)? {
+        let path = entry?.path();
+        if is_media(&path) && path.is_file() {
+            recordings.push(path);
+        } else {
+            skipped.push(path);
+        }
+    }
     recordings.sort();
     skipped.sort();
     Ok((recordings, skipped))

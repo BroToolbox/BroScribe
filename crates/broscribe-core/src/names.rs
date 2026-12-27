@@ -225,6 +225,15 @@ const SELF_ROLE_WORDS: &[&str] = &[
     "me", "you", "self", "voce", "eu", "tu", "yo", "vous", "moi", "du", "ich",
 ];
 
+/// Teams can append this marker outside the bracketed roles.
+fn strip_unverified(text: &str) -> &str {
+    let text = text.trim_end();
+    match text.rsplit_once(char::is_whitespace) {
+        Some((name, "Unverified" | "unverified")) => name.trim_end(),
+        _ => text,
+    }
+}
+
 /// Returns true if `raw` carries an explicit trailing bracketed self marker
 /// such as `(You)`, `(Me)`, `(Você)`, `(Eu)` before role stripping removes it.
 pub fn has_self_tag(raw: &str) -> bool {
@@ -239,7 +248,7 @@ pub fn has_self_tag(raw: &str) -> bool {
         })
         .collect();
     for _ in 0..3 {
-        let trimmed = text.trim_end();
+        let trimmed = strip_unverified(&text);
         let pair = if trimmed.ends_with(')') {
             Some('(')
         } else if trimmed.ends_with(']') {
@@ -268,7 +277,7 @@ pub fn has_self_tag(raw: &str) -> bool {
 /// Strips up to `max_strips` trailing `(...)` or `[...]` role/pronoun tags.
 fn strip_trailing_role_brackets(mut text: String, max_strips: usize) -> String {
     for _ in 0..max_strips {
-        let trimmed = text.trim_end();
+        let trimmed = strip_unverified(&text);
         let pair = if trimmed.ends_with(')') {
             Some(('(', ')'))
         } else if trimmed.ends_with(']') {
@@ -338,14 +347,10 @@ pub fn clean_ui_speaker_name(raw: &str) -> Option<String> {
         })
         .collect();
     let stripped = strip_trailing_role_brackets(nfkc, 3);
-    let mut name = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Strip trailing unbracketed "Unverified" marker (e.g. Teams web).
-    if let Some(prefix) = name
-        .strip_suffix(" Unverified")
-        .or_else(|| name.strip_suffix(" unverified"))
-    {
-        name = prefix.trim().to_owned();
-    }
+    let name = strip_unverified(&stripped)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if name.is_empty()
         || name.chars().count() > UI_NAME_MAX_CHARS
         || !name.chars().any(char::is_alphabetic)
@@ -596,6 +601,11 @@ mod tests {
             Some("Niko Lind (Design)".into())
         );
         assert!(has_self_tag("Ana Silva (You)"));
+        assert!(has_self_tag("Ana Silva (You) Unverified"));
+        assert_eq!(
+            clean_ui_speaker_name("Ana Silva (You) Unverified"),
+            Some("Ana Silva".into())
+        );
         assert!(has_self_tag("Ana Silva (Você) [Host]"));
         assert!(!has_self_tag("Ana Silva (Host)"));
         assert!(!has_self_tag("Ana Silva (Design)"));
@@ -607,6 +617,8 @@ mod tests {
             "iPhone 15",
             "Guest",
             "Guest 2",
+            "Guest (External) Unverified",
+            "Guest unverified [Host]",
             "Convidado",
             "User",
             "Conference Room",

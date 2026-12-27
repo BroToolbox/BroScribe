@@ -48,11 +48,14 @@ pub fn done_today_expiry_in<Tz: TimeZone>(
     completed_at: DateTime<FixedOffset>,
     tz: &Tz,
 ) -> DateTime<FixedOffset> {
-    let min_expiry = completed_at + RECENT_FOR;
-    let completed_local = completed_at.with_timezone(tz);
+    let Some(min_expiry) = completed_at.checked_add_signed(RECENT_FOR) else {
+        return DateTime::<chrono::Utc>::MAX_UTC.fixed_offset();
+    };
+    let completed_local = completed_at.with_timezone(tz).fixed_offset();
     let next_midnight = completed_local
-        .date_naive()
-        .succ_opt()
+        .naive_utc()
+        .checked_add_offset(*completed_local.offset())
+        .and_then(|local| local.date().succ_opt())
         .and_then(|next_day| {
             local_day_start_in(next_day, tz).or_else(|| {
                 // If the entire following calendar date was skipped, fall back to
@@ -470,6 +473,7 @@ pub fn error_needs_model(error: Option<&str>) -> bool {
 pub fn model_missing_id(stored: &str) -> Option<&str> {
     let error = unwrap_stored_error(stored);
     let rest = error.strip_prefix("model missing:")?.trim_start();
+    let rest = rest.strip_prefix("model ").unwrap_or(rest).trim_start();
     if rest.starts_with('/') || rest.starts_with('\\') {
         return None;
     }
@@ -478,7 +482,6 @@ pub fn model_missing_id(stored: &str) -> Option<&str> {
     {
         return None;
     }
-    let rest = rest.strip_prefix("model ").unwrap_or(rest).trim_start();
     let token = rest
         .split(|c: char| c.is_whitespace() || c == ':')
         .next()
@@ -3748,10 +3751,33 @@ fn p3a_model_missing_id_covers_all_seven_raise_sites_and_rejects_paths() {
         None
     );
     assert_eq!(model_missing_id("model missing: <id>"), None);
+    assert_eq!(
+        model_missing_id("model missing: model c:/models/file"),
+        None
+    );
+    assert_eq!(
+        model_missing_id(r"model missing: model c:\models\file"),
+        None
+    );
     assert_eq!(model_missing_id("model missing: ."), None);
     assert_eq!(model_missing_id("model missing: .."), None);
     assert_eq!(model_missing_id("model missing: UpperCase"), None);
     assert_eq!(model_missing_id("inference error: parakeet-tdt"), None);
+}
+
+#[test]
+fn done_today_expiry_handles_utc_and_local_date_limits() {
+    let end = DateTime::<chrono::Utc>::MAX_UTC.fixed_offset();
+    let east = FixedOffset::east_opt(3600).unwrap();
+    assert_eq!(
+        done_today_expiry_in(end - TimeDelta::minutes(1), &east),
+        end
+    );
+    let late = end - TimeDelta::minutes(30);
+    assert_eq!(done_today_expiry_in(late, &east), late + RECENT_FOR);
+    let start = DateTime::<chrono::Utc>::MIN_UTC.fixed_offset();
+    let west = FixedOffset::west_opt(3600).unwrap();
+    assert_eq!(done_today_expiry_in(start, &west), start + RECENT_FOR);
 }
 
 #[test]

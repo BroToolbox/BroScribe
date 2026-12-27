@@ -1412,7 +1412,7 @@ pub const CAPTURE_METADATA: [&str; 6] = [
 #[derive(Default)]
 struct CaptureWalk {
     left: Vec<(PathBuf, Left)>,
-    eligible: Vec<(PathBuf, crate::ledger::Mark)>,
+    eligible: Vec<(PathBuf, crate::ledger::Mark, Stamp)>,
 }
 
 impl CaptureWalk {
@@ -1576,7 +1576,7 @@ impl CaptureWalk {
                     .as_ref()
                     == Some(mark) =>
             {
-                self.eligible.push((path.to_owned(), mark.clone()));
+                self.eligible.push((path.to_owned(), mark.clone(), version));
                 return Ok(Some(Contents {
                     version,
                     value: Content::File(mark.clone()),
@@ -1587,6 +1587,11 @@ impl CaptureWalk {
         self.left.push((path.to_owned(), why));
         Ok(None)
     }
+}
+
+struct ExpectedFile<'a> {
+    mark: &'a crate::ledger::Mark,
+    version: Option<Stamp>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1859,7 +1864,15 @@ impl Removal {
         path: &Path,
         expected: &crate::ledger::Mark,
     ) -> bool {
-        self.add_in(root, path, How::File, Some(expected))
+        self.add_in(
+            root,
+            path,
+            How::File,
+            Some(ExpectedFile {
+                mark: expected,
+                version: None,
+            }),
+        )
     }
 
     /// Bind confirmation to the resolved ledger. Migration may persist its
@@ -1991,8 +2004,18 @@ impl Removal {
         for (path, why) in walk.left {
             self.leave(path, why);
         }
-        for (path, mark) in walk.eligible {
-            self.marked_file_in(root, &path, &mark);
+        // A partial plan takes a fresh snapshot of each chunk. It must still be
+        // the file verified against the manifest, even if its bytes are identical.
+        for (path, mark, version) in walk.eligible {
+            self.add_in(
+                root,
+                &path,
+                How::File,
+                Some(ExpectedFile {
+                    mark: &mark,
+                    version: Some(version),
+                }),
+            );
         }
         self.leave(dir, Left::NotEmpty);
     }
@@ -2006,7 +2029,7 @@ impl Removal {
         root: &Path,
         path: &Path,
         how: How,
-        expected: Option<&crate::ledger::Mark>,
+        expected: Option<ExpectedFile<'_>>,
     ) -> bool {
         let store = match StoreRoot::open(root) {
             Ok(Some(store)) => store,
@@ -2074,7 +2097,7 @@ impl Removal {
         checked: &Path,
         how: How,
         store: Option<StoreRoot>,
-        expected: Option<&crate::ledger::Mark>,
+        expected: Option<ExpectedFile<'_>>,
     ) -> bool {
         let inspect = || {
             let location = if store.is_some() {
@@ -2099,7 +2122,9 @@ impl Removal {
                 &parent,
                 &location,
                 how == How::EmptyFolder,
-                expected.is_some_and(crate::ledger::Mark::is_full_file),
+                expected
+                    .as_ref()
+                    .is_some_and(|file| file.mark.is_full_file()),
             ) {
                 Ok(contents) => contents,
                 Err(error) => {
@@ -2141,7 +2166,11 @@ impl Removal {
         };
         if let Some(expected) = expected {
             match &contents.value {
-                Content::File(actual) if actual == expected => {}
+                Content::File(actual)
+                    if actual == expected.mark
+                        && expected
+                            .version
+                            .is_none_or(|version| contents.version == version) => {}
                 _ => {
                     self.leave(path, Left::Changed);
                     return false;

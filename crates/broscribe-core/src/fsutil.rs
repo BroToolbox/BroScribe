@@ -1073,7 +1073,9 @@ pub fn find_sample_wav(model_dir: &Path) -> Option<PathBuf> {
                 .ok()?
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+                .filter(|p| {
+                    p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                })
                 .collect();
             wavs.sort();
             if let Some(first) = wavs.into_iter().next() {
@@ -1106,6 +1108,16 @@ pub fn find_sample_wav(model_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sample_wav_ignores_directories_with_wav_extensions() {
+        let model = tempfile::tempdir().unwrap();
+        let samples = model.path().join("test_wavs");
+        std::fs::create_dir_all(samples.join("a.wav")).unwrap();
+        let clip = samples.join("b.WAV");
+        std::fs::write(&clip, b"sample").unwrap();
+        assert_eq!(super::find_sample_wav(model.path()), Some(clip));
+    }
+
     #[test]
     fn unsupported_hard_link_copies_exclusively() {
         use super::*;

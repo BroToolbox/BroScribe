@@ -22,6 +22,9 @@ const POLL: Duration = Duration::from_millis(50);
 pub const PROFILE_MARKER: &str = ".broscribe-profile";
 pub(crate) const PROFILE_LOCATION: &str = ".broscribe-profile-location";
 const PROFILE_LOCATION_LOCK: &str = ".broscribe-profile-location.lock";
+// Both claims retain every former path needed by unfinished jobs. Bound the
+// complete serialized history on both read and write, without dropping paths.
+const MAX_LOCATION_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,14 +113,27 @@ fn strict_profile(data_dir: &Path) -> Result<Option<ProfileMarker>> {
     Ok(marker)
 }
 
+fn check_location_size(bytes: usize) -> Result<()> {
+    if bytes > MAX_LOCATION_BYTES {
+        return Err(Error::InvalidInput(
+            "BroScribe profile location history is too large".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn location_record(path: &Path) -> Result<Option<String>> {
     if !regular_or_missing(path)? {
         return Ok(None);
     }
     let mut record = String::new();
     File::open(path)
-        .and_then(|file| file.take(32_769).read_to_string(&mut record))
+        .and_then(|file| {
+            file.take(MAX_LOCATION_BYTES as u64 + 1)
+                .read_to_string(&mut record)
+        })
         .map_err(|error| Error::io_at(path, error))?;
+    check_location_size(record.len())?;
     Ok(Some(record))
 }
 
@@ -311,6 +327,7 @@ fn claim_profile(
 
 fn write_control(path: &Path, record: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(record).map_err(|error| Error::Internal(error.to_string()))?;
+    check_location_size(bytes.len())?;
     fsutil::write_atomic_with_mode(path, &bytes, Some(0o600))
 }
 
@@ -677,6 +694,44 @@ mod profile_tests {
             crate::lifecycle::journal_root(&moved),
             moved.join("journal")
         );
+    }
+
+    #[test]
+    fn profile_move_preserves_long_location_history_and_rejects_an_oversize_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().canonicalize().unwrap();
+        let claims = current.join("claims");
+        legacy(&current);
+        let id = profile_id(&current).unwrap().unwrap();
+        let sidecar = current.join(PROFILE_LOCATION);
+        let mut history = ProfileLocation {
+            id: id.clone(),
+            path: current.join("former"),
+            copied_at: None,
+            previous_paths: (0..400)
+                .map(|i| current.join(format!("old-{i}-{}", "x".repeat(90))))
+                .collect(),
+        };
+        write_control(&sidecar, &history).unwrap();
+        let _lease =
+            ModeLease::acquire_with_claims(&current, Duration::ZERO, Some(&claims)).unwrap();
+        history.previous_paths.push(history.path.clone());
+        history.path.clone_from(&current);
+        assert_eq!(
+            profile_binding(&current).unwrap().1.as_ref(),
+            Some(&history)
+        );
+        assert_eq!(
+            fs::read(claims.join(id)).unwrap(),
+            fs::read(&sidecar).unwrap()
+        );
+
+        let original = fs::read(&sidecar).unwrap();
+        history
+            .previous_paths
+            .push(current.join("x".repeat(MAX_LOCATION_BYTES)));
+        assert!(write_control(&sidecar, &history).is_err());
+        assert_eq!(fs::read(sidecar).unwrap(), original);
     }
 
     #[test]

@@ -805,6 +805,25 @@ fn r61_saved_capture_removal_never_takes_a_chunk_replaced_after_verification() {
 }
 
 #[test]
+fn partial_capture_cleanup_keeps_a_same_byte_replacement() {
+    let (tmp, lib) = library();
+    let root = tmp.path().join("journal");
+    let dir = r61_journal(&root);
+    fs::write(dir.join("unlisted"), b"keep").unwrap();
+    let chunk = dir.join("mic/000000.f32");
+    let replaced = chunk.clone();
+    let original = tmp.path().join("original");
+    AFTER_CAPTURE_CHECK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            fs::rename(&replaced, &original).unwrap();
+            fs::copy(&original, &replaced).unwrap();
+        })));
+    });
+    r61_remove_capture(&lib, &root, &dir);
+    assert_eq!(fs::read(chunk).unwrap(), [7u8; 16]);
+}
+
+#[test]
 fn r61_saved_capture_removal_takes_only_marked_chunks_this_version_wrote() {
     let (tmp, lib) = library();
     let root = tmp.path().join("journal");

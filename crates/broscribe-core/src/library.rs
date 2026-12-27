@@ -1131,7 +1131,7 @@ impl Library {
     /// repair while new meetings can still be imported.
     pub fn new_meeting_id(&self) -> Result<MeetingId> {
         let used: Vec<String> = self
-            .list_meeting_dirs()?
+            .list_meeting_folders()?
             .iter()
             .filter_map(|d| d.file_name()?.to_str().map(str::to_owned))
             .collect();
